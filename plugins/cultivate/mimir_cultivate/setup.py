@@ -2143,6 +2143,12 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
         "target_id", metavar="bundle-id|lease",
         help="Bundle id or checkout lease directory name. Stop any owning turn or job before discarding a lease.",
     )
+    retirement = actions.add_parser(
+        "pr-retirement", help="Retire or restore the legacy PR write path (MIMIR_PR_WRITE_RETIREMENT).",
+    ).add_subparsers(dest="pr_retirement_action", required=True)
+    retirement.add_parser("list", help="List the legacy PR write inventory and retirement marker as JSON (read-only).")
+    retirement.add_parser("migrate", help="With the flag set, preserve the inventory and retire PR writes (resumable).")
+    retirement.add_parser("rollback", help="With the flag unset, restore legacy PR writes in a fresh epoch.")
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
         ("branch", "Base branch on the target repository (default: saved branch or GitHub default)."),
@@ -2223,6 +2229,22 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "cultivate_action", None) == "pr-retirement":
+        from . import pr_write_retirement as retirement
+
+        home = os.environ.get("MIMIR_HOME", "").strip()
+        if not home:
+            print("pr-retirement: MIMIR_HOME is not set", file=sys.stderr)
+            return 1
+        try:
+            action = {"list": retirement.inventory, "migrate": retirement.migrate,
+                      "rollback": retirement.rollback}[args.pr_retirement_action]
+            print(json.dumps(action(Path(home)), sort_keys=True, default=str))
+            return 0
+        except (OSError, retirement.PRWriteRetirementError) as exc:
+            code = getattr(exc, "code", "io_error")
+            print(f"pr-retirement: {code}: {exc}", file=sys.stderr)
+            return 1
     if getattr(args, "cultivate_action", None) == "pr-lease":
         from .repository import (
             LeaseAttestationRefusal, RepoTestPendingRefusal, discard_pr_lease_recovery, list_pr_lease_recovery,

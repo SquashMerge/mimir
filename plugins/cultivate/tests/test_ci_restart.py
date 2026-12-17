@@ -27,6 +27,10 @@ from test_ci_live_guards import mutate
 from test_worklink_ci_gate import B, PR, Forge, check
 
 
+# The Worklink lock claimant a real Chainlink reports as each lock's agent_id.
+TRACKER = "tracker"
+
+
 @pytest.fixture
 def restart_rig(tmp_path, monkeypatch):
     home = tmp_path.resolve()
@@ -61,11 +65,20 @@ def restart_rig(tmp_path, monkeypatch):
     forge = Forge({})
     forge.comments = [claim.to_comment()]
     events, cancellations = [], []
+    # Since #2379 (b02414ba5) a protected leaf binds its CI wait to the exact
+    # tracker receipt, so the fake tracker reports what Chainlink does: the
+    # configured claimant and a fresh stamp per acquired lock.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER)
+    reservations = iter(range(1, 1000))
+    forge.locks["2050"].update(agent_id=TRACKER, claimed_at="reservation-0")
 
     def runner(args, **kwargs):
         if args[:2] == ["git", "-C"]:
             return subprocess.run(args, capture_output=True, text=True, timeout=30)
-        return forge(args, **kwargs)
+        result = forge(args, **kwargs)
+        if args[1:3] == ["locks", "claim"] and "already hold" not in result.stdout:
+            forge.locks[args[3]].update(agent_id=TRACKER, claimed_at=f"reservation-{next(reservations)}")
+        return result
 
     @dataclass(frozen=True)
     class Spec:
@@ -193,13 +206,40 @@ async def crash_during_wait(rig, monkeypatch):
     return state
 
 
+def write_checkpoint(rig, data):
+    """Persist a checkpoint the way save_checkpoint does.
+
+    Since #2379 the PR ledger's copy is the authority for a protected leaf (the
+    file is its projection), so a changed checkpoint goes to both, bound to its
+    new identity, keeping the tracker reservation the wait recorded.
+    """
+    from mimir_cultivate.worklink.pr_ownership import mark_leaf_ci, read_pr_ledger
+
+    mark_leaf_ci(
+        rig.home, 2050, 1, PR, head=data["evidence"]["head_sha"], deadline=data["state"]["ci_deadline_at"],
+        checkpoint=ci_recovery._checkpoint_identity(data), payload=data,
+        remote_claim=read_pr_ledger(rig.home)["remote_claims"].get("2050"),
+    )
+    path = ci_recovery.checkpoint_path(rig.home, 2050)
+    path.write_text(json.dumps(data))
+    return path
+
+
+def remove_checkpoint(rig):
+    """Lose the checkpoint itself: the protected ledger copy and its file."""
+    from mimir_cultivate.worklink.pr_ownership import pr_ledger_transaction
+
+    with pr_ledger_transaction(rig.home) as ledger:
+        ledger["leaf_bindings"]["2050/1"]["payload"] = None
+    ci_recovery.checkpoint_path(rig.home, 2050).unlink()
+
+
 def update_checkpoint_state(rig, state):
     save_run_state(rig.home, state)
     path = ci_recovery.checkpoint_path(rig.home, 2050)
     data = json.loads(path.read_text())
     data["state"] = state.to_json()
-    path.write_text(json.dumps(data))
-    return path
+    return write_checkpoint(rig, data)
 
 
 def renumber_metadata(metadata):
@@ -380,6 +420,334 @@ async def test_ci_wait_restart_resumes_then_green(
     assert final["attempt"] == 1 and final["head_sha"] == rig.forge.head
 
 
+# Captured before restart_rig replaces it with a recording double.
+DaemonCompute = compute.OpenCodeDaemonComputeBackend
+
+
+async def dead_protected_wait(rig, monkeypatch):
+    """A protected leaf's CI wait whose controller died, retaining its builder session."""
+    rig.with_session = True
+    state = await crash_during_wait(rig, monkeypatch)
+    assert state.opencode_session_id == "ses_published"
+    state = replace(state, ci_deadline_at=(datetime.now(UTC) + timedelta(seconds=45)).isoformat())
+    update_checkpoint_state(rig, state)
+    return state
+
+
+def protected_payload(rig):
+    from mimir_cultivate.worklink.pr_ownership import leaf_ci_recoveries
+
+    return leaf_ci_recoveries(rig.home)[2050]
+
+
+def green_ci(rig, monkeypatch, observed):
+    wait = orchestrator.wait_for_ci
+
+    async def green(*args, **kwargs):
+        observed.append("wait")
+        rig.forge.heads[rig.forge.head] = [{**check("success"), "head_sha": rig.forge.head}]
+        return await wait(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "wait_for_ci", green)
+
+
+def tracker_snapshot(rig):
+    return json.dumps([sorted(rig.forge.labels), rig.forge.locks, rig.forge.comments], sort_keys=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["cancel", "cleanup", "daemon_unreachable", "unverifiable_handle"])
+async def test_ci_wait_reaper_refuses_unproven_session_quiescence(restart_rig, monkeypatch, fault):
+    from mimir_cultivate.worklink.dispatch_failures import current_failure_record, dispatch_failure_state_dir
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    rig = restart_rig
+    state = await dead_protected_wait(rig, monkeypatch)
+    path = ci_recovery.checkpoint_path(rig.home, 2050)
+    checkpoint, payload, tracker = path.read_bytes(), protected_payload(rig), tracker_snapshot(rig)
+    recording_compute, bind = compute.OpenCodeDaemonComputeBackend, WorkerClient.for_path_checkout
+    snapshot, wait = ci_gate._snapshot, orchestrator.wait_for_ci
+    attempts = []
+
+    class UnverifiedSession:
+        def __init__(self, **kwargs):
+            pass
+
+        async def cancel(self, handle):
+            attempts.append(("cancel", handle.opencode_session_id))
+            if fault == "cancel":
+                raise compute.ComputeCleanupError(handle, "session still active after cancellation")
+
+        async def cleanup(self, handle):
+            attempts.append(("cleanup", handle.opencode_session_id))
+            raise compute.ComputeCleanupError(handle, "session release unverified")
+
+    class UnreachableDaemon:
+        async def session_cancel(self, handle):
+            attempts.append(("cancel", handle.opencode_session_id))
+            raise ConnectionRefusedError("worker daemon socket refused the connection")
+
+    def unverifiable(*args, **kwargs):
+        raise ValueError("retained checkout identity cannot be verified")
+
+    if fault == "daemon_unreachable":
+        # The production daemon adapter, so its own error mapping is exercised.
+        monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", DaemonCompute)
+        monkeypatch.setattr(WorkerClient, "for_path_checkout", lambda *a, **kw: UnreachableDaemon())
+    elif fault == "unverifiable_handle":
+        monkeypatch.setattr(WorkerClient, "for_path_checkout", unverifiable)
+    else:
+        monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", UnverifiedSession)
+
+    async def no_wait(*args, **kwargs):
+        raise AssertionError("CI wait resumed beside an unproven builder session")
+
+    def no_snapshot(*args, **kwargs):
+        raise AssertionError("CI continuation observed live CI before session quiescence was proven")
+
+    monkeypatch.setattr(orchestrator, "wait_for_ci", no_wait)
+    monkeypatch.setattr(ci_gate, "_snapshot", no_snapshot)
+    result = await ci_recovery.reconcile_checkpoint(rig.home, 2050)
+    assert result.status == "refused" and result.incident_recorded, result
+    assert "cannot prove its retained builder session quiescent" in result.reason
+    assert "operator action required" in result.reason
+    assert attempts == {
+        "cancel": [("cancel", "ses_published")],
+        "cleanup": [("cancel", "ses_published"), ("cleanup", "ses_published")],
+        "daemon_unreachable": [("cancel", "ses_published")],
+        "unverifiable_handle": [],
+    }[fault]
+    # Nothing was resumed, retired, released or relabelled.
+    assert not rig.forge.ready and not rig.forge.reruns and tracker_snapshot(rig) == tracker
+    assert load_run_state(rig.home, 2050) == state
+    assert path.read_bytes() == checkpoint and protected_payload(rig) == payload
+    assert "retired_sessions" not in payload and not rig.cancellations
+    # The refusal is an operator incident.
+    assert rig.worker._incident_owner.attempted
+    incident = current_failure_record(dispatch_failure_state_dir(rig.home), 2050)
+    assert incident is not None and incident["failure_kind"] == "operator_required"
+    assert incident["attempt"] == 1 and "session quiescent" in incident["terminal_error"]
+    names = [name for name, _ in rig.events]
+    assert "worklink_ci_resume_quiescence_unverified" in names and "worklink_ci_resume_refused" in names
+
+    # Once the daemon can prove quiescence, the next reaper tick continues.
+    monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", recording_compute)
+    monkeypatch.setattr(WorkerClient, "for_path_checkout", bind)
+    monkeypatch.setattr(ci_gate, "_snapshot", snapshot)
+    monkeypatch.setattr(orchestrator, "wait_for_ci", wait)
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready and rig.forge.labels == {"worklink:review"}
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+    assert not rig.forge.locks and load_run_state(rig.home, 2050) is None and not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_reaper_honours_recorded_session_retirement(restart_rig, monkeypatch):
+    rig = restart_rig
+    await dead_protected_wait(rig, monkeypatch)
+    read = orchestrator.ChainlinkIssueReader.read
+    lost = []
+
+    def controller_lost_after_proof(*args):
+        if not lost:
+            lost.append(True)
+            raise RuntimeError("controller lost after proving session quiescence")
+        return read(*args)
+
+    monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", controller_lost_after_proof)
+    first = await ci_recovery.reconcile_checkpoint(rig.home, 2050)
+    assert first.status == "refused" and lost, first
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+    proof = protected_payload(rig)
+    assert proof["retired_sessions"] == [["ses_published", "generation"]]
+    assert json.loads(ci_recovery.checkpoint_path(rig.home, 2050).read_text()) == proof
+    # The interrupted continuation left the dead wait, its session pointer and reservation.
+    assert load_run_state(rig.home, 2050).opencode_session_id == "ses_published"
+    assert rig.forge.locks and not rig.forge.ready
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready and rig.forge.labels == {"worklink:review"}
+    # The recorded proof is honoured: the retired session is not cancelled again.
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+    assert not rig.forge.locks and load_run_state(rig.home, 2050) is None
+    assert not rig.worker._incident_owner.attempted
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_reaper_retirement_proof_is_session_exact(restart_rig, monkeypatch):
+    rig = restart_rig
+    await dead_protected_wait(rig, monkeypatch)
+    # Proof for another session, or another launch of this one, proves nothing here.
+    ci_recovery.record_retired_ci_sessions(
+        rig.home, 2050, {("ses_other", "generation"), ("ses_published", "relaunched")},
+    )
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_reaper_retires_checkpoint_session_without_run_pointer(restart_rig, monkeypatch):
+    rig = restart_rig
+    await dead_protected_wait(rig, monkeypatch)
+    # The protected checkpoint, not only the run pointer, names the session.
+    run_state.run_state_path(rig.home, 2050).unlink()
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_reaper_retires_run_pointer_session_the_checkpoint_does_not_name(restart_rig, monkeypatch):
+    rig = restart_rig
+    state = await dead_protected_wait(rig, monkeypatch)
+    # The retained run pointer is a repair builder's, corroborated by the protected
+    # checkpoint (previous_run), and names a session its state does not.
+    repair = replace(
+        state, compute_name="opencode_daemon", handle_substrate="opencode_daemon",
+        handle_identifier="ses_repair", process_start_ticks=None, phase="spawned",
+        opencode_session_id="ses_repair", launch_generation="repair", ci_deadline_at=None,
+    )
+    data = json.loads(ci_recovery.checkpoint_path(rig.home, 2050).read_text())
+    data["previous_run"] = repair.to_json()
+    write_checkpoint(rig, data)
+    save_run_state(rig.home, repair)
+    payload, tracker = protected_payload(rig), tracker_snapshot(rig)
+    recording_compute, wait = compute.OpenCodeDaemonComputeBackend, orchestrator.wait_for_ci
+    attempts = []
+
+    class RepairSessionUnverified:
+        def __init__(self, **kwargs):
+            pass
+
+        async def cancel(self, handle):
+            attempts.append(("cancel", handle.opencode_session_id))
+
+        async def cleanup(self, handle):
+            attempts.append(("cleanup", handle.opencode_session_id))
+            if handle.opencode_session_id == "ses_repair":
+                raise compute.ComputeCleanupError(handle, "session release unverified")
+
+    async def no_wait(*args, **kwargs):
+        raise AssertionError("CI wait resumed beside the run pointer's unproven builder session")
+
+    monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", RepairSessionUnverified)
+    monkeypatch.setattr(orchestrator, "wait_for_ci", no_wait)
+    result = await ci_recovery.reconcile_checkpoint(rig.home, 2050)
+    # The run pointer's session is cancelled and cleaned up; unverified, nothing continues.
+    assert result.status == "refused" and result.incident_recorded, result
+    assert "cannot prove its retained builder session quiescent" in result.reason
+    assert {("cancel", "ses_repair"), ("cleanup", "ses_repair")} <= set(attempts), attempts
+    assert not rig.forge.ready and not rig.forge.reruns and tracker_snapshot(rig) == tracker
+    assert load_run_state(rig.home, 2050) == repair and protected_payload(rig) == payload
+    assert "retired_sessions" not in payload and not rig.cancellations
+
+    # Once the daemon verifies it, the next tick retires both sessions and resumes.
+    monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", recording_compute)
+    monkeypatch.setattr(orchestrator, "wait_for_ci", wait)
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready and rig.forge.labels == {"worklink:review"}
+    retired = {session: [op for op, named in rig.cancellations if named == session]
+               for _, session in rig.cancellations}
+    assert retired == {"ses_repair": ["cancel", "cleanup"], "ses_published": ["cancel", "cleanup"]}, retired
+    assert not rig.forge.locks and load_run_state(rig.home, 2050) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_copy", ["stale", "removed"])
+async def test_ci_wait_reaper_retirement_proof_is_durable_in_the_protected_ledger(
+    restart_rig, monkeypatch, file_copy,
+):
+    rig = restart_rig
+    await dead_protected_wait(rig, monkeypatch)
+    path = ci_recovery.checkpoint_path(rig.home, 2050)
+    unproven = path.read_bytes()
+    read = orchestrator.ChainlinkIssueReader.read
+    lost = []
+
+    def controller_lost_after_proof(*args):
+        if not lost:
+            lost.append(True)
+            raise RuntimeError("controller lost after proving session quiescence")
+        return read(*args)
+
+    monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", controller_lost_after_proof)
+    first = await ci_recovery.reconcile_checkpoint(rig.home, 2050)
+    assert first.status == "refused" and lost, first
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+    # The protected ledger copy is the authority readers load; the proof is bound there.
+    assert ci_recovery.retired_ci_sessions(protected_payload(rig)) == {("ses_published", "generation")}
+    # The file is only its projection: a crash between the ledger update and the
+    # file write leaves the pre-proof copy, or the copy is lost.
+    if file_copy == "stale":
+        path.write_bytes(unproven)
+    else:
+        path.unlink()
+    observed = []
+    green_ci(rig, monkeypatch, observed)
+    await ci_recovery.resume_for_home(rig.home)
+    assert observed == ["wait"] and rig.forge.ready and rig.forge.labels == {"worklink:review"}
+    # The ledger's proof is honoured: the retired session is not cancelled again.
+    assert rig.cancellations == [("cancel", "ses_published"), ("cleanup", "ses_published")]
+    assert not rig.forge.locks and load_run_state(rig.home, 2050) is None and not path.exists()
+    assert not rig.worker._incident_owner.attempted
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_reaper_proves_quiescence_before_any_continuation_step(restart_rig, monkeypatch):
+    rig = restart_rig
+    await dead_protected_wait(rig, monkeypatch)
+    order = []
+    session_compute = compute.OpenCodeDaemonComputeBackend
+
+    class OrderedSession(session_compute):
+        async def cancel(self, handle):
+            order.append("cancel")
+            await super().cancel(handle)
+
+        async def cleanup(self, handle):
+            order.append("cleanup")
+            await super().cleanup(handle)
+
+    def step(module, name, label):
+        original = getattr(module, name)
+
+        def observed(*args, **kwargs):
+            order.append(label)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, observed)
+
+    finalize = type(rig.worker)._finalize
+
+    async def observed_finalize(self, **kwargs):
+        order.append("finalize")
+        return await finalize(self, **kwargs)
+
+    monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", OrderedSession)
+    step(ci_recovery, "record_retired_ci_sessions", "proof")
+    step(ci_recovery, "merged_checkpoint_commit", "pr_state")
+    step(ci_gate, "_snapshot", "snapshot")
+    step(ci_recovery, "reattach_publication", "publication")
+    step(orchestrator.ChainlinkIssueReader, "read", "issue")
+    monkeypatch.setattr(type(rig.worker), "_finalize", observed_finalize)
+    green_ci(rig, monkeypatch, order)
+    await ci_recovery.resume_for_home(rig.home)
+    assert rig.forge.ready, order
+    assert order[:3] == ["cancel", "cleanup", "proof"], order
+    assert {"pr_state", "snapshot", "issue", "publication", "finalize", "wait"} <= set(order[3:]), order
+    assert "cancel" not in order[3:] and "cleanup" not in order[3:]
+
+
 @pytest.mark.asyncio
 async def test_ci_wait_restart_again_retains_checkpoint_and_reservation(restart_rig, monkeypatch):
     rig = restart_rig
@@ -463,12 +831,13 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
     state = await crash_during_wait(rig, monkeypatch)
     path = ci_recovery.checkpoint_path(rig.home, 2050)
     data = json.loads(path.read_text())
+    original = json.loads(path.read_text())
     if fault == "head":
         rig.forge.head = B
     elif fault in {"closed", "merged"}:
         rig.forge.state = fault.upper()
     elif fault == "missing":
-        path.unlink()
+        remove_checkpoint(rig)
     elif fault == "publication":
         data["publication"] = None
     elif fault == "metadata_token":
@@ -499,8 +868,8 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
         state = replace(state, handle_substrate="local_subprocess")
         save_run_state(rig.home, state)
         data["state"] = state.to_json()
-    if fault != "missing":
-        path.write_text(json.dumps(data))
+    if fault != "missing" and data != original:
+        write_checkpoint(rig, data)
     checkpoint = path.read_bytes() if fault != "missing" else None
 
     async def unauthorized_wait(*args, **kwargs):
@@ -538,7 +907,8 @@ async def test_ci_wait_restart_resume_path_mutant(restart_rig, monkeypatch):
 @pytest.mark.asyncio
 async def test_ci_wait_restart_deadline_reset_mutant(restart_rig, monkeypatch):
     mutate(monkeypatch, type(restart_rig.worker), "resume_starved_ci",
-        "ci_deadline_at=state.ci_deadline_at if _restart_state is not None else None,", "ci_deadline_at=None,")
+        "ci_deadline_at=state.ci_deadline_at if _restart_state is not None or restarting_protected else None,",
+        "ci_deadline_at=None,")
     with pytest.raises(AssertionError):
         await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
 
@@ -572,7 +942,10 @@ async def test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, e
     async def no_reattach(*args, **kwargs):
         raise AssertionError("live controller must keep sole ownership")
 
+    # Since #2379 the reaper continues a protected leaf's wait through
+    # resume_starved_ci rather than reattach; neither may take it over.
     monkeypatch.setattr(type(rig.worker), "reattach", no_reattach)
+    monkeypatch.setattr(type(rig.worker), "resume_starved_ci", no_reattach)
     if entry == "boot":
         monkeypatch.setenv("WORKLINK_REPO", str(rig.checkout))
         assert server.reattach_inflight_worklink_runs(rig.home,

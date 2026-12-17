@@ -55,7 +55,28 @@ def fast_budget(monkeypatch):
     monkeypatch.setattr(orchestrator, "CIPollBudget", make_budget)
 
 
+# Chainlink's lock owner for this Worklink home (MIMIR_WORKLINK_AGENT_ID).
+TRACKER = "tracker"
+
+
+def report_tracker_receipts(monkeypatch, forge: "Forge") -> None:
+    """Have the fake tracker report what Chainlink does for each granted lock.
+
+    Since #2379 (b02414ba5) a protected leaf binds its parked CI wait
+    (``observe_ci_reservation``), its CI repair charge
+    (``acquire_ordinary_ci_slot``) and a reaper probe (``reserve_checkpoint``)
+    to the exact tracker receipt: the configured claimant and the lock's
+    ``claimed_at``. An identity-free lock table cannot prove any of them.
+    """
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER)
+    forge.report_claimant(TRACKER)
+
+
 class Forge:
+    # None keeps the identity-free lock table for importers that stamp the
+    # tracker receipt themselves; report_tracker_receipts() opts in.
+    claimant: str | None = None
+
     def __init__(self, heads: dict[str, list[dict]], *, change_head: bool = False, ready_at: int | None = None):
         self.heads = {sha: [{**row, **({"head_sha": sha} if sha != A else {})} for row in rows]
             for sha, rows in heads.items()}
@@ -74,8 +95,22 @@ class Forge:
         self.actor = "reviewer"
         self.reviews: list[dict] = []
         self.locks = {"2050": {"issue_id": 2050}}
+        self.grants = 0
         self.comments: list[str] = []
         self.labels = {"worklink:in-progress"}
+
+    def report_claimant(self, claimant: str) -> None:
+        """Name the claimant and a fresh acquisition stamp on every held lock."""
+        self.claimant = claimant
+        for issue in self.locks:
+            self.locks[issue] = self._grant(issue)
+
+    def _grant(self, issue: str) -> dict:
+        lock: dict = {"issue_id": int(issue)}
+        if self.claimant is not None:
+            self.grants += 1
+            lock.update(agent_id=self.claimant, claimed_at=f"reservation-{self.grants}")
+        return lock
 
     def __call__(self, args, **kw):
         result: object = ""
@@ -85,7 +120,7 @@ class Forge:
             if args[3] in self.locks:
                 result = "already hold"
             else:
-                self.locks[args[3]] = {"issue_id": int(args[3])}
+                self.locks[args[3]] = self._grant(args[3])
         elif args[1:3] == ["locks", "release"]:
             self.locks.pop(args[3], None)
         elif args[1:3] == ["issue", "show"]:
@@ -631,6 +666,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
     )
     forge = forge_type(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
+    report_tracker_receipts(monkeypatch, forge)
     if isinstance(forge, StarvationForge):
         forge.recover = scenario == "starved"
         forge.mixed = scenario == "mixed_starved"
@@ -684,40 +720,47 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
                 assert check_concurrency(tmp_path, claims=claims).active == 1
             return await wait_for_ci(*args, **kwargs)
 
-        acquire = claims.try_acquire_ci_slot
+        # A CI repair re-enters local capacity through the shared arbiter
+        # (#2379, 68233241b), not ChainlinkClaims.try_acquire_ci_slot.
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def acquire_slot(record, *, cap):
+        def acquire_slot(home, slot_claims, record, *, cap):
+            from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
             assert scenario != "green_full", "green evidence must not need a local slot"
-            admitted = acquire(record, cap=cap)
+            admitted = acquire(home, slot_claims, record, cap=cap)
             slot_admissions.append(admitted)
             if not admitted:
                 assert not repair_prompts, "builder setup ran before local admission"
-                assert load_run_state(tmp_path, 2050).phase == "ci_slot_wait"
+                # Refused, the leaf keeps its hosted CI wait (no local slot)
+                # and waits in the shared ready order for the next admission.
+                assert load_run_state(tmp_path, 2050).phase == "ci_wait"
+                assert "2050" in read_pr_ledger(tmp_path)["issues"]
                 claims.release_issue(2051)
             return admitted
 
         monkeypatch.setattr(orchestrator, "wait_for_ci", remote_wait)
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", acquire_slot)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", acquire_slot)
 
     if scenario == "merged_at_repair_snapshot":
-        acquire = claims.try_acquire_ci_slot
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def merge_on_admission(record, *, cap):
+        def merge_on_admission(*args, **kwargs):
             assert forge.current[A] > 0  # The initial snapshot observed completed red CI.
-            admitted = acquire(record, cap=cap)
+            admitted = acquire(*args, **kwargs)
             assert admitted
             forge.state = "MERGED"
             return admitted
 
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", merge_on_admission)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", merge_on_admission)
 
     if ci_race:
-        admission = claims.try_acquire_ci_slot
-        def advancing_admission(record, *, cap):
-            admitted = admission(record, cap=cap)
+        admission = orchestrator.acquire_ordinary_ci_slot
+        def advancing_admission(*args, **kwargs):
+            admitted = admission(*args, **kwargs)
             forge.heads[A] = [check("success")]
             return admitted
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", advancing_admission)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", advancing_admission)
 
     interpreted = []
 
@@ -978,7 +1021,12 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             forge.head = B
         forge.locks["2050"] = {"issue_id": 2050}
         busy = await worker.resume_starved_ci(2050)
-        assert busy.status == "refused" and "next reaper tick" in busy.reason
+        # A protected leaf (#2379, 5c1bc0122) treats a held issue lock as its
+        # own retained reservation; one without the recorded tracker receipt
+        # is refused as unverifiable, never stolen, and retried next tick.
+        assert busy.status == "refused"
+        assert busy.reason == "protected CI continuation cannot verify its retained reservation"
+        assert forge.locks["2050"] == {"issue_id": 2050}
         forge.locks.pop("2050")
         worker = replace(worker, registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
         # Recovery must reconstruct the backend's execution policy, not run an
@@ -1093,6 +1141,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     git("commit", "-qm", "Base")
     base = git("rev-parse", "HEAD")
     forge = Forge({})
+    report_tracker_receipts(monkeypatch, forge)
     pushed = []
     opened = []
     interpretations = []
@@ -3012,6 +3061,7 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         return result.stdout.strip()
 
     forge = Forge({})
+    report_tracker_receipts(monkeypatch, forge)
     pushed, prompts, focused, outcomes = [], [], [], []
     live = [initial]
 
@@ -3102,16 +3152,17 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
     admissions: list[bool] = []
     if slot_full:
-        acquire = claims.try_acquire_ci_slot
+        # The shared arbiter admits CI repairs since #2379 (68233241b).
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def contended(record, *, cap):
+        def contended(home, slot_claims, record, *, cap):
             # The first admission finds every slot taken; the next one is free.
-            admitted = acquire(record, cap=0 if not admissions else cap)
+            admitted = acquire(home, slot_claims, record, cap=0 if not admissions else cap)
             admissions.append(admitted)
             assert admitted or not prompts, "repair started before local admission"
             return admitted
 
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", contended)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", contended)
 
     async def observe(**kwargs):
         return validate_evidence(WorklinkEvidence(

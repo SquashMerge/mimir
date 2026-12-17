@@ -1168,6 +1168,108 @@ the autonomous refusal is the `allow_autonomous_local_subprocess: true` opt-in.
   lives in Cultivate's executor ahead of the claim, so no model-facing caller can bypass
   it.
 
+## 6.6 PR remediation and write retirement (#2379)
+
+PR remediation runs as an ordinary Worklink builder job; the github-poller only triages with a review-only checkout.
+
+**Admission and dispatch.**
+- An authenticated `worklink_run` decision admits a bounded `pr_remediation` order to the protected PR ledger (`<home>/.mimir/cultivate/pr-control`), or attaches it there.
+- The admitted order carries the reviewed head, the untrusted review and CI evidence, and the configured suites.
+- CI evidence passes one proof gate (`forge.observe_remediation_ci`):
+  - Actions jobs are identified by every run attempt's own job inventory;
+  - cancellation is read per attempt;
+  - checks from other GitHub Apps keep only their review-status role.
+
+**Drain** (`worklink/pr_publish.py`). The ready-queue poller kicks `mimir worklink pr-drain` while the ledger holds a non-terminal PR owner. One drain:
+1. recovers dead owners from protected state only;
+2. observes parked CI without holding a slot;
+3. arms one owner through the shared arbiter and cap.
+
+**One generation:**
+- builds in a fresh exact checkout;
+- captures the candidate into a controller-owned bare mirror;
+- merges a moved head only with ancestry plus authenticated, trusted push activity. A conflict goes to a second builder generation;
+- runs one combined gate command (a heavy-run lease per leg) on a fresh allocation of the exact candidate;
+- records the CAS intent and publishes with a full-ref conditional update;
+- posts one idempotent comment;
+- parks for hosted CI on that exact SHA, which is trusted only with the recorded attestation.
+
+Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
+
+**Keeping PRs current (owner decision D6).** Mergeability triage covers the bot's own PRs and PRs that Worklink published under `MIMIR_FACTORY_PUBLISHING_IDENTITY`. Who does what:
+
+| Step | Actor | What it does |
+| --- | --- | --- |
+| Trigger | github-poller mergeability reconciler | Emits `pr_mergeability_rebase` for a clean PR behind its base, when strict required checks or `base_update: always` require an update. Emits `pr_mergeability_conflicting` for a conflict. |
+| Triage | Review-only, owner-routed poller turn | Inspects and reports, then may settle its candidate with `worklink_run` `code_change`. It has no write scope and does not choose how the PR is updated. |
+| Admission | Server (`prepare_pr_remediation_delivery`) | Records the base update from the bound triage kind: `update_branch` (behind) or `merge` (conflicting). It also records the dispatch-verified live base tip as `base_oid`. |
+| Owner | Worklink PR owner in the protected ledger | Holds the order. The drain (controller) acts on it. |
+| Behind | Controller | Calls GitHub `update-branch`; no builder, gate or CAS. |
+| Conflicting | Builder, then controller | The builder merges `base_oid`; the controller verifies, gates and publishes. |
+| Publish | GitHub (behind) or controller CAS (conflicting) | Parks the owner for hosted CI on the exact new head, as for any remediation. |
+
+Behind (`update_branch`). The controller:
+1. requires the live PR at the trusted head;
+2. re-attests ownership (`handoff_attested`, including basis `publisher_author`);
+3. verifies the push destination (`push_target`);
+4. re-checks the live base tip (`base_tip`) against `base_oid`;
+5. calls `PUT /repos/{owner}/{repo}/pulls/{n}/update-branch` with `expected_head_sha` pinned to that head.
+
+GitHub refuses the call if the head has moved. Only the observed result counts: the new head must descend from the pinned head through trusted, authenticated push activity and contain `base_oid`. The controller then comments and parks for CI.
+
+If GitHub refuses the first request (422, 409, 403) while the head is unchanged, nothing was queued and the PR is unchanged. The owner returns to the FIFO, charged, and stays retryable within its three generations; it is never routed to a builder. An accepted or unknown request (5xx, rate limit or transport) that is not observed yet stays `publishing` and is resolved from its record, as below. A later generation recognizes a late-landing update by the same proof instead of updating again. A head moved by anyone else settles `stale` (`pr_head_moved`), so a new triage binds it.
+
+Conflicting (`merge`). The controller:
+1. re-checks the base tip before spending a builder;
+2. fetches the exact `base_oid` into its mirror and makes it reachable in the builder checkout, like a moved-head commit.
+
+The builder is told to `git merge --no-ff <base_oid>` and resolve every conflict, keeping both sides' intent. `_build` refuses a candidate that does not contain `base_oid` (or the start head) or that adds conflict markers. The exact candidate then passes the gate. The controller re-checks the base tip and publishes with the conditional full-ref CAS (`push_existing_pr`).
+
+A moved base re-derives. Both paths re-check the live base tip immediately before their effect: the `update-branch` call or the CAS. If the base has moved past `base_oid`, the owner settles `stale` (`base_moved`) without publishing. The poller's bounded mergeability triage then admits a new order against the new tip. No poller write scope is reopened.
+
+**PR repair keeps its base current (#2414).** Review and CI orders carry no base update. Before the builder runs, the controller reads the live base tip, fetches it, and requires it to descend from the order's verified `base_oid`. If the PR head does not contain it, the controller merges it when it merges cleanly; otherwise the builder merges it first. Before the CAS the controller re-reads the tip. A tip that moved again is verified the same way and merged, and the exact result is re-gated, within the same three-attempt bound as a moved head.
+- Base history that no longer descends from the last verified tip settles `stale` (`base_rewritten`).
+- An unobservable tip defers.
+- Under a frozen CI edit limit, the candidate is measured against a plain merge of the base, so only the builder's own edits count. A conflict resolution outside the limit still refuses.
+
+**Every send is recorded and resolved, never rebuilt.** This covers both the CAS push and the update-branch call. The order is fixed:
+1. Local preparation: the publication checkout and its private Git metadata.
+2. The protected record (stage `sending`). It holds the candidate or expected head, the gate evidence and any merged base.
+3. The live base check, as the last step before the send. A moved base is merged and re-gated for PR repair, and settles for a base-update order. Either way the record is marked `withdrawn`.
+4. The send.
+
+Afterwards:
+- An acknowledged push, or an update proven on the PR, is `acknowledged`. The controller posts one idempotent report, records the published head with its evidence, and parks CI. It needs no PR read.
+- A definitive refusal (the lease, or the provider) is `rejected`, and the owner may be readmitted.
+- An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`, and orphan recovery observes it again each cycle. Only positive evidence causes a transition:
+  - **Landed:** the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Recognized from the protected record, never as a foreign move.
+  - **Cannot land:** the PR is closed, or the authoritative branch tip (Git refs, not the PR's possibly lagging head) moved off the conditional head without our effect. The owner is readmitted.
+  - **Still at the old head after `SEND_SETTLE_SECONDS`:** a resend is a new write and passes every check the original send made. As in the first send, the base is read last: after attestation, destination, checkout, capture and the resend's record, immediately before the write. If that read refuses, nothing is written and the earlier send's record is kept as it was, never withdrawn, because that send may still land.
+    - A push resend repeats the recorded candidate with the same lease. Git checks the lease when it updates the ref, so at most one of the original and its resends lands, and none can once the branch leaves the conditional head.
+    - If PR repair's base moved, the candidate gated against the old base is never re-sent. The record is marked `superseded` and the owner is readmitted without charge. The next generation resumes from that candidate: it merges the verified new tip and re-gates the exact result, without rebuilding. The superseded send may still land. It is carried as a prior and recognized as ours wherever the owner observes the head: at generation start, when a later send is resolved, and before the owner settles.
+    - A base-update order whose base moved settles `stale` (`base_moved`), as above: nothing is sent against a base the order did not verify. The successor order's own proof recognizes a late landing of the earlier send.
+    - GitHub queues an accepted update-branch and documents its `expected_head_sha` check only when the request is made, not when it is applied. An accepted request is therefore never requested again: only its landing, a moved head or base, a closed PR, or the send's deadline resolves it. A request whose answer was unknown is replayed, pinned to the same head, until GitHub accepts one.
+    - The answer to a resend never resolves the earlier send, which may still land. Accepted, refused or unknown, the owner stays `publishing`, with no charge and no readmission. Nothing applies twice, and nothing is rebuilt.
+  - **Still at the old head at the send's deadline:** nothing blocks. The deadline is the CI park's `CI_PARK_SECONDS` (6 hours), counted from the first send; resends never extend it. It applies only on a positive read at the conditional head, so an unavailable read still never transitions. GitHub dropped an accepted request, or every resend was refused: the owner settles `stale` (`send_not_applied`) without charge, and a new triage binds a new order. If the dropped request has landed by then, that order's own proof recognizes it as ours, with one report and no second request. If it is still queued, the new order requests again. A duplicate application is possible, and accepted by owner ruling (2026-12-17): with the base unchanged the second merges nothing, and otherwise it merges the newer base tip, like any single update-branch. Either way CI re-gates the result.
+- An unavailable or lagging read never causes a transition.
+
+A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
+
+**Retry budget.** The bounded generations count only the repair's own failures: red CI on its candidate, or a provider refusal of its update when no earlier request can still land. A refused resend is never charged. A provider outage, an unreadable PR, base or tip, CI that never reports, or a crash retries on a later poller cycle. That retry takes a new fencing generation but is never charged, so outages cannot exhaust an owner.
+
+**Retirement.**
+- **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
+- **Migration:** run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer is live, then preserves every lease, recovery bundle, pending wake and draft archive under `<lease root>/.retired/<epoch>` as a verified bundle plus an archive.
+- **The marker:** it lives in protected pr-control storage and binds the lease root and `<home>/state/pr-lease-drafts` by path and by a private identity token stored in each root. Only `migrate` creates a token.
+- **Startup** refuses before any producer when the flag and marker disagree, or a root is unset, missing or different. It also refuses when a root's token is missing or changed (recreated), or when its token file is not controller-private. Inode renumbering alone does not refuse. A root record without a token is invalid and is never adopted. See [pr-checkout-recovery.md](../pr-checkout-recovery.md#retirement-mimir_pr_write_retirement).
+- **When retired, these are fenced:**
+  - scope issuance (remediation scopes become review scopes);
+  - the typed write tools, and `repo_test`/`repo_exec` on a write scope;
+  - legacy write admission and cached write leases;
+  - bundle and draft retention, and the wake sink.
+- **Still usable when retired:** review checkout, disposable review execution, the forge tools, factory retention and the Worklink path.
+- **Rollback:** `mimir cultivate pr-retirement rollback` (flag unset) restores legacy writes in a fresh epoch. Leases from earlier epochs stay refused, and every later `migrate` mints a new epoch. `mimir cultivate pr-retirement list` is read-only.
+
 ## 7. Operator runbook
 
 Slice 1 is intentionally operator-invoked. The executor is deterministic
@@ -1340,6 +1442,58 @@ that has never had a base must be provisioned with this clone before startup;
 Worklink does not guess a checkout or clone destination on first use and fails
 closed when `WORKLINK_REPO` is absent.
 
+### Unresolved leaf claim admission
+
+An ordinary leaf admission journals the tracker send boundary before
+`chainlink locks claim`: the protected `claim-intent-<issue>.json` moves from
+`prepared` to `sent`. The journal also records the issue's lock-table entry as it
+was just before the send. A reply that Git contention explains is a refusal with
+no effect, and admission re-prepares and retries. Any other non-zero reply proves
+nothing either way, so admission re-reads the lock table
+(`chainlink locks list --json`) and the issue's claim comments
+(`chainlink issue show <issue> --json`). Then:
+
+| Re-observed evidence | Outcome |
+|---|---|
+| No reservation for the issue held by our Chainlink claimant (none at all, or another claimant's), and the latest claim comment is the one admission prepared against | No effect: the journal re-prepares and settles. The run ends as an ordinary failed claim (`worklink_claim_failed`, recorded like any lock fault), and the leaf stays `worklink:ready` for a later dispatch. |
+| Our claimant holds a reservation with a `claimed_at`, no reservation existed before the send, and the latest claim comment is unchanged | Confirmed: the reservation is recorded exactly as an acknowledged claim (including its lock identity) and the claim proceeds. |
+| Anything else | Unresolved: the journal stays `sent` and the run is refused `protected_admission_recovery_required`. |
+
+The claim comment is posted only after an acquired reservation, so it is never
+part of a claim send's footprint. Partial evidence is never guessed. These cases
+are unresolved:
+
+- a claim comment that appeared since preparation, with or without a reservation;
+- our reservation, when it already existed before the send or the before-send
+  table was unreadable, because it cannot be attributed to this send;
+- a reservation with no identifiable holder or `claimed_at`;
+- an unreadable or unexpectedly shaped lock table or issue.
+
+A failed `locks steal` (sent only after the claim reported that our claimant
+already holds the lock) is not re-observed in flight. It stays `sent`, and the
+same recovery applies.
+
+Automatic retries (`mimir worklink run <issue>`, `--reattach`, the ready-queue
+poller) keep refusing a `sent` journal; they never infer its outcome. The refusal
+names the recovery command, which the CLI prints as `next:`:
+
+```bash
+mimir worklink reconcile-admission <issue> [--home <home>]
+```
+
+Run it once `chainlink locks list --json` and `chainlink issue show <issue> --json`
+succeed. Under the issue resource lock it re-observes with the same rules. An
+absent claim settles the journal and clears the claiming pointer. A present one
+is recorded and rolled back like any aborted admission: the exact reservation is
+released and labels, attempt budget and the dispatch waiter are restored. Either
+way the leaf can be dispatched again. If the evidence is still partial, the
+command refuses and changes nothing. Make the tracker unambiguous first. For
+example, release our own unattributable reservation with
+`chainlink locks release <issue>` after confirming no worker holds the issue,
+then rerun the command. The same command replays any other retained admission
+exactly as `mimir worklink run` would, but never claims or starts work. This
+covers a `sent` journal whose reply was lost, not refused.
+
 ### Parking and resuming a factory run by hand
 
 The controller parks a run itself when its budget is nearly spent
@@ -1508,6 +1662,16 @@ intent indefinitely. There is no TTL-based release: claim expiry, a nonzero
 `gh` exit, or a missing `pr_url` does not prove that GitHub created no PR.
 Empty/corrupt intents also block rather than being overwritten.
 
+The marker is not the only fence. Before the PR request, the controller also
+records the attempt's pending PR open in the protected PR control ledger
+(`<home>/.mimir/cultivate/pr-control`). Recovery adopts a PR it observes for
+that request, and retires a request that was never sent; a sent request with no
+observable PR stays fenced ("provider effect is unresolved; keep leaf
+publication fenced"). Deleting the marker does **not** release that ledger
+entry. `mimir worklink status` names the remedy that applies: the ledger's
+pending request and its release command, or, for a marker with no protected
+request, the marker's exact path.
+
 Operator reconciliation (manual; no automatic stale-intent deletion):
 
 1. Pause dispatch for this leaf and confirm the original controller, any
@@ -1526,16 +1690,37 @@ Operator reconciliation (manual; no automatic stale-intent deletion):
    If completed evidence cannot be safely reconstructed, retain the intent
    and keep the leaf blocked. Only after a durable `pr_url` barrier exists may
    the operator remove the exact intent file.
-4. If GitHub authoritatively confirms **no PR was created**, and all publishers
-   are stopped, the operator may remove that exact intent file, record the
-   verification in Chainlink, and retry under normal attempt/claim rules.
-   Never clear the publications directory wholesale. If GitHub is unavailable
-   or the outcome is ambiguous, leave the intent and the leaf blocked.
+4. If GitHub shows **no PR was created** and all publishers are stopped,
+   release a protected pending request with
+   `mimir worklink release-publication <issue> --attempt <n> --no-pr --reason "<why>"`.
+   Under the issue lease, the PR-open lock and the ledger lock it requires the
+   attempt's exact claim to be quiescent (no Chainlink lock, no live run,
+   factory, worker or session state) and an authenticated, complete GitHub
+   listing with **no PR in any state** (open, closed or merged) for the
+   attempt's head repository and branch. It then removes the exact marker and
+   the attempt's retained claiming pointer, writes the
+   `worklink_publication_released` event and a `WORKLINK_PUBLICATION_RELEASED`
+   Chainlink comment (with `"no_pr": true` and the head branch), and commits the
+   discarded ledger entry; the next attempt publishes normally. It refuses,
+   changing nothing in the ledger, on any listed PR, a failed or incomplete
+   listing, a live or changed claim, or a marker naming another attempt; a
+   refused retry is safe. A marker with **no** protected pending request (for
+   example an empty or corrupt intent) is cleared by removing that exact file,
+   after recording the verification in Chainlink. Never clear the publications
+   directory wholesale. If GitHub is unavailable or the outcome is ambiguous,
+   leave the fence and the leaf blocked.
 5. A closed-unmerged PR requires an explicit decision not to resume that PR.
-   After verifying its state and preserving the records, archive its evidence
-   with a `.closed-unmerged` suffix (outside the active `.json` scan), then
-   clear the reconciled intent before an authorized retry. Do not archive
-   evidence of an open or merged PR to force a retry.
+   After verifying its state and preserving the records, release it with
+   `mimir worklink release-publication <issue> --attempt <n> --reason "<why>"`
+   (without `--no-pr`), which verifies the exact closed, unmerged PR before it
+   commits the release. Do not release an open or merged PR to force a retry.
+   The release's record in the protected ledger is its commit point, and every
+   reader (claim admission's review-ready check, the publication fence, CI
+   recovery) honors that record. The
+   `<MIMIR_HOME>/state/worklink/publication-releases/<issue>-<attempt>.json`
+   marker is derived from it: once the ledger commits, the command reports
+   success, and a failed marker write or interrupted cleanup is printed as a
+   warning that rerunning the same command completes.
 
 Current slice-1 recovery is manual:
 

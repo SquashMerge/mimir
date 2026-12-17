@@ -119,9 +119,11 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
     from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
     from mimir_cultivate.worklink.checkout import CheckoutLease
     from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
-    from tests.test_worklink_orchestrator import _orchestrator_runner
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, _orchestrator_runner
 
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
+    # Chainlink's lock owner, as the fake tracker reports it on held locks.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     monkeypatch.setattr(orch, "assert_base_repo_not_worker_writable", lambda *args, **kwargs: None)
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
@@ -138,7 +140,9 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
     for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
         monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    # The fake PR lives in the repository the runner reports as origin: a leaf
+    # publication binds only a PR in the repository its attempt pushed to.
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
 
     async def evidence(**kwargs):
@@ -181,7 +185,7 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
             assert boundary.controller.record.cancellation_state == "verified"
             assert boundary.controller._retired
             published.append(True)
-            return "https://github.com/owner/repo/pull/1"
+            return "https://github.com/jasoncarreira/mimir/pull/1"
         monkeypatch.setattr(orch, "_open_pr", publish)
         registry = BackendRegistry(WorklinkConfig())
         registry.register(OpenCodeBackend(bash_allowlist=("git *", "uv *")))
@@ -469,8 +473,10 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     from mimir_cultivate.worklink.ci_gate import CIResult
     from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
     from mimir_cultivate.worklink.run_state import load_run_state
-    from tests.test_worklink_orchestrator import _orchestrator_runner
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, _orchestrator_runner
 
+    # Chainlink's lock owner, as the fake tracker reports it on held locks.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
     calls, runner = _orchestrator_runner(repo, checkout, track_claims=True)
@@ -490,8 +496,10 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
     for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
         monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/owner/repo/pull/1")
-    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    # The fake PR lives in the repository the runner reports as origin: a leaf
+    # publication binds only a PR in the repository its attempt pushed to.
+    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/jasoncarreira/mimir/pull/1")
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
 
     async def observe(**kwargs):
@@ -596,9 +604,54 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         evidence = json.loads(evidence_files[-1].read_text())
         assert evidence["opencode_session_id"] == sid
         state = load_run_state(tmp_path, 441)
-        if state is not None:
+        if (phase, failure) == ("initial", "cancel"):
+            # Reattach contract for a cancelled FIRST launch. The compute
+            # backend cancelled and cleaned up the admitted session before
+            # re-raising, proving it quiescent, so its handle never becomes
+            # the run pointer: what remains is the reserved admission's
+            # provisional claiming pointer, with the claim and lock held.
+            from mimir_cultivate.worklink.autonomy import _admission_receipt
+            from mimir_cultivate.worklink.claims import SHUTDOWN_ABORT_PREFIX, ChainlinkClaims
+            from mimir_cultivate.worklink.pr_ownership import protected_pr_lock
+            from mimir_cultivate.worklink.worker_client import WorkerClient
+
+            assert boundary.controller.record.cancellation_state == "verified"
+            assert state is not None
+            assert (state.attempt, state.phase, state.compute_name, state.handle_substrate) == (
+                1, "claiming", "controller", "controller")
+            assert (state.opencode_session_id, state.launch_generation, state.shim_pid) == (None, None, None)
+            assert (state.checkout, state.branch) == (str(checkout), "issue/441-a1")
+            with protected_pr_lock(tmp_path, create=False) as files:
+                receipt = files.read_json(_admission_receipt(441))
+            assert receipt["stage"] == "reserved" and receipt["run"] == state.to_json()
+            assert ["chainlink", "locks", "release", "441"] not in calls
+            accounting = ChainlinkClaims(agent_id=TRACKER_LOCK_CLAIMANT, runner=runner, home_path=tmp_path)
+
+            def tracker_comments():
+                return [c[-1] for c in calls if isinstance(c, list) and c[:4] == ["chainlink", "issue", "comment", "441"]]
+
+            assert accounting.attempts_used(tracker_comments()) == 1
+
+            def no_session_to_resume(*args, **kwargs):
+                raise AssertionError("a cancelled first launch has no worker session to reattach")
+
+            monkeypatch.setattr(WorkerClient, "for_path_checkout", no_session_to_resume)
+            monkeypatch.setattr(orch.ControllerGitPublication, "capture", no_session_to_resume)
+            result = await orch.WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).reattach(441)
+            # Reattach settles the never-launched admission: it releases the
+            # exact reservation, clears the pointer and forgives the attempt.
+            assert (result.status, result.attempt, result.reason) == (
+                "refused", None, "protected_admission_deferred")
+            assert load_run_state(tmp_path, 441) is None
+            with protected_pr_lock(tmp_path, create=False) as files, pytest.raises(FileNotFoundError):
+                files.read_json(_admission_receipt(441))
+            assert ["chainlink", "locks", "release", "441"] in calls
+            assert any(comment.startswith(SHUTDOWN_ABORT_PREFIX) for comment in tracker_comments())
+            assert accounting.attempts_used(tracker_comments()) == 0
+            assert json.loads(evidence_files[-1].read_text())["opencode_session_id"] == sid
+        elif state is not None:
             assert state.opencode_session_id == sid
-        if failure in {"cancel", "wait_cancel", "gate_cancel"}:
+        if failure in {"cancel", "wait_cancel", "gate_cancel"} and (phase, failure) != ("initial", "cancel"):
             from mimir_cultivate.worklink.worker_client import WorkerClient
             assert state is not None
             assert state.launch_generation == "generation"

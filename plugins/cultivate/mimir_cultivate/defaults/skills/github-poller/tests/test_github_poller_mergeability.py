@@ -116,7 +116,7 @@ def events(monkeypatch):
 
 @pytest.mark.parametrize("base_ref", ["main", "feature/integration"])
 @pytest.mark.parametrize("protection", ["classic", "ruleset"])
-def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, events, base_ref, protection):
+def test_behind_clean_emits_exact_head_review(monkeypatch, events, base_ref, protection):
     _patch_api(monkeypatch, mergeable=True, behind=12, base_ref=base_ref, protection=protection)
 
     count, cursor = poller._check_own_mergeability(
@@ -136,16 +136,16 @@ def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, event
     assert event["base_ref"] == base_ref
     assert event["base_sha"] == BASE
     assert event["head_sha"] == HEAD
-    assert "never rebase or rewrite history" in event["prompt"]
-    assert "rebase onto" not in event["prompt"]
-    assert "repo_merge_abort" in event["prompt"]
-    assert "report the conflict on the PR" in event["prompt"]
-    assert "Run focused tests for the affected PR paths" in event["prompt"]
-    assert "then repo_push" in event["prompt"]
-    assert "retain its lease" in event["prompt"]
-    assert f"starting head {HEAD}" in event["prompt"]
-    assert "if the lease is stale, do not retry or overwrite the concurrent push" in event["prompt"]
-    assert "Do not merge the PR" in event["prompt"]
+    assert f"Inspect exact head {HEAD} and report the base drift" in event["prompt"]
+    _assert_review_prompt(event)
+
+
+def _assert_review_prompt(event):
+    prompt = event["prompt"]
+    assert f"Inspect exact head {event['head_sha']}" in prompt
+    for instruction in ("repo_merge", "repo_rebase", "repo_commit", "repo_push",
+                        "conflict_evidence", "retained unpublished", "merge the PR"):
+        assert instruction not in prompt
 
 
 @pytest.mark.parametrize("protection", [
@@ -243,7 +243,7 @@ def test_base_update_opt_in_from_repository_yaml(monkeypatch, tmp_path, events):
     assert event["event_type"] == "pr_mergeability_rebase"
 
 
-def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypatch, events):
+def test_conflict_emits_exact_head_report_or_ask(monkeypatch, events):
     _patch_api(monkeypatch, mergeable=False, behind=3)
 
     count, cursor = poller._check_own_mergeability(
@@ -255,20 +255,9 @@ def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypa
     [event] = events
     assert event["event_type"] == "pr_mergeability_conflicting"
     assert BASE in event["prompt"]
-    assert "collect every path with repo_unmerged" in event["prompt"]
-    assert "base property, head property" in event["prompt"]
-    assert "repo_test with no selectors" in event["prompt"]
-    assert "repo_push" in event["prompt"]
-    assert "repo_merge" in event["prompt"]
-    assert "repo_commit" in event["prompt"]
-    assert "every configured leg of the default suite must pass at the conflict-resolution commit" in event["prompt"]
-    assert "both full legs" not in event["prompt"]
-    assert "MIMIR_PLUGINS" not in event["prompt"]
-    assert "post a PR comment listing every" in event["prompt"]
-    assert "conflict_evidence" in event["prompt"]
-    assert "repo_rebase" not in event["prompt"]
-    assert "re-request review" in event["prompt"]
-    assert "do not merge" in event["prompt"]
+    assert f"Inspect exact head {HEAD} and ask" in event["prompt"]
+    assert "Report the conflict without changing the published head" in event["prompt"]
+    _assert_review_prompt(event)
 
 
 def _completed_turn(item, now, *, refusals=None):
@@ -305,10 +294,10 @@ def mergeability_ticks(tmp_path, monkeypatch, events):
     ):
         monkeypatch.setattr(poller, name, lambda *a, _result=result, **kw: _result)
 
-    def tick(now, *, base_tip=BASE, mergeable=False, **api_options):
+    def tick(now, *, base_tip=BASE, mergeable=False, behind=2, **api_options):
         monkeypatch.setattr(poller, "_utc_now_iso", lambda: now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         monkeypatch.setattr(poller, "_PROCESS_START", poller.time.monotonic())
-        _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip=base_tip, **api_options)
+        _patch_api(monkeypatch, mergeable=mergeable, behind=behind, base_tip=base_tip, **api_options)
         events.clear()
         poller.main()
         return list(events)
@@ -331,7 +320,8 @@ def test_base_advance_reemits_one_fresh_bound_turn_on_next_tick(mergeability_tic
     assert retry["base_sha"] == NEXT_BASE
     for key in ("repo", "number", "event_type", "head_sha", "base_ref", "head_repo", "author"):
         assert retry[key] == original[key]
-    assert "retained unpublished merge candidate" in retry["prompt"]
+    assert "Inspect the published head against this turn's bound base" in retry["prompt"]
+    _assert_review_prompt(retry)
     # Neither the same tip nor a subsequent movement without a new refusal
     # consumes the same outcome again.
     assert tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, mergeable=mergeable) == []
@@ -425,59 +415,72 @@ def _record_worklink_publication(home, pr):
     return evidence
 
 
-@pytest.mark.parametrize(("prior_verdict", "live_verdict", "eligible"), [
-    (True, True, True), (True, False, True), (True, None, True), (None, None, True),
-    (True, True, False),
+@pytest.mark.parametrize(("prior_verdict", "live_author"), [
+    (True, "mimir-bot"), (False, "mimir-bot"), (None, "mimir-bot"),
+    (True, "worklink-bot"), (True, None),
 ])
-def test_base_advance_rechecks_the_same_worklink_author_trust(
-    mergeability_ticks, monkeypatch, tmp_path, prior_verdict, live_verdict, eligible,
+def test_base_advance_rechecks_bound_bot_author_and_prior_trust(
+    mergeability_ticks, prior_verdict, live_author,
 ):
     tick, complete = mergeability_ticks
-    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
-    author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
-    evidence = _record_worklink_publication(tmp_path / "home", _pr(mergeable=False))
-    [event] = tick(NOW, **author)
-    assert event["pr_author_is_trusted"] is True
+    [event] = tick(NOW)
+    assert event["author"] == "mimir-bot" and event["head_repo"] == "o/r"
     complete(_completed_turn(
         {**event, "pr_author_is_trusted": prior_verdict}, NOW + timedelta(minutes=1),
     ))
-    if not eligible:
-        evidence.unlink()
-    monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (live_verdict, None))
-    retried = [
-        item for item in tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
-        if "prompt" in item
-    ]
-    if eligible and live_verdict is True:
-        [retry] = retried
-        assert retry["author"] == event["author"]
-        assert retry["pr_author_is_trusted"] is True
+    items = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, detail_author=live_author)
+    if prior_verdict is True and live_author == "mimir-bot":
+        [retry] = items
+        assert retry["author"] == event["author"] and retry["base_sha"] == NEXT_BASE
+    elif live_author is None:
+        [notice] = items
+        assert notice["signal"] == "pr_remediation_discovery_deferred" and "prompt" not in notice
+    elif live_author != "mimir-bot":
+        [notice] = items
+        assert notice["signal"] == "pr_remediation_skipped_not_owned" and "prompt" not in notice
     else:
-        assert retried == []
+        assert items == []
 
 
+@pytest.mark.parametrize("live_author", ["worklink-bot", None])
 def test_consumed_base_advance_refusal_survives_ownership_gap(
-    mergeability_ticks, monkeypatch, tmp_path,
+    mergeability_ticks, live_author,
 ):
     tick, complete = mergeability_ticks
-    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
-    author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
-    pr = _pr(mergeable=False)
-    evidence = _record_worklink_publication(tmp_path / "home", pr)
-    [event] = tick(NOW, **author)
+    [event] = tick(NOW)
     complete(_completed_turn(event, NOW + timedelta(minutes=1)))
-    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE)
     assert retry["base_sha"] == NEXT_BASE
+    expected = poller._load_cursor()["pr_mergeability"]["o/r"]["42"]
+    assert expected["base_advanced_handled"] is not None
 
-    evidence.unlink()
-    [notice] = tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, **author)
-    assert notice["signal"] == "pr_remediation_skipped_not_owned"
-    _record_worklink_publication(tmp_path / "home", pr)
-    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, **author) == []
+    [notice] = tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, detail_author=live_author)
+    assert notice["signal"] == (
+        "pr_remediation_discovery_deferred" if live_author is None else "pr_remediation_skipped_not_owned"
+    )
+    assert "prompt" not in notice
+    assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40) == []
+
+
+def test_consumed_base_advance_refusal_survives_clean_ownership_gap(mergeability_ticks):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW, mergeable=True)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1)))
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, mergeable=True)
+    assert retry["base_sha"] == NEXT_BASE
+    expected = poller._load_cursor()["pr_mergeability"]["o/r"]["42"]
+    assert expected["reason"] == "behind_base" and expected["base_advanced_handled"]
+
+    assert tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, mergeable=True,
+                behind=0, detail_author="worklink-bot") == []
+    assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, mergeable=True) == []
+    assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
 
 
 @pytest.mark.parametrize("case", [
-    "advanced", "worklink_author", "rewritten", "unverified", "other_poller", "other_trigger",
+    "advanced", "conflicting", "rewritten", "unverified", "other_poller", "other_trigger",
 ])
 def test_base_merge_limit_reuses_candidate_with_fresh_base(
     tmp_path, monkeypatch, mergeability_ticks, repository_policy, case,
@@ -489,11 +492,10 @@ def test_base_merge_limit_reuses_candidate_with_fresh_base(
     from tests.test_repo_tools import _advance_main, _git, _lineage_turn, _repo_scope_and_state
 
     tick, complete = mergeability_ticks
-    worklink_author = "worklink-bot" if case == "worklink_author" else None
-    mergeable = worklink_author is None
+    mergeable = case != "conflicting"
     event_type = "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
     origin, source, scope, state = _repo_scope_and_state(
-        tmp_path, event_type=event_type, advance_base=True, pull_request_author=worklink_author,
+        tmp_path, event_type=event_type, advance_base=True, pull_request_author="mimir-bot",
     )
     monkeypatch.setenv("GITHUB_REPOS", scope.canonical_repo)
     pr = _pr(mergeable=mergeable, number=scope.pr_number)
@@ -502,10 +504,7 @@ def test_base_merge_limit_reuses_candidate_with_fresh_base(
         "sha": scope.observed_head_sha, "ref": scope.head_ref,
         "repo": {"full_name": scope.canonical_repo},
     }
-    author = worklink_author or scope.principal
-    if worklink_author:
-        monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", worklink_author)
-        _record_worklink_publication(tmp_path / "home", pr)
+    author = scope.principal
     snapshot = dict(mergeable=mergeable, snapshot=pr, listed_author=author, detail_author=author)
     [event] = tick(NOW, base_tip=scope.observed_base_sha, **snapshot)
     auth = _lineage_turn(scope, state)
@@ -556,7 +555,7 @@ def test_base_merge_limit_reuses_candidate_with_fresh_base(
         "rewritten": "base_history_rewritten", "unverified": "unverified_base",
     }.get(case, "base_merge_limit_reached")
     assert refusal.value.code == expected_code
-    if case not in {"advanced", "worklink_author"}:
+    if case not in {"advanced", "conflicting"}:
         assert not turn.hard_boundary_denials
         assert held.explicit_restore_head == (None if case in {"rewritten", "unverified"} else unpublished)
         return
@@ -721,14 +720,39 @@ def test_conflict_ineligible_live_author_has_no_resolution_authority(monkeypatch
     assert count == 0 and events == []
 
 
-def test_conflict_verified_worklink_publication_is_eligible(monkeypatch, tmp_path, events):
+@pytest.mark.parametrize("mergeable", [False, True])
+@pytest.mark.parametrize("case", ["bot", "publisher", "unrecorded_publisher", "unconfigured_author"])
+def test_mergeability_keeps_verified_worklink_publication_eligible(
+    monkeypatch, tmp_path, events, mergeable, case,
+):
+    """Owner ruling 7 (#2379): a recorded factory publication stays eligible."""
+    author = "mimir-bot" if case == "bot" else "worklink-bot"
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
-    _record_worklink_publication(tmp_path, _pr(mergeable=False))
-    _patch_api(monkeypatch, mergeable=False, behind=2,
-               listed_author="worklink-bot", detail_author="worklink-bot")
-    count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
-    assert count == 1 and events[0]["author"] == "worklink-bot"
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY",
+                       "someone-else" if case == "unconfigured_author" else "worklink-bot")
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *args, **kwargs: (True, None))
+    pr = _pr(mergeable=mergeable)
+    pr["user"]["login"] = author
+    if case != "unrecorded_publisher":
+        _record_worklink_publication(tmp_path, pr)
+    _patch_api(monkeypatch, mergeable=mergeable, behind=2,
+               listed_author=author, detail_author=author)
+    budget = poller.TickBudget()
+    ownership = poller._RemediationOwnership("o/r", "mimir-bot", "tok", budget)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", {}, now=NOW, tick_budget=budget, ownership=ownership,
+    )
+    event_type = "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
+    if case in {"bot", "publisher"}:
+        [event] = events
+        assert count == 1 and event["event_type"] == event_type and event["remediation"] is True
+        assert event["author"] == author and event["head_remote"] == "origin"
+        assert cursor["42"]["reason"] == ("behind_base" if mergeable else "conflicting")
+    else:
+        # Neither an unrecorded PR by the publishing identity nor a recorded
+        # one by any other author is the deployment's publication.
+        assert count == 0 and cursor == {} and events == []
+        assert budget.remediation_skipped == {event_type: 1}
 
 
 def test_conflict_poller_receives_worklink_publication_identity():

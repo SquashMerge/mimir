@@ -239,7 +239,7 @@ async def test_repository_execution_environment_handoff(repository_configuration
     fixture = repository_configuration
     scope = SimpleNamespace(
         canonical_repo="fixture/project", pr_number=41, scope_id="fixture-scope",
-        allowed_operations=("repo.test",), event_type="pr_opened",
+        allowed_operations=("repo.test",), event_type="pr_opened", pinned_review=False,
     )
     state = SimpleNamespace(
         action_scope=scope, git_expected_head="a" * 40, checkout_lease=None,

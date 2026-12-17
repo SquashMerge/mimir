@@ -74,6 +74,7 @@ def protected_model_targets(home: Path) -> tuple[tuple[Path, bool], ...]:
     """
     store = proposal_path(home)
     outbox = home / "state/social-outbox"
+    pr_control = home / ".mimir/cultivate/pr-control"
     from .commitment_proposals import proposal_path as closure_path
     closure = closure_path(home)
     targets = [(closure, False),
@@ -81,11 +82,13 @@ def protected_model_targets(home: Path) -> tuple[tuple[Path, bool], ...]:
                (closure.with_name(closure.name + "-wal"), False),
                (closure.with_name(closure.name + "-shm"), False),
                (store, False), (store.with_suffix(".lock"), False),
-               (store.parent, False), (outbox, True)]
+               (store.parent, False), (outbox, True), (pr_control, True)]
     if store.parent.exists():
         targets.extend((path, False) for path in store.parent.glob(".memory-proposals-*"))
     if outbox.exists():
         targets.extend((path, False) for path in outbox.rglob("*") if path.is_file())
+    if pr_control.exists():
+        targets.extend((path, False) for path in pr_control.rglob("*") if path.is_file())
     return tuple(targets)
 
 
@@ -109,8 +112,9 @@ def is_protected_model_path(candidate: Path) -> bool:
         root = Path(home)
         store = proposal_path(root)
         outbox = root / "state/social-outbox"
+        pr_control = root / ".mimir/cultivate/pr-control"
         return (candidate in {store, store.parent}
-                or candidate == outbox or candidate.is_relative_to(outbox))
+                or candidate.is_relative_to(outbox) or candidate.is_relative_to(pr_control))
     try:
         for target, recursive in protected_model_targets(Path(home).resolve()):
             protected = target.resolve()

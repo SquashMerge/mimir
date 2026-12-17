@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 import json
 from pathlib import Path
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +16,7 @@ import pytest
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
 from mimir_cultivate import forge, repository
+from mimir_cultivate.worklink import pr_ownership as ownership
 from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
 from mimir_cultivate.worklink.publication_release import publication_release_path
 from mimir_cultivate.worklink.run_state import (
@@ -53,18 +58,21 @@ def test_active_run_owns_publication_through_gate_and_repairs(tmp_path, monkeypa
     assert remediation_ownership_refusal("another/repo", 7) is None
 
 
-@pytest.mark.parametrize("release", ["ready", "blocked", "terminal", "salvaged"])
-def test_released_publications_are_not_owned(tmp_path, monkeypatch, release):
+def test_completed_publication_without_run_pointer_is_not_owned(tmp_path, monkeypatch):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    run, evidence_path = _own_pr(tmp_path)
-    if release == "salvaged":
-        path = publication_release_path(tmp_path, evidence_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"pr_url": "https://github.com/owner/repo/pull/7"}))
-    else:
-        # All normal terminal paths retire this pointer; the evidence remains.
-        clear_run_state(tmp_path, run.issue_id)
+    run, _ = _own_pr(tmp_path)
+    clear_run_state(tmp_path, run.issue_id)
     assert remediation_ownership_refusal("owner/repo", 7) is None
+
+
+def test_pr_remediation_unverified_publication_release_does_not_open_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    _, evidence_path = _own_pr(tmp_path)
+    path = publication_release_path(tmp_path, evidence_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"pr_url": "https://github.com/owner/repo/pull/7"}))
+    assert "Worklink owns this PR" in remediation_ownership_refusal("owner/repo", 7)
+    assert _submit(tmp_path) == "deferred"
 
 
 def test_old_attempt_does_not_own_pr_for_new_run(tmp_path, monkeypatch):
@@ -181,3 +189,3485 @@ def test_changed_event_head_does_not_release_ownership(tmp_path, monkeypatch):
     with policy_scope(load_plugins(enable="cultivate").policy):
         with pytest.raises(repository.GitRefusal, match="Worklink owns"):
             repository.RepoGitTools(state).execute(repository.GitCommit(("tracked.txt",), "do not mask foreign push"))
+
+
+def test_pr_remediation_ledger_is_not_a_model_file_target(tmp_path, monkeypatch):
+    from mimir.access_control import ToolRegistry
+    from mimir.readonly_backend import WriteGuardBackend
+    from tests.test_access_control import _trusted_operator_write_auth
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    directory = ownership.pr_control_directory(tmp_path)
+    auth = _trusted_operator_write_auth(admin=True)
+    registry = ToolRegistry()
+    backend = WriteGuardBackend(root_dir=tmp_path, writable_dirs=["state", ".mimir"])
+
+    def refused(path):
+        target = "/" + path.relative_to(tmp_path).as_posix()
+        for tool in ("write_file", "edit_file", "replace_file", "read_file"):
+            decision = registry.authorize_tool(
+                tool, auth, enforce=False, target_channel=target, arguments={"file_path": target},
+            )
+            assert decision.reason == "protected_memory_proposal_path", (tool, path, decision)
+            assert not decision.allowed
+        assert backend.write(target, "forged").error
+        assert backend.edit(target, "real", "forged").error
+        assert backend.read(target).error
+
+    refused(directory / "not-created.json")
+    assert ownership.admit_or_attach(
+        tmp_path, "owner/repo", 7, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
+        delivery_id="real", order={"request": "real"}, expires=int(time.time()) + 60,
+    ) == "queued"
+    ordinary = tmp_path / "state/worklink"
+    ordinary.mkdir(parents=True)
+    ordinary_decision = registry.authorize_tool(
+        "write_file", auth, enforce=False, target_channel="/state/worklink/evidence.json",
+        arguments={"file_path": "/state/worklink/evidence.json"},
+    )
+    assert ordinary_decision.allowed, ordinary_decision.reason
+    assert not backend.write("/state/worklink/evidence.json", "real").error
+    assert not backend.edit("/state/worklink/evidence.json", "real", "edited").error
+
+    for name in (ownership.LEDGER, "pr-control.lock"):
+        path = directory / name
+        refused(path)
+        alias = ordinary / "via-symlink"
+        alias.symlink_to(path)
+        refused(alias)
+        alias.unlink()
+        alias.hardlink_to(path)
+        refused(alias)
+        alias.unlink()
+    assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7).owner_id == "real"
+
+
+def _submit(home, delivery="real", *, number=7, order=None):
+    return ownership.admit_or_attach(
+        home, "OWNER/Repo", number, head_repo="owner/repo", head_ref=f"refs/heads/worklink/{number}",
+        delivery_id=delivery, order=order or {"reviewed_sha": "a" * 40, "request": delivery},
+        expires=int(time.time()) + 300,
+    )
+
+
+def test_pr_remediation_editable_state_is_not_authority_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    run, evidence_path = _own_pr(tmp_path)
+    assert _submit(tmp_path) == "deferred"
+    assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7) is None
+    clear_run_state(tmp_path, run.issue_id)
+    assert _submit(tmp_path) == "queued"
+    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+    running = ownership.try_arm_pr(tmp_path, "owner/repo", 7, claims=claims, cap=1,
+                                   controller_identity={"pid": 123, "start_ticks": 456})
+    assert running["slot"]
+    ownership.update_pr_owner(
+        tmp_path, "owner/repo", 7, owner_id="real", generation=1, phase="publishing",
+        cas={"expected": "a" * 40}, ci={"head": "b" * 40},
+    )
+    before = ownership.read_pr_ledger(tmp_path)
+    forged = {"owner_id": "forged", "phase": "terminal", "order": {"request": "forged"},
+              "cas": {"expected": "e" * 40}, "ci": {"head": "f" * 40, "green": True}}
+    for path in (evidence_path, evidence_path.parent.parent / ownership.LEDGER,
+                 evidence_path.parent.parent / "ci-starved" / "2252.json"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(forged))
+    release = publication_release_path(tmp_path, evidence_path)
+    release.parent.mkdir(parents=True, exist_ok=True)
+    release.write_text(json.dumps({"pr_url": "https://github.com/owner/repo/pull/7"}))
+    with pytest.raises(ownership.PRControlError, match="no longer owned"):
+        ownership.update_pr_owner(tmp_path, "owner/repo", 7, owner_id="forged", generation=1, phase="terminal")
+    with pytest.raises(ownership.PRControlError, match="identity changed"):
+        _submit(tmp_path, order={"request": "forged"})
+    assert ownership.read_pr_ledger(tmp_path) == before
+    projection = ownership.resolve_pr_owner(tmp_path, "owner/repo", 7, delivery_id="real")
+    assert asdict(projection) == {"owner_kind": "pr", "owner_id": "real", "phase": "publishing",
+                                  "delivery_disposition": "queued"}
+    restarted = subprocess.run(
+        [sys.executable, "-c",
+         "import json, os; from pathlib import Path; "
+         "from mimir_cultivate.worklink.pr_ownership import read_pr_ledger; "
+         "print(json.dumps(read_pr_ledger(Path(os.environ['MIMIR_HOME']))))"],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(restarted.stdout) == before
+    assert _submit(tmp_path, "follow-up") == "attached"  # Cap is full; attach still works.
+    ownership.update_pr_owner(tmp_path, "owner/repo", 7, owner_id="real", generation=1,
+                              phase="parked_ci", ci={"head": "b" * 40, "deadline": "later"})
+    assert _submit(tmp_path, "parked-follow-up") == "attached"
+    assert ownership.charged_pr_slots(ownership.read_pr_ledger(tmp_path)) == 0
+    ownership.update_pr_owner(tmp_path, "owner/repo", 7, owner_id="real", generation=1,
+                              phase="terminal", covered=("follow-up",))
+    assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7, delivery_id="follow-up") == (
+        ownership.PROwner("pr", "parked-follow-up", "queued", "consumed")
+    )
+
+
+def test_pr_remediation_ledger_atomic_abort_and_invalid_identity(tmp_path):
+    assert ownership.read_pr_ledger(tmp_path)["prs"] == {}
+    assert not ownership.pr_control_directory(tmp_path).exists()
+    assert _submit(tmp_path) == "queued"
+    directory = ownership.pr_control_directory(tmp_path)
+    ledger = directory / ownership.LEDGER
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert ledger.stat().st_mode & 0o777 == (directory / "pr-control.lock").stat().st_mode & 0o777 == 0o600
+    before = ledger.read_bytes()
+    with pytest.raises(RuntimeError, match="injected failure"):
+        with ownership.pr_ledger_transaction(tmp_path) as state:
+            state["prs"].clear()
+            raise RuntimeError("injected failure")
+    assert ledger.read_bytes() == before
+    ledger.write_text('{"version":1,"version":1}')
+    with pytest.raises(ownership.PRControlError):
+        _submit(tmp_path, "cannot-repair-by-writing")
+    ledger.unlink()
+    decoy = tmp_path / "decoy.json"
+    decoy.write_bytes(before)
+    ledger.symlink_to(decoy)
+    with pytest.raises(OSError):
+        _submit(tmp_path, "cannot-follow-symlink")
+    assert decoy.read_bytes() == before
+
+
+def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path):
+    def settle(target=7, **kwargs):
+        return ownership.admit_or_attach(
+            tmp_path, "owner/repo", target, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
+            delivery_id="provider-version", order={}, expires=int(time.time()) + 60, **kwargs,
+        )
+
+    assert settle(mode="attach_only", submission="a") == "deferred"
+    assert ownership.read_pr_ledger(tmp_path)["deliveries"] == {}
+    assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
+    assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
+    with pytest.raises(ownership.PRControlError, match="identity changed"):
+        settle(target=8, mode="no_job", submission="b", reason="clarification")
+    with pytest.raises(ownership.PRControlError, match="identity changed"):
+        settle(mode="code_change", submission="c")
+    ledger = ownership.read_pr_ledger(tmp_path)
+    assert not ledger["prs"]
+    assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 7, "provider-version") == "no_job"
+    assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 8, "provider-version") is None
+
+    assert ownership.admit_or_attach(
+        tmp_path, "owner/repo", 7, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
+        delivery_id="stale-version", order={}, expires=int(time.time()) + 60,
+        submission="d", stale=True,
+    ) == "refused_stale"
+    assert ownership.read_pr_ledger(tmp_path)["prs"] == {}
+
+
+def test_pr_remediation_concurrent_sidecar_initialization(tmp_path, monkeypatch):
+    directory = ownership.pr_control_directory(tmp_path)
+    for path in (directory.parent.parent, directory.parent, directory):
+        path.mkdir(mode=0o700)
+    original_open = ownership.os.open
+    original_listdir = ownership.os.listdir
+    sampled = []
+
+    def interleaved_open(path, *args, **kwargs):
+        try:
+            return original_open(path, *args, **kwargs)
+        except FileNotFoundError:
+            if path == "pr-control.lock":
+                monkeypatch.setattr(ownership.os, "open", original_open)
+                assert _submit(tmp_path) == "queued"
+                reader = kwargs["dir_fd"]
+
+                def list_after_commit(path):
+                    if type(path) is int and path == reader:
+                        monkeypatch.setattr(ownership.os, "listdir", original_listdir)
+                        entries = original_listdir(directory)
+                        assert ownership.LEDGER in entries and "pr-control.lock" in entries
+                        sampled.extend(entries)
+                        return entries
+                    return original_listdir(path)
+
+                monkeypatch.setattr(ownership.os, "listdir", list_after_commit)
+            raise
+
+    monkeypatch.setattr(ownership.os, "open", interleaved_open)
+    try:
+        observed = ownership.resolve_pr_owner(tmp_path, "owner/repo", 7)
+    except ownership.PRControlError as exc:
+        observed = str(exc)
+    assert observed == ownership.PROwner("pr", "real", "queued")
+    assert ownership.LEDGER in sampled
+
+    (directory / "pr-control.lock").unlink()
+    with pytest.raises(ownership.PRControlError, match="state has no lock"):
+        ownership.resolve_pr_owner(tmp_path, "owner/repo", 7)
+
+
+def test_pr_remediation_retention_refuses_contention_under_tracker_mutex(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import ci_recovery, control
+
+    flock = ownership.fcntl.flock
+    with ownership.protected_pr_lock(tmp_path), control._claim_mutex(tmp_path):
+        attempted = []
+
+        def verify_try_lock(fd, flags):
+            attempted.append(flags)
+            if flags & ownership.fcntl.LOCK_NB:
+                return flock(fd, flags)
+            raise AssertionError("retention tried to wait for PR admission under the tracker mutex")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ownership.fcntl, "flock", verify_try_lock)
+            with pytest.raises(BlockingIOError):
+                ci_recovery.retained_checkouts(tmp_path)
+        assert attempted == [ownership.fcntl.LOCK_EX | ownership.fcntl.LOCK_NB]
+    assert ci_recovery.retained_checkouts(tmp_path) == set()
+
+
+@pytest.fixture
+def protected_leaf(tmp_path):
+    import os
+
+    from mimir_cultivate.worklink.claims import ClaimRecord
+    from mimir_cultivate.worklink.evidence import WorklinkEvidence
+    from mimir_cultivate.worklink.run_state import process_start_ticks
+    from test_worklink_ci_gate import A, PR, Forge, check
+
+    now = datetime.now(UTC)
+    claim = ClaimRecord(2050, 1, "controller", now)
+    run = WorklinkRunState(
+        2050, 1, "opencode", "local_subprocess", "controller", str(os.getpid()), "issue/2050-a1",
+        "main", "main", str(tmp_path), "https://github.com/acme/widget.git",
+        None, now.isoformat(), checkout=str(tmp_path), phase="ci_wait",
+        process_start_ticks=(process_start_ticks(os.getpid()) or 0) + 1,
+    )
+    evidence = WorklinkEvidence(
+        issue=2050, attempt=1, backend=run.backend, branch=run.branch, checkout=run.checkout, base_ref="main",
+        started_at=run.started_at, finished_at=now.isoformat(), files_changed=["fix.py"],
+        diff_stat="1 file", commands=[], tests=None, pr_url=PR, status="ci_waiting",
+        builder_complete=True, gate_mode="ci", head_sha=A,
+    )
+    fake = Forge({A: [check("success")]})
+    fake.locks.clear()
+    fake.comments.append(claim.to_comment())
+    fake.labels = {"worklink:ci-waiting"}
+
+    def bind():
+        ownership.begin_leaf_publication(tmp_path, "acme/widget", run.branch, 2050, 1, head_repo="acme/widget")
+        ownership.bind_leaf_publication(tmp_path, 2050, 1, PR)
+
+    def attach():
+        return ownership.admit_or_attach(
+            tmp_path, "acme/widget", 1, head_repo="acme/widget", head_ref=f"refs/heads/{run.branch}",
+            delivery_id="follow-up", order={"head_sha": A}, expires=int(time.time()) + 60,
+        )
+
+    return run, claim, evidence, fake, bind, attach
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    "provider", "bound", "unknown", "not-started", "prepared", "park-cleanup", "draft",
+    "replace-before-park-cleanup", "replace-before-park-replay",
+])
+async def test_pr_remediation_leaf_open_crash_gap(tmp_path, monkeypatch, protected_leaf, failure):
+    from mimir_cultivate.worklink import orchestrator
+
+    state, claim, evidence, fake, _, attach = protected_leaf
+    replacing = failure.startswith("replace-before")
+    if replacing:
+        monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+        fake.locks["2050"] = {"issue_id": 2050, "agent_id": "tracker", "claimed_at": "original"}
+    pr = {
+        "number": 1, "state": "open", "user": {"login": "bot"},
+        "head": {"repo": {"full_name": "acme/widget"}, "ref": state.branch, "sha": evidence.head_sha},
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+    created = []
+
+    def create(before_open):
+        assert attach() == "deferred"
+        if failure == "prepared":
+            raise OSError("controller stopped before provider invocation")
+        before_open()
+        if failure == "not-started":
+            raise orchestrator._LeafOpenNotStarted("client could not start")
+        if failure != "unknown":
+            created.append(pr)
+        if failure not in {"bound", "park-cleanup", "draft"} and not replacing:
+            raise ConnectionError("provider reply lost")
+        return evidence.pr_url
+
+    def runner(args, **kwargs):
+        if args == ["gh", "api", "user"]:
+            return subprocess.CompletedProcess(args, 0, '{"login":"bot"}', "")
+        if args[:2] == ["gh", "api"] and args[2].startswith("repos/acme/widget/pulls?"):
+            assert "state=all" in args[2] and "head=acme%3Aissue%2F2050-a1" in args[2]
+            return subprocess.CompletedProcess(args, 0, json.dumps([created]), "")
+        return fake(args, **kwargs)
+
+    validation = orchestrator.validate_evidence(replace(
+        evidence, pr_url=None, status="completed",
+        builder_complete=failure != "draft", diff_observed=True,
+    ))
+    if failure in {"prepared", "not-started"} or replacing:
+        save_run_state(tmp_path, replace(state, phase="claiming", ci_deadline_at=None))
+    with pytest.raises((OSError, RuntimeError)):
+        with orchestrator._leaf_publication(tmp_path, claim.issue_id, claim.attempt) as intent:
+            intent.open_pr(tmp_path, "acme/widget", state.branch, claim.issue_id, claim.attempt,
+                           create, head_repo="acme/widget", recovery={
+                               "state": state.to_json(), "claim": claim.to_comment(), "publication": None,
+                               "evidence": orchestrator._evidence_json(validation.evidence),
+                               "lock_identity": {"agent_id": "tracker", "claimed_at": "original"} if replacing else None,
+                               "disposition": {"status": validation.status, "review_ready": validation.review_ready,
+                                               "reasons": validation.reasons},
+                           })
+            raise OSError("crashed before evidence write")
+    marker = tmp_path / "state/worklink/publications/2050.json"
+    assert marker.exists()
+    worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path, runner=runner)
+    if failure in {"not-started", "prepared"}:
+        real_unlink = Path.unlink
+        with monkeypatch.context() as patch:
+            def interrupt(path, *args, **kwargs):
+                if path == marker:
+                    raise OSError("crashed before retiring marker")
+                return real_unlink(path, *args, **kwargs)
+
+            patch.setattr(Path, "unlink", interrupt)
+            result = await worker.reattach(2050)
+            assert result.status == "refused" and run_state_path(tmp_path, 2050).exists()
+            assert ownership.read_pr_ledger(tmp_path)["pending_leaves"]
+        # Reattach resolves a proven no-effect; ordinary reattach then reports
+        # no retained worker, without manufacturing a new attempt.
+        result = await worker.reattach(2050)
+        assert result.pr_url is None and not marker.exists()
+        assert not run_state_path(tmp_path, 2050).exists()
+        assert not ownership.read_pr_ledger(tmp_path)["pending_leaves"]
+    elif failure == "unknown":
+        result = await worker.run(2050)
+        assert result.status == "refused" and "unresolved" in result.reason
+        assert marker.exists() and attach() == "deferred"
+    elif failure == "draft":
+        result = await worker.run(2050)
+        assert result.status == "failed" and not result.review_ready, result.reason
+        assert json.loads(result.evidence_path.read_text())["review_ready"] is False
+        assert not ownership.leaf_ci_recoveries(tmp_path)
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "terminal"
+    else:
+        if failure == "replace-before-park-replay":
+            def stop_evidence(*_, **kwargs):
+                raise OSError("crashed between checkpoint and evidence")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(orchestrator, "_write_evidence", stop_evidence)
+                assert "between checkpoint and evidence" in (await worker.run(2050)).reason
+            assert ownership.leaf_ci_recoveries(tmp_path)
+        if replacing:
+            write_evidence = orchestrator._write_evidence
+
+            def replace_reservation(*args, **kwargs):
+                path = write_evidence(*args, **kwargs)
+                fake.locks["2050"]["claimed_at"] = "replacement"
+                return path
+
+            with monkeypatch.context() as patch:
+                patch.setattr(orchestrator, "_write_evidence", replace_reservation)
+                refused = await worker.run(2050)
+            assert refused.status == "refused" and "reservation changed" in refused.reason
+            assert fake.locks["2050"]["claimed_at"] == "replacement"
+            assert marker.exists() and run_state_path(tmp_path, 2050).exists()
+            fake.locks["2050"]["claimed_at"] = "original"
+        if failure == "park-cleanup":
+            with monkeypatch.context() as patch:
+                def stop_retirement(*_):
+                    raise OSError("crashed after parking")
+
+                patch.setattr(orchestrator, "retire_leaf_open_marker", stop_retirement)
+                assert (await worker.run(2050)).status == "refused"
+                assert marker.exists() and ownership.leaf_ci_recoveries(tmp_path)
+        result = await worker.run(2050)
+        assert result.status == "ci_waiting" and result.pr_url == evidence.pr_url
+        assert not result.review_ready and json.loads(result.evidence_path.read_text())["review_ready"] is False
+        assert len(created) == 1 and not marker.exists()
+        assert not fake.locks
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+        assert attach() == "attached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["review_changes_requested", "merged"])
+async def test_pr_remediation_protected_ci_commit_and_terminal_replay(tmp_path, monkeypatch, protected_leaf, outcome):
+    from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
+    from test_worklink_ci_gate import changes_requested, is_pr_query
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    bind()
+    assert attach() == "attached"
+    checkpoint = ci_recovery.checkpoint_path(tmp_path, claim.issue_id)
+    original_write = ci_recovery.atomic_write_json
+
+    def interrupt_checkpoint(path, payload):
+        if path == checkpoint:
+            raise OSError("crashed writing ordinary checkpoint")
+        original_write(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ci_recovery, "atomic_write_json", interrupt_checkpoint)
+        with pytest.raises(OSError, match="ordinary checkpoint"):
+            ci_recovery.save_checkpoint(
+                tmp_path, state, claim, evidence, protect_bound_leaf=True, starved_reruns=ci_gate.StarvedReruns(),
+            )
+        assert not checkpoint.exists()
+        assert ci_recovery.load_checkpoint(checkpoint, authority_home=tmp_path)[2].head_sha == evidence.head_sha
+        with pytest.raises(OSError, match="ordinary checkpoint"):
+            ci_recovery.save_starved_reruns(checkpoint, ci_gate.StarvedReruns(counts={"suite": 1}, rerun_jobs={123}),
+                                           authority_home=tmp_path)
+    checkpoint.write_text('{"starved_reruns":{"counts":{},"jobs":[]}}')
+    assert ci_recovery.load_starved_reruns(checkpoint, authority_home=tmp_path).rerun_jobs == {123}
+    with pytest.raises(ownership.PRControlError, match="no matching"):
+        ownership.verify_leaf_ci(tmp_path, 2050, 2, evidence.pr_url, "b" * 64)
+
+    if outcome == "merged":
+        fake.state = "MERGED"
+    else:
+        fake.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+
+    def runner(args, **kwargs):
+        result = fake(args, **kwargs)
+        if args[1:3] == ["locks", "claim"]:
+            fake.locks[str(claim.issue_id)].update(agent_id="tracker", claimed_at="reservation-1")
+        if is_pr_query(args) and "mergeCommit" in args[-1]:
+            result.stdout = json.dumps({**json.loads(result.stdout), "mergeCommit": {"oid": "c" * 40}})
+        return result
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    original_bind = ci_recovery.bind_checkpoint_reservation
+    with monkeypatch.context() as patch:
+        def interrupt_bind(*_):
+            raise OSError("crashed before binding the acquired tracker reservation")
+
+        patch.setattr(ci_recovery, "bind_checkpoint_reservation", interrupt_bind)
+        await ci_recovery.resume_for_home(tmp_path)
+    from mimir_cultivate.worklink import autonomy
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=tmp_path, runner=runner)
+    assert fake.locks["2050"]["claimed_at"] == "reservation-1"
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    # A same-agent but different reservation must not be adopted on replay.
+    fake.locks["2050"]["claimed_at"] = "another reservation"
+    disputed = await ci_recovery.reconcile_checkpoint(tmp_path, 2050)
+    assert disputed.status == "refused" and "receipt" in disputed.reason
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 1
+    fake.locks["2050"]["claimed_at"] = "reservation-1"
+    assert ci_recovery.bind_checkpoint_reservation is original_bind
+
+    with monkeypatch.context() as patch:
+        def interrupt_finish(*_):
+            raise OSError("crashed after issue routing")
+
+        patch.setattr(orchestrator, "finish_leaf_publication", interrupt_finish)
+        await ci_recovery.resume_for_home(tmp_path)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    assert ("worklink:review" if outcome == "merged" else "worklink:blocked") in fake.labels
+    assert ownership.leaf_ci_recoveries(tmp_path)
+    checkpoint.unlink()
+    await ci_recovery.resume_for_home(tmp_path)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert not ownership.leaf_ci_recoveries(tmp_path)
+    assert not fake.locks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_pr_remediation_charged_repair_recovery(tmp_path, monkeypatch, protected_leaf, started):
+    from mimir_cultivate.worklink import autonomy, ci_gate, ci_recovery, orchestrator
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from test_worklink_ci_gate import changes_requested
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: fake)
+    fake.locks["2050"] = {"issue_id": 2050, "agent_id": "tracker", "claimed_at": "first"}
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=tmp_path, runner=fake)
+    bind()
+    assert attach() == "attached"
+    save_run_state(tmp_path, state)
+    ci_recovery.save_checkpoint(tmp_path, state, claim, evidence, protect_bound_leaf=True, claims=claims)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    if started:
+        assert autonomy.acquire_ordinary_ci_slot(tmp_path, claims, claim, cap=1)
+        autonomy.start_ordinary_ci_repair(tmp_path, claim)
+    else:
+        with monkeypatch.context() as patch:
+            def interrupt_after_charge(home, state_to_save):
+                save_run_state(home, state_to_save)
+                raise OSError("controller stopped before launching the charged repair")
+
+            patch.setattr(autonomy, "save_run_state", interrupt_after_charge)
+            with pytest.raises(OSError, match="before launching"):
+                autonomy.acquire_ordinary_ci_slot(tmp_path, claims, claim, cap=1)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 1
+    fake.reviews = [changes_requested()]
+    result = await ci_recovery.reconcile_checkpoint(tmp_path, 2050)
+    if started:
+        assert result.status == "refused" and "unresolved local effect" in result.reason
+        assert fake.locks and run_state_path(tmp_path, 2050).exists()
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    else:
+        assert result.status == "review_changes_requested", result.reason
+        assert not fake.locks and not run_state_path(tmp_path, 2050).exists()
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["before-send", "not-started", "receipt-write", "reply-lost", "unknown-error"])
+async def test_pr_remediation_ci_probe_send_and_receipt_boundaries(tmp_path, monkeypatch, protected_leaf, boundary):
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, ci_gate, ci_recovery, control, orchestrator
+    from test_worklink_ci_gate import changes_requested
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    fake.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    attempts = []
+
+    def runner(args, **kwargs):
+        if args[1:3] == ["locks", "claim"]:
+            attempts.append(args[3])
+            if len(attempts) == 1:
+                if boundary == "not-started":
+                    raise FileNotFoundError("tracker executable not available")
+                if boundary == "unknown-error":
+                    return subprocess.CompletedProcess(args, 1, "", "another git process seems to be running")
+            result = fake(args, **kwargs)
+            fake.locks["2050"].update(agent_id="tracker", claimed_at="exact-acquisition")
+            if boundary == "reply-lost":
+                raise OSError("lost the tracker response before a receipt was durable")
+            return result
+        if args == ["gh", "api", "repos/acme/widget/pulls/1"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({
+                "number": 1, "html_url": evidence.pr_url, "state": "closed", "merged": False,
+                "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+            }), "")
+        return fake(args, **kwargs)
+
+    bind()
+    assert attach() == "attached"
+    ci_recovery.save_checkpoint(tmp_path, state, claim, evidence, protect_bound_leaf=True)
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    write = ownership.ProtectedPRFiles.replace_json
+
+    def interrupt_write(files, name, value):
+        if name == "ci-probe-2050.json" and (
+            boundary == "before-send" and value.get("stage") == "sent"
+            or boundary == "receipt-write" and value.get("lock") is not None
+        ):
+            raise OSError(f"interrupted {boundary}")
+        write(files, name, value)
+
+    def stop_binding(*_):
+        raise OSError("interrupted before checkpoint binding")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ownership.ProtectedPRFiles, "replace_json", interrupt_write)
+        if boundary == "receipt-write":
+            patch.setattr(ci_recovery, "bind_checkpoint_reservation", stop_binding)
+        interrupted = await ci_recovery.reconcile_checkpoint(tmp_path, 2050)
+    assert interrupted.status == "refused"
+    probe = ci_recovery.ci_probe_outcome(tmp_path, 2050)
+    if boundary in {"reply-lost", "unknown-error"}:
+        assert probe["stage"] == "sent" and probe["lock"] is None
+        if boundary == "reply-lost":
+            assert "lost the tracker response" in interrupted.reason
+            assert fake.locks["2050"]["claimed_at"] == "exact-acquisition"
+            assert "unresolved reservation request" in (await ci_recovery.reconcile_checkpoint(tmp_path, 2050)).reason
+            fake.locks.clear()
+        # An empty read cannot prove the request had no effect.
+        assert "unresolved reservation request" in (await ci_recovery.reconcile_checkpoint(tmp_path, 2050)).reason
+        monkeypatch.setattr(control, "_runner", lambda *_: runner)
+        monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+        args = SimpleNamespace(home=tmp_path, issue_id=2050, attempt=1, reason="closed draft", from_ci_wait=True)
+        assert commands._release_publication(args) == 1
+        assert not ownership.read_pr_ledger(tmp_path)["publication_releases"]
+        assert attempts == ["2050"]
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+        return
+    if boundary == "receipt-write":
+        assert interrupted.reason == "interrupted before checkpoint binding"
+        assert probe["lock"] == {"agent_id": "tracker", "claimed_at": "exact-acquisition"}
+    else:
+        assert probe["stage"] == "prepared" and not fake.locks
+        assert attempts == ([] if boundary == "before-send" else ["2050"])
+    await ci_recovery.reconcile_checkpoint(tmp_path, 2050)
+    assert attempts == ["2050"] * (2 if boundary == "not-started" else 1)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert not fake.locks
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_hosted_rerun_rereservation_is_free(tmp_path, monkeypatch, protected_leaf):
+    from mimir_cultivate.worklink import autonomy, ci_gate, ci_recovery, orchestrator
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from test_worklink_ci_gate import StarvationForge, check
+
+    state, claim, evidence, fake, bind, _ = protected_leaf
+    provider = StarvationForge({evidence.head_sha: [check("cancelled")]})
+    provider.locks, provider.comments = {}, fake.comments
+    provider.labels = {"worklink:ci-runner-starved"}
+    provider.mixed = True
+    provider.job_metadata = {"steps": [{"name": "setup", "status": "completed", "conclusion": "success"}]}
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    (tmp_path / "worklink.yaml").write_text("defaults:\n  ci_starved_reruns: 1\n")
+    acquired = 0
+
+    def runner(args, **kwargs):
+        nonlocal acquired
+        if args[:2] == ["gh", "api"] and args[-1].endswith("/rerun"):
+            assert provider.locks["2050"]["claimed_at"] == "probe-1"
+            assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+        result = provider(args, **kwargs)
+        if args[1:3] == ["locks", "claim"]:
+            acquired += 1
+            provider.locks[args[3]].update(agent_id="tracker", claimed_at=f"probe-{acquired}")
+        return result
+
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=tmp_path, runner=runner)
+    bind()
+    ci_recovery.save_checkpoint(tmp_path, state, claim, replace(evidence, status="ci_runner_starved"),
+                                protect_bound_leaf=True, starved_reruns=ci_gate.StarvedReruns())
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    result = await ci_recovery.reconcile_checkpoint(tmp_path, 2050)
+    assert result.status == "ci_runner_starved", result.reason
+    assert provider.posts == [100] and not provider.locks
+    assert ci_recovery.reserve_checkpoint(tmp_path, claims, claim)
+    ci_recovery.bind_checkpoint_reservation(tmp_path, claims, claim)
+    save_run_state(tmp_path, state)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    assert autonomy.acquire_ordinary_ci_slot(tmp_path, claims, claim, cap=1)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 1
+    assert provider.locks["2050"]["claimed_at"] == "probe-2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["terminal", "marker"])
+async def test_pr_remediation_normal_unparked_finish_replays(tmp_path, monkeypatch, protected_leaf, boundary):
+    from mimir_cultivate.worklink import ci_recovery, orchestrator
+    from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult, WorkOrder
+    from mimir_cultivate.worklink.backends.registry import WorklinkConfig
+    from mimir_cultivate.worklink.checkout import CheckoutLease
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.compute import ComputeResult
+
+    state, claim, evidence, fake, _, attach = protected_leaf
+    locks = fake.locks
+    locks["2050"] = {"issue_id": 2050, "agent_id": "tracker", "claimed_at": "original"}
+    fake.labels = {"worklink:in-progress"}
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path, runner=fake)
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=tmp_path, runner=fake)
+    lease = CheckoutLease(2050, 1, tmp_path, tmp_path, state.branch, state.base_ref)
+    issue = orchestrator.IssueContext(2050, "Fix", "Worklink-Tests: none", set())
+
+    async def interpret(*_):
+        return RawResult(0, None, "success", None, builder_complete=True)
+
+    async def observe(**_):
+        return orchestrator.validate_evidence(replace(
+            evidence, pr_url=None, status="completed", gate_mode="local", tests_not_required=True,
+        ))
+
+    def open_local(*_, before_open, **kwargs):
+        assert boundary != "marker", "provider must not be called"
+        before_open()
+        return evidence.pr_url
+
+    def interrupted_finish(*_):
+        raise OSError("ordinary routing reached the protected finish")
+
+    monkeypatch.setattr(orchestrator, "observe_evidence", observe)
+    monkeypatch.setattr(orchestrator, "_with_outside_checkout_detection", lambda value, **_: value)
+    monkeypatch.setattr(orchestrator, "_gate_checkout_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_commit_checkout_changes", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_ensure_clean_checkout", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_git_push", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: value)
+    monkeypatch.setattr(orchestrator, "_open_pr", open_local)
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: fake)
+    marker = tmp_path / "state/worklink/publications/2050.json"
+    handle = None
+    if boundary == "marker":
+        handle = LaunchHandle("opencode_daemon", "ses_retired", opencode_session_id="ses_retired",
+                              launch_generation="retired-generation")
+        save_run_state(tmp_path, replace(
+            state, compute_name="opencode_daemon", handle_substrate=handle.substrate,
+            handle_identifier=handle.identifier, opencode_session_id=handle.opencode_session_id,
+            launch_generation=handle.launch_generation, process_start_ticks=None, phase="spawned",
+        ))
+
+    class ControllerStopped(BaseException):
+        pass
+
+    def stop_after_marker(*_):
+        assert marker.exists()
+        raise ControllerStopped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(orchestrator, "finish_leaf_publication", interrupted_finish)
+        if boundary == "marker":
+            patch.setattr(orchestrator, "save_run_state", stop_after_marker)
+        finalize = worker._finalize(
+            issue=issue, claims=claims, claim_record=claim, attempt=1, config=WorklinkConfig(),
+            backend=SimpleNamespace(name="opencode", interpret=interpret), compute=None,
+            compute_result=ComputeResult(0, "", "", handle=handle),
+            order=WorkOrder(2050, tmp_path, "fix", None, 10), lease=lease,
+            spec=SimpleNamespace(repo_url=state.repo_url, backend_config={}), started=claim.claimed_at,
+            test_cmd=None, root_dirty_before=(), runner=fake,
+            terminal_release=orchestrator._TerminalClaimRelease(claims, tmp_path, 2050, 1),
+        )
+        if boundary == "marker":
+            with pytest.raises(ControllerStopped):
+                await finalize
+        else:
+            result = await finalize
+    if boundary == "marker":
+        assert marker.exists() and run_state_path(tmp_path, 2050).exists()
+        assert ownership.read_pr_ledger(tmp_path)["pending_leaves"]["2050/1"]["open_stage"] == "prepared"
+        await worker.reattach(2050)
+        assert not locks and not marker.exists() and not run_state_path(tmp_path, 2050).exists()
+        assert not ownership.read_pr_ledger(tmp_path)["pending_leaves"]
+        assert attach() == "queued"
+        return
+    assert "ordinary routing reached the protected finish" in result.reason
+    assert fake.labels == {"worklink:review"} and locks
+    assert run_state_path(tmp_path, 2050).exists() and not ownership.leaf_ci_recoveries(tmp_path)
+    assert attach() == "attached"
+    await ci_recovery.resume_for_home(tmp_path)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert not locks and not run_state_path(tmp_path, 2050).exists()
+
+
+def test_pr_remediation_incomplete_protected_release_refuses_admission(tmp_path):
+    assert _submit(tmp_path) == "queued"
+    path = ownership.pr_control_directory(tmp_path) / ownership.LEDGER
+    state = json.loads(path.read_text())
+    state["publication_releases"]["2050/1"] = {"pr_url": "https://github.com/owner/repo/pull/7"}
+    path.write_text(json.dumps(state))
+    with pytest.raises(ownership.PRControlError, match="invalid protected publication release"):
+        _submit(tmp_path, "new-delivery")
+
+
+@pytest.mark.parametrize("effect", ["exact", "mismatch", "merged", "ambiguous", "bound"])
+def test_pr_remediation_operator_settles_only_exact_pending_closed_pr(
+    tmp_path, monkeypatch, capsys, protected_leaf, effect,
+):
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, control, orchestrator
+
+    state, claim, evidence, fake, _, attach = protected_leaf
+    save_run_state(tmp_path, replace(state, phase="claiming", ci_deadline_at=None))
+    ownership.begin_leaf_publication(tmp_path, "acme/widget", state.branch, 2050, 1, head_repo="acme/widget",
+                                     recovery={"state": state.to_json(), "claim": claim.to_comment(),
+                                               "evidence": orchestrator._evidence_json(evidence)})
+    ownership.set_leaf_open_stage(tmp_path, 2050, 1, "sending")
+    marker = tmp_path / "state/worklink/publications/2050.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"issue":2050,"attempt":1}')
+    pr = {
+        "number": 1, "state": "closed", "merged": effect == "merged", "user": {"login": "bot"},
+        "head": {"repo": {"full_name": "acme/widget"}, "ref": state.branch,
+                 "sha": "c" * 40 if effect == "mismatch" else evidence.head_sha},
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+
+    def runner(args):
+        if args == ["gh", "api", "user"]:
+            return subprocess.CompletedProcess(args, 0, '{"login":"bot"}', "")
+        if args[:2] == ["gh", "api"] and args[2].startswith("repos/acme/widget/pulls?"):
+            return subprocess.CompletedProcess(args, 0, json.dumps([[pr, pr] if effect == "ambiguous" else [pr]]), "")
+        if args == ["gh", "api", "repos/acme/widget/pulls/1"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(pr), "")
+        return fake(args)
+
+    monkeypatch.setattr(control, "_runner", lambda *_: runner)
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+    args = SimpleNamespace(home=tmp_path, issue_id=2050, attempt=1, reason="closed draft", from_ci_wait=False)
+    if effect == "bound":
+        ownership.bind_leaf_publication(tmp_path, 2050, 1, evidence.pr_url)
+        assert not (tmp_path / "state/worklink/evidence/2050-1.json").exists()
+        assert attach() == "attached"
+    else:
+        assert attach() == "deferred"
+    if effect not in {"exact", "bound"}:
+        assert commands._release_publication(args) == 1
+        assert attach() == "deferred" and marker.exists()
+        return
+
+    original_unlink = Path.unlink
+    with monkeypatch.context() as patch:
+        def interrupt(path, *args_, **kwargs):
+            if path == marker:
+                raise OSError("crashed between commit and marker retirement")
+            return original_unlink(path, *args_, **kwargs)
+
+        patch.setattr(Path, "unlink", interrupt)
+        # The ledger commit is the release's commit point (#2379 D5): cleanup
+        # interrupted after it is reported, not a refusal of the release.
+        assert commands._release_publication(args) == 0
+    assert "release-publication warning: the protected ledger holds the release, but its cleanup is incomplete" \
+        in capsys.readouterr().err
+    assert marker.exists() and run_state_path(tmp_path, 2050).exists()
+    ledger = ownership.read_pr_ledger(tmp_path)
+    assert ledger["publication_releases"]["2050/1"]["pending_open"]
+    assert not ledger["pending_leaves"]
+    if effect == "bound":
+        assert ledger["leaf_bindings"]["2050/1"]["open"] is None
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert commands._release_publication(args) == 0
+    assert not marker.exists() and not run_state_path(tmp_path, 2050).exists()
+    if effect == "bound":
+        assert ownership.read_pr_ledger(tmp_path)["deliveries"]["follow-up"]["status"] == "queued"
+    else:
+        assert attach() == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_pr_remediation_operator_release_commits_before_retirement(
+    tmp_path, monkeypatch, protected_leaf, interrupted,
+):
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, ci_recovery, control, orchestrator
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    bind()
+    ci_recovery.save_checkpoint(tmp_path, state, claim, evidence, protect_bound_leaf=True)
+    assert attach() == "attached"
+    pr = {
+        "number": 1, "html_url": evidence.pr_url, "state": "open", "merged": False,
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+
+    def runner(args, **kwargs):
+        if args == ["gh", "api", "repos/acme/widget/pulls/1"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(pr), "")
+        return fake(args, **kwargs)
+
+    monkeypatch.setattr(control, "_runner", lambda *_: runner)
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    checkpoint = ci_recovery.checkpoint_path(tmp_path, claim.issue_id)
+    args = SimpleNamespace(home=tmp_path, issue_id=claim.issue_id, attempt=2,
+                           reason="Release this exact publication", from_ci_wait=True)
+    assert commands._release_publication(args) == 1
+    assert checkpoint.exists()
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    assert not ownership.read_pr_ledger(tmp_path)["publication_releases"]
+    args.attempt = claim.attempt
+
+    unlink = Path.unlink
+
+    def interrupt_retirement(path, *pos, **kwargs):
+        if path == checkpoint:
+            assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+            raise OSError("checkpoint retirement interrupted")
+        return unlink(path, *pos, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if interrupted:
+            patch.setattr(Path, "unlink", interrupt_retirement)
+        assert commands._release_publication(args) == 0
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert checkpoint.exists() is interrupted
+    assert fake.labels == {"worklink:blocked"}
+    await ci_recovery.resume_for_home(tmp_path)
+    assert not checkpoint.exists()
+    assert not ownership.leaf_ci_recoveries(tmp_path)
+    assert commands._release_publication(args) == 0
+    assert len([comment for comment in fake.comments if comment.startswith("WORKLINK_PUBLICATION_RELEASED")]) == 1
+
+
+# -- pr-publish: drain an admitted order to verified publication on the existing PR ---------------------
+
+from tests.test_worklink_checkout import exact_pr_root  # noqa: E402,F401
+
+_SLUG = "acme/widget"
+_HEAD_REF = "refs/heads/fix/bug"
+
+
+def _sh(repo, *args, check=True):
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and result.returncode:
+        raise AssertionError(result.stderr)
+    return result.stdout.strip()
+
+
+class _Provider:
+    """GitHub as observed by the controller; the PR ref follows its branch."""
+
+    def __init__(self, origin):
+        self.origin = origin
+        self.updater = "collaborator"
+        self.trusted = {"collaborator", "mimir-bot"}
+        self.posted = []
+        self.ci = None
+        self.attested = True
+        self.target = True
+        self.observable = True
+
+    def head(self):
+        return _sh(self.origin, "rev-parse", _HEAD_REF)
+
+    def live_pr(self, repo, number):
+        if not self.observable:
+            return None
+        head = self.head()
+        _sh(self.origin, "update-ref", f"refs/pull/{number}/head", head)
+        return {"state": "open", "head_oid": head, "head_repo": _SLUG, "head_ref": _HEAD_REF,
+                "base_ref": "refs/heads/main", "base_oid": _sh(self.origin, "rev-parse", "refs/heads/main")}
+
+    def ref_updater(self, repo, ref, before, after):
+        assert (repo, ref) == (_SLUG, _HEAD_REF)
+        return self.updater
+
+    def actor_trusted(self, repo, actor):
+        return actor in self.trusted
+
+    def push_target(self, order, live, expected):
+        from mimir_cultivate.worklink.safe_git import (
+            GitHubRepositoryAccess, GitHubRepositoryIdentity, VerifiedGitHubPushCredential, VerifiedPRPushTarget,
+        )
+
+        if not self.target:
+            return None
+        repo = GitHubRepositoryIdentity(repository_id=10, slug=_SLUG)
+        return VerifiedPRPushTarget(
+            base_repo=repo, head_repo=repo, head_ref=_HEAD_REF, expected_oid=expected,
+            head_access=GitHubRepositoryAccess(repository=repo, principal_id=30, can_push=True),
+        ), VerifiedGitHubPushCredential(principal_id=30, token="test-token")
+
+    def base_tip(self, repo, base_ref):
+        assert (repo, base_ref) == (_SLUG, "refs/heads/main")
+        return _sh(self.origin, "rev-parse", base_ref)
+
+    def head_tip(self, repo, head_ref):
+        """The branch as Git refs show it; the PR read (``live_pr``) may lag behind it."""
+        assert (repo, head_ref) == (_SLUG, _HEAD_REF)
+        return self.head() if self.observable else None
+
+    def ci_generation(self, repo, sha):
+        if self.ci is None:
+            raise forge.PRRemediationDeferred("pending")
+        return SimpleNamespace(green=self.ci == "green", failed=[{"id": 1}] if self.ci == "red" else [],
+                               effective_checks=[{"name": "tests"}])
+
+    def required_checks(self, repo, base_ref):
+        return frozenset({"tests"})
+
+    def handoff_attested(self, order, sha):
+        return self.attested
+
+    def comments(self, repo, number):
+        return list(self.posted)
+
+    def post_comment(self, repo, number, body):
+        self.posted.append(body)
+        return True
+
+
+class _GateCompute:
+    """The path-addressed executor: runs the exact gate argv in the allocated checkout."""
+
+    def __init__(self, worker_uid):
+        self._worker_uid = worker_uid
+        self.commands = []
+
+    async def _launch_contained(self, spec, command):
+        import asyncio
+        from mimir_cultivate.worklink.compute import LaunchHandle
+
+        self.commands.append((spec.local_checkout, spec.issue_id, spec.attempt, tuple(command)))
+        self.process = await asyncio.create_subprocess_exec(
+            *command, cwd=spec.local_checkout, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        return LaunchHandle("local_subprocess", str(self.process.pid))
+
+    async def wait(self, handle, timeout_s):
+        from mimir_cultivate.worklink.compute import ComputeResult
+
+        stdout, stderr = await self.process.communicate()
+        return ComputeResult(self.process.returncode, stdout.decode(), stderr.decode())
+
+    async def cleanup(self, handle):
+        pass
+
+
+@pytest.fixture
+def publish_case(tmp_path, monkeypatch, exact_pr_root):
+    from mimir_cultivate.worklink import identities, pr_publish
+    from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
+    from mimir_cultivate.worklink.compute import PRRemediationOrder
+
+    for name in list(__import__("os").environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setattr(identities, "get_identities", lambda: exact_pr_root.identities)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-5")
+    origin = tmp_path / "origin.git"
+    _sh(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    source = tmp_path / "source"
+    _sh(tmp_path, "init", "-q", "-b", "main", str(source))
+    for key, value in (("user.name", "Mimir Bot"), ("user.email", "bot@example.com")):
+        _sh(source, "config", key, value)
+    (source / "app.py").write_text("value = 1\n")
+    (source / "notes.txt").write_text("first\nsecond\nthird\n")
+    _sh(source, "add", ".")
+    _sh(source, "commit", "-qm", "base")
+    _sh(source, "push", "-q", str(origin), "HEAD:refs/heads/main")
+    (source / "app.py").write_text("value = 2\n")
+    _sh(source, "commit", "-qam", "PR work")
+    reviewed = _sh(source, "rev-parse", "HEAD")
+    _sh(source, "push", "-q", str(origin), f"HEAD:{_HEAD_REF}")
+    # The controller's https origin resolves to the local bare repository.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{origin}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"https://github.com/{_SLUG}.git")
+    (home / "repositories.yaml").write_text(
+        f"repositories:\n- slug: {_SLUG}\n  root: {source}\n  mode: rw\n"
+        f"  origin: https://github.com/{_SLUG}.git\n  base_branch: main\n"
+        "  test_suites:\n  - name: focused\n    command: git rev-parse HEAD\n"
+    )
+    order = PRRemediationOrder(
+        "delivery-1", _SLUG, 31, "mimir-bot", _SLUG, _HEAD_REF, reviewed, _SLUG, "refs/heads/main",
+        _sh(origin, "rev-parse", "refs/heads/main"), "bot_author", "Set value to 3.", suite_ids=("focused",),
+    )
+    expires = int(time.time()) + 3600
+    assert ownership.admit_or_attach(home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
+                                     delivery_id="delivery-1", order=asdict(order), expires=expires) == "queued"
+    provider = _Provider(origin)
+    builds = []
+
+    async def builder(prepared):
+        builds.append(prepared)
+        work = prepared.spec.local_checkout
+        hook = getattr(builder, "hook", None)
+        if hook is not None:
+            return hook(work, prepared)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Set value to 3")
+        return True
+
+    real_run = subprocess.run
+    pushes = []
+
+    def run(command, **kwargs):
+        if isinstance(command, list) and "--porcelain" in command and "push" in command:
+            pushes.append(command)
+            *options, url, refspec = command
+            assert url == f"https://github.com/{_SLUG}.git"
+            push = options.index("push")
+            command = [*options[:push], "-c", "protocol.file.allow=always", *options[push:], str(origin), refspec]
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    metadata = tmp_path / "controller-metadata"
+    metadata.mkdir(mode=0o700)
+    gate = _GateCompute(exact_pr_root.identities.worklink_uid)
+    runtime = pr_publish.PRPublishRuntime(
+        home=home, provider=provider, backend=OpenCodeBackend(), builder=builder, gate_compute=gate,
+        origin_url=f"https://github.com/{_SLUG}.git", identity_repo=source, metadata_root=metadata, timeout_s=60,
+    )
+    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+
+    async def drain():
+        return await pr_publish.drain(runtime, claims=claims, cap=2, controller_identity={"pid": 1})
+
+    return SimpleNamespace(home=home, origin=origin, source=source, reviewed=reviewed, order=order, provider=provider,
+                           builder=builder, builds=builds, pushes=pushes, gate=gate, runtime=runtime, drain=drain,
+                           row=lambda: ownership.read_pr_ledger(home)["prs"][f"{_SLUG}#31"])
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_drains_order_to_verified_publication_and_ci(publish_case):
+    from mimir_cultivate.worklink.compute import _PR_TEST_REPAIR_GUIDANCE
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    # The drained builder session is told its own test failures are the fix (main's #458).
+    [build] = case.builds
+    assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
+    published = case.provider.head()
+    # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
+    assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    row = case.row()
+    assert (row["phase"], row["slot"], row["ci"]["head"]) == ("parked_ci", False, published)
+    # The record written before the CAS holds everything its report needs.
+    cas = row["cas"]
+    assert {key: cas[key] for key in ("kind", "stage", "expected", "candidate", "generation", "gate", "base")} == {
+        "kind": "push", "stage": "acknowledged", "expected": case.reviewed, "candidate": published,
+        "generation": 1, "gate": row["result"]["gate"], "base": None,
+    }
+    assert isinstance(cas["sent_at"], int)
+    assert row["result"]["published"] == published
+    command = row["result"]["gate"]["command"]
+    # The configured suite leg, resolved exactly as for the ordinary leaf.
+    assert command.startswith("env ") and command.endswith("/git rev-parse HEAD") and "&&" not in command
+    # The gate ran once, in a fresh allocation holding exactly the candidate.
+    [(checkout, issue, attempt, argv)] = case.gate.commands
+    assert (issue, attempt) == (31, 12) and "pr-gate-" in str(checkout) and argv[-1] == command
+    [comment] = case.provider.posted
+    assert published in comment and command in comment and "pending" in comment
+
+    assert await case.drain() is None  # Parked CI is observed for free; nothing to arm.
+    assert case.row()["phase"] == "parked_ci" and len(case.provider.posted) == 1
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    row = case.row()
+    assert row["phase"] == "terminal" and row["ci"]["outcome"] == "green"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "consumed"
+    assert len([text for text in case.provider.posted if "Hosted CI is green" in text]) == 1
+    assert await case.drain() is None and len(case.provider.posted) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, conflict):
+    case = publish_case
+    upstream = case.source
+
+    def move_head(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Set value to 3")
+        # A collaborator pushes while the builder works.
+        _sh(upstream, "fetch", "-q", str(case.origin), _HEAD_REF)
+        _sh(upstream, "checkout", "-q", "FETCH_HEAD")
+        (upstream / ("app.py" if conflict else "notes.txt")).write_text("value = 4\n" if conflict else "moved\n")
+        _sh(upstream, "commit", "-qam", "collaborator change")
+        _sh(upstream, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+        case.builder.hook = resolve
+        return True
+
+    def resolve(work, prepared):
+        assert f"git merge --no-ff {case.moved}" in prepared.work_order.prompt
+        _sh(work, "merge", "--no-ff", "--no-edit", case.moved, check=False)
+        (work / "app.py").write_text("value = 34\n")
+        _sh(work, "commit", "-qam", "Merge the moved head")
+        return True
+
+    case.builder.hook = move_head
+    case.moved = None
+    real_trusted = case.provider.ref_updater
+
+    def updater(repo, ref, before, after):
+        case.moved = after
+        return real_trusted(repo, ref, before, after)
+
+    case.provider.ref_updater = updater
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    parents = _sh(case.origin, "rev-list", "--parents", "-n", "1", published).split()[1:]
+    assert case.moved in parents and len(parents) == 2
+    assert len(case.builds) == (2 if conflict else 1)
+    assert _sh(case.origin, "show", f"{published}:app.py") == ("value = 34" if conflict else "value = 3")
+    if not conflict:
+        assert _sh(case.origin, "show", f"{published}:notes.txt") == "moved"
+    assert case.row()["cas"]["expected"] == case.moved
+
+
+_MOVES = {"rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "unresolved_conflict", "merge_ignored"}
+_DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mismatch"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [
+    "rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "gate_failed", "edit_limit",
+    "builder_incomplete", "no_change", "evidence_committed", "evidence_tampered", "no_destination",
+    "destination_mismatch", "remote_denied", "unresolved_conflict", "merge_ignored", "closed", "retargeted",
+    "pull_ref_mismatch", "generations_exhausted",
+])
+async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, monkeypatch, problem):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.checkout import PR_REMEDIATION_EVIDENCE_DIR
+    from mimir_cultivate.worklink.compute import PRRemediationCILimit
+
+    case = publish_case
+
+    def build(work, prepared):
+        if problem == "no_change":
+            return True
+        (work / "app.py").write_text("value = 3\n")
+        evidence = work / PR_REMEDIATION_EVIDENCE_DIR
+        if problem in {"evidence_committed", "evidence_tampered"}:
+            evidence.mkdir()
+            (evidence / "leak.txt").write_text("not projected\n")
+        if problem == "evidence_committed":
+            _sh(work, "add", "-f", "--", PR_REMEDIATION_EVIDENCE_DIR)
+        _sh(work, "commit", "-qam", "Set value to 3")
+        if problem == "evidence_committed":
+            # Cleanup finds nothing on disk; only the committed tree shows it.
+            (evidence / "leak.txt").unlink()
+            evidence.rmdir()
+        if problem in _MOVES:
+            _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+            _sh(case.source, "checkout", "-q", "FETCH_HEAD" if problem != "rewritten" else "HEAD~1")
+            (case.source / "app.py").write_text("value = 9\n")
+            _sh(case.source, "commit", "-qam", "other change")
+            _sh(case.source, "push", "-qf", str(case.origin), f"HEAD:{_HEAD_REF}")
+            case.builder.hook = {"unresolved_conflict": leave_markers, "merge_ignored": ignore_merge}.get(problem)
+        return problem != "builder_incomplete"
+
+    def leave_markers(work, prepared):
+        _sh(work, "merge", "--no-ff", "--no-edit", case.provider.head(), check=False)
+        _sh(work, "add", "-A")
+        _sh(work, "commit", "-qm", "Commit the conflict as is")
+        return True
+
+    def ignore_merge(work, prepared):
+        (work / "notes.txt").write_text("not a merge\n")
+        _sh(work, "commit", "-qam", "Ignore the merge instruction")
+        return True
+
+    case.builder.hook = build
+    provider = case.provider
+    if problem == "foreign_principal":
+        provider.updater = "outsider"
+    elif problem == "unknown_activity":
+        provider.updater = None
+    elif problem == "trust_unknown":
+        provider.actor_trusted = lambda repo, actor: None
+    elif problem == "gate_failed":
+        inventory = case.home / "repositories.yaml"
+        inventory.write_text(inventory.read_text().replace("git rev-parse HEAD", "git rev-parse --verify HEAD:absent"))
+    elif problem == "edit_limit":
+        limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
+                                     requested_edit_paths=("notes.txt",))
+        order = asdict(replace(case.order, ci_limit=limit))
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["deliveries"]["delivery-1"]["order"] = order
+            state["prs"][f"{_SLUG}#31"]["order"] = order
+    elif problem == "no_destination":
+        provider.target = False
+    elif problem == "destination_mismatch":
+        real = provider.push_target
+        provider.push_target = lambda order, live, expected: (
+            replace(real(order, live, expected)[0], head_ref="refs/heads/other"), real(order, live, expected)[1])
+    elif problem == "remote_denied":
+        hook = case.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    elif problem in {"closed", "retargeted", "pull_ref_mismatch"}:
+        if problem == "pull_ref_mismatch":
+            # The mirror already holds the head, as on a later generation; only
+            # the provider's PR ref disagrees with the observed head.
+            _sh(case.origin, "update-ref", "refs/pull/31/head", case.reviewed)
+            pr_publish.fetch_pr_head(pr_publish.ensure_mirror(case.runtime, case.order), 31, case.reviewed)
+        real_live = provider.live_pr
+
+        def live_pr(repo, number):
+            live = real_live(repo, number)
+            if problem == "pull_ref_mismatch":
+                _sh(case.origin, "update-ref", f"refs/pull/{number}/head", case.order.base_oid)
+            return {**live, **({"state": "closed"} if problem == "closed" else
+                               {"head_ref": "refs/heads/elsewhere"} if problem == "retargeted" else {})}
+
+        provider.live_pr = live_pr
+    elif problem == "generations_exhausted":
+        monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 0)
+    outcome = await case.drain()
+    # Zero CAS: the controller never pushed to the PR branch.
+    if problem != "remote_denied":
+        assert case.pushes == []
+    if problem not in _MOVES:
+        assert case.provider.head() == case.reviewed
+    row = case.row()
+    deliveries = ownership.read_pr_ledger(case.home)["deliveries"]
+    if problem in _DEFERRED:
+        # Unproven: readmitted to the shared FIFO, not settled.
+        assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
+        assert deliveries["delivery-1"]["status"] == "queued"
+    else:
+        code = {"rewritten": "pr_head_rewritten", "unresolved_conflict": "unverified_merge",
+                "merge_ignored": "unverified_merge", "closed": "pr_closed", "retargeted": "pr_branch_changed",
+                "remote_denied": "destination_not_authorized"}.get(problem, problem)
+        assert outcome == f"refused:{code}" and row["phase"] == "terminal"
+        assert deliveries["delivery-1"]["status"] == "stale"
+        assert any("without publishing" in text for text in case.provider.posted)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_ci_limited_order_survives_readmission(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.compute import PRRemediationCILimit
+
+    case = publish_case
+    limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
+                                 requested_edit_paths=("app.py",))
+    order = asdict(replace(case.order, ci_limit=limit))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+    assert await case.drain() == "parked_ci"
+    first = case.provider.head()
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+
+    def repair(work, prepared):
+        # The frozen limit is rebound to this generation's own starting head.
+        assert prepared.spec.pr_remediation_checkout.local_base == first
+        (work / "app.py").write_text("value = 6\n")
+        _sh(work, "commit", "-qam", "repair within the limit")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert _sh(case.origin, "rev-parse", f"{case.provider.head()}^") == first
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_reconciles_a_race_during_the_conditional_update(publish_case):
+    case = publish_case
+    real = case.provider.push_target
+    raced = []
+
+    def push_target(order, live, expected):
+        if not raced:
+            # A trusted collaborator lands a commit between the gate and the CAS.
+            _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+            _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+            (case.source / "notes.txt").write_text("raced\n")
+            _sh(case.source, "commit", "-qam", "race")
+            _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+            raced.append(case.provider.head())
+        return real(order, live, expected)
+
+    case.provider.push_target = push_target
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert len(case.pushes) == 2  # The first CAS lost the race and was not retried blindly.
+    assert raced[0] in _sh(case.origin, "rev-list", "--parents", "-n", "1", published).split()[1:]
+    assert _sh(case.origin, "show", f"{published}:notes.txt") == "raced"
+    assert case.row()["cas"]["expected"] == raced[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", ["missing", "unobserved", "other_command", "skipped"])
+async def test_pr_remediation_publish_requires_a_fresh_observed_gate_result(publish_case, monkeypatch, gap):
+    from mimir_cultivate.worklink import evidence
+
+    case = publish_case
+    real = evidence.observe_evidence
+
+    async def observe(**kwargs):
+        validation = await real(**kwargs)
+        tests = validation.evidence.tests
+        tests = None if gap == "missing" else replace(tests, **{
+            "unobserved": {"observed": False}, "other_command": {"cmd": "true"},
+            "skipped": {"skipped_reason": "not run"},
+        }[gap])
+        return replace(validation, evidence=replace(validation.evidence, tests=tests))
+
+    monkeypatch.setattr(evidence, "observe_evidence", observe)
+    assert await case.drain() == "deferred"
+    assert case.pushes == [] and case.provider.head() == case.reviewed and case.row()["phase"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_comment_is_idempotent_and_proven(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    row = case.row()
+    gen = pr_publish._Generation(case.runtime, f"{_SLUG}#31", row, case.order, case.origin)
+    first = pr_publish._comment(gen, "d" * 40, "report")
+    assert pr_publish._comment(gen, "d" * 40, "report") == first and len(case.provider.posted) == 1
+    case.provider.comments = lambda repo, number: None
+    with pytest.raises(pr_publish.PRPublishDeferred):
+        pr_publish._comment(gen, "e" * 40, "report")
+    case.provider.comments = lambda repo, number: []
+    case.provider.post_comment = lambda repo, number, body: False
+    with pytest.raises(pr_publish.PRPublishDeferred):
+        pr_publish._comment(gen, "e" * 40, "report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", ["candidate", "candidate_without_gate", "expected", "unobservable"])
+async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_state(publish_case, observed):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    row = ownership.try_arm_pr(case.home, _SLUG, 31, claims=SimpleNamespace(
+        _active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: []), cap=2,
+        controller_identity={"pid": 2})
+    candidate = "c" * 40
+    gate = {"command": "git rev-parse HEAD", "sequence": 12, "tree": "d" * 40, "suites": ["focused"],
+            "status": "passed"}
+    cas = {"kind": "push", "expected": case.reviewed, "candidate": candidate, "generation": row["launch_generation"],
+           "base": None, "gated_base": case.order.base_oid,
+           "deadline": int(time.time()) + pr_publish.CI_PARK_SECONDS,
+           **({} if observed == "candidate_without_gate" else {"gate": gate})}
+    ownership.update_pr_owner(case.home, _SLUG, 31, owner_id="delivery-1", generation=row["launch_generation"],
+                              phase="publishing", cas=cas)
+    if observed == "candidate_without_gate":
+        observed = "candidate"
+        gate = None
+    if observed == "candidate":
+        case.provider.head = lambda: candidate
+        case.provider.live_pr = lambda repo, number: {"state": "open", "head_oid": candidate}
+    elif observed == "unobservable":
+        case.provider.observable = False
+    # Editable ordinary state cannot stand in for the protected record.
+    (case.home / "state/worklink").mkdir(parents=True, exist_ok=True)
+    (case.home / "state/worklink/pr-publish.json").write_text(json.dumps({"phase": "terminal"}))
+    recovered = pr_publish.recover_orphaned_owners(case.runtime)
+    row = case.row()
+    if observed == "candidate" and gate is None:
+        # A confirmed CAS without its gate evidence cannot be reported: it waits.
+        assert not recovered and row["phase"] == "publishing" and case.provider.posted == []
+    elif observed == "candidate":
+        # Finished from the protected record: the result, then one report, then CI.
+        assert recovered and (row["phase"], row["ci"]["head"]) == ("parked_ci", candidate)
+        assert row["result"] == {"published": candidate, "gate": gate}
+        [report] = case.provider.posted
+        assert candidate in report and gate["command"] in report and gate["tree"] in report
+    elif observed == "expected":
+        # The old head after the settle window resends the recorded candidate with the same
+        # lease; it is never readmitted. (This record's candidate is not in the mirror, so the
+        # resend cannot run yet, and the owner keeps it for the next cycle.)
+        assert not recovered and row["phase"] == "publishing" and row["cas"] == cas
+    else:
+        assert not recovered and row["phase"] == "publishing"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_live_owner_is_not_recovered(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    row = ownership.try_arm_pr(case.home, _SLUG, 31, claims=SimpleNamespace(
+        _active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: []), cap=2,
+        controller_identity={"pid": 2})
+    with pr_publish.owner_lock(case.home, f"{_SLUG}#31") as held:
+        assert held
+        assert pr_publish.recover_orphaned_owners(case.runtime) == []
+    assert case.row()["phase"] == "running" and row["launch_generation"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ci", ["red", "red_unattested", "unattested", "missing_required", "moved"])
+async def test_pr_remediation_publish_parked_ci_readmits_only_on_proven_need(publish_case, ci):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    if ci == "moved":
+        # The parked SHA is no longer the PR head: CI for it says nothing now.
+        case.provider.ci = "green"
+        _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+        _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+        (case.source / "notes.txt").write_text("moved while parked\n")
+        _sh(case.source, "commit", "-qam", "moved")
+        _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+        assert case.row()["phase"] == "queued" and case.row()["result"]["published"] == published
+        return
+    if ci.startswith("red"):
+        case.provider.ci = "red"
+        if ci == "red_unattested":
+            case.provider.attested = None
+    elif ci == "unattested":
+        case.provider.ci = "green"
+        case.provider.attested = None
+    else:
+        case.provider.ci = "green"
+        case.provider.required_checks = lambda repo, base: frozenset({"tests", "lint"})
+    outcomes = pr_publish.observe_parked_ci(case.runtime)
+    row = case.row()
+    if ci != "red":
+        # Green CI without the recorded attestation or a required check is not
+        # proof; it waits, bounded by the park deadline.
+        assert outcomes == {f"{_SLUG}#31": "deferred"} and row["phase"] == "parked_ci"
+        case.runtime.clock = lambda: time.time() + pr_publish.CI_PARK_SECONDS + 1
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    else:
+        assert outcomes == {f"{_SLUG}#31": "readmitted"}
+    row = case.row()
+    assert row["phase"] == "queued" and row["result"]["published"] == published
+
+    def repair(work, prepared):
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "repair")
+        return True
+
+    # Fair readmission: the next arm is a new generation building on its own published head.
+    case.builder.hook = repair
+    case.provider.ci = None
+    case.runtime.clock = time.time
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert row["launch_generation"] == 2 and row["cas"]["expected"] == published
+    assert _sh(case.origin, "rev-parse", f"{case.provider.head()}^") == published
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_generations_are_bounded(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 1)
+    assert await case.drain() == "parked_ci"
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    row = case.row()
+    assert row["phase"] == "terminal"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+def _provider_reads(monkeypatch, responses):
+    calls = []
+
+    def read(endpoint, token):
+        calls.append(endpoint)
+        value = responses.get(endpoint)
+        return value if isinstance(value, tuple) else (200, value) if value is not None else (404, None)
+
+    monkeypatch.setattr(forge, "_api_pr_read", read)
+    return forge.GitHubPRPublishProvider("token", home=Path("/nonexistent")), calls
+
+
+@pytest.mark.parametrize("case", ["chain", "missing", "ambiguous", "force_push", "anonymous"])
+def test_pr_remediation_publish_provider_walks_exact_activity(monkeypatch, case):
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    rows = [
+        {"ref": _HEAD_REF, "activity_type": "push", "before": a, "after": b, "actor": {"login": "first"}},
+        {"ref": _HEAD_REF, "activity_type": "push", "before": b, "after": c, "actor": {"login": "second"}},
+        {"ref": "refs/heads/other", "activity_type": "push", "before": a, "after": c, "actor": {"login": "x"}},
+    ]
+    if case == "missing":
+        del rows[0]
+    elif case == "ambiguous":
+        rows.append(dict(rows[1], actor={"login": "third"}, before=a))
+    elif case == "force_push":
+        rows[1]["activity_type"] = "force_push"
+    elif case == "anonymous":
+        rows[0]["actor"] = None
+    provider, _ = _provider_reads(monkeypatch, {
+        f"repos/{_SLUG}/activity?ref=refs%2Fheads%2Ffix%2Fbug&per_page=100": rows,
+    })
+    actors = provider.ref_updater(_SLUG, _HEAD_REF, a, c)
+    assert actors == (("second", "first") if case == "chain" else None)
+
+
+def test_pr_remediation_publish_provider_reads_only_proven_values(monkeypatch):
+    provider, _ = _provider_reads(monkeypatch, {
+        "user": {"login": "Mimir-Bot", "id": 30},
+        f"repos/{_SLUG}/issues/31/comments?per_page=100&page=1": [
+            {"user": {"login": "mimir-bot"}, "body": "ours <!-- marker -->"},
+            {"user": {"login": "someone"}, "body": "forged <!-- marker -->"},
+        ],
+        f"repos/{_SLUG}/branches/main/protection/required_status_checks": {
+            "contexts": ["tests"], "checks": [{"context": "lint"}],
+        },
+        f"repos/{_SLUG}/branches/release/protection/required_status_checks": (500, None),
+        f"repos/{_SLUG}": {"id": 10, "full_name": _SLUG, "permissions": {"push": True}},
+        "repos/fork/widget": {"id": 20, "full_name": "fork/widget", "permissions": {"push": False}},
+    })
+    # Only this bot's own comments can carry its idempotency marker.
+    assert provider.comments(_SLUG, 31) == ["ours <!-- marker -->"]
+    assert provider.required_checks(_SLUG, "main") == frozenset({"tests", "lint"})
+    assert provider.required_checks(_SLUG, "unprotected") == frozenset()
+    assert provider.required_checks(_SLUG, "release") is None
+    order = SimpleNamespace(head_repo="fork/widget", repo_slug=_SLUG, head_ref=_HEAD_REF,
+                            ownership_basis="bot_author", pr_author="mimir-bot")
+    target, credential = provider.push_target(order, {"maintainer_can_modify": True}, "a" * 40)
+    assert target.maintainer_edit_eligible and credential.principal_id == 30
+    assert provider.push_target(order, {"maintainer_can_modify": False}, "a" * 40) is None
+    assert provider.handoff_attested(order, "b" * 40) is True
+    assert provider.handoff_attested(SimpleNamespace(**{**vars(order), "pr_author": "other"}), "b" * 40) is False
+    # Owner ruling 7 (#2379): a factory-published PR stays attested only while
+    # its author is still the configured publishing identity.
+    published = SimpleNamespace(**{**vars(order), "ownership_basis": "publisher_author", "pr_author": "Publisher"})
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "publisher")
+    assert provider.handoff_attested(published, "b" * 40) is True
+    assert provider.handoff_attested(SimpleNamespace(**{**vars(published), "pr_author": "other"}), "b" * 40) is False
+    assert provider.handoff_attested(SimpleNamespace(**{**vars(published), "pr_author": "mimir-bot"}), "b" * 40) is False
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "someone-else")
+    assert provider.handoff_attested(published, "b" * 40) is False
+    # A handed-off PR needs its retained exact-SHA attestation; none is recorded here.
+    handed_off = SimpleNamespace(**{**vars(order), "ownership_basis": "trusted_handoff", "handoff": None})
+    assert provider.handoff_attested(handed_off, "b" * 40) is None
+
+
+@pytest.mark.parametrize("kind", [
+    "pr_mergeability_rebase", "pr_mergeability_conflicting", "pr_ci_failure", "pr_changes_requested_stale",
+    "pr_review",
+])
+@pytest.mark.parametrize(("author", "head_repo", "owner"), [
+    ("Mimir-Bot", "owner/repo", "bot_author"),
+    ("Factory-Publisher", "owner/repo", "publisher_author"),
+    ("factory-publisher", "fork/repo", None),
+    ("mimir-bot", "fork/repo", None),
+    ("outsider", "owner/repo", None),
+])
+def test_pr_triage_owner_admits_the_publisher_only_for_mergeability(monkeypatch, kind, author, head_repo, owner):
+    """Owner ruling 7 (#2379) widens mergeability triage, not CI or review remediation."""
+    from mimir.pollers import GithubPRHead
+
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    head = GithubPRHead("owner/repo", 7, author, head_repo, "worklink/7", "a" * 40)
+    if owner == "publisher_author" and not kind.startswith("pr_mergeability_"):
+        owner = None
+    assert forge._triage_owner(head, "mimir-bot", kind) == owner
+    monkeypatch.delenv("MIMIR_FACTORY_PUBLISHING_IDENTITY")
+    assert forge._triage_owner(head, "mimir-bot", kind) == (owner if owner == "bot_author" else None)
+
+
+def test_pr_remediation_publish_drain_is_kicked_only_for_live_owners(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    assert not pr_publish.drain_needed(tmp_path)
+    assert _submit(tmp_path) == "queued"
+    assert pr_publish.drain_needed(tmp_path)
+    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+    row = ownership.try_arm_pr(tmp_path, "owner/repo", 7, claims=claims, cap=1, controller_identity={"pid": 1})
+    ownership.update_pr_owner(tmp_path, "owner/repo", 7, owner_id="real", generation=row["launch_generation"],
+                              phase="terminal")
+    assert not pr_publish.drain_needed(tmp_path)
+
+
+def test_pr_remediation_publish_order_round_trips_exactly(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    data = case.row()["order"]
+    assert json.loads(json.dumps(asdict(pr_publish.order_from_ledger(data)))) == data
+    for forged in ({**data, "kind": "leaf"}, {**data, "extra": 1}, {**data, "head_oid": "short"},
+                   {**data, "reviews": [{"source_type": "review", "provider_id": 1, "excerpt": "x", "extra": 1}]}):
+        with pytest.raises(pr_publish.PRPublishDeferred):
+            pr_publish.order_from_ledger(forged)
+
+
+# -- Owner decision D6 (#2379): keep mergeability-triaged PRs current -------------------------------------
+
+
+def _advance_base(case, path="base.txt", text="base change\n"):
+    """A trusted push to the base branch; returns its new tip."""
+    _sh(case.source, "fetch", "-q", str(case.origin), "refs/heads/main")
+    _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+    (case.source / path).write_text(text)
+    _sh(case.source, "add", path)
+    _sh(case.source, "commit", "-qm", f"base change to {path}")
+    _sh(case.source, "push", "-q", str(case.origin), "HEAD:refs/heads/main")
+    return _sh(case.source, "rev-parse", "HEAD")
+
+
+def _collaborator_push(case, text="collaborator\n"):
+    _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+    _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+    (case.source / "notes.txt").write_text(text)
+    _sh(case.source, "commit", "-qam", "collaborator change")
+    _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+    return _sh(case.source, "rev-parse", "HEAD")
+
+
+def _base_update_order(case, update, base):
+    """The order the server admits for a mergeability triage of this PR at ``base``."""
+    order = asdict(replace(case.order, base_oid=base, base_update=update))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+    case.order = replace(case.order, base_oid=base, base_update=update)
+
+
+def _parents(case, sha):
+    return _sh(case.origin, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+class _UpdateBranch:
+    """GitHub's update-branch: merges the current base into the head only at the expected head.
+
+    ``mode``: apply (202 and applied), refused (422/409/403, nothing applied),
+    unknown (5xx/transport, not applied), unknown_applied (5xx after GitHub
+    applied it) or late (202, applied only after the controller stops looking).
+    """
+
+    def __init__(self, case, monkeypatch, mode="apply"):
+        from mimir_cultivate.worklink import pr_publish
+
+        self.case, self.mode, self.calls = case, mode, []
+        case.provider.update_branch = self
+        case.provider.base_tip = self.base_tip
+        monkeypatch.setattr(pr_publish, "UPDATE_BRANCH_POLLS", 3)
+        monkeypatch.setattr(pr_publish, "UPDATE_BRANCH_POLL_SECONDS", 0)
+
+    def base_tip(self, repo, base_ref):
+        assert (repo, base_ref) == (_SLUG, "refs/heads/main")
+        return _sh(self.case.origin, "rev-parse", base_ref)
+
+    def apply(self):
+        source, origin = self.case.source, self.case.origin
+        _sh(source, "fetch", "-q", str(origin), "refs/heads/main")
+        base = _sh(source, "rev-parse", "FETCH_HEAD")
+        _sh(source, "fetch", "-q", str(origin), _HEAD_REF)
+        _sh(source, "checkout", "-q", "FETCH_HEAD")
+        _sh(source, "merge", "-q", "--no-ff", "--no-edit", base)
+        _sh(source, "push", "-q", str(origin), f"HEAD:{_HEAD_REF}")
+        self.case.provider.updater = "mimir-bot"
+
+    def __call__(self, repo, number, expected_head):
+        assert (repo, number) == (_SLUG, 31)
+        self.calls.append(expected_head)
+        if expected_head is not None and expected_head != self.case.provider.head():
+            return False  # 422: the head no longer matches.
+        if self.mode == "refused":
+            return False
+        if self.mode == "late":
+            return True
+        if self.mode in {"apply", "unknown_applied"}:
+            self.apply()
+        return None if self.mode.startswith("unknown") else True
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_updates_a_behind_pr_through_update_branch(publish_case, monkeypatch):
+    """A clean PR behind its base: the controller's pinned update-branch, no builder, gate or CAS."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch)
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    # Pinned to the exact reviewed head; GitHub merged the verified base into it.
+    assert github.calls == [case.reviewed]
+    assert _parents(case, published) == [case.reviewed, base]
+    assert case.builds == [] and case.gate.commands == [] and case.pushes == []
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", published)
+    assert (row["cas"]["kind"], row["cas"]["stage"], row["cas"]["published"]) == (
+        "update_branch", "acknowledged", published)
+    assert row["result"] == {"published": published, "update_branch": {"expected": case.reviewed, "base": base}}
+    [comment] = case.provider.posted
+    assert "update-branch" in comment and base in comment and published in comment
+
+    # Red CI readmits the owner; the update is done, so it settles without updating again.
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert await case.drain() == "refused:no_change"
+    assert github.calls == [case.reviewed] and case.provider.head() == published and case.builds == []
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_update_branch_consumes_on_green_ci(publish_case, monkeypatch):
+    case = publish_case
+    _base_update_order(case, "update_branch", _advance_base(case))
+    _UpdateBranch(case, monkeypatch)
+    assert await case.drain() == "parked_ci"
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    assert case.row()["phase"] == "terminal"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "consumed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved", ["before_drain", "before_call"])
+async def test_pr_remediation_publish_update_branch_is_pinned_to_the_exact_head(publish_case, monkeypatch, moved):
+    """A moved head is never updated: refused before the call, or by GitHub's expected-head check."""
+    case = publish_case
+    _base_update_order(case, "update_branch", _advance_base(case))
+    github = _UpdateBranch(case, monkeypatch)
+    pushed = []
+    if moved == "before_drain":
+        pushed.append(_collaborator_push(case))
+    else:
+        real = case.provider.push_target
+
+        def push_target(order, live, expected):
+            # A trusted collaborator pushes after the controller observed the head.
+            pushed.append(_collaborator_push(case))
+            return real(order, live, expected)
+
+        case.provider.push_target = push_target
+    assert await case.drain() == "refused:pr_head_moved"
+    # The collaborator's head stands, without a base merge from this owner.
+    assert case.provider.head() == pushed[0] and _parents(case, pushed[0]) == [case.reviewed]
+    assert github.calls == ([] if moved == "before_drain" else [case.reviewed])
+    assert case.builds == [] and case.pushes == []
+    assert case.row()["phase"] == "terminal"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refused", "unknown", "unknown_applied", "late"])
+async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_retryable(
+    publish_case, monkeypatch, mode,
+):
+    """A refused update-branch changes nothing; an accepted one is never requested again.
+
+    A refusal returns the owner to the FIFO (bounded by its generations). An
+    accepted or unknown update that is not observed yet stays ``publishing``.
+    Recovery resolves it from the branch: a late-landing update is recognized
+    by the same proof. GitHub queued an accepted request, so it is never
+    requested again; an unknown answer is replayed, pinned to the same head.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, mode)
+    outcome = await case.drain()
+    assert case.builds == [] and case.gate.commands == [] and case.pushes == []
+    if mode == "unknown_applied":
+        assert outcome == "parked_ci" and github.calls == [case.reviewed]
+        assert _parents(case, case.provider.head()) == [case.reviewed, base]
+        return
+    row = case.row()
+    assert case.provider.head() == case.reviewed and github.calls == [case.reviewed]
+    if mode == "refused":
+        assert outcome == "deferred" and (row["phase"], row["result"], row["slot"]) == ("queued", None, False)
+        assert row["cas"]["stage"] == "rejected" and row["charged"] == 1  # A refused effect is charged.
+        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
+        github.mode = "apply"
+        assert await case.drain() == "parked_ci"
+        assert github.calls == [case.reviewed] * 2 and case.row()["launch_generation"] == 2
+    else:
+        assert outcome == "publishing" and (row["phase"], row["cas"]["stage"]) == ("publishing", "sending")
+        assert row["cas"].get("accepted", False) is (mode == "late")
+        assert await case.drain() is None and case.row()["phase"] == "publishing"  # Unresolved: kept.
+        # Past the settle window at the old head: an unknown answer is replayed, pinned to the same
+        # expected head, in place; the accepted request is queued at GitHub and never requested again.
+        case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+        if mode == "unknown":
+            github.mode = "apply"
+        requests = [case.reviewed] * (2 if mode == "unknown" else 1)
+        assert await case.drain() is None
+        assert github.calls == requests and case.row()["phase"] == "publishing"
+        if mode == "late":
+            github.apply()  # GitHub finally applies the queued request.
+        assert await case.drain() is None  # Recovery recognizes the landing from the record.
+        row = case.row()
+        assert row["phase"] == "parked_ci" and (row["launch_generation"], row["charged"]) == (1, 0)
+        assert github.calls == requests  # Never requested again once it landed.
+    assert _parents(case, case.provider.head()) == [case.reviewed, base] and case.builds == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [
+    "unattested", "ownership_changed", "no_destination", "destination_mismatch", "base_unobservable",
+    "fetched_base_differs",
+])
+async def test_pr_remediation_publish_base_update_requires_proof_before_its_effect(publish_case, monkeypatch, problem):
+    """Ownership, destination and the live base are proven before update-branch or a base merge."""
+    case = publish_case
+    update = "merge" if problem == "fetched_base_differs" else "update_branch"
+    base = _advance_base(case, "app.py" if update == "merge" else "base.txt", "value = 5\n")
+    _base_update_order(case, update, base)
+    github = _UpdateBranch(case, monkeypatch)
+    provider = case.provider
+    if problem == "unattested":
+        provider.attested = None
+    elif problem == "ownership_changed":
+        provider.attested = False
+    elif problem == "no_destination":
+        provider.target = False
+    elif problem == "destination_mismatch":
+        real = provider.push_target
+        provider.push_target = lambda order, live, expected: (
+            replace(real(order, live, expected)[0], expected_oid="f" * 40), real(order, live, expected)[1])
+    elif problem == "base_unobservable":
+        provider.base_tip = lambda repo, base_ref: None
+    else:
+        # The provider still reports the verified tip, but the fetched base differs.
+        provider.base_tip = lambda repo, base_ref: base
+        _advance_base(case, "later.txt", "later\n")
+    outcome = await case.drain()
+    assert github.calls == [] and case.builds == [] and case.pushes == [] and case.provider.head() == case.reviewed
+    row = case.row()
+    if problem in {"ownership_changed", "destination_mismatch"}:
+        assert outcome == f"refused:{problem}" and row["phase"] == "terminal"
+    else:
+        assert outcome == "deferred" and row["phase"] == "queued"
+        # The base is the last check before the call: an unproven one withdraws the unsent record.
+        assert (row["cas"] or {}).get("stage") == ("withdrawn" if problem == "base_unobservable" else None)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflicting_pr(publish_case, monkeypatch):
+    """A conflicting PR: the builder merges the order's verified base, then the gate and CAS publish."""
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 5\n")
+    _base_update_order(case, "merge", base)
+    _UpdateBranch(case, monkeypatch)
+
+    def resolve(work, prepared):
+        prompt = prepared.work_order.prompt
+        assert f"git merge --no-ff {base}" in prompt and "conflicts with its base branch refs/heads/main" in prompt
+        # The controller made the verified base reachable in the checkout.
+        assert subprocess.run(["git", "-C", str(work), "cat-file", "-e", f"{base}^{{commit}}"]).returncode == 0
+        _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "add", "app.py")
+        _sh(work, "commit", "-qm", "Merge the verified base")
+        return True
+
+    case.builder.hook = resolve
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert _parents(case, published) == [case.reviewed, base]
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    assert len(case.builds) == 1 and case.row()["cas"]["expected"] == case.reviewed
+    assert any(base in text and "merges the verified base" in text for text in case.provider.posted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["ignored", "markers"])
+async def test_pr_remediation_publish_conflicting_base_requires_the_merged_base(publish_case, monkeypatch, problem):
+    """The candidate must contain the verified base, without unresolved conflict markers."""
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 5\n")
+    _base_update_order(case, "merge", base)
+    _UpdateBranch(case, monkeypatch)
+
+    def build(work, prepared):
+        if problem == "markers":
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            _sh(work, "add", "-A")
+            _sh(work, "commit", "-qm", "Commit the conflict as is")
+        else:
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Ignore the base merge instruction")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:unverified_merge"
+    assert case.pushes == [] and case.provider.head() == case.reviewed and case.gate.commands == []
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("update", "moved"), [
+    ("update_branch", "before_call"), ("merge", "before_build"), ("merge", "before_cas"),
+])
+async def test_pr_remediation_publish_base_update_rederives_when_the_base_moves(
+    publish_case, monkeypatch, update, moved,
+):
+    """A base that moved after verification is never published stale; a new triage binds the new tip."""
+    case = publish_case
+    conflicting = update == "merge"
+    base = _advance_base(case, "app.py" if conflicting else "base.txt", "value = 5\n" if conflicting else "one\n")
+    _base_update_order(case, update, base)
+    github = _UpdateBranch(case, monkeypatch)
+    if moved == "before_build":
+        _advance_base(case, "later.txt", "later\n")
+    elif moved == "before_call":
+        real = case.provider.push_target
+
+        def push_target(order, live, expected):
+            _advance_base(case, "later.txt", "later\n")
+            return real(order, live, expected)
+
+        case.provider.push_target = push_target
+
+    def resolve(work, prepared):
+        _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "add", "app.py")
+        _sh(work, "commit", "-qm", "Merge the verified base")
+        if moved == "before_cas":
+            _advance_base(case, "later.txt", "later\n")  # The base moves while the builder works.
+        return True
+
+    case.builder.hook = resolve
+    assert await case.drain() == "refused:base_moved"
+    assert case.provider.head() == case.reviewed and case.pushes == [] and github.calls == []
+    assert len(case.builds) == (1 if moved == "before_cas" else 0)
+    row = case.row()
+    assert row["phase"] == "terminal"
+    # Checked before the build, no record; checked last before the send, the record is withdrawn.
+    assert (row["cas"] or {}).get("stage") == (None if moved == "before_build" else "withdrawn")
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    assert any("without publishing" in text for text in case.provider.posted)
+
+
+def test_pr_remediation_publish_base_update_orders_are_owned_mergeability_only(publish_case):
+    from mimir_cultivate.worklink import compute, pr_publish
+
+    case = publish_case
+    data = case.row()["order"]
+    assert data["base_update"] is None
+    for update in ("update_branch", "merge"):
+        valid = {**data, "base_update": update}
+        assert json.loads(json.dumps(asdict(pr_publish.order_from_ledger(valid)))) == valid
+        assert pr_publish.order_from_ledger({**valid, "ownership_basis": "publisher_author"}).base_update == update
+    limit = asdict(compute.PRRemediationCILimit("scope", data["head_oid"], data["base_oid"], "tests/test_app.py"))
+    for forged in ({**data, "base_update": "rebase"}, {**data, "base_update": "merge", "ownership_basis": "assignment"},
+                   {**data, "base_update": "update_branch", "ci_limit": limit}):
+        with pytest.raises(pr_publish.PRPublishDeferred):
+            pr_publish.order_from_ledger(forged)
+    # Only a conflicting-base order may instruct its builder to merge the base.
+    with pytest.raises(ValueError, match="conflicting-base"):
+        compute.prepare_pr_remediation_leaf(case.order, None, backend=None, home=case.home, timeout_s=1,
+                                            merge_base=True)
+    # Only PR repair merges its verified live base; a base-update order merges its own base_oid.
+    with pytest.raises(ValueError, match="only PR repair"):
+        compute.prepare_pr_remediation_leaf(replace(case.order, base_update="merge"), None, backend=None,
+                                            home=case.home, timeout_s=1, base_tip="a" * 40)
+
+
+def _during_gate(case, action, *, times=1):
+    """Run ``action`` while the exact-candidate gate executes, before its result is observed."""
+    real = case.gate._launch_contained
+    calls = []
+
+    async def launch(spec, command):
+        if len(calls) < times:
+            calls.append(action())
+        return await real(spec, command)
+
+    case.gate._launch_contained = launch
+    return calls
+
+
+def _rewrite_base(case):
+    """A force-push that replaces the base branch with history unrelated to the verified tip."""
+    _sh(case.source, "checkout", "-q", "--orphan", "rewritten-base")
+    (case.source / "base.txt").write_text("rewritten\n")
+    _sh(case.source, "add", "-A")
+    _sh(case.source, "commit", "-qm", "rewritten base")
+    _sh(case.source, "push", "-qf", str(case.origin), "HEAD:refs/heads/main")
+
+
+def _ci_limited(case, *paths):
+    from mimir_cultivate.worklink.compute import PRRemediationCILimit
+
+    limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
+                                 requested_edit_paths=paths)
+    order = asdict(replace(case.order, ci_limit=limit))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_reconciles_a_base_that_moves_during_the_gate(publish_case):
+    """PR repair (#2414): the base advances while the gate runs and the PR head stays put.
+
+    The head CAS cannot see this. The controller merges the verified new tip,
+    re-gates the exact result and publishes a candidate that contains it.
+    """
+    case = publish_case
+    moved = _during_gate(case, lambda: _advance_base(case))
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    [tip] = moved
+    first = _parents(case, published)[0]
+    assert _parents(case, published) == [first, tip] and _parents(case, first) == [case.reviewed]
+    # Re-gated: the recorded evidence is for the exact published tree.
+    assert len(case.gate.commands) == 2
+    row = case.row()
+    assert row["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+    assert (row["cas"]["expected"], row["cas"]["base"]) == (case.reviewed, tip)
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    [report] = case.provider.posted
+    assert f"merges the verified base `{tip}`" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["rewritten", "unobservable", "unobservable_at_start", "keeps_moving"])
+async def test_pr_remediation_repair_never_publishes_against_an_unproven_base(publish_case, problem):
+    """Rewritten base history refuses; an unobserved or still-moving base defers. Never a CAS."""
+    case = publish_case
+    if problem == "rewritten":
+        _during_gate(case, lambda: _rewrite_base(case))
+    elif problem == "unobservable":
+        _during_gate(case, lambda: setattr(case.provider, "base_tip", lambda repo, base_ref: None))
+    elif problem == "unobservable_at_start":
+        case.provider.base_tip = lambda repo, base_ref: None
+    else:
+        _during_gate(case, lambda: _advance_base(case, f"moved-{len(case.gate.commands)}.txt", "again\n"), times=3)
+    outcome = await case.drain()
+    assert case.pushes == [] and case.provider.head() == case.reviewed
+    row = case.row()
+    if problem == "rewritten":
+        assert outcome == "refused:base_rewritten" and row["phase"] == "terminal"
+        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    else:
+        assert outcome == "deferred" and row["phase"] == "queued"
+        assert (row["cas"] or {}).get("stage") == (None if problem == "unobservable_at_start" else "withdrawn")
+    if problem == "keeps_moving":
+        assert len(case.gate.commands) == 3  # Bounded with the head race, re-gated each time.
+    if problem == "unobservable_at_start":
+        assert case.builds == [] and case.gate.commands == []  # No builder spent on an unproven base.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "clean", "conflict", "ci_limited", "conflict_outside_limit", "conflict_ignored", "ci_reference_unavailable",
+])
+async def test_pr_remediation_repair_merges_the_verified_live_base_first(publish_case, monkeypatch, variant):
+    """PR repair merges the verified live base before remediating; conflicts are builder work (#2414)."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    conflict = variant.startswith("conflict")
+    tip = _advance_base(case, "app.py" if conflict else "base.txt", "value = 5\n" if conflict else "base\n")
+    if variant in {"ci_limited", "ci_reference_unavailable"}:
+        _ci_limited(case, "app.py")
+    elif variant == "conflict_outside_limit":
+        _ci_limited(case, "notes.txt")
+    if variant == "ci_reference_unavailable":
+        real_git = pr_publish._git
+
+        def git(repo, *args, **kwargs):
+            if args[0] == "merge-tree":
+                return subprocess.CompletedProcess(args, 128, "", "fatal: unavailable")
+            return real_git(repo, *args, **kwargs)
+
+        monkeypatch.setattr(pr_publish, "_git", git)
+    starts = []
+
+    def build(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        prompt = prepared.work_order.prompt
+        if variant == "conflict_ignored":
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Ignore the base merge instruction")
+        elif conflict:
+            assert f"git merge --no-ff {tip}" in prompt and "does not merge cleanly into the PR" in prompt
+            _sh(work, "merge", "--no-ff", "--no-edit", tip, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+        else:
+            assert "git merge --no-ff" not in prompt
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Set value to 3")
+        return True
+
+    case.builder.hook = build
+    outcome = await case.drain()
+    if variant == "conflict_outside_limit":
+        # The conflict's resolution is the builder's edit, outside the frozen limit.
+        assert outcome == "refused:edit_limit" and case.pushes == []
+        return
+    if variant == "conflict_ignored":
+        # A candidate without the verified base is never published.
+        assert outcome == "refused:unverified_merge" and case.pushes == [] and case.gate.commands == []
+        return
+    if variant == "ci_reference_unavailable":
+        # Without the merged-base reference the edit limit is unproven: defer, no CAS.
+        assert outcome == "deferred" and case.pushes == [] and case.row()["phase"] == "queued"
+        return
+    assert outcome == "parked_ci"
+    published = case.provider.head()
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    [start] = starts
+    if conflict:
+        assert start == case.reviewed and _parents(case, published) == [case.reviewed, tip]
+    else:
+        # The controller merged the clean base; the builder started from that merge.
+        assert _parents(case, start) == [case.reviewed, tip] and _parents(case, published) == [start]
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    assert case.row()["cas"]["base"] == tip
+    assert any(f"merges the verified base `{tip}`" in text for text in case.provider.posted)
+
+
+class _Crash(BaseException):
+    """The controller process dies here."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", ["after_cas", "before_result", "report_unconfirmed"])
+async def test_pr_remediation_publish_finishes_a_confirmed_cas_and_repairs_from_it(publish_case, monkeypatch, crash):
+    """A confirmed CAS is finished from its protected record and never rebuilt.
+
+    After the crash (or an unconfirmed report), recovery posts one report with
+    the gate evidence, records the published head and parks CI; red CI then
+    readmits, and the next builder starts from the recovered publication.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    fired = []
+    if crash == "after_cas":
+        real_comment = pr_publish._comment
+
+        def comment(gen, sha, body):
+            if not fired:
+                fired.append(sha)
+                raise _Crash
+            return real_comment(gen, sha, body)
+
+        monkeypatch.setattr(pr_publish, "_comment", comment)
+    elif crash == "before_result":
+        real_update = pr_publish.update_pr_owner
+
+        def update(*args, **kwargs):
+            if "result" in kwargs and not fired:
+                fired.append(kwargs["result"])
+                raise _Crash
+            return real_update(*args, **kwargs)
+
+        monkeypatch.setattr(pr_publish, "update_pr_owner", update)
+    else:
+        real_comments = case.provider.comments
+
+        def comments(repo, number):
+            if not fired:
+                fired.append(True)
+                return None
+            return real_comments(repo, number)
+
+        case.provider.comments = comments
+    if crash == "report_unconfirmed":
+        assert await case.drain() == "publishing"
+    else:
+        with pytest.raises(_Crash):
+            await case.drain()
+    published = case.provider.head()
+    assert published != case.reviewed and len(case.pushes) == 1
+    row = case.row()
+    # Never readmitted to rebuild a landed candidate; its record holds the gate evidence.
+    assert row["phase"] == "publishing" and row["cas"]["candidate"] == published
+    gate = row["cas"]["gate"]
+    assert gate["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+
+    assert await case.drain() is None  # The next kick finishes the orphan from its record.
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", published)
+    assert row["result"] == {"published": published, "gate": gate}
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert len(reports) == 1
+    assert published in reports[0] and gate["command"] in reports[0] and gate["tree"] in reports[0]
+    assert len(case.pushes) == 1
+
+    # Red CI readmits; the next builder starts from the recovered publication.
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    starts = []
+
+    def repair(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "repair")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert starts == [published]
+    assert case.row()["cas"]["expected"] == published and _parents(case, case.provider.head()) == [published]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order_type", ["repair", "repair_crash", "merge"])
+async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publish_case, monkeypatch, order_type):
+    """The base check is the last step before the send, after checkout allocation and capture.
+
+    The base moves while the publication checkout is captured; the PR head is
+    unchanged. The prepared candidate is never pushed. PR repair merges the new
+    tip and re-gates; a merge order settles for re-derivation (D6). The unsent
+    record is withdrawn, never left looking like a possible send.
+    """
+    from mimir_cultivate.worklink import safe_git
+
+    case = publish_case
+    if order_type == "merge":
+        base = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", base)
+        _UpdateBranch(case, monkeypatch)  # Supplies the live base tip.
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    real_capture = safe_git.ControllerGitPublication.capture.__func__
+    moved = []
+
+    def capture(cls, fd, mirror, branch, metadata_root):
+        publication = real_capture(cls, fd, mirror, branch, metadata_root)
+        if branch == "worklink/pr-gate" and not moved:
+            moved.append(_advance_base(case, "late.txt", "late\n"))
+        return publication
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "capture", classmethod(capture))
+    if order_type == "repair_crash":
+        # The controller dies while re-gating, after it withdrew the unsent record.
+        real_launch, launches = case.gate._launch_contained, []
+
+        async def launch(spec, command):
+            launches.append(command)
+            if len(launches) == 2:
+                raise _Crash
+            return await real_launch(spec, command)
+
+        case.gate._launch_contained = launch
+        with pytest.raises(_Crash):
+            await case.drain()
+        row = case.row()
+        assert (row["phase"], row["cas"]["stage"]) == ("publishing", "withdrawn") and case.pushes == []
+        case.gate._launch_contained = real_launch
+        # A withdrawn record proves nothing was sent: recovery readmits, and the next generation publishes.
+        assert await case.drain() == "parked_ci"
+        assert len(case.pushes) == 1 and case.row()["launch_generation"] == 2
+        published = case.provider.head()
+        assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", moved[0], published],
+                              capture_output=True).returncode == 0  # It contains the moved base.
+        return
+    outcome = await case.drain()
+    [tip] = moved
+    if order_type == "merge":
+        assert outcome == "refused:base_moved" and case.pushes == [] and case.provider.head() == case.reviewed
+        assert case.row()["cas"]["stage"] == "withdrawn"
+        return
+    assert outcome == "parked_ci"
+    published = case.provider.head()
+    [push] = case.pushes  # Only the reconciled candidate was ever sent.
+    assert push[-1].startswith(f"{published}^{{commit}}:")
+    assert tip in _parents(case, published) and len(case.gate.commands) == 2
+    assert case.row()["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+
+
+def _lagging_reads(case):
+    """PR reads that, once ``since`` is set, stay at that head (the pull ref too), or are unavailable."""
+    real = case.provider.live_pr
+    state = {"since": None, "unavailable": False}
+
+    def live_pr(repo, number):
+        if state["since"] is None:
+            return real(repo, number)
+        if state["unavailable"]:
+            return None
+        return {"state": "open", "head_oid": state["since"], "head_repo": _SLUG, "head_ref": _HEAD_REF}
+
+    case.provider.live_pr = live_pr
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_", [
+    "ack_unavailable", "ack_lagging", "unknown_landed", "unknown_landed_tip_visible", "unknown_not_landed",
+    "crash_after_send",
+])
+async def test_pr_remediation_publish_never_readmits_an_acknowledged_or_unresolved_send(
+    publish_case, monkeypatch, exit_,
+):
+    """Every exit from a send that was acknowledged or is unresolved finishes from the record or stays publishing.
+
+    A PR read of the old head may lag and never proves that a send did not
+    land; only the authoritative branch tip, once the send has settled, does.
+    A landed send gets one gate-bearing report and becomes the next repair's
+    starting head. A send proven not to have landed readmits and is retried.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    lag["unavailable"] = exit_ == "ack_unavailable"
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        lag["since"] = destination.expected_oid  # From here on the PR read trails the branch.
+        sends.append(candidate_oid)
+        if exit_ != "unknown_not_landed" or len(sends) > 1:
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+        if len(sends) > 1:
+            return
+        if exit_ in {"unknown_landed", "unknown_landed_tip_visible", "unknown_not_landed"}:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        if exit_ == "crash_after_send":
+            raise _Crash
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    real_tip = case.provider.head_tip
+    if exit_ == "unknown_landed":
+        case.provider.head_tip = lambda repo, ref: None  # Not even the branch can be read yet.
+    if exit_ == "crash_after_send":
+        with pytest.raises(_Crash):
+            await case.drain()
+        outcome = "crashed"
+    else:
+        outcome = await case.drain()
+    candidate = sends[0]
+    row = case.row()
+    if exit_ in {"ack_unavailable", "ack_lagging"}:
+        assert outcome == "parked_ci"  # Acknowledged: finished from the record, whatever the read shows.
+    elif exit_ == "unknown_landed_tip_visible":
+        assert outcome == "parked_ci"  # Unknown, but the branch already shows the candidate.
+    else:
+        assert outcome in {"publishing", "crashed"} and row["phase"] == "publishing"
+        assert row["cas"]["candidate"] == candidate and row["cas"]["stage"] == "sending"
+        case.provider.head_tip = real_tip
+        if exit_ == "unknown_not_landed":
+            # The PR read shows the old head, but nothing is proven before the send settles.
+            assert await case.drain() is None and case.row()["phase"] == "publishing"
+            case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+            lag["since"] = None
+            # Still at the old head after the settle window: the same candidate is resent with the
+            # same lease, in place. No readmission, no rebuild, no new generation, no charge.
+            assert await case.drain() is None
+            assert sends == [candidate, candidate] and len(case.pushes) == 1
+            row = case.row()
+            assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 1, 0)
+            assert row["cas"]["resends"] == 1 and case.provider.head() == candidate
+            assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
+            return
+        assert await case.drain() is None  # Recovery finishes it from the record and the branch.
+    published = case.provider.head()
+    assert published == candidate and len(sends) == 1 and len(case.pushes) == 1
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", candidate)
+    assert row["result"] == {"published": candidate, "gate": row["cas"]["gate"]}
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert len(reports) == 1 and candidate in reports[0] and row["cas"]["gate"]["command"] in reports[0]
+
+    # Red CI readmits while the PR read still trails; the next repair starts at the confirmed SHA.
+    lag["unavailable"], lag["since"] = False, case.reviewed
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    starts = []
+
+    def repair(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "repair")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert starts == [candidate] and case.row()["cas"]["expected"] == candidate
+    assert _parents(case, case.provider.head()) == [candidate]
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_parked_ci_is_not_readmitted_by_a_lagging_read(publish_case):
+    """A PR read trailing the parked SHA, while the branch is at it, is a lag: CI is still observed."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    lag = _lagging_reads(case)
+    lag["since"] = case.reviewed
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "deferred"}
+    assert case.row()["phase"] == "parked_ci" and case.builds and len(case.builds) == 1
+    case.provider.head_tip = lambda repo, ref: case.reviewed  # The branch really moved back.
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+
+
+def test_pr_remediation_publish_provider_reads_the_live_head_tip(monkeypatch):
+    tip = "c" * 40
+    provider, calls = _provider_reads(monkeypatch, {
+        f"repos/{_SLUG}/git/ref/heads/feature%2Fx": {"ref": "refs/heads/feature/x",
+                                                       "object": {"type": "commit", "sha": tip}},
+    })
+    assert provider.head_tip(_SLUG, "refs/heads/feature/x") == tip
+    assert provider.head_tip(_SLUG, "refs/heads/missing") is None
+    assert provider.head_tip(_SLUG, "feature/x") is None
+    assert provider.head_tip("not a repo", "refs/heads/feature/x") is None
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_update_branch_unproven_landing_stays_publishing(publish_case, monkeypatch):
+    """An update that is observed but not yet proven (no authenticated activity) is never requested again."""
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch)
+
+    def update_branch(repo, number, expected_head):
+        accepted = github(repo, number, expected_head)
+        case.provider.updater = None  # The activity API has not recorded the update yet.
+        return accepted
+
+    case.provider.update_branch = update_branch
+    assert await case.drain() == "publishing"
+    row = case.row()
+    assert (row["phase"], row["cas"]["stage"]) == ("publishing", "sending") and github.calls == [case.reviewed]
+    case.provider.updater = "mimir-bot"
+    assert await case.drain() is None  # Recovery proves it from the same record.
+    row = case.row()
+    assert row["phase"] == "parked_ci" and row["result"]["published"] == case.provider.head()
+    assert github.calls == [case.reviewed] and _parents(case, case.provider.head()) == [case.reviewed, base]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull_ref", ["current", "lagging"])
+async def test_pr_remediation_publish_resolves_a_landed_send_under_a_later_push(publish_case, monkeypatch, pull_ref):
+    """A send that landed and was then built on is landed, even after the send settles.
+
+    The branch tip moves past the candidate (a trusted collaborator pushes on
+    top). Recovery proves landing by ancestry from the exactly fetched head.
+    While that head cannot be fetched exactly, the send stays pending; it is
+    never declared lost.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+        if len(sends) == 1:
+            lag["since"] = destination.expected_oid
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    real_tip = case.provider.head_tip
+    case.provider.head_tip = lambda repo, ref: None
+    assert await case.drain() == "publishing"
+    [candidate] = sends
+    case.provider.head_tip = real_tip
+    later = _collaborator_push(case)  # Built on the landed candidate.
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    if pull_ref == "lagging":
+        # The PR read and its pull ref still trail; the branch tip cannot be fetched exactly yet.
+        assert await case.drain() is None
+        assert case.row()["phase"] == "publishing" and case.row()["cas"]["stage"] == "sending"
+        return
+    lag["since"] = None
+
+    def repair(work, prepared):
+        (work / "app.py").write_text("value = 6\n")
+        _sh(work, "commit", "-qam", "repair on top of the moved head")
+        return True
+
+    case.builder.hook = repair  # The moved head readmits a next repair, built on the landed candidate.
+    await case.drain()
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert any(f"`{candidate}`" in text.split("\n")[1] for text in reports)  # Landed: reported, not lost.
+    assert case.row()["result"]["published"] != case.reviewed
+    assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", later,
+                           case.provider.head()], capture_output=True).returncode == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["push", "update_branch"])
+async def test_pr_remediation_publish_resend_is_a_compare_and_swap(publish_case, monkeypatch, kind):
+    """The original send lands late, just before its resend: the resend is refused by the CAS.
+
+    The resend repeats the recorded compare-and-swap (the same candidate and
+    lease, or the same expected_head_sha), so it fails once the head has moved.
+    The landing is recognized from the record: one effective landing, no
+    readmission, no charge.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    if kind == "update_branch":
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "unknown")
+
+        def update_branch(repo, number, expected_head):
+            if github.calls:
+                github.apply()  # The first request (answered unknown, but queued) lands just before the resend.
+            return github(repo, number, expected_head)
+
+        case.provider.update_branch = update_branch
+    else:
+        real_push = safe_git.ControllerGitPublication.push_existing_pr
+        sends = []
+
+        def push(self, destination, *, credential, candidate_oid, timeout=120):
+            sends.append(candidate_oid)
+            if len(sends) == 1:
+                raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+            # The original lands late, then the resend runs with the same lease.
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+        monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    assert await case.drain() == "publishing"
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None  # The resend is refused by the CAS: still unresolved here.
+    assert case.row()["phase"] == "publishing"
+    assert await case.drain() is None  # Next cycle: the landing is ours, from the record.
+    row = case.row()
+    assert row["phase"] == "parked_ci" and (row["launch_generation"], row["charged"]) == (1, 0)
+    published = case.provider.head()
+    if kind == "update_branch":
+        assert github.calls == [case.reviewed] * 2 and _parents(case, published) == [case.reviewed, base]
+    else:
+        assert sends == [sends[0]] * 2 and published == sends[0] and _parents(case, published) == [case.reviewed]
+        assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
+
+
+def _land_late(case, candidate, expected):
+    """An earlier push of ``candidate``, conditional on ``expected``, lands now; Git checks the lease."""
+    from mimir_cultivate.worklink import pr_publish
+
+    _sh(pr_publish.mirror_path(case.home, _SLUG), "push", "-q", str(case.origin), f"{candidate}:refs/late/{candidate}")
+    _sh(case.origin, "update-ref", _HEAD_REF, candidate, expected)
+    case.provider.updater = "mimir-bot"
+
+
+def _unknown_first_push(case, monkeypatch, *, resend_code=None, later=None):
+    """The first push times out before reaching GitHub; later pushes fail with ``later["code"]``, or are sent."""
+    from mimir_cultivate.worklink import safe_git
+
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    later = {"code": resend_code} if later is None else later
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        if len(sends) == 1:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        if later["code"] is not None:
+            raise safe_git.ExistingPRPushRefusal(later["code"], "refused or unknown")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    return sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order_type", ["repair", "merge", "update_branch_unknown", "update_branch_accepted"])
+async def test_pr_remediation_publish_resend_revalidates_a_moved_base(publish_case, monkeypatch, order_type):
+    """The base advances between an unobserved send and its resend, with the PR head unchanged.
+
+    A resend is a new write. It never sends a candidate gated against the old
+    base, and never asks GitHub to merge a base this order did not verify
+    (update-branch merges whatever base GitHub holds). PR repair resumes from
+    its candidate through merge-base and re-gate, uncharged and without a
+    rebuild; a base-update order settles stale for re-derivation (D6).
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    github = None
+    if order_type == "merge":
+        merged = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", merged)
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", merged, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif order_type.startswith("update_branch"):
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown" if order_type == "update_branch_unknown" else "late")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    gated = case.row()["cas"]
+    if github is not None:
+        github.mode = "apply"  # Any further request would be applied, merging GitHub's current base.
+    tip = _advance_base(case, "later.txt", "later\n")
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    outcome = await case.drain()
+    row = case.row()
+    assert row["charged"] == 0
+    if order_type != "repair":
+        # Nothing is sent against the moved base: the order settles for re-derivation (D6).
+        assert outcome is None and (row["phase"], row["result"]) == ("terminal", {"refused": "base_moved"})
+        assert case.provider.head() == case.reviewed
+        assert sends == ([] if github is not None else [gated["candidate"]])
+        assert github is None or github.calls == [case.reviewed]
+        return
+    # The stale candidate is never re-sent. The next generation resumes from it, merges the new
+    # tip, re-gates the exact result and publishes it, all without charge or a rebuild.
+    stale = gated["candidate"]
+    published = case.provider.head()
+    assert outcome == "parked_ci" and sends == [stale, published]
+    assert _parents(case, published) == [stale, tip]
+    assert len(case.builds) == 1 and len(case.gate.commands) == 2
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 2)
+    assert (row["cas"]["expected"], row["cas"]["gated_base"]) == (case.reviewed, tip)
+    assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", [
+    "before_next_arm", "before_next_arm_under_a_later_push", "before_next_arm_lagging_pr_read",
+    "before_next_arm_unreadable_tip", "during_regate", "regate_fails", "after_a_withdrawn_send",
+    "after_a_rejected_send", "after_an_unknown_resumed_send", "after_an_unknown_resumed_send_under_a_later_push",
+])
+async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish_case, monkeypatch, when):
+    """A send superseded by a moved base may still land; when it does, it is ours.
+
+    Its push is conditional on the unchanged head, like the resumed one, so at
+    most one of them lands. A landing seen when the next generation starts,
+    when it stops, or when a later send is resolved (also under a later push,
+    or through either read alone) is finished from the superseded record: its
+    own gate evidence and report. A landing during the re-gate is a trusted
+    fast-forward that the resumed candidate already contains.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    later = {
+        "after_a_rejected_send": safe_git.ExistingPRPushCode.CONCURRENT_UPDATE,
+    }.get(when, safe_git.ExistingPRPushCode.PUSH_FAILED if when.startswith("after_an_unknown") else None)
+    sends = _unknown_first_push(case, monkeypatch, resend_code=later)
+    assert await case.drain() == "publishing"
+    record = case.row()["cas"]
+    stale = record["candidate"]
+    tip = _advance_base(case, "later.txt", "later\n")
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+
+    def land():
+        _land_late(case, stale, case.reviewed)
+        if when.endswith("under_a_later_push"):
+            _collaborator_push(case)
+        elif when.endswith("lagging_pr_read"):
+            lag["since"] = case.reviewed  # The PR read still shows the old head; the branch shows ours.
+        elif when.endswith("unreadable_tip"):
+            case.provider.head_tip = lambda repo, ref: None  # Only the PR read shows ours.
+
+    if when.startswith("after_"):
+        real_base_tip = case.provider.base_tip
+        if when == "after_a_withdrawn_send":
+            # The resumed generation's last base check cannot read the base: its send is withdrawn.
+            _during_gate(case, lambda: setattr(case.provider, "base_tip", lambda repo, ref: None))
+        outcome = await case.drain()
+        row = case.row()
+        assert row["charged"] == 0 and case.provider.head() == case.reviewed
+        assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+        if when.startswith("after_an_unknown"):
+            assert outcome == "publishing" and row["cas"]["stage"] == "sending"
+        else:
+            assert outcome == "deferred" and row["phase"] == "queued"
+            assert row["cas"]["stage"] == ("withdrawn" if when == "after_a_withdrawn_send" else "rejected")
+        case.provider.base_tip = real_base_tip
+        land()
+        if when.startswith("after_an_unknown"):
+            # Recovery resolves the resumed send's record (observed alone: a later push would also readmit CI).
+            assert pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+        else:
+            assert await case.drain() == "parked_ci"
+        generations = 2 if when.startswith("after_an_unknown") else 3
+    elif when == "during_regate":
+        _during_gate(case, land)
+        assert await case.drain() == "parked_ci"
+        generations = 2
+    else:
+        if when == "regate_fails":
+            async def gate(gen, candidate, base):
+                land()
+                raise pr_publish.PRPublishRefused("gate_failed", "the exact candidate failed its configured suites")
+
+            monkeypatch.setattr(pr_publish, "_gate", gate)
+        else:
+            real_readmit = pr_publish._readmit
+
+            def readmit(runtime, key, row, *, charge=False):
+                real_readmit(runtime, key, row, charge=charge)
+                land()  # The superseded push lands just after the readmission.
+
+            monkeypatch.setattr(pr_publish, "_readmit", readmit)
+        assert await case.drain() == "parked_ci"
+        generations = 2
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, generations)
+    assert sends.count(stale) == 1 and len(case.builds) == 1  # Never re-sent, never rebuilt.
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert not [text for text in case.provider.posted if "stopped this PR remediation" in text]
+    head = case.provider.head()
+    if when == "during_regate":
+        assert _parents(case, head) == [stale, tip] and row["result"]["published"] == head
+        assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+        [report] = reports
+        assert f"`{head}`" in report
+        return
+    # Finished from the superseded record: its candidate, its gate evidence, one report.
+    if when.endswith("under_a_later_push"):
+        assert head != stale and _parents(case, head) == [stale]
+    else:
+        assert head == stale
+    assert (row["result"], row["ci"]["head"]) == ({"published": stale, "gate": record["gate"]}, stale)
+    assert (row["cas"]["candidate"], row["cas"]["stage"], row["cas"]["generation"]) == (
+        stale, "acknowledged", generations)
+    [report] = reports
+    assert f"`{stale}`" in report and record["gate"]["command"] in report
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_resumed_send_is_resent_against_its_own_gated_base(publish_case, monkeypatch):
+    """The resumed generation's unseen send is resent with its own lease while its own gated base holds."""
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    later = {"code": safe_git.ExistingPRPushCode.PUSH_FAILED}
+    sends = _unknown_first_push(case, monkeypatch, later=later)
+    assert await case.drain() == "publishing"
+    stale = case.row()["cas"]["candidate"]
+    tip = _advance_base(case, "later.txt", "later\n")
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"  # Superseded, resumed and re-gated; its own send is unseen.
+    resumed = case.row()["cas"]
+    assert resumed["gated_base"] == tip and [prior["candidate"] for prior in resumed["priors"]] == [stale]
+    later["code"] = None
+    clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 2)
+    assert sends == [stale, resumed["candidate"], resumed["candidate"]]
+    assert case.provider.head() == resumed["candidate"] and _parents(case, resumed["candidate"]) == [stale, tip]
+    assert row["cas"]["resends"] == 1 and len(case.builds) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_unprovable_prior_keeps_the_send_pending(publish_case, monkeypatch):
+    """The branch moved, but whether it contains a superseded send cannot be proven yet: nothing transitions."""
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    later = {"code": safe_git.ExistingPRPushCode.PUSH_FAILED}
+    _unknown_first_push(case, monkeypatch, later=later)
+    assert await case.drain() == "publishing"
+    stale = case.row()["cas"]["candidate"]
+    _advance_base(case, "later.txt", "later\n")
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    moved = _collaborator_push(case)  # The branch leaves the conditional head.
+    real = pr_publish._contains
+    monkeypatch.setattr(pr_publish, "_contains",
+                        lambda gen, head, oid: None if oid == stale else real(gen, head, oid))
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["cas"]["stage"], row["charged"], row["launch_generation"]) == (
+        "publishing", "sending", 0, 2)
+    monkeypatch.setattr(pr_publish, "_contains", real)
+    later["code"] = None
+    # Proven now: neither send landed, and neither can. Readmitted without charge, built on the moved head.
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["charged"], row["launch_generation"]) == (0, 3) and moved in _parents(case, case.provider.head())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "problem"), [
+    ("push", "no_destination"), ("push", "destination_mismatch"), ("push", "base_unobservable"),
+    ("update_branch", "no_destination"), ("update_branch", "destination_mismatch"),
+    ("update_branch", "base_unobservable"), ("update_branch", "unattested"), ("update_branch", "ownership_changed"),
+])
+async def test_pr_remediation_publish_resend_requires_the_checks_of_a_new_write(publish_case, monkeypatch, kind, problem):
+    """A resend is made only when every check of the original send passes again at its own boundary.
+
+    Unverifiable checks keep the send pending, observed next cycle without
+    charge; a refused destination or ownership settles the owner.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    github = None
+    if kind == "update_branch":
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    requests = github.calls if github is not None else sends
+    before = list(requests)
+    provider = case.provider
+    real_target, real_tip = provider.push_target, provider.base_tip
+    if problem == "unattested":
+        provider.attested = None
+    elif problem == "ownership_changed":
+        provider.attested = False
+    elif problem == "no_destination":
+        provider.target = False
+    elif problem == "destination_mismatch":
+        provider.push_target = lambda order, live, expected: (
+            replace(real_target(order, live, expected)[0], expected_oid="f" * 40), real_target(order, live, expected)[1])
+    else:
+        provider.base_tip = lambda repo, base_ref: None
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() is None
+    row = case.row()
+    assert requests == before and row["charged"] == 0 and provider.head() == case.reviewed
+    if problem in {"ownership_changed", "destination_mismatch"}:
+        assert (row["phase"], row["result"]) == ("terminal", {"refused": problem})
+        return
+    assert (row["phase"], row["cas"]["stage"], row["launch_generation"]) == ("publishing", "sending", 1)
+    provider.attested, provider.target, provider.push_target, provider.base_tip = True, True, real_target, real_tip
+    if github is not None:
+        github.mode = "apply"
+    for _ in range(2):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 1)
+    assert len(requests) == len(before) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["accepted", "unknown_then_refused", "unknown_then_accepted"])
+async def test_pr_remediation_publish_queued_update_is_never_requested_again(publish_case, monkeypatch, answer):
+    """The original update-branch stays queued at GitHub through later cycles, then lands: it is ours.
+
+    A refusal of a replay is not a refusal of the original asynchronous
+    request. Nothing charges, nothing readmits, no generation is armed to
+    submit again or to exhaust the budget before the original lands. GitHub
+    queued an accepted request, so it is never requested again.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, "late" if answer == "accepted" else "unknown")
+
+    def update_branch(repo, number, expected_head):
+        if github.calls:
+            github.calls.append(expected_head)
+            # GitHub refuses the replay while the first request is still queued (or queues it too).
+            return answer == "unknown_then_accepted"
+        return github(repo, number, expected_head)
+
+    case.provider.update_branch = update_branch
+    assert await case.drain() == "publishing"
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    cycles = pr_publish.MAX_GENERATIONS + 2
+    for _cycle in range(cycles):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None  # Nothing is readmitted, so nothing is armed.
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+        assert row["cas"]["stage"] == "sending" and case.provider.head() == case.reviewed
+    assert github.calls == [case.reviewed] * {"accepted": 1, "unknown_then_accepted": 2}.get(answer, 1 + cycles)
+    requests = list(github.calls)
+    github.apply()  # GitHub finally applies the original request.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 1)
+    published = case.provider.head()
+    assert row["result"]["published"] == published and _parents(case, published) == [case.reviewed, base]
+    assert github.calls == requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["update_branch_dropped", "update_branch_replays_refused", "push_resends_refused"])
+async def test_pr_remediation_publish_unapplied_send_settles_at_its_deadline(publish_case, monkeypatch, kind):
+    """A send still not applied at its deadline settles for re-triage, uncharged: nothing blocks.
+
+    GitHub silently dropped the accepted request, or every resend was refused,
+    and the branch is still positively at the expected head. The deadline is
+    the CI park's ``CI_PARK_SECONDS`` from the first send; resends never extend
+    it. Until then nothing changes. At the deadline the owner settles stale
+    without charge or a further request, so a new triage binds a new order.
+    That order's own proof recognizes a late landing of the dropped request as
+    ours: one report, no second request.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    if kind.startswith("update_branch"):
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "late" if kind == "update_branch_dropped" else "unknown")
+
+        def update_branch(repo, number, expected_head):
+            if github.calls:
+                github.calls.append(expected_head)
+                return False  # Every replay is refused.
+            return github(repo, number, expected_head)
+
+        case.provider.update_branch = update_branch
+        requests = github.calls
+    else:
+        requests = _unknown_first_push(case, monkeypatch,
+                                       resend_code=safe_git.ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED)
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    record = case.row()["cas"]
+    deadline = record["deadline"]
+    assert deadline == record["sent_at"] + pr_publish.CI_PARK_SECONDS
+    # Before the deadline nothing changes. A resend just before it refreshes only its own settle
+    # window, never the deadline.
+    for moment in (record["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1, deadline - 1):
+        clock[0] = moment
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+        assert row["cas"]["deadline"] == deadline
+    assert len(requests) == (1 if kind == "update_branch_dropped" else 3)
+    before = list(requests)
+    clock[0] = deadline + pr_publish.SEND_SETTLE_SECONDS
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]) == ("terminal", 0, {"refused": "send_not_applied"})
+    assert requests == before and case.provider.head() == case.reviewed  # No request at the deadline.
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    if kind != "update_branch_dropped":
+        return
+    assert requests == [case.reviewed]  # Accepted: never requested again, before or at the deadline.
+    # A new triage binds a new order to the same head and base; then GitHub applies the dropped request.
+    order = replace(case.order, order_id="delivery-2")
+    assert ownership.admit_or_attach(case.home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
+                                     delivery_id="delivery-2", order=asdict(order),
+                                     expires=int(time.time()) + 3600) == "queued"
+    github.apply()
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    published = case.provider.head()
+    assert (row["owner_id"], row["phase"], row["charged"]) == ("delivery-2", "parked_ci", 0)
+    assert row["result"]["published"] == published and _parents(case, published) == [case.reviewed, base]
+    assert requests == [case.reviewed]  # Recognized by the new order's own proof: no second request.
+    assert len([text for text in case.provider.posted if "through GitHub's update-branch" in text]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_send_deadline_needs_a_positive_read(publish_case, monkeypatch):
+    """Past its deadline, an unreadable send never transitions; the first positive read settles it."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    _unknown_first_push(case, monkeypatch)
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    clock[0] = case.row()["cas"]["deadline"] + pr_publish.SEND_SETTLE_SECONDS
+    case.provider.observable = False  # gh is down: neither the PR nor its branch can be read.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["cas"]["stage"]) == ("publishing", 0, "sending")
+    case.provider.observable = True  # Positively still at the expected head: settled, uncharged.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]) == ("terminal", 0, {"refused": "send_not_applied"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", [
+    "push_repair_capture", "push_merge_capture", "update_branch_attestation", "update_branch_destination",
+])
+async def test_pr_remediation_publish_resend_rechecks_the_base_at_its_write_boundary(publish_case, monkeypatch, when):
+    """The base advances while a resend is prepared; the PR head is unchanged.
+
+    As for the original send, the base is read last: after attestation,
+    destination, checkout, capture and the resend's record, immediately before
+    the write. Nothing is written against the moved base. The earlier send's
+    record is kept exactly as it was, never withdrawn, because that send may
+    still land. PR repair supersedes it and resumes; a base-update order
+    settles for re-derivation (D6).
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    github = None
+    if when == "push_merge_capture":
+        merged = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", merged)
+        _UpdateBranch(case, monkeypatch)  # Supplies the live base tip.
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", merged, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif when.startswith("update_branch"):
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    earlier = case.row()["cas"]
+    if github is not None:
+        github.mode = "apply"  # A request now would be applied, merging GitHub's current (newer) base.
+    moved = []
+    if when.startswith("push"):
+        real_capture = safe_git.ControllerGitPublication.capture.__func__
+
+        def capture(cls, fd, mirror, branch, metadata_root):
+            publication = real_capture(cls, fd, mirror, branch, metadata_root)
+            if not moved:
+                moved.append(_advance_base(case, "late.txt", "late\n"))  # During the resend's capture.
+            return publication
+
+        monkeypatch.setattr(safe_git.ControllerGitPublication, "capture", classmethod(capture))
+    else:
+        name = "handoff_attested" if when.endswith("attestation") else "push_target"
+        real = getattr(case.provider, name)
+
+        def hooked(*args):
+            if not moved:
+                moved.append(_advance_base(case, "late.txt", "late\n"))  # During the replay's preparation.
+            return real(*args)
+
+        setattr(case.provider, name, hooked)
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    outcome = await case.drain()
+    row = case.row()
+    [tip] = moved
+    assert row["charged"] == 0
+    if when == "push_repair_capture":
+        # Superseded, never re-sent: the next generation merges the new tip, re-gates and publishes.
+        published = case.provider.head()
+        assert outcome == "parked_ci" and sends == [earlier["candidate"], published]
+        assert _parents(case, published) == [earlier["candidate"], tip]
+        [prior] = row["cas"]["priors"]
+        assert prior["stage"] == "superseded"
+        assert {k: v for k, v in prior.items() if k != "stage"} == {k: v for k, v in earlier.items() if k != "stage"}
+        return
+    # Nothing written; the order settles (D6), with the earlier send's record kept as it was.
+    assert outcome is None and (row["phase"], row["result"]) == ("terminal", {"refused": "base_moved"})
+    assert case.provider.head() == case.reviewed and row["cas"] == earlier
+    assert sends == ([] if github is not None else [earlier["candidate"]])
+    assert github is None or github.calls == [case.reviewed]
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_replacement_order_may_request_while_the_dropped_one_is_queued(
+    publish_case, monkeypatch,
+):
+    """Owner ruling (Jason, 2026-12-17): a possible duplicate update-branch application is accepted.
+
+    GitHub offers no proof that a queued request had no effect, so after the
+    deadline the replacement order requests again while the first may still be
+    queued. When both apply with the base unchanged, the second merges nothing:
+    one merge, one report, by the replacement's own proof.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, "late")  # Accepted and queued, but not applied yet.
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    clock[0] = case.row()["cas"]["deadline"] + pr_publish.SEND_SETTLE_SECONDS
+    assert await case.drain() is None
+    assert case.row()["result"] == {"refused": "send_not_applied"} and case.row()["charged"] == 0
+    order = replace(case.order, order_id="delivery-2")
+    assert ownership.admit_or_attach(case.home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
+                                     delivery_id="delivery-2", order=asdict(order),
+                                     expires=int(time.time()) + 3600) == "queued"
+    # The replacement drains while the first request is still queued: it requests again.
+    assert await case.drain() == "publishing"
+    assert github.calls == [case.reviewed, case.reviewed]
+    github.apply()  # The first request applies...
+    first = case.provider.head()
+    github.apply()  # ...then the second: the base is unchanged, so there is nothing to merge.
+    assert case.provider.head() == first and _parents(case, first) == [case.reviewed, base]
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["owner_id"], row["phase"], row["charged"], row["result"]["published"]) == (
+        "delivery-2", "parked_ci", 0, first)
+    assert len([text for text in case.provider.posted if "through GitHub's update-branch" in text]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_refused_push_resend_keeps_observing_the_original(publish_case, monkeypatch):
+    """A refused push resend says nothing about the earlier push, which may still land: no transition.
+
+    Git checks the lease when it updates the ref, so the earlier push can land
+    only while the branch is still at the expected head; while it is, the owner
+    stays ``publishing`` without charge, and the late landing is ours.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    sends = _unknown_first_push(case, monkeypatch, resend_code=safe_git.ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED)
+    assert await case.drain() == "publishing"
+    candidate = case.row()["cas"]["candidate"]
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for _cycle in range(pr_publish.MAX_GENERATIONS + 2):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+    assert set(sends) == {candidate} and len(sends) == pr_publish.MAX_GENERATIONS + 3
+    _land_late(case, candidate, case.reviewed)  # The original push lands late.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]["published"]) == ("parked_ci", 0, candidate)
+    assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["missing", "stale_without_tip", "recovered_same_pass"])
+async def test_pr_remediation_publish_parked_ci_waits_out_unavailable_reads(publish_case, monkeypatch, read):
+    """Unavailable or stale reads keep a parked owner parked: no early readmission, no new generation."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    if read == "recovered_same_pass":
+        real_comment = pr_publish._comment
+        crashed = []
+
+        def comment(gen, sha, body):
+            if not crashed:
+                crashed.append(sha)
+                raise _Crash
+            return real_comment(gen, sha, body)
+
+        monkeypatch.setattr(pr_publish, "_comment", comment)
+        with pytest.raises(_Crash):
+            await case.drain()
+        assert case.row()["phase"] == "publishing"
+    else:
+        assert await case.drain() == "parked_ci"
+    if read == "stale_without_tip":
+        case.provider.live_pr = lambda repo, number: {"state": "open", "head_oid": case.reviewed,
+                                                      "head_repo": _SLUG, "head_ref": _HEAD_REF}
+    else:
+        case.provider.live_pr = lambda repo, number: None
+    case.provider.head_tip = lambda repo, ref: None
+    builds = len(case.builds)
+    for _ in range(3):
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 1, 0)
+    assert len(case.builds) == builds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "pr_unavailable", "base_unavailable", "send_unknown", "send_unknown_reads_unavailable",
+])
+@pytest.mark.parametrize("order_type", ["repair", "merge", "update_branch"])
+async def test_pr_remediation_publish_inconclusive_outcomes_never_charge_or_double_apply(
+    publish_case, monkeypatch, order_type, outcome,
+):
+    """Property: an inconclusive outcome never charges the budget, never lands twice, never ends the owner.
+
+    Every timer fires on each cycle. While the outcome stays inconclusive
+    nothing lands and nothing is charged; once it clears, exactly one landing
+    follows, for every order type.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    base = github = None
+    if order_type == "merge":
+        base = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", base)
+        github = _UpdateBranch(case, monkeypatch)
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif order_type == "update_branch":
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "unknown" if outcome.startswith("send_unknown") else "apply")
+    real_base_tip = case.provider.base_tip
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    unknown = {"on": outcome.startswith("send_unknown")}
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        if unknown["on"]:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    if outcome == "pr_unavailable":
+        case.provider.observable = False
+    elif outcome == "base_unavailable":
+        case.provider.base_tip = lambda repo, ref: None
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for cycle in range(pr_publish.MAX_GENERATIONS + 2):
+        await case.drain()
+        if cycle == 0 and outcome == "send_unknown_reads_unavailable":
+            case.provider.observable = False  # Sent; from now on nothing can be read.
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1  # Every send timer fires.
+        row = case.row()
+        assert row["charged"] == 0 and row["phase"] != "terminal"
+        assert _sh(case.origin, "rev-parse", _HEAD_REF) == case.reviewed  # Nothing landed.
+    if outcome.startswith("send_unknown"):
+        assert case.row()["launch_generation"] == 1  # Kept or resent in place, never readmitted.
+    case.provider.observable, case.provider.base_tip, unknown["on"] = True, real_base_tip, False
+    if github is not None:
+        github.mode = "apply"
+    for _ in range(4):
+        if case.row()["phase"] == "parked_ci":
+            break
+        await case.drain()
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+    row = case.row()
+    assert row["phase"] == "parked_ci" and row["charged"] == 0
+    assert _parents(case, case.provider.head()) == ([case.reviewed] if base is None else [case.reviewed, base])
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_gh_outages_never_exhaust_the_budget(publish_case):
+    """N consecutive provider outages retry each cycle on a new fencing generation, without charge."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    case.provider.observable = False
+    outages = pr_publish.MAX_GENERATIONS + 3
+    for attempt in range(1, outages + 1):
+        assert await case.drain() == "deferred"
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("queued", 0, attempt)
+    case.provider.observable = True
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert row["charged"] == 0 and row["launch_generation"] == outages + 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_ci_that_never_reports_is_not_charged(publish_case):
+    """The automatic 6 h park deadline readmits, but CI that never reports never spends the budget."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    rounds = []
+
+    def build(work, prepared):
+        rounds.append(1)
+        (work / "app.py").write_text(f"value = {10 + len(rounds)}\n")
+        _sh(work, "commit", "-qam", f"repair round {len(rounds)}")
+        return True
+
+    case.builder.hook = build
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for round_ in range(1, pr_publish.MAX_GENERATIONS + 2):
+        assert await case.drain() == "parked_ci"
+        clock[0] += pr_publish.CI_PARK_SECONDS + 1
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("queued", 0, round_)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_parked_closed_pr_is_a_confirmed_transition(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    real = case.provider.live_pr
+    case.provider.live_pr = lambda repo, number: {**real(repo, number), "state": "closed"}
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert case.row()["charged"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["closed", "moved_without_our_candidate"])
+async def test_pr_remediation_publish_unresolved_send_ends_only_on_positive_evidence(
+    publish_case, monkeypatch, evidence,
+):
+    """An unresolved send that can no longer land readmits at once, without charge or a timer.
+
+    The PR closed, or the branch moved off the conditional head without our
+    candidate. Every send is conditional on that exact head, so it can never
+    land; no settle window is needed.
+    """
+    from mimir_cultivate.worklink import safe_git
+
+    case = publish_case
+    sends = []
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        if len(sends) == 1:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    assert await case.drain() == "publishing"
+    if evidence == "closed":
+        real = case.provider.live_pr
+        case.provider.live_pr = lambda repo, number: {**real(repo, number), "state": "closed"}
+        outcome = await case.drain()
+        assert outcome == "refused:pr_closed"  # Readmitted at once; the next generation settles it.
+        assert case.row()["charged"] == 0 and len(sends) == 1
+        return
+    moved = _collaborator_push(case)
+
+    def rebuild(work, prepared):
+        (work / "app.py").write_text("value = 7\n")
+        _sh(work, "commit", "-qam", "Second generation's repair")
+        return True
+
+    case.builder.hook = rebuild
+    assert await case.drain() == "parked_ci"  # Readmitted at once, then built on the moved head.
+    row = case.row()
+    assert (row["charged"], row["launch_generation"]) == (0, 2)
+    assert moved in _parents(case, case.provider.head())
+    assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", sends[0],
+                           case.provider.head()], capture_output=True).returncode != 0  # Never landed.
+
+
+@pytest.mark.parametrize(("status", "verdict"), [
+    (202, True), (422, False), (409, False), (403, False), (500, None), (502, None), (429, None), ("transport", None),
+])
+def test_pr_remediation_publish_provider_update_branch_pins_the_expected_head(monkeypatch, status, verdict):
+    sent = []
+
+    def request(self, method, endpoint, *, body=None, **_):
+        sent.append((method, endpoint, body))
+        if status == "transport":
+            raise forge._ContentFreeGitHubRequestError("forge transport failed", retryable=True)
+        if status != 202:
+            raise forge._ContentFreeGitHubRequestError(
+                "failed", retryable=status == 429 or status >= 500, status_code=status,
+            )
+        return {"message": "Updating pull request branch.", "url": f"https://github.com/{_SLUG}/pull/31"}
+
+    monkeypatch.setattr(forge.GitHubForgeClient, "_request", request)
+    provider = forge.GitHubPRPublishProvider("token", home=Path("/nonexistent"))
+    head = "a" * 40
+    assert provider.update_branch(_SLUG, 31, head) is verdict
+    assert sent == [("PUT", f"/repos/{_SLUG}/pulls/31/update-branch", {"expected_head_sha": head})]
+    # Without an exact head there is nothing to pin; nothing is sent.
+    for bad in (None, "a" * 39, "HEAD"):
+        assert provider.update_branch(_SLUG, 31, bad) is False
+    assert provider.update_branch("not a repo", 31, head) is False
+    assert len(sent) == 1
+
+
+def test_pr_remediation_publish_provider_reads_the_live_base_tip(monkeypatch):
+    tip = "b" * 40
+    provider, calls = _provider_reads(monkeypatch, {
+        f"repos/{_SLUG}/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}},
+        f"repos/{_SLUG}/git/ref/heads/tag-like": {"ref": "refs/heads/tag-like", "object": {"type": "tag", "sha": tip}},
+    })
+    assert provider.base_tip(_SLUG, "refs/heads/main") == tip
+    assert provider.base_tip(_SLUG, "refs/heads/tag-like") is None
+    assert provider.base_tip(_SLUG, "refs/heads/missing") is None
+    assert provider.base_tip(_SLUG, "main") is None and len(calls) == 3

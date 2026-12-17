@@ -147,9 +147,12 @@ def test_bundled_script_write_sites_match_reviewed_inventory() -> None:
         "github-poller/scripts/poller.py": [
             # Empty advisory lock; serializes the head cursor transaction.
             ("main", "(STATE_DIR / 'cursor.lock.tmp').open('a')"),
-            ("_save_cursor", "tmp.open('w', encoding='utf-8')"),
-            ("_save_cursor", "os.replace(tmp, CURSOR_FILE)"),
-            ("_save_cursor", "os.open(STATE_DIR, os.O_RDONLY)"),
+            # Atomic JSON state under STATE_DIR (#2379): the cursor and
+            # pr-triage-hints.json, whose records keep only _TRIAGE_HINT_FIELDS
+            # (PR identifiers, refs and SHAs; no PR text).
+            ("_write_state_json", "tmp.open('w', encoding='utf-8')"),
+            ("_write_state_json", "os.replace(tmp, path)"),
+            ("_write_state_json", "os.open(STATE_DIR, os.O_RDONLY)"),
             # Empty per-delivery-key claim file; no PR content.
             ("_claim_delivery", "os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 384)"),
             ("_seed_state_gitignore", "gi.write_text(_STATE_GITIGNORE, encoding='utf-8')"),

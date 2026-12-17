@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +12,9 @@ import pytest
 from mimir_cultivate.worklink import completion, evidence, orchestrator
 from mimir_cultivate.worklink.backends.base import SessionOutcome, WorkOrder
 from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
-from mimir_cultivate.worklink.compute import ComputeResult
+from mimir_cultivate.worklink.compute import (
+    ComputeResult, PRRemediationCI, PRRemediationOrder, PRRemediationReview,
+)
 from mimir_cultivate.worklink.evidence import EvidenceValidation, TestResult, WorklinkEvidence, validate_evidence
 from test_ci_live_guards import mutate
 from test_worklink_ci_gate import test_ci_publication_scenarios as run_publication
@@ -20,6 +22,38 @@ from test_worklink_ci_gate import test_ci_publication_scenarios as run_publicati
 
 SIGNAL = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["implementation", "focused tests"], "pending_work": []}'
 PENDING = "Baseline committed; base binary still compiling; implementation remains unstarted."
+
+
+def test_pr_remediation_order_is_immutable_and_bounded_to_exact_evidence():
+    head, base = "a" * 40, "b" * 40
+    reviews = [PRRemediationReview("review", 51, "Needs a fix.")]
+    suite_ids = ["focused"]
+    log = PRRemediationCI("acme/widget", head, 2, 3, 4, "available", "failure", "x" * 65536)
+    order = PRRemediationOrder(
+        "id", "Acme/Widget", 19, "author", "fork/widget", "refs/heads/fix", head,
+        "acme/widget", "refs/heads/main", base, "trusted_assignment", "Fix failure.",
+        reviews=reviews, ci=(log,), suite_ids=suite_ids,
+    )
+    reviews.clear()
+    suite_ids.append("injected")
+    assert order.kind == "pr_remediation" and order.repo_slug == "acme/widget"
+    assert len(order.reviews) == 1 and order.suite_ids == ("focused",)
+    with pytest.raises(FrozenInstanceError):
+        order.reviews[0].excerpt = "replacement"
+    with pytest.raises(ValueError, match="oversized"):
+        replace(order, requested_changes="é" * 4097)
+    with pytest.raises(ValueError, match="oversized"):
+        replace(order.reviews[0], excerpt="é" * 2049)
+    with pytest.raises(ValueError, match="oversized"):
+        replace(log, log_text="x" * 65537)
+    with pytest.raises(ValueError, match="cannot carry text"):
+        replace(log, availability="reference_only")
+    with pytest.raises(ValueError, match="uniquely bind"):
+        replace(order, ci=(replace(log, head_oid=base),))
+    with pytest.raises(ValueError, match="uniquely bind"):
+        replace(order, ci=(replace(log, repo_slug="elsewhere/widget"),))
+    with pytest.raises(ValueError, match="suite ID"):
+        replace(order, suite_ids=("pytest; sh something",))
 
 
 def completed_evidence(**changes):

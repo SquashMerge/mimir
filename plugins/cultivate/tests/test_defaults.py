@@ -26,10 +26,10 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2421-remediation-prompt-contract"
+GITHUB_POLLER_RELEASE = "2379-pr-dispatch"
 CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
 TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
-ORCHESTRATOR_RELEASE = "2401-builder-timeouts"
+ORCHESTRATOR_RELEASE = "2379-pr-dispatch"
 REVIEW_RELEASE = "2389-auto-review-per-head"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
@@ -82,6 +82,8 @@ def test_review_skill_own_pr_findings_use_conversation_comment():
     "tests/test_github_poller_pr_pushes.py",
     "tests/test_github_poller_withhold.py", "tests/test_github_poller_issue_notices.py",
     "tests/test_github_poller_ci_failures.py",
+    "tests/test_github_poller_own_feedback.py", "tests/test_github_poller_remediation_scope.py",
+    "tests/test_github_poller_mergeability.py",
 ])
 def test_current_github_poller_release_hash(relative):
     import hashlib
@@ -129,8 +131,8 @@ def test_history_file_defaults_are_released_for_both_pollers(name):
 
 def test_github_poller_delete_guidance_and_capability():
     text = (SKILLS / "github-poller/SKILL.md").read_text()
-    assert "`repo_delete_paths(repository, pull_request, paths)`" in text
-    assert "Do not\nescalate supported file removals" in text
+    assert "Do not delete files with `repo_delete_paths`" in text
+    assert "Exact-head review checkouts are disposable" in text
     manifest = json.loads((SKILLS / "github-poller/pollers.json").read_text())
     assert "repo_delete_paths" in manifest["pollers"][0]["authority"]["capabilities"]
 

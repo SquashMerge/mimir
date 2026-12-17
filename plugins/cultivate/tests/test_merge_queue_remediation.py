@@ -117,9 +117,11 @@ def test_unqueued_pr_still_authorizes_remediation(monkeypatch, poller, mergeable
     assert count == 1
     assert cursor["42"]["attempts"] == 1
     assert poller._emit.call_args.kwargs["event_type"] == event
-    # _emit adds the shared checkout/merge-first instructions to remediation.
+    # _emit adds the shared exact-head triage guidance to remediation; since
+    # #2379 Worklink, not this turn, merges the base and publishes.
     assert poller._emit.call_args.kwargs["remediation"] is True
-    assert "repo_push" in poller._emit.call_args.args[0]
+    assert "Inspect exact head" in poller._emit.call_args.args[0]
+    assert "repo_push" not in poller._emit.call_args.args[0]
 
 
 @pytest.mark.parametrize("response", [

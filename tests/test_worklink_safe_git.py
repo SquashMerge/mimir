@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +14,16 @@ pytest.importorskip("mimir_cultivate", reason="Worklink Git publication belongs 
 
 import mimir._rmtree as rmtree_module
 import mimir_cultivate.worklink.safe_git as safe_git_module
-from mimir_cultivate.worklink.safe_git import ControllerGitPublication, SafeGitError
+from mimir_cultivate.worklink.safe_git import (
+    ControllerGitPublication,
+    ExistingPRPushCode,
+    ExistingPRPushRefusal,
+    GitHubRepositoryAccess,
+    GitHubRepositoryIdentity,
+    SafeGitError,
+    VerifiedGitHubPushCredential,
+    VerifiedPRPushTarget,
+)
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -554,3 +566,395 @@ def test_capture_rejects_invalid_branch_and_missing_remote(tmp_path: Path) -> No
             )
     finally:
         os.close(checkout_fd)
+
+
+@dataclass
+class _PRTransport:
+    repo: Path
+    base: Path
+    fork: Path
+    publication: ControllerGitPublication
+    target: VerifiedPRPushTarget
+    credential: VerifiedGitHubPushCredential
+    pushes: list[tuple[list[str], dict[str, str]]]
+
+    def commit(self, message: str = "controller change") -> str:
+        self.publication.run("commit", "--allow-empty", "-m", message, check=True)
+        return self.publication.run("rev-parse", "HEAD", check=True).stdout.strip()
+
+    def assert_refs(self, *, base: str, fork: str) -> None:
+        assert _git(self.base, "rev-parse", self.target.head_ref).stdout.strip() == base
+        assert _git(self.fork, "rev-parse", self.target.head_ref).stdout.strip() == fork
+
+
+def _write_git_hook(git_dir: Path, name: str, script: str) -> None:
+    hooks = git_dir / "hooks"
+    hooks.mkdir(exist_ok=True)
+    hook = hooks / name
+    hook.write_text(f"#!/bin/sh\n{script}\n")
+    hook.chmod(0o755)
+
+
+@pytest.fixture
+def pr_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_PRTransport]:
+    repo, base, branch = _repository(tmp_path)
+    fork = tmp_path / "fork.git"
+    _git(tmp_path, "init", "--bare", "-q", str(fork))
+    ref = "refs/heads/review/patch"
+    initial = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    for remote in (base, fork):
+        _git(repo, "push", str(remote), f"{initial}:{ref}", f"{initial}:refs/heads/other")
+
+    _git(repo, "config", "credential.helper", "!false")
+    publication, checkout_fd = _capture(repo, branch, tmp_path)
+    base_repo = GitHubRepositoryIdentity(repository_id=10, slug="upstream/project")
+    head_repo = GitHubRepositoryIdentity(repository_id=20, slug="contributor/project")
+    credential = VerifiedGitHubPushCredential(principal_id=30, token="test-token")
+    target = VerifiedPRPushTarget(
+        base_repo=base_repo,
+        head_repo=head_repo,
+        head_ref=ref,
+        expected_oid=initial,
+        head_access=GitHubRepositoryAccess(repository=head_repo, principal_id=30, can_push=False),
+        base_access=GitHubRepositoryAccess(repository=base_repo, principal_id=30, can_push=True),
+        maintainer_edit_eligible=True,
+    )
+    remotes = {
+        "https://github.com/upstream/project.git": base,
+        "https://github.com/contributor/project.git": fork,
+    }
+    pushes = []
+    real_run = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "--porcelain" in command and "push" in command:
+            pushes.append((command, kwargs["env"]))
+            *options, url, refspec = command
+            # Swap only the wire transport. Git still advertises, checks and
+            # updates the real bare ref using the production lease and refspec.
+            push = options.index("push")
+            command = [
+                *options[:push], "-c", "protocol.file.allow=always", *options[push:],
+                str(remotes[url]), refspec,
+            ]
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    try:
+        yield _PRTransport(repo, base, fork, publication, target, credential, pushes)
+    finally:
+        _close(publication, checkout_fd)
+
+
+@pytest.mark.parametrize("authorization", ["same-repo", "fork-push", "maintainer-edit"])
+def test_pr_remediation_pushes_only_the_verified_repo_ref_and_candidate(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, authorization: str,
+) -> None:
+    pr = pr_transport
+    target = pr.target
+    if authorization == "same-repo":
+        assert target.base_access is not None
+        target = replace(
+            target, head_repo=target.base_repo, head_access=target.base_access,
+            base_access=None, maintainer_edit_eligible=False,
+        )
+    elif authorization == "fork-push":
+        target = replace(
+            target, head_access=replace(target.head_access, can_push=True),
+            base_access=None, maintainer_edit_eligible=False,
+        )
+
+    candidate = pr.commit()
+    assert pr.commit("not the tested candidate") != candidate
+    _write_git_hook(pr.publication.metadata_path / "git", "pre-push", "exit 9")
+    _git(pr.repo, "remote", "set-url", "origin", "/worker/origin")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for index in range(2):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", "credential.helper")
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", "!false")
+
+    pr.publication.push_existing_pr(target, credential=pr.credential, candidate_oid=candidate)
+
+    expected = target.expected_oid
+    if authorization == "same-repo":
+        pr.assert_refs(base=candidate, fork=expected)
+    else:
+        pr.assert_refs(base=expected, fork=candidate)
+    for remote in (pr.base, pr.fork):
+        assert _git(remote, "rev-parse", "refs/heads/other").stdout.strip() == expected
+        assert _git(remote, "for-each-ref", "--format=%(refname)").stdout.splitlines() == [
+            "refs/heads/other", target.head_ref,
+        ]
+    [(command, environment)] = pr.pushes
+    url = f"https://github.com/{target.head_repo.slug}.git"
+    assert command[-3:] == [
+        f"--force-with-lease={target.head_ref}:{expected}", url, f"{candidate}^{{commit}}:{target.head_ref}",
+    ]
+    assert "core.hooksPath=/dev/null" in command
+    assert "credential.helper=" in command
+    assert "http.followRedirects=false" in command
+    assert "protocol.allow=never" in command and "protocol.https.allow=always" in command
+    assert pr.credential.token not in " ".join(command)
+    assert environment["GIT_CONFIG_COUNT"] == "1"
+    assert environment["GIT_CONFIG_KEY_0"] == f"http.{url}.extraheader"
+    assert environment["GIT_CONFIG_VALUE_0"] == (
+        "Authorization: Basic " + base64.b64encode(b"x-access-token:test-token").decode("ascii")
+    )
+    assert "GIT_CONFIG_KEY_1" not in environment
+
+
+def test_pr_remediation_pins_the_candidate_despite_a_colliding_local_ref(pr_transport: _PRTransport) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    decoy = pr.commit("tip of the colliding local branch")
+    pr.publication.run("update-ref", f"refs/heads/{candidate}", decoy, check=True)
+
+    try:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+    finally:
+        # Check the actual effect even if Git's acknowledgement was refused.
+        pr.assert_refs(base=pr.target.expected_oid, fork=candidate)
+        assert _git(pr.fork, "for-each-ref", "--format=%(refname) %(objectname)").stdout.splitlines() == [
+            f"refs/heads/other {pr.target.expected_oid}",
+            f"{pr.target.head_ref} {candidate}",
+        ]
+
+
+@pytest.mark.parametrize("fault", [
+    "no-maintainer-edit", "no-base-push", "foreign-principal", "foreign-base-principal",
+    "wrong-repo-id", "wrong-repo-slug", "wrong-base", "unsafe-slug",
+    "fetch-ref", "short-ref", "invalid-ref",
+])
+def test_pr_remediation_refuses_unauthorized_destinations(pr_transport: _PRTransport, fault: str) -> None:
+    pr = pr_transport
+    target = pr.target
+    assert target.base_access is not None
+    if fault == "no-maintainer-edit":
+        target = replace(target, maintainer_edit_eligible=False)
+    elif fault == "no-base-push":
+        target = replace(target, base_access=replace(target.base_access, can_push=False))
+    elif fault == "foreign-principal":
+        target = replace(target, head_access=replace(target.head_access, principal_id=99, can_push=True))
+    elif fault == "foreign-base-principal":
+        target = replace(target, base_access=replace(target.base_access, principal_id=99))
+    elif fault == "wrong-repo-id":
+        target = replace(target, head_repo=replace(target.head_repo, repository_id=99))
+    elif fault == "wrong-repo-slug":
+        target = replace(target, head_repo=replace(target.head_repo, slug=target.base_repo.slug))
+    elif fault == "wrong-base":
+        target = replace(target, base_access=replace(target.base_access, repository=target.head_repo))
+    elif fault == "unsafe-slug":
+        head_repo = replace(target.head_repo, slug="contributor/..")
+        target = replace(target, head_repo=head_repo, head_access=replace(target.head_access, repository=head_repo))
+    else:
+        ref = {
+            "fetch-ref": "refs/pull/4/head", "short-ref": "review/patch", "invalid-ref": "refs/heads/a:other",
+        }[fault]
+        target = replace(target, head_ref=ref)
+
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(target, credential=pr.credential, candidate_oid=pr.commit())
+
+    assert refusal.value.code == ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED
+    assert not pr.pushes
+    pr.assert_refs(base=target.expected_oid, fork=target.expected_oid)
+
+
+def test_pr_remediation_honors_remote_denial(pr_transport: _PRTransport) -> None:
+    pr = pr_transport
+    _write_git_hook(pr.fork, "pre-receive", "exit 1")
+
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=pr.commit())
+
+    assert refusal.value.code == ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED
+    assert len(pr.pushes) == 1
+    pr.assert_refs(base=pr.target.expected_oid, fork=pr.target.expected_oid)
+
+
+@pytest.mark.parametrize(("diagnostic", "code"), [
+    pytest.param(
+        "remote: Repository not found.\nfatal: repository '{url}/' not found",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="hidden-private-repo",
+    ),
+    pytest.param(
+        "fatal: Authentication failed for '{url}'",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="auth-failed",
+    ),
+    pytest.param(
+        "fatal: unable to access '{url}/': The requested URL returned error: 403",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="http-forbidden",
+    ),
+    pytest.param(
+        "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="rpc-forbidden",
+    ),
+    pytest.param(
+        "remote: Repository not found.\nfatal: unable to access '{url}/': Recv failure: Connection reset by peer",
+        ExistingPRPushCode.PUSH_FAILED, id="connection-reset",
+    ),
+    pytest.param(
+        "fatal: unable to access '{url}/': The requested URL returned error: 404",
+        ExistingPRPushCode.PUSH_FAILED, id="generic-http-not-found",
+    ),
+    pytest.param(
+        "fatal: repository 'https://github.com/other/project.git/' not found",
+        ExistingPRPushCode.PUSH_FAILED, id="different-url",
+    ),
+])
+def test_pr_remediation_classifies_https_failure_without_fallback(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, diagnostic: str, code: ExistingPRPushCode,
+) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    url = f"https://github.com/{pr.target.head_repo.slug}.git"
+    run_local = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "push" in command or any(arg.startswith("https://") for arg in command):
+            pr.pushes.append((command, kwargs["env"]))
+            return subprocess.CompletedProcess(
+                command, 128, stdout="",
+                stderr=f"{diagnostic.format(url=url)}\nremote: private trace {pr.credential.token}\n",
+            )
+        return run_local(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    assert refusal.value.code == code
+    assert refusal.value.__cause__ is None
+    assert all(value not in str(refusal.value) for value in (url, "private trace", pr.credential.token))
+    [(command, environment)] = pr.pushes
+    assert command[-2] == url
+    assert "credential.helper=" in command
+    assert environment["GIT_CONFIG_COUNT"] == "1"
+    assert environment["GIT_CONFIG_KEY_0"] == f"http.{url}.extraheader"
+    pr.assert_refs(base=pr.target.expected_oid, fork=pr.target.expected_oid)
+
+
+def test_pr_remediation_refuses_a_candidate_missing_the_expected_head(pr_transport: _PRTransport) -> None:
+    pr = pr_transport
+    initial = pr.target.expected_oid
+    moved = pr.commit("intervening work")
+    pr.publication.run("push", str(pr.fork), f"{moved}:{pr.target.head_ref}", check=True)
+    pr.publication.run("update-ref", pr.publication.branch_ref, initial, moved, check=True)
+    candidate = pr.commit("candidate built from stale head")
+
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(
+            replace(pr.target, expected_oid=moved), credential=pr.credential, candidate_oid=candidate,
+        )
+
+    assert refusal.value.code == ExistingPRPushCode.NOT_FAST_FORWARD
+    assert not pr.pushes
+    pr.assert_refs(base=initial, fork=moved)
+
+
+@pytest.mark.parametrize("oid", ["HEAD", "missing", "short", "0" * 40])
+def test_pr_remediation_requires_an_exact_known_commit_oid(pr_transport: _PRTransport, oid: str) -> None:
+    pr = pr_transport
+    if oid == "short":
+        oid = pr.commit()[:12]
+    elif oid == "missing":
+        oid = "f" * 40
+
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=oid)
+
+    assert refusal.value.code == ExistingPRPushCode.UNVERIFIABLE_LINEAGE
+    assert not pr.pushes
+    pr.assert_refs(base=pr.target.expected_oid, fork=pr.target.expected_oid)
+
+
+@pytest.mark.parametrize("already_at_candidate", [False, True], ids=["advanced", "at-candidate"])
+def test_pr_remediation_lease_refuses_an_intervening_fast_forward(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, already_at_candidate: bool,
+) -> None:
+    pr = pr_transport
+    intervening = pr.commit()
+    candidate = pr.commit()
+    if already_at_candidate:
+        intervening = candidate
+    pr.publication.run("push", str(pr.fork), f"{intervening}:refs/heads/other", check=True)
+    run_transport = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "--porcelain" in command and "push" in command:
+            _git(pr.fork, "update-ref", pr.target.head_ref, intervening, pr.target.expected_oid)
+        return run_transport(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    assert refusal.value.code == ExistingPRPushCode.CONCURRENT_UPDATE
+    assert _git(pr.fork, "rev-parse", pr.target.head_ref).stdout.strip() == intervening
+
+
+def test_pr_remediation_lease_refuses_a_race_during_receive(pr_transport: _PRTransport) -> None:
+    pr = pr_transport
+    intervening = pr.commit()
+    candidate = pr.commit()
+    expected = pr.target.expected_oid
+    pr.publication.run("push", str(pr.fork), f"{intervening}:refs/heads/other", check=True)
+    _write_git_hook(pr.fork, "update", f'git update-ref "$1" {intervening} {expected}')
+
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    assert refusal.value.code == ExistingPRPushCode.CONCURRENT_UPDATE
+    pr.assert_refs(base=expected, fork=intervening)
+
+
+# Each Git version reports a failed receive-side ref update with one of these.
+# Git 2.47 says "failed to update ref"; newer Git names the ref transaction's
+# reason, so the real-Git race above only covers the runner's own version.
+_RECEIVE_REF_UPDATE_FAILURES = (
+    "failed to update ref",
+    "refname conflict",
+    "reference already exists",
+    "reference does not exist",
+    "incorrect old value provided",
+    "invalid new value provided",
+    "expected symref but found regular ref",
+    "reference conflict due to case-insensitive filesystem",
+    "unknown failure",
+)
+
+
+@pytest.mark.parametrize("reason", _RECEIVE_REF_UPDATE_FAILURES)
+@pytest.mark.parametrize("lease", ["expected", "other", None], ids=["lost-lease", "other-lease", "undiagnosed"])
+def test_pr_remediation_receive_ref_update_failure_is_not_an_authorization_refusal(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, reason: str, lease: str | None,
+) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    ref = pr.target.head_ref
+    moved = "e" * 40
+    diagnostic = {
+        "expected": f"remote: error: cannot lock ref '{ref}': is at {moved} but expected {pr.target.expected_oid}",
+        "other": f"remote: error: cannot lock ref '{ref}': is at {moved} but expected {'d' * 40}",
+        None: "remote: error: ref update failed",
+    }[lease]
+    run_local = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "--porcelain" in command and "push" in command:
+            pr.pushes.append((command, kwargs["env"]))
+            return subprocess.CompletedProcess(
+                command, 1, stdout=f"To {command[-2]}\n!\t{command[-1]}\t[remote rejected] ({reason})\nDone\n",
+                stderr=f"{diagnostic}\nerror: failed to push some refs to '{command[-2]}'\n",
+            )
+        return run_local(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    # Only the exact lost lease is a concurrent update; any other receive-side
+    # ref failure is unconfirmed and re-observed, never a permanent refusal.
+    expected_code = ExistingPRPushCode.CONCURRENT_UPDATE if lease == "expected" else ExistingPRPushCode.PUSH_FAILED
+    assert refusal.value.code == expected_code
+    assert len(pr.pushes) == 1

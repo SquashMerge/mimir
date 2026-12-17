@@ -1,0 +1,1396 @@
+"""Drain admitted PR remediation orders through the ordinary builder to publication.
+
+Every step that grants an effect is proof-or-defer:
+
+* authority comes only from the protected PR ledger (``pr_ownership``), never
+  from editable ordinary state, and a generation acts only while it holds the
+  owner's exclusive lock;
+* the candidate moves only through controller-owned Git: a bare mirror, private
+  publication metadata, and a fresh gate checkout allocated from that mirror;
+* a moved PR head is merged in only when the provider's authenticated activity
+  names a trusted updater and the old head is an ancestor of the new one; a
+  conflicted merge is resolved by a second builder generation and verified;
+* a mergeability order keeps the PR current with its verified ``base_oid``
+  (owner decision D6): a clean PR behind its base gets GitHub's update-branch,
+  pinned to the exact head, from this controller; a conflicting PR's builder
+  merges ``base_oid``. Both re-check the live base tip right before the effect
+  and settle a moved base as stale, so a new triage binds the new tip;
+* PR repair (review and CI orders) merges the verified live base before the
+  builder runs and reconciles a base that moves again before publication,
+  re-gating the exact result, within the same bounded race as a moved head
+  (#2414). The controller merges a clean base; a conflict is the builder's
+  work. Base history that no longer descends from its last verified tip refuses;
+* a fresh exact-candidate gate (one combined command, one lease per leg) must
+  pass before the full-ref compare-and-swap;
+* every send (the CAS push, or update-branch) is recorded before it runs, with
+  everything its report needs. The live base check is the last step before
+  the send; a refusal there withdraws the unsent record;
+* a send that was acknowledged is finished from that record. One whose
+  outcome is unknown stays ``publishing`` and is observed again each cycle.
+  Only positive evidence causes a transition:
+  - a landing, recognized from the record, finishes it;
+  - a closed PR, or a branch that moved off the conditional head without our
+    effect, proves it can never land;
+  - a branch still at the old head after the send has settled is resent in
+    place with the same compare-and-swap (the same candidate and lease, or the
+    same ``expected_head_sha``). It cannot apply twice and is never rebuilt.
+  An inconclusive read (unavailable, lagging, unproven) never causes a
+  transition;
+* the retry budget counts only the repair's own failures (red CI on its
+  candidate, a refused update). A provider outage or other system failure is
+  retried next cycle on a new fencing generation, never charged;
+* hosted CI is a separate generation for the exact published SHA, observed by
+  the same proof gate as triage, and trusted only with a recorded attestation.
+
+Anything not positively proven defers: no CAS, no settlement.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field, fields, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterator, Protocol
+
+from .pr_ownership import (
+    PRControlError, pr_control_directory, pr_ledger_transaction, read_pr_ledger, try_arm_pr, update_pr_owner,
+)
+
+MAX_GENERATIONS = 3
+MAX_HEAD_RACES = 2
+CI_PARK_SECONDS = 6 * 60 * 60
+# GitHub applies update-branch asynchronously; observe the head for a bounded
+# time, then leave the owner to a later generation to re-observe.
+UPDATE_BRANCH_POLLS = 10
+UPDATE_BRANCH_POLL_SECONDS = 3.0
+# A send whose outcome is unknown is proven not to have landed only by the
+# authoritative branch tip, read after the send has had this long to settle.
+SEND_SETTLE_SECONDS = 300
+_SEQUENCE_STRIDE = 10
+_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
+_COMMENT_MARKER = "<!-- worklink-pr-remediation {owner} {sha} -->"
+
+
+class PRPublishDeferred(RuntimeError):
+    """Proof is missing; nothing was settled and the owner may be retried."""
+
+
+class _EffectRefused(PRPublishDeferred):
+    """The provider refused this repair's own effect: retried, and charged to the budget."""
+
+
+class PRPublishRefused(RuntimeError):
+    """A conclusive safety refusal; the owner settles without publication."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class PRPublishProvider(Protocol):
+    """Live, authenticated provider reads and writes; every miss returns None."""
+
+    def live_pr(self, repo: str, number: int) -> dict[str, Any] | None: ...
+    def ref_updater(self, repo: str, ref: str, before: str, after: str) -> str | None: ...
+    def actor_trusted(self, repo: str, actor: str) -> bool | None: ...
+    def push_target(self, order: Any, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None: ...
+    def ci_generation(self, repo: str, sha: str) -> Any: ...
+    def required_checks(self, repo: str, base_ref: str) -> frozenset[str] | None: ...
+    def handoff_attested(self, order: Any, sha: str) -> bool | None: ...
+    def comments(self, repo: str, number: int) -> list[str] | None: ...
+    def post_comment(self, repo: str, number: int, body: str) -> bool: ...
+    def base_tip(self, repo: str, base_ref: str) -> str | None: ...
+    # The authoritative tip of the PR's head branch (Git refs), never the PR's possibly lagging head.
+    def head_tip(self, repo: str, head_ref: str) -> str | None: ...
+    # True: accepted; False: refused by the provider; None: unknown outcome.
+    def update_branch(self, repo: str, number: int, expected_head: str) -> bool | None: ...
+
+
+@dataclass
+class PRPublishRuntime:
+    home: Path
+    provider: PRPublishProvider
+    backend: Any
+    builder: Callable[[Any], Awaitable[bool]]
+    gate_compute: Any
+    origin_url: str
+    identity_repo: Path
+    metadata_root: Path
+    timeout_s: int = 3600
+    clock: Callable[[], float] = time.time
+
+
+def order_from_ledger(data: dict[str, Any]):
+    """Rebuild the immutable order exactly as admitted into the protected ledger."""
+    from .compute import (
+        PRRemediationCI, PRRemediationCILimit, PRRemediationCIOverride, PRRemediationFailure,
+        PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
+    )
+
+    def build(kind: type, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            raise PRPublishDeferred("the admitted order is malformed")
+        names = {item.name for item in fields(kind) if item.init}
+        if not raw.keys() - {"kind"} <= names:
+            raise PRPublishDeferred("the admitted order is malformed")
+        return {key: raw[key] for key in names if key in raw}
+
+    try:
+        values = build(PRRemediationOrder, data)
+        if data.get("kind") != "pr_remediation":
+            raise PRPublishDeferred("the admitted order is not a PR remediation")
+        values["reviews"] = tuple(PRRemediationReview(**build(PRRemediationReview, row)) for row in data["reviews"])
+        cis = []
+        for row in data["ci"]:
+            item = build(PRRemediationCI, row)
+            item["failure_diagnostics"] = tuple(
+                PRRemediationFailure(**{**build(PRRemediationFailure, value),
+                                        **{key: tuple(value[key]) for key in ("imported_modules", "inputs")}})
+                for value in item.get("failure_diagnostics", ())
+            )
+            cis.append(PRRemediationCI(**item))
+        values["ci"] = tuple(cis)
+        values["suite_ids"] = tuple(data["suite_ids"])
+        if data.get("handoff") is not None:
+            values["handoff"] = PRRemediationHandoff(**build(PRRemediationHandoff, data["handoff"]))
+        if data.get("ci_limit") is not None:
+            limit = build(PRRemediationCILimit, data["ci_limit"])
+            for key in ("imported_modules", "inputs", "matched_paths", "requested_edit_paths"):
+                limit[key] = tuple(limit.get(key, ()))
+            if limit.get("override") is not None:
+                limit["override"] = PRRemediationCIOverride(**build(PRRemediationCIOverride, limit["override"]))
+            for key in ("failure_job",):
+                if limit.get(key) is not None:
+                    limit[key] = tuple(limit[key])
+            values["ci_limit"] = PRRemediationCILimit(**limit)
+        return PRRemediationOrder(**values)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise PRPublishDeferred("the admitted order could not be rebuilt") from exc
+
+
+# -- Controller-owned Git ---------------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str, check: bool = True, timeout: float = 600) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True, text=True, timeout=timeout,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    if check and result.returncode:
+        raise PRPublishDeferred(f"controller git {args[0]} failed")
+    return result
+
+
+def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    return _git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def _resolve(repo: Path, oid: str) -> str:
+    resolved = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{oid}^{{commit}}").stdout.strip()
+    if resolved != oid:
+        raise PRPublishDeferred("an object did not resolve to its exact commit")
+    return resolved
+
+
+def mirror_path(home: Path, repo_slug: str) -> Path:
+    digest = hashlib.sha256(repo_slug.lower().encode()).hexdigest()[:24]
+    return home / ".mimir" / "cultivate" / "pr-mirror" / f"{digest}.git"
+
+
+def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
+    """A bare repository only the controller writes; the gate allocator's source."""
+    path = mirror_path(runtime.home, order.repo_slug)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    if not (path / "HEAD").exists():
+        staging = Path(tempfile.mkdtemp(prefix=".mirror-", dir=path.parent))
+        _git(staging, "init", "--quiet", "--bare", "--template=")
+        os.replace(staging, path)
+    if path.is_symlink() or path.stat().st_uid != os.geteuid():
+        raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
+    _git(path, "config", "remote.origin.url", runtime.origin_url)
+    branch = order.head_ref.removeprefix("refs/heads/")
+    for name in (branch, "worklink/pr-gate"):
+        _git(path, "config", f"branch.{name}.remote", "origin")
+    for key in ("user.name", "user.email"):
+        value = _git(runtime.identity_repo, "config", "--get", key, check=False).stdout.strip()
+        if value:
+            _git(path, "config", key, value)
+    return path
+
+
+def fetch_pr_head(mirror: Path, number: int, expected: str) -> None:
+    """Fetch the PR's provider ref and require the exact observed head."""
+    ref = f"refs/worklink/pr/{number}/head"
+    _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:{ref}")
+    if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
+        raise PRPublishDeferred("the fetched PR head does not match the observed head")
+    _resolve(mirror, expected)
+
+
+def fetch_base(mirror: Path, number: int, base_ref: str, expected: str) -> None:
+    """Fetch the PR's base branch and require the order's exact verified tip."""
+    ref = f"refs/worklink/pr/{number}/base"
+    _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+{base_ref}:{ref}")
+    if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
+        raise PRPublishDeferred("the fetched base does not match the verified base")
+    _resolve(mirror, expected)
+
+
+@contextlib.contextmanager
+def owner_lock(home: Path, key: str) -> Iterator[bool]:
+    """An exclusive, crash-released lock proving this process drives the owner."""
+    directory = pr_control_directory(home) / "owners"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = hashlib.sha256(key.encode()).hexdigest()
+    fd = os.open(directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+# -- Recovery and arming ----------------------------------------------------------------------------------
+
+
+def _key_parts(key: str) -> tuple[str, int]:
+    repo, number = key.rsplit("#", 1)
+    return repo, int(number)
+
+
+def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
+    """Recover running/publishing owners whose process died, from protected state only.
+
+    A recorded send (a push or an update-branch) is resolved by ``_resolve_send``:
+    - one that landed is finished from its protected record: one report with
+      its evidence, the published head recorded, then CI;
+    - one proven not to have landed readmits, without charging the budget;
+    - one still unseen after its settle window is resent with the same
+      compare-and-swap (``_resend``);
+    - one still positively not applied at its deadline (``CI_PARK_SECONDS``
+      after the first send) settles for re-triage, without charge;
+    - anything inconclusive (or a report that cannot be confirmed yet) stays
+      ``publishing`` and is observed again next cycle.
+    A running owner never sent anything and readmits, without charge.
+    """
+    recovered = []
+    for key, row in read_pr_ledger(runtime.home)["prs"].items():
+        if row["owner_kind"] != "pr" or row["phase"] not in {"running", "publishing"}:
+            continue
+        with owner_lock(runtime.home, key) as held:
+            if not held:
+                continue  # A live generation still owns it.
+            cas = row.get("cas") or {}
+            try:
+                if row["phase"] == "publishing" and cas.get("expected"):
+                    order = order_from_ledger(row["order"])
+                    gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
+                    outcome, cas = _resolve_send(gen, cas)
+                    if outcome == "resend" and runtime.clock() >= cas["deadline"]:
+                        # Positively still at the expected head at the deadline: GitHub dropped the
+                        # request, or every resend was refused. Nothing blocks and nothing is charged:
+                        # the owner settles for re-triage, and the next order's own proof recognizes a
+                        # late landing as ours.
+                        raise PRPublishRefused("send_not_applied", "the send was not applied before its deadline")
+                    if outcome == "resend":
+                        outcome, cas = _resend(gen, cas)
+                    if outcome == "landed":
+                        _finalize_publication(gen, cas)
+                    elif outcome in {"not_landed", "rebase"}:
+                        _readmit(runtime, key, row)  # Uncharged: neither is the repair's own failure.
+                    else:
+                        continue
+                else:
+                    _readmit(runtime, key, row)
+            except PRPublishRefused as exc:
+                _settle(gen, "stale", code=exc.code, message=str(exc))
+            except (PRControlError, PRPublishDeferred):
+                continue
+            recovered.append(key)
+    return recovered
+
+
+def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False) -> None:
+    """Return an owner to the shared FIFO; the next arm takes a new (fencing) generation.
+
+    Only the repair's own failure spends the retry budget (``charge``); a
+    provider outage or other system failure is simply retried on a later cycle.
+    """
+    repo, number = _key_parts(key)
+    update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
+                    generation=row["launch_generation"], phase="queued", charge=charge)
+
+
+def arm_next_pr(runtime: PRPublishRuntime, *, claims: Any, cap: int,
+                controller_identity: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Take the next PR owner only through the shared arbiter and slot count."""
+    from .pr_ownership import next_ready_owner
+
+    with pr_ledger_transaction(runtime.home) as state:
+        selected = next_ready_owner(state)
+    if selected is None or selected[0] != "pr":
+        return None
+    repo, number = _key_parts(selected[1])
+    row = try_arm_pr(runtime.home, repo, number, claims=claims, cap=cap, controller_identity=controller_identity)
+    return (selected[1], row) if row is not None else None
+
+
+# -- One generation ---------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Generation:
+    runtime: PRPublishRuntime
+    key: str
+    row: dict[str, Any]
+    order: Any
+    mirror: Path
+    sequence: int = 0
+    merges: int = 0
+    # Earlier sends of this owner that may still land (superseded when the
+    # base moved before a resend). Each is recognized as ours if it lands.
+    priors: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def repo(self) -> str:
+        return self.order.repo_slug
+
+    @property
+    def number(self) -> int:
+        return self.order.pr_number
+
+    @property
+    def generation(self) -> int:
+        return self.row["launch_generation"]
+
+    def next_sequence(self) -> int:
+        self.sequence += 1
+        if self.sequence >= _SEQUENCE_STRIDE:
+            raise PRPublishDeferred("the generation exhausted its checkout sequences")
+        return self.generation * _SEQUENCE_STRIDE + self.sequence
+
+    def update(self, phase: str, **updates: Any) -> None:
+        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.row["owner_id"],
+                        generation=self.generation, phase=phase, **updates)
+
+
+def _live(gen: _Generation) -> dict[str, Any]:
+    live = gen.runtime.provider.live_pr(gen.repo, gen.number)
+    if not isinstance(live, dict) or not isinstance(live.get("head_oid"), str) or not _OID.fullmatch(live["head_oid"]):
+        raise PRPublishDeferred("the live PR could not be observed")
+    if live.get("state") != "open":
+        raise PRPublishRefused("pr_closed", "the PR is no longer open")
+    if (str(live.get("head_repo", "")).lower(), live.get("head_ref")) != (gen.order.head_repo.lower(), gen.order.head_ref):
+        raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted head branch")
+    return live
+
+
+def _trusted_move(gen: _Generation, old: str, new: str) -> None:
+    """Accept a moved head only with ancestry and an authenticated trusted updater."""
+    fetch_pr_head(gen.mirror, gen.number, new)
+    if not _is_ancestor(gen.mirror, old, new):
+        raise PRPublishRefused("pr_head_rewritten", "the PR head was rewritten; refusing to merge it")
+    # The provider returns every actor on the authenticated activity chain
+    # from the old head to the new one; each must be independently trusted.
+    actors = gen.runtime.provider.ref_updater(gen.order.head_repo, gen.order.head_ref, old, new)
+    actors = (actors,) if isinstance(actors, str) else tuple(actors or ())
+    if not actors or not all(isinstance(actor, str) and actor for actor in actors):
+        raise PRPublishDeferred("the PR head update has no authenticated activity")
+    verdicts = [gen.runtime.provider.actor_trusted(gen.repo, actor) for actor in actors]
+    if False in verdicts:
+        raise PRPublishRefused("foreign_principal", "an untrusted principal moved the PR head")
+    if any(verdict is not True for verdict in verdicts):
+        raise PRPublishDeferred("the PR head updater's trust could not be verified")
+
+
+def _head_tip(runtime: PRPublishRuntime, order: Any) -> str | None:
+    tip = runtime.provider.head_tip(order.head_repo, order.head_ref)
+    return tip if isinstance(tip, str) and _OID.fullmatch(tip) else None
+
+
+def _current_head(gen: _Generation, known: str) -> tuple[dict[str, Any], bool]:
+    """The live PR, and whether a read lagging behind ``known`` was corrected by the branch tip.
+
+    The PR's head (and its pull ref) can trail a push. A lagging read of an
+    older head never stands in for the branch: when the branch tip is
+    ``known``, the PR is at ``known``.
+    """
+    live = _live(gen)
+    if live["head_oid"] != known and _head_tip(gen.runtime, gen.order) == known:
+        return {**live, "head_oid": known}, True
+    return live, False
+
+
+def _have_head(gen: _Generation, head: str, *, lagged: bool) -> None:
+    """The exact head in the mirror: fetched from a PR ref that matches it, or, when the
+    PR read lags behind the branch tip, the owner's own earlier head already in the mirror."""
+    if lagged:
+        _resolve(gen.mirror, head)
+    else:
+        fetch_pr_head(gen.mirror, gen.number, head)
+
+
+def _contains(gen: _Generation, head: str, oid: str) -> bool | None:
+    """Whether ``head`` contains ``oid``; None when ``head`` cannot be fetched exactly yet."""
+    try:
+        fetch_pr_head(gen.mirror, gen.number, head)
+    except PRPublishDeferred:
+        return None
+    return _is_ancestor(gen.mirror, oid, head)
+
+
+class _SendPending(Exception):
+    """A send whose effect is acknowledged-but-unrecorded or unknown: the owner stays publishing."""
+
+
+def _record_send(gen: _Generation, fields: dict[str, Any]) -> dict[str, Any]:
+    """Durable send intent, written before the last check and the send itself.
+
+    ``deadline`` (the CI park's ``CI_PARK_SECONDS``, from this first send;
+    resends never extend it) bounds how long a send that is positively not
+    applied can hold the owner.
+    """
+    now = int(gen.runtime.clock())
+    cas = {**fields, "generation": gen.generation, "stage": "sending", "sent_at": now,
+           "deadline": now + CI_PARK_SECONDS}
+    if gen.priors:
+        cas["priors"] = gen.priors  # Still observed: any of them may land.
+    gen.update("publishing", cas=cas)
+    return cas
+
+
+def _record_stage(gen: _Generation, cas: dict[str, Any], stage: str, **fields: Any) -> dict[str, Any]:
+    cas = {**cas, **fields, "stage": stage}
+    gen.update("publishing", cas=cas)
+    return cas
+
+
+def _last_check(gen: _Generation, cas: dict[str, Any], check: Callable[[], None]) -> None:
+    """The final check, immediately before the send; a refusal withdraws the unsent record."""
+    try:
+        check()
+    except Exception:
+        _record_stage(gen, cas, "withdrawn")
+        raise
+
+
+def _final_base_check(gen: _Generation, base: str | None) -> None:
+    """The base the candidate was gated with is still the live base: the last read before a push."""
+    if gen.order.base_update is not None:
+        _require_base(gen)  # A base-update order settles a moved base for re-derivation (D6).
+        return
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    if tip != base:
+        raise _BaseRace(tip)  # PR repair merges it and re-gates (#2414).
+
+
+def _destination(gen: _Generation, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
+    """The verified push destination of the admitted PR branch at ``expected``; None when unverifiable."""
+    target = gen.runtime.provider.push_target(gen.order, live, expected)
+    if target is not None and (target[0].head_ref != gen.order.head_ref or target[0].expected_oid != expected):
+        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    return target
+
+
+def _require_base(gen: _Generation) -> None:
+    """The live base tip must still be the order's verified ``base_oid``.
+
+    A moved base is never merged stale: the owner settles, and the poller's
+    bounded mergeability triage binds a new order to the new tip.
+    """
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    if tip != gen.order.base_oid:
+        raise PRPublishRefused("base_moved", "the base branch moved after the order was verified")
+
+
+def _verified_base_tip(gen: _Generation, verified: str) -> str:
+    """PR repair's live base (#2414): the exact base-ref tip, descending from ``verified``.
+
+    The tip is read from the provider's exact base ref of the PR repository and
+    fetched into the mirror as observed. Base history that no longer descends
+    from the last verified tip (rewritten or force-moved) is never merged.
+    """
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
+    if not _is_ancestor(gen.mirror, verified, tip):
+        raise PRPublishRefused("base_rewritten", "the base branch no longer descends from its verified tip")
+    return tip
+
+
+def _verified_update(gen: _Generation, expected: str, head: str) -> str:
+    """A base update is proven only by the observed head: trusted descent that contains base_oid."""
+    _trusted_move(gen, expected, head)
+    if not _is_ancestor(gen.mirror, gen.order.base_oid, head):
+        raise PRPublishRefused("pr_head_moved", "the PR head moved without the verified base")
+    return head
+
+
+async def _update_branch(gen: _Generation, trusted_head: str) -> dict[str, Any]:
+    """Bring a clean PR up to date with GitHub's update-branch, pinned to the exact head.
+
+    Returns the protected record of the observed update. The controller, never
+    a builder or the triage turn, makes the call. The record is written before
+    the last base check and the call. A refused call leaves the PR unchanged
+    and the owner retryable. An accepted or unknown call that is not observed
+    yet stays ``publishing``: orphan recovery resolves it from the authoritative
+    branch, and it is never readmitted to request again.
+    """
+    runtime, order = gen.runtime, gen.order
+    live, lagged = _current_head(gen, trusted_head)
+    head = live["head_oid"]
+    if head != trusted_head:
+        # A later generation recognizes an update that landed by the same proof.
+        published = _verified_update(gen, trusted_head, head)
+        return _record_stage(gen, {"kind": "update_branch", "expected": trusted_head, "base": order.base_oid,
+                                   "generation": gen.generation, "sent_at": int(runtime.clock())},
+                             "acknowledged", published=published)
+    _have_head(gen, head, lagged=lagged)
+    if _is_ancestor(gen.mirror, order.base_oid, head):
+        raise PRPublishRefused("no_change", "the PR already contains the verified base")
+    attested = runtime.provider.handoff_attested(order, head)
+    if attested is False:
+        raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
+    if attested is not True:
+        raise PRPublishDeferred("the PR ownership attestation could not be verified")
+    if _destination(gen, live, head) is None:
+        raise PRPublishDeferred("the PR push destination could not be verified")
+    cas = _record_send(gen, {"kind": "update_branch", "expected": head, "base": order.base_oid})
+    _last_check(gen, cas, lambda: _require_base(gen))
+    accepted = runtime.provider.update_branch(gen.repo, gen.number, head)
+    if accepted is True:
+        cas = _record_stage(gen, cas, "sending", accepted=True)  # Queued at GitHub: never requested again.
+    observed = None
+    for attempt in range(UPDATE_BRANCH_POLLS if accepted is not False else 1):
+        if attempt:
+            await asyncio.sleep(UPDATE_BRANCH_POLL_SECONDS)
+        current = runtime.provider.live_pr(gen.repo, gen.number)
+        observed = current.get("head_oid") if isinstance(current, dict) else None
+        if observed not in (None, head):
+            break
+    if observed is None or observed == head:
+        if accepted is False:
+            _record_stage(gen, cas, "rejected")
+            raise _EffectRefused("the provider refused the branch update")
+        raise _SendPending("the branch update is not observed yet")
+    try:
+        published = _verified_update(gen, head, observed)
+    except PRPublishDeferred as exc:
+        if accepted is False:
+            raise
+        raise _SendPending("the branch update is not proven yet") from exc
+    return _record_stage(gen, cas, "acknowledged", published=published)
+
+
+async def _build(
+    gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
+    base_tip: str | None = None,
+) -> str:
+    """Run one ordinary builder generation and capture its candidate into the mirror.
+
+    ``base_oid`` (a conflicting-base order) is fetched into the checkout, the
+    builder is told to merge it unless ``start`` already contains it, and the
+    candidate must contain it, as for a moved head. ``base_tip`` is PR repair's
+    verified live base when it does not merge cleanly into ``start``: the
+    builder resolves that merge first, and the candidate must contain it.
+    """
+    from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
+    from .compute import cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .safe_git import ControllerGitPublication
+
+    runtime = gen.runtime
+    sequence = gen.next_sequence()
+    merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
+    checkout = create_pr_remediation_checkout(
+        gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
+        reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
+        extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
+    )
+    try:
+        # The reviewed request is unchanged; only the starting head (with the
+        # frozen CI edit limit rebound to it) and the controller's trusted
+        # merge instruction differ between generations.
+        limit = gen.order.ci_limit
+        order = replace(gen.order, head_oid=start,
+                        ci_limit=replace(limit, head_oid=start) if limit is not None else None)
+        prepared = prepare_pr_remediation_leaf(
+            order, checkout, backend=runtime.backend, home=runtime.home,
+            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
+        )
+        complete = await runtime.builder(prepared)
+        try:
+            cleanup_pr_remediation_evidence(checkout, prepared.projection)
+        except RuntimeError as exc:
+            raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
+        if not complete:
+            raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
+        fd = checkout.open()
+        try:
+            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
+        finally:
+            os.close(fd)
+        with publication:
+            candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
+            if not _OID.fullmatch(candidate):
+                raise PRPublishDeferred("the builder candidate is not an exact commit")
+            target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
+            publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
+    finally:
+        checkout.retire()
+    _resolve(gen.mirror, candidate)
+    if candidate == start:
+        raise PRPublishRefused("no_change", "the builder made no change")
+    if _git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
+        raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
+    for parent in filter(None, (start, merge_oid, base_oid, base_tip)):
+        if not _is_ancestor(gen.mirror, parent, candidate):
+            raise PRPublishRefused("unverified_merge", "the candidate does not contain its required parent")
+    # Markers a merge leaves are new relative to the start head. Diffing from
+    # the base would also show the PR's own lines and could flag legitimate
+    # marker-like text it adds.
+    for parent in filter(None, (start, merge_oid)):
+        _no_conflict_markers(gen.mirror, parent, candidate)
+    return candidate
+
+
+def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
+    diff = _git(mirror, "diff", "--no-ext-diff", "--no-color", "--unified=0", base, candidate).stdout
+    if _CONFLICT_MARKER.search(diff):
+        raise PRPublishRefused("unverified_merge", "the candidate adds unresolved conflict markers")
+
+
+def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
+    """Merge a verified commit into ``start`` in controller-owned Git; None when it conflicts."""
+    gen.merges += 1
+    with tempfile.TemporaryDirectory(dir=gen.runtime.metadata_root) as scratch:
+        work = Path(scratch) / "merge"
+        _git(Path(scratch), "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(gen.mirror), str(work))
+        _git(work, "checkout", "--quiet", "--detach", start)
+        for key in ("user.name", "user.email"):
+            value = _git(gen.mirror, "config", "--get", key, check=False).stdout.strip()
+            if value:
+                _git(work, "config", key, value)
+        merged = _git(work, "merge", "--no-ff", "--no-edit", other, check=False)
+        if merged.returncode:
+            return None
+        head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        _git(work, "push", "--quiet", "--no-verify", str(gen.mirror),
+             f"{head}:refs/worklink/pr/{gen.number}/merged-{gen.generation}-{gen.merges}")
+    for parent in (start, other):
+        if not _is_ancestor(gen.mirror, parent, head):
+            raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
+    return head
+
+
+async def _merge_moved(gen: _Generation, candidate: str, moved: str, *, base: bool = False) -> str:
+    """The controller merges a trusted moved head or verified base; a builder resolves any conflict."""
+    merged = _controller_merge(gen, candidate, moved)
+    if merged is not None:
+        return merged
+    return await (_build(gen, candidate, base_tip=moved) if base else _build(gen, candidate, merge_oid=moved))
+
+
+def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
+    """One combined command; with the repository's heavy-run script each leg takes its own lease."""
+    legs = []
+    for suite in suites:
+        for leg in suite.legs:
+            argv = ["env", *(f"{name}={value}" for name, value in leg.env), *leg.command] if leg.env else [*leg.command]
+            legs.append(shlex.join(["sh", "scripts/heavy_run.sh", *argv] if leased else argv))
+    return " && ".join(legs)
+
+
+async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
+    """Fresh exact-candidate proof through the path-addressed executor, before any CAS."""
+    from .checkout import create_pr_gate_checkout
+    from .compute import resolve_pr_remediation_suites
+    from .evidence import observe_evidence
+
+    runtime = gen.runtime
+    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    sequence = gen.next_sequence()
+    checkout = create_pr_gate_checkout(
+        gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
+        candidate_oid=candidate, candidate_tree=tree,
+    )
+    try:
+        # The allocator proved the exact candidate tree before any execution.
+        # Running the gate may refresh its index or add files; publication
+        # uses the mirror's object, never this checkout.
+        suites = resolve_pr_remediation_suites(gen.order, root=checkout.path)
+        leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
+        command = gate_command(suites, leased=leased)
+        from .compute import WorkSpec
+
+        spec = WorkSpec(
+            gen.number, sequence, f"https://github.com/{gen.repo}.git", candidate, checkout.branch, "", None,
+            command, "opencode", runtime.timeout_s, local_checkout=checkout.path,
+        )
+        started = datetime.now(UTC)
+        validation = await observe_evidence(
+            issue=gen.number, attempt=sequence, backend="opencode", branch=checkout.branch,
+            checkout=checkout.path, started_at=started, base_ref=base, backend_status="success",
+            test_command=command, gate_mode="local", work_spec=spec, compute=runtime.gate_compute,
+            builder_complete=True,
+        )
+        tests = validation.evidence.tests
+        if tests is None or not tests.observed or tests.cmd != command or tests.skipped_reason is not None:
+            raise PRPublishDeferred("the gate produced no fresh observed result for the exact command")
+        if tests.exit_code != 0:
+            raise PRPublishRefused("gate_failed", "the exact candidate failed its configured suites")
+        return {"command": command, "sequence": sequence, "tree": tree, "suites": [s.name for s in suites],
+                "status": validation.status}
+    finally:
+        checkout.retire()
+
+
+def _check_edit_limit(gen: _Generation, expected: str, candidate: str, base_tip: str | None = None) -> None:
+    """Recheck the frozen CI edit limit against the exact candidate before CAS.
+
+    When PR repair merged its verified live base, the candidate is measured
+    against a plain merge of that base into ``expected``, so only the builder's
+    own edits count. A conflict's resolution is the builder's edit: outside the
+    limit it still refuses.
+    """
+    limit = gen.order.ci_limit
+    if limit is None:
+        return
+    reference = expected
+    if base_tip is not None and not _is_ancestor(gen.mirror, base_tip, expected):
+        merged = _git(gen.mirror, "merge-tree", "--write-tree", "--no-messages", expected, base_tip, check=False)
+        lines = merged.stdout.splitlines()
+        if merged.returncode not in (0, 1) or not lines or not _OID.fullmatch(lines[0]):
+            raise PRPublishDeferred("the merged-base edit reference could not be computed")
+        reference = lines[0]
+    allowed = set(limit.requested_edit_paths) | set(limit.matched_paths)
+    changed = set(filter(None, _git(
+        gen.mirror, "diff", "--name-only", "--no-renames", reference, candidate,
+    ).stdout.splitlines()))
+    if not changed <= allowed:
+        raise PRPublishRefused("edit_limit", "the candidate changes paths outside the verified CI edit limit")
+
+
+def _publish(
+    gen: _Generation, live: dict[str, Any], expected: str, candidate: str, *, gate: dict[str, Any],
+    base: str | None,
+) -> dict[str, Any]:
+    """Full-ref CAS of the exact candidate; record intent first, re-observe unknown outcomes.
+
+    Local preparation (the publication checkout and its private Git metadata)
+    comes first. Then the protected record is written: everything the report
+    needs (the candidate, its conditional head, the gate evidence and any base
+    it merges). The live base check is the last step before the send; a
+    refusal there withdraws the unsent record.
+
+    After the send:
+    - an acknowledged push is finished from the record, whatever the PR read
+      shows;
+    - a definitive rejection (the lease or the provider) means nothing landed;
+    - an unknown outcome stays ``publishing`` until the branch resolves it.
+    Returns the record of a send that landed.
+    """
+    from .checkout import create_pr_gate_checkout
+    from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
+
+    runtime = gen.runtime
+    target = _destination(gen, live, expected)
+    if target is None:
+        raise PRPublishDeferred("the PR push destination could not be verified")
+    destination, credential = target
+    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+    try:
+        fd = checkout.open()
+        try:
+            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
+        finally:
+            os.close(fd)
+        with publication:
+            cas = _record_send(gen, {
+                "kind": "push", "expected": expected, "candidate": candidate, "gate": gate,
+                "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None,
+                "gated_base": base,  # A resend revalidates against it at its own write boundary.
+            })
+            _last_check(gen, cas, lambda: _final_base_check(gen, base))
+            try:
+                publication.push_existing_pr(destination, credential=credential, candidate_oid=candidate)
+            except ExistingPRPushRefusal as exc:
+                if exc.code is ExistingPRPushCode.PUSH_FAILED:
+                    outcome = "unknown"  # Timed out or unrecognized: the effect is unresolved.
+                else:
+                    cas = _record_stage(gen, cas, "rejected")
+                    if exc.code in {ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
+                                    ExistingPRPushCode.UNVERIFIABLE_LINEAGE}:
+                        raise PRPublishRefused(exc.code.value, str(exc)) from exc
+                    outcome = exc.code.value
+            else:
+                return _record_stage(gen, cas, "acknowledged")
+    finally:
+        checkout.retire()
+    observed = runtime.provider.live_pr(gen.repo, gen.number)
+    head = observed.get("head_oid") if isinstance(observed, dict) else None
+    if outcome == "unknown":
+        # Only the candidate on the PR or its branch resolves it now; a read of
+        # the old head may lag, so anything else stays pending.
+        if candidate in (head, _head_tip(runtime, gen.order)):
+            return _record_stage(gen, cas, "acknowledged")
+        raise _SendPending(f"the conditional update was not resolved ({outcome})")
+    if head == candidate:
+        return _record_stage(gen, cas, "acknowledged")
+    if head == expected or head is None:
+        raise PRPublishDeferred(f"the conditional update was refused ({outcome})")
+    raise _HeadRace(head)
+
+
+class _HeadRace(Exception):
+    def __init__(self, head: str) -> None:
+        super().__init__(head)
+        self.head = head
+
+
+class _BaseRace(Exception):
+    """The verified base moved after the gate; PR repair merges it and re-gates."""
+
+    def __init__(self, tip: str) -> None:
+        super().__init__(tip)
+        self.tip = tip
+
+
+def _comment(gen: _Generation, sha: str, body: str) -> dict[str, Any]:
+    marker = _COMMENT_MARKER.format(owner=gen.row["owner_id"], sha=sha)
+    existing = gen.runtime.provider.comments(gen.repo, gen.number)
+    if existing is None:
+        raise PRPublishDeferred("PR comments could not be read for an idempotent report")
+    if not any(marker in text for text in existing):
+        if not gen.runtime.provider.post_comment(gen.repo, gen.number, f"{marker}\n{body}"):
+            raise PRPublishDeferred("the PR report comment was not confirmed")
+    return {"marker": marker, "sha": sha}
+
+
+def _park(runtime: PRPublishRuntime, key: str, row: dict, sha: str) -> None:
+    repo, number = _key_parts(key)
+    update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], generation=row["launch_generation"],
+                    phase="parked_ci", ci={"head": sha, "deadline": int(runtime.clock()) + CI_PARK_SECONDS})
+
+
+def _publication_report(order: Any, cas: dict[str, Any]) -> str:
+    gate, published = cas["gate"], cas["candidate"]
+    merged = f" It merges the verified base `{cas['base']}`." if cas.get("base") else ""
+    return (
+        f"Worklink published remediation `{published}` to `{order.head_ref}` "
+        f"(conditional on `{cas['expected']}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
+        f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending."
+    )
+
+
+def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
+    """Finish a provider-confirmed CAS from its protected record: one report, the result, then CI.
+
+    The record was written before the CAS, so a generation that dies after the
+    CAS lands is finished by orphan recovery exactly as it would have finished
+    itself, and the next generation builds on the published head with its
+    gate evidence. A report that cannot be confirmed yet defers; the owner
+    stays ``publishing`` and is never readmitted to rebuild a landed candidate.
+    """
+    if cas.get("kind") == "update_branch":
+        published = cas.get("published")
+        if not isinstance(published, str) or not _OID.fullmatch(published):
+            raise PRPublishDeferred("the update record has no observed head")
+        comment = _comment(gen, published, (
+            f"Worklink brought `{gen.order.head_ref}` up to date with the verified base `{cas['base']}` "
+            f"through GitHub's update-branch, conditional on head `{cas['expected']}`. Hosted CI for "
+            f"`{published}` is pending."
+        ))
+        gen.update("publishing", comment=comment, result={
+            "published": published, "update_branch": {"expected": cas["expected"], "base": cas["base"]},
+        })
+        _park(gen.runtime, gen.key, gen.row, published)
+        return
+    if not isinstance(cas.get("gate"), dict) or not isinstance(cas.get("candidate"), str):
+        raise PRPublishDeferred("the publication record has no gate evidence")
+    published = cas["candidate"]
+    comment = _comment(gen, published, _publication_report(gen.order, cas))
+    gen.update("publishing", comment=comment, result={"published": published, "gate": cas["gate"]})
+    _park(gen.runtime, gen.key, gen.row, published)
+
+
+def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Resolve a recorded send: ``landed``, ``not_landed``, ``resend`` or ``pending``.
+
+    Only positive evidence causes a transition:
+    - landed: the record was acknowledged, or the candidate (or our verified
+      update) is on the PR or its branch, or a later head fetched exactly
+      contains it. A late landing of an earlier send is recognized here, from
+      the protected record, never as a foreign move; so is a landing of an
+      earlier send this one superseded (``priors``);
+    - not landed: the send was withdrawn or refused, the PR is closed, or the
+      branch moved off the expected head without our effect. Every send is
+      conditional on that exact head, so it can no longer land;
+    - resend: the branch is still at the expected head after the send has had
+      ``SEND_SETTLE_SECONDS`` to land. ``_resend`` decides whether a new write
+      may be made, through every check the original send made.
+    Anything inconclusive (an unavailable read, a lagging PR read, a head that
+    cannot be fetched or proven yet) stays pending for the next cycle.
+    """
+    stage = cas.get("stage", "sending")
+    if stage == "acknowledged":
+        return "landed", cas
+    if stage in {"withdrawn", "rejected", "not_landed"}:
+        return "not_landed", cas
+    runtime = gen.runtime
+    live = runtime.provider.live_pr(gen.repo, gen.number)
+    pr_head = live.get("head_oid") if isinstance(live, dict) else None
+    tip = _head_tip(runtime, gen.order)
+    expected = cas["expected"]
+    moved = [head for head in dict.fromkeys((tip, pr_head)) if head not in (None, expected)]
+    if cas.get("kind") == "update_branch":
+        verdicts = []
+        for head in moved:
+            try:
+                return "landed", _record_stage(gen, cas, "acknowledged",
+                                               published=_verified_update(gen, expected, head))
+            except PRPublishRefused:
+                verdicts.append(False)  # Not this owner's update.
+            except PRPublishDeferred:
+                verdicts.append(None)
+    else:
+        candidate = cas["candidate"]
+        verdicts = [head == candidate or _contains(gen, head, candidate) for head in moved]
+        if True in verdicts:
+            return "landed", _record_stage(gen, cas, "acknowledged")
+        for prior in cas.get("priors", ()):
+            # An earlier send superseded by a moved base landed instead: ours,
+            # finished from its own record (this send can no longer land).
+            landed = [head == prior["candidate"] or _contains(gen, head, prior["candidate"]) for head in moved]
+            if True in landed:
+                return "landed", _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged")
+            verdicts += landed
+    if isinstance(live, dict) and live.get("state") == "closed":
+        return "not_landed", _record_stage(gen, cas, "not_landed")
+    if tip is None or None in verdicts:
+        return "pending", cas  # Inconclusive: look again next cycle.
+    if tip != expected:
+        # The branch moved off the expected head without our effect; the
+        # conditional send can never land now.
+        return "not_landed", _record_stage(gen, cas, "not_landed")
+    if runtime.clock() - cas.get("sent_at", 0) >= SEND_SETTLE_SECONDS:
+        return "resend", cas
+    return "pending", cas
+
+
+def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Repeat an unseen send with the same compare-and-swap, only through the checks of a new write.
+
+    A resend is a new write: the destination and the applicable base are
+    revalidated. As in ``_publish``, the base is read last, after all
+    preparation (attestation, destination, checkout, capture) and the resend's
+    record, immediately before the write (``_resend_base``). A refusal there
+    writes nothing and keeps the earlier send's record, since that send may
+    still land; it is never withdrawn.
+    - A base-update order whose base moved settles stale (D6): nothing is
+      sent against a base this order did not verify.
+    - PR repair never re-sends a candidate gated against a base that has since
+      moved. The record is ``superseded`` (``rebase``): the owner readmits,
+      uncharged, and the next generation resumes from that candidate through
+      the normal merge-base and re-gate path. The superseded send may still
+      land; it is carried as a prior and recognized as ours if it does.
+
+    A push resend repeats the same candidate and lease
+    (``--force-with-lease=<ref>:<expected>``). Git checks the lease when it
+    updates the ref, so at most one of the original and its resends lands,
+    and none can once the branch leaves ``expected``.
+
+    GitHub queues an accepted update-branch and documents its
+    ``expected_head_sha`` check only when the request is made. An accepted
+    request is never requested again: only its landing, a moved head or base,
+    a closed PR, or the send's deadline resolves it. A request whose answer was
+    unknown is replayed, pinned to the same head, until GitHub accepts one.
+
+    The answer to a resend never resolves the earlier send, which may still
+    land. Accepted, refused or unknown, the owner stays ``publishing``: no
+    charge, no readmission. The record is updated before the call, so a crash
+    leaves it resolvable.
+    """
+    from .checkout import create_pr_gate_checkout
+    from .safe_git import ControllerGitPublication, ExistingPRPushRefusal
+
+    runtime, order = gen.runtime, gen.order
+
+    def resending() -> dict[str, Any]:
+        # Durable before the call: a fresh settle window, the count of resends.
+        return _record_stage(gen, cas, "sending", sent_at=int(runtime.clock()), resends=cas.get("resends", 0) + 1)
+
+    live = _live(gen)
+    if cas.get("kind") == "update_branch":
+        if cas.get("accepted"):
+            _require_base(gen)  # Nothing is written; a moved base still settles the order (D6).
+            return "pending", cas
+        attested = runtime.provider.handoff_attested(order, cas["expected"])
+        if attested is False:
+            raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
+        if attested is not True or _destination(gen, live, cas["expected"]) is None:
+            return "pending", cas
+        earlier, cas = cas, resending()
+        # The last read before the request: GitHub merges the base it holds when it applies it.
+        if (verdict := _resend_base(gen, earlier)) is not None:
+            return verdict
+        if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is True:
+            cas = _record_stage(gen, cas, "sending", accepted=True)
+        return "pending", cas
+    target = _destination(gen, live, cas["expected"])
+    if target is None:
+        return "pending", cas
+    candidate = _resolve(gen.mirror, cas["candidate"])
+    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+    try:
+        fd = checkout.open()
+        try:
+            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
+        finally:
+            os.close(fd)
+        with publication:
+            earlier, cas = cas, resending()
+            # The last read before the push, after checkout, capture and the record (as in _publish).
+            if (verdict := _resend_base(gen, earlier)) is not None:
+                return verdict
+            try:
+                publication.push_existing_pr(target[0], credential=target[1], candidate_oid=candidate)
+            except ExistingPRPushRefusal:
+                return "pending", cas  # Refused or unknown: the earlier send may still land.
+    finally:
+        checkout.retire()
+    return "landed", _record_stage(gen, cas, "acknowledged")
+
+
+def _resend_base(gen: _Generation, earlier: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """A resend's final base check, immediately before its write; None lets the write proceed.
+
+    Otherwise nothing is written, and the earlier send's record is kept as it
+    was, never withdrawn: that send may still land.
+    - PR repair whose base moved supersedes it (``rebase``): the next
+      generation merges the new tip and re-gates.
+    - An unobservable base keeps it pending.
+    - A base-update order whose base moved settles stale (D6).
+    """
+    if gen.order.base_update is None:
+        tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+        if not isinstance(tip, str) or not _OID.fullmatch(tip):
+            return "pending", _keep_earlier(gen, earlier)
+        if tip != earlier["gated_base"]:
+            return "rebase", _record_stage(gen, earlier, "superseded")
+        return None
+    try:
+        _require_base(gen)
+    except (PRPublishRefused, PRPublishDeferred):
+        _keep_earlier(gen, earlier)
+        raise
+    return None
+
+
+def _keep_earlier(gen: _Generation, earlier: dict[str, Any]) -> dict[str, Any]:
+    gen.update("publishing", cas=earlier)
+    return earlier
+
+
+def _resume_point(row: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Where PR repair resumes, and every earlier send of the owner that may still land.
+
+    A send superseded by a moved base resumes from its candidate. A later send
+    that was withdrawn or refused before it could land resumes from its own
+    candidate; the earlier sends it carried are still observed.
+    """
+    cas = row.get("cas") or {}
+    if cas.get("kind") != "push":
+        return None, []
+    if cas.get("stage") == "superseded":
+        return cas, [*cas.get("priors", ()), {key: value for key, value in cas.items() if key != "priors"}]
+    if cas.get("stage") in {"withdrawn", "rejected"} and cas.get("priors"):
+        return cas, list(cas["priors"])
+    return None, []
+
+
+def _landed_prior(gen: _Generation) -> dict[str, Any] | None:
+    """An earlier send of this owner that landed: on the PR, its branch, or under a later head."""
+    live = gen.runtime.provider.live_pr(gen.repo, gen.number)
+    heads = [head for head in dict.fromkeys((_head_tip(gen.runtime, gen.order),
+                                             live.get("head_oid") if isinstance(live, dict) else None))
+             if isinstance(head, str) and _OID.fullmatch(head)]
+    for prior in gen.priors:
+        if any(head == prior["candidate"] or _contains(gen, head, prior["candidate"]) for head in heads):
+            return prior
+    return None
+
+
+def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
+    return _finish(gen, _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged"))
+
+
+async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
+    """Drive one armed generation to parked CI, readmission or settlement."""
+    order = order_from_ledger(row["order"])
+    gen = _Generation(runtime, key, row, order, ensure_mirror(runtime, order))
+    try:
+        # The budget counts only the repair's own failures; the generation is a fence.
+        if row["charged"] >= MAX_GENERATIONS:
+            raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")
+        # The last head this owner may build on: the reviewed head, or its own
+        # previously published head (recorded only after the provider showed it).
+        trusted_head = (row.get("result") or {}).get("published") or order.head_oid
+        if order.base_update == "update_branch":
+            try:
+                cas = await _update_branch(gen, trusted_head)
+            except _SendPending:
+                return "publishing"  # Accepted or unknown: recovery resolves it from the branch.
+            return _finish(gen, cas)
+        # A conflicting-base order merges its verified base_oid (D6). PR repair
+        # (review and CI orders) merges the verified live base first and
+        # reconciles a base that moves again before publication (#2414).
+        repair = order.base_update is None
+        base = order.base_oid if order.base_update == "merge" else None
+        resume, gen.priors = _resume_point(row) if repair else (None, [])
+        if gen.priors and (landed := _landed_prior(gen)) is not None:
+            return _finish_prior(gen, landed)
+        live, lagged = _current_head(gen, trusted_head)
+        if live["head_oid"] == trusted_head:
+            _have_head(gen, trusted_head, lagged=lagged)
+        else:
+            _trusted_move(gen, trusted_head, live["head_oid"])
+        start, base_tip = trusted_head, None
+        if resume is not None:
+            # The candidate is already built; the race below merges the moved
+            # base into it and re-gates it (#2414).
+            candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
+        else:
+            if base is not None:
+                _require_base(gen)  # Spend no builder on an order whose base already moved.
+                fetch_base(gen.mirror, gen.number, order.base_ref, base)
+            elif repair:
+                base = _verified_base_tip(gen, order.base_oid)
+                if not _is_ancestor(gen.mirror, base, start):
+                    merged = _controller_merge(gen, start, base)
+                    if merged is None:
+                        base_tip = base  # Conflicts are remediation work: the builder merges first.
+                    else:
+                        start = merged
+            candidate = await _build(gen, start, base_oid=None if repair else base, base_tip=base_tip)
+        expected = trusted_head
+        for _race in range(MAX_HEAD_RACES + 1):
+            live, _ = _current_head(gen, expected)
+            if live["head_oid"] != expected:
+                _trusted_move(gen, expected, live["head_oid"])
+                candidate = await _merge_moved(gen, candidate, live["head_oid"])
+                expected = live["head_oid"]
+            if repair:
+                tip = _verified_base_tip(gen, base)
+                if not _is_ancestor(gen.mirror, tip, candidate):
+                    candidate = await _merge_moved(gen, candidate, tip, base=True)
+                base = tip
+            # Fresh proof of the exact candidate, then the frozen edit limit,
+            # both against the head the CAS is conditional on.
+            gate = await _gate(gen, candidate, expected)
+            _check_edit_limit(gen, expected, candidate, base if repair else None)
+            try:
+                cas = _publish(gen, _current_head(gen, expected)[0], expected, candidate, gate=gate, base=base)
+                break
+            except (_HeadRace, _BaseRace):
+                continue
+            except _SendPending:
+                return "publishing"  # Unknown outcome: recovery resolves it from the branch.
+        else:
+            raise PRPublishDeferred("the PR head or base kept moving; the bounded race is exhausted")
+        return _finish(gen, cas)
+    except PRPublishRefused as exc:
+        if gen.priors and (landed := _landed_prior(gen)) is not None:
+            return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
+        _settle(gen, "stale", code=exc.code, message=str(exc))
+        return f"refused:{exc.code}"
+    except PRPublishDeferred as exc:
+        # A system failure (an unavailable or unproven read, a provider error)
+        # retries next cycle without spending the budget; a refused effect does.
+        with contextlib.suppress(PRControlError):
+            _readmit(runtime, key, row, charge=isinstance(exc, _EffectRefused))
+        return "deferred"
+
+
+def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
+    """Finish a landed send from its record; it is never readmitted to rebuild or resend."""
+    try:
+        _finalize_publication(gen, cas)
+    except PRPublishDeferred:
+        return "publishing"  # Orphan recovery finishes the report from the protected record.
+    return "parked_ci"
+
+
+def _settle(gen: _Generation, disposition: str, *, code: str, message: str) -> None:
+    with contextlib.suppress(PRPublishDeferred):
+        _comment(gen, f"refused-{code}", f"Worklink stopped this PR remediation without publishing: {message}.")
+    gen.update("terminal", disposition=disposition, result={"refused": code})
+
+
+def observe_parked_ci(runtime: PRPublishRuntime) -> dict[str, str]:
+    """Free observation: a parked owner holds no slot and readmits fairly when repair is needed."""
+    outcomes = {}
+    for key, row in read_pr_ledger(runtime.home)["prs"].items():
+        if row["owner_kind"] != "pr" or row["phase"] != "parked_ci" or not (row.get("ci") or {}).get("head"):
+            continue
+        with owner_lock(runtime.home, key) as held:
+            if held:
+                outcomes[key] = _observe_one(runtime, key, row)
+    return outcomes
+
+
+def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
+    from ..forge import PRRemediationDeferred
+
+    repo, number = _key_parts(key)
+    order = order_from_ledger(row["order"])
+    sha = row["ci"]["head"]
+    gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
+    live = runtime.provider.live_pr(repo, number)
+    if isinstance(live, dict) and live.get("state") == "closed":
+        _readmit_parked(runtime, key, row)  # Confirmed: the next generation settles the closed PR.
+        return "readmitted"
+    current = isinstance(live, dict) and live.get("state") == "open" and live.get("head_oid") == sha
+    if not current:
+        # A PR read trailing the parked SHA while its branch is at it is a lag, not a move.
+        tip = _head_tip(runtime, order)
+        if tip not in (None, sha):
+            _readmit_parked(runtime, key, row)  # Confirmed: the branch moved off the parked SHA.
+            return "readmitted"
+        current = tip == sha
+    if not current:
+        # Inconclusive (no PR read, or a stale one with no branch read): stay
+        # parked and look again next cycle; only the park deadline ends it.
+        if row["ci"]["deadline"] <= runtime.clock():
+            _readmit_parked(runtime, key, row)
+            return "readmitted"
+        return "deferred"
+    attested = runtime.provider.handoff_attested(order, sha)
+    required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
+    try:
+        generation = runtime.provider.ci_generation(repo, sha)
+    except PRRemediationDeferred:
+        generation = None
+    names = {item["name"] for item in generation.effective_checks} if generation is not None else set()
+    # Only a proven failure is a reason to rebuild. Missing attestation, an
+    # unproven generation or a required check that has not reported waits,
+    # bounded by the park deadline.
+    if attested is True and generation is not None and generation.failed:
+        _readmit_parked(runtime, key, row, charge=True)  # The repair's own failure: charged.
+        return "readmitted"
+    if attested is True and required is not None and generation is not None and generation.green and required <= names:
+        with contextlib.suppress(PRPublishDeferred):
+            _comment(gen, f"ci-green-{sha}", f"Hosted CI is green for `{sha}`.")
+        gen.update("terminal", disposition="consumed", ci={**row["ci"], "outcome": "green"})
+        return "green"
+    if row["ci"]["deadline"] <= runtime.clock():
+        _readmit_parked(runtime, key, row)
+        return "readmitted"
+    return "deferred"
+
+
+def _readmit_parked(runtime: PRPublishRuntime, key: str, row: dict[str, Any], *, charge: bool = False) -> None:
+    """Readmit a parked owner; only a charged failure can exhaust the retry budget."""
+    repo, number = _key_parts(key)
+    try:
+        if charge and row["charged"] + 1 >= MAX_GENERATIONS:
+            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=True,
+                            generation=row["launch_generation"], phase="terminal", disposition="stale")
+        else:
+            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=charge,
+                            generation=row["launch_generation"], phase="queued")
+    except PRControlError:
+        pass
+
+
+def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, int, dict[str, Any]]:
+    """Wire the real daemon builder, path-addressed gate executor and GitHub provider."""
+    from ..forge import GitHubPRPublishProvider
+    from ..server import controller_identity_now
+    from .autonomy import make_claims, worklink_defaults
+    from .backends.opencode import OpenCodeBackend
+    from .backends.registry import BackendRegistry, WorklinkConfig
+    from .compute import LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
+    from .identities import get_identities
+
+    token = os.environ.get("GITHUB_TOKEN", "")
+    identity = controller_identity_now()
+    if not token or not identity:
+        raise RuntimeError("PR publication requires a GitHub token and a verified controller identity")
+    backend = BackendRegistry(WorklinkConfig.load(home / "worklink.yaml")).get("opencode")
+    if not isinstance(backend, OpenCodeBackend):
+        raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
+    compute = OpenCodeDaemonComputeBackend(report_home=home)
+
+    async def builder(prepared: Any) -> bool:
+        handle = await compute.launch(prepared.spec)
+        try:
+            result = await compute.wait(handle, prepared.spec.timeout_s)
+        finally:
+            await compute.cleanup(handle)
+        return bool(backend.interpret(prepared.work_order, result).builder_complete)
+
+    origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
+    metadata = home / ".mimir" / "cultivate" / "pr-publication"
+    metadata.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime = PRPublishRuntime(
+        home=home, provider=GitHubPRPublishProvider(token, home=home), backend=backend, builder=builder,
+        gate_compute=LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid),
+        origin_url=origin, identity_repo=repo, metadata_root=metadata,
+    )
+    return runtime, make_claims(home, agent_id="worklink-pr-drain"), worklink_defaults(home).max_concurrent, identity
+
+
+async def run_drain(runtime: PRPublishRuntime, *, claims: Any, cap: int,
+                    controller_identity: dict[str, Any]) -> str | None:
+    return await drain(runtime, claims=claims, cap=cap, controller_identity=controller_identity)
+
+
+def drain_needed(home: Path) -> bool:
+    """Whether the ready queue should kick a drain: any non-terminal PR owner."""
+    try:
+        state = read_pr_ledger(home, blocking=False)
+    except (OSError, PRControlError, ValueError):
+        return False
+    return any(row["owner_kind"] == "pr" and row["phase"] != "terminal" for row in state["prs"].values())
+
+
+async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
+    """One ready-queue kick: recover, observe parked CI for free, then run one armed owner."""
+    recover_orphaned_owners(runtime)
+    observe_parked_ci(runtime)
+    armed = arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)
+    if armed is None:
+        return None
+    key, row = armed
+    with owner_lock(runtime.home, key) as held:
+        if not held:
+            return None
+        return await run_generation(runtime, key, row)

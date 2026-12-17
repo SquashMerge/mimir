@@ -2921,19 +2921,17 @@ def test_designated_checkout_resumes_only_the_framework_attested_lease(
     assert not designated()
 
 
-@pytest.mark.parametrize("boundary", [
+_RETAINED_MERGE_BOUNDARIES = pytest.mark.parametrize("boundary", [
     None, "active", "preservation_failure", "unattested",
     "same_base_attested", "same_base_unattested",
 ])
-def test_owner_comment_checkout_resumes_attested_merge_after_live_base_moves(
-    tmp_path, monkeypatch, boundary,
-):
-    """Replay host precheckout, then the model's checkout (formerly grant_missing)."""
+
+
+def _retained_merge_after_live_base_moves(tmp_path, monkeypatch, boundary):
+    """A prior turn merged the then-live main without pushing; main may move again (#444)."""
     from mimir import access_control
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
-    from mimir.plugins.core import policy_scope
-    from mimir.plugins.manager import load_plugins
-    from mimir_cultivate import forge, repository
+    from mimir_cultivate import repository
 
     repo, prior = _repo_and_scope(tmp_path)
     root = tmp_path / "leases"
@@ -2965,24 +2963,15 @@ def test_owner_comment_checkout_resumes_attested_merge_after_live_base_moves(
         local_head: boundary not in {"unattested", "same_base_unattested", "preservation_failure"},
     })
     (lease.path / repository._METADATA).write_text(json.dumps(repository._metadata(lease)))
-    # A fresh owner-comment scope binds main's new tip, not PR base.sha.
+    # A fresh scope binds main's new tip, not PR base.sha.
     live_base = old_base
     if boundary not in {"same_base_attested", "same_base_unattested"}:
         (repo / "main.txt").write_text("second base advance\n")
         _git(repo, "commit", "-qam", "advance main again")
         live_base = _git(repo, "rev-parse", "HEAD")
         _git(repo, "push", "origin", "main")
-    snapshot = NormalizedPullRequestSnapshot(
-        repo=prior.canonical_repo, number=7, state="open", author=prior.principal,
-        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
-        head_sha=prior.observed_head_sha, base_ref="main", base_sha=old_base,
-    )
     monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *_: live_base)
     monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: prior.observed_head_sha)
-    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
-        get_pull_request_snapshot=lambda *_: snapshot, get_pull_request_identity=lambda *_: snapshot,
-        author_is_trusted=lambda *_: True,
-    ))
     if boundary == "active":
         monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths",
                             lambda: {lease.path})
@@ -2990,28 +2979,62 @@ def test_owner_comment_checkout_resumes_attested_merge_after_live_base_moves(
         def fail_preservation(*_args, **_kwargs):
             raise RuntimeError("cannot preserve bundle")
         monkeypatch.setattr(repository, "_preserve_checkout_head", fail_preservation)
-    policy = load_plugins(enable="cultivate").policy
-    authority = build_trigger_service_principal(
-        canonical="poller:github-activity", trigger="poller", profile="github",
-        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout", "repo_status"),
-        creation_path="test", policy=policy, poller_owner="cultivate",
+    return SimpleNamespace(
+        prior=prior, root=root, lease=lease, local_head=local_head,
+        old_base=old_base, live_base=live_base,
     )
-    item = dict(
-        event_type="issue_comment", repo=prior.canonical_repo, number=7,
-        author=prior.principal, actor="owner", author_is_trusted=True, pr_state="open",
+
+
+@_RETAINED_MERGE_BOUNDARIES
+def test_write_scope_checkout_resumes_attested_merge_after_live_base_moves(
+    tmp_path, monkeypatch, boundary,
+):
+    """#444's resume on a directly issued write scope: host precheckout, then the model's checkout.
+
+    The legacy write path stays live while MIMIR_PR_WRITE_RETIREMENT is off, so
+    its resume logic is covered here without poller ingress: since #2379 the
+    owner comment that used to issue this scope is review-only triage
+    (test_owner_comment_on_retained_merge_is_exact_head_review_only_triage).
+    """
+    from mimir import access_control
+    from mimir.plugins.core import policy_scope
+    from mimir.plugins.manager import load_plugins
+    from mimir_cultivate import forge, repository
+    from mimir_cultivate.policy import issue_repo_scope
+
+    retained = _retained_merge_after_live_base_moves(tmp_path, monkeypatch, boundary)
+    prior, root, lease = retained.prior, retained.root, retained.lease
+    local_head, old_base, live_base = retained.local_head, retained.old_base, retained.live_base
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=prior.canonical_repo, number=7, state="open", author=prior.principal,
         head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
-        head_sha=prior.observed_head_sha, base_ref="main", base_sha=live_base,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=old_base,
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lambda *_: snapshot, get_pull_request_identity=lambda *_: snapshot,
+        author_is_trusted=lambda *_: True,
+    ))
+    policy = load_plugins(enable="cultivate").policy
+    # The own-remediation write scope a trusted comment used to issue, bound
+    # to main's new tip rather than the retained lease's base.
+    scope = issue_repo_scope(
+        is_remediation=True, provenance=prior.provenance, canonical_repo=prior.canonical_repo,
+        canonical_root=prior.canonical_root, canonical_origin=prior.canonical_origin,
+        principal=prior.principal, event_type="issue_comment", pr_number=prior.pr_number,
+        head_repo=prior.head_repo, head_remote=prior.head_remote,
+        destination_ref=prior.destination_ref, observed_head_sha=prior.observed_head_sha,
+        base_ref=prior.base_ref, observed_base_sha=live_base,
+        pull_request_author=prior.principal,
+    )
+    assert {"repo.checkout", "repo.write", "repo.push"} <= scope.allowed_operations
+    assert not scope.pinned_review and scope.scope_id != prior.scope_id
+    state = RepoReviewState(scope)
+    labels = InformationFlowLabels()
+    auth = replace(
+        _auth(policy, state, True), ifc_labels=labels,
+        ifc_state=InformationFlowState(labels=labels), _plugin_slot_policy=policy,
     )
     with policy_scope(policy):
-        auth = create_auth_context(AgentEvent(
-            trigger="poller", channel_id="poller:github-activity",
-            service_principal=authority.canonical, service_authority=authority,
-            extra={"poller_name": "github-activity", "items": [item]},
-        ), enforce=True, policy=policy, ifc_labels=InformationFlowLabels())
-        state = auth.repo_review_state
-        scope = state.action_scope
-        assert "repo.checkout" in scope.allowed_operations
-        assert scope.observed_base_sha == live_base
         protocol = policy.scoped_actions["cultivate"]
         token = consume_scoped_pr_checkout(auth, scope, scope.owner)
         result = repository.checkout_scoped_pr(
@@ -3074,6 +3097,202 @@ def test_owner_comment_checkout_resumes_attested_merge_after_live_base_moves(
         assert access_control.pr_checkout_lease_attestation(
             auth, scope, state.checkout_lease,
         ).ok
+
+
+@_RETAINED_MERGE_BOUNDARIES
+def test_owner_comment_on_retained_merge_is_exact_head_review_only_triage(
+    tmp_path, monkeypatch, boundary,
+):
+    """Since #2379 an owner comment is review-only triage, whatever the retained merge's state.
+
+    Formerly (#444) github-activity's owner-comment item issued a write scope
+    whose checkout resumed the retained merge. github-activity is now the pinned
+    review issuer: that legacy item mints no write scope or checkout grant, and
+    the comment as the poller emits it (``pr_remediation_review``) is bound by
+    the framework to the exact PR head. Its disposable checkout never resumes,
+    refuses, preserves or bundles the retained repair; Worklink owns the edits.
+    """
+    import asyncio
+    import shlex
+
+    from mimir import event_logger, pollers as framework
+    from mimir.plugins.core import policy_scope
+    from mimir.plugins.manager import load_plugins
+    from mimir.tools.refusals import ToolPolicyRefusal
+    from mimir_cultivate import forge, repository
+
+    retained = _retained_merge_after_live_base_moves(tmp_path, monkeypatch, boundary)
+    prior, root, lease = retained.prior, retained.root, retained.lease
+    local_head, old_base, live_base = retained.local_head, retained.old_base, retained.live_base
+    head, repo_name = prior.observed_head_sha, prior.canonical_repo
+    recorded = (lease.path / repository._METADATA).read_text()
+
+    def retained_merge_untouched():
+        assert (lease.path / repository._METADATA).read_text() == recorded
+        assert _git(lease.path, "rev-parse", "HEAD") == local_head
+        assert not (root / repository._RECOVERY_DIRECTORY).exists()
+
+    policy = load_plugins(enable="cultivate").policy
+    protocol = policy.scoped_actions["cultivate"]
+    authority = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout", "repo_status"),
+        creation_path="test", policy=policy, poller_owner="cultivate",
+    )
+    args = {"repository": repo_name, "pull_request": 7}
+    item = dict(
+        event_type="issue_comment", repo=repo_name, number=7,
+        author=prior.principal, actor="owner", author_is_trusted=True, pr_state="open",
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=head, base_ref="main", base_sha=live_base,
+    )
+
+    def legacy_auth(payload):
+        return create_auth_context(AgentEvent(
+            trigger="poller", channel_id="poller:github-activity",
+            service_principal=authority.canonical, service_authority=authority,
+            extra={"poller_name": "github-activity", "items": [payload]},
+        ), enforce=True, policy=policy, ifc_labels=InformationFlowLabels())
+
+    # Offline provider: every GitHub read goes to this fixture.
+    monkeypatch.setattr(
+        event_logger, "_logger", event_logger.EventLogger(tmp_path / "events.jsonl", "test"),
+    )
+    monkeypatch.setenv("MIMIR_GITHUB_TRUSTED_BOT_LOGINS", "")
+    _git(prior.canonical_origin, "update-ref", "refs/pull/7/head", head)
+    url = f"https://github.com/{repo_name}/pull/7"
+    pr = {
+        "number": 7, "title": "Repair", "state": "open", "draft": False, "html_url": url,
+        "user": {"login": prior.principal}, "requested_reviewers": [],
+        "head": {"ref": prior.head_ref, "sha": head, "repo": {"full_name": repo_name}},
+        "base": {"ref": "main", "sha": old_base, "repo": {"full_name": repo_name}},
+    }
+    at = datetime.now(UTC).isoformat()
+    comment = {
+        "id": 101, "user": {"login": "owner"}, "body": "Bring in the latest main",
+        "created_at": at, "updated_at": at, "html_url": f"{url}#issuecomment-101",
+        "issue_url": f"https://api.github.com/repos/{repo_name}/issues/7",
+    }
+    calls = []
+
+    def http(endpoint, credential, **_kwargs):
+        calls.append(endpoint)
+        assert credential == "test-server-credential"
+        if endpoint == f"repos/{repo_name}/issues/comments/101":
+            return 200, comment
+        if endpoint == f"repos/{repo_name}/pulls?state=open&sort=created&direction=desc&per_page=100":
+            return 200, [pr]
+        if endpoint == f"repos/{repo_name}/pulls/7":
+            return 200, pr
+        if endpoint == f"repos/{repo_name}/git/ref/heads/main":
+            return 200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": live_base}}
+        if endpoint == f"repos/{repo_name}/collaborators/owner":
+            return 204, None
+        if endpoint.startswith(f"repos/{repo_name}/issues/7/comments?"):
+            return 200, [comment]
+        if endpoint.startswith(f"repos/{repo_name}/pulls/7/comments?"):
+            return 200, []
+        pytest.fail(f"unexpected GitHub HTTP endpoint: {endpoint}")
+
+    monkeypatch.setattr(framework, "_github_api_attestation", http)
+    client = forge.GitHubForgeClient(token="test-server-credential")
+    monkeypatch.setattr(
+        client, "_request", lambda _method, endpoint, **_: http(endpoint.lstrip("/"), client._token)[1],
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    with policy_scope(policy):
+        # Neither the legacy item nor its triage flag reaches the write resolver;
+        # the pinned issuer instead remembers that a fresh handoff is required.
+        for payload in (item, {**item, "pr_remediation_review": True}):
+            legacy = legacy_auth(payload)
+            assert legacy.repo_review_state is None and legacy.repo_pr_action_scope is None
+            assert legacy.repo_pr_scope_registry is None
+            assert not legacy.scoped_pr_grants._prelease
+            assert legacy.server_discovered_pr_states.refusal(repo_name, 7) == forge._FRESH_HANDOFF
+            assert not ToolRegistry().authorize_tool(
+                "repo_checkout", legacy, enforce=True, policy=policy, arguments=args,
+            ).allowed
+            # Neither host precheckout nor the model's checkout reaches the lease.
+            for runtime in (SimpleNamespace(context=legacy, pre_turn_checkout=True),
+                            SimpleNamespace(context=legacy)):
+                with pytest.raises(ToolPolicyRefusal) as refused:
+                    repository.checkout_scoped_pr(repo_name, 7, runtime)
+                assert str(refused.value) == forge._FRESH_HANDOFF
+            retained_merge_untouched()
+
+    # The same owner comment as _emit_own_feedback emits it, through the real
+    # framework attestation and server-side review binding.
+    emitted = dict(
+        prompt=f"Trusted feedback on open PR #7 on {repo_name}: Repair",
+        event_type="issue_comment", repo=repo_name, number=7, url=comment["html_url"],
+        author=prior.principal, actor="owner", pr_state="open", pr_remediation_review=True,
+        source_version=forge.remediation_feedback_version(comment),
+        pr_author_is_trusted=True, pr_author_trust_cause=None, head_repo=prior.head_repo,
+        head_remote="origin", head_ref=prior.head_ref, head_sha=head, base_ref="main",
+        base_sha=live_base, pr_draft=False,
+    )
+    script = tmp_path / "emit.py"
+    script.write_text(f"print({json.dumps(emitted)!r})\n", encoding="utf-8")
+    captured = []
+
+    async def enqueue(event, **_kwargs):
+        captured.append(event)
+        return True
+
+    config = framework.PollerConfig(
+        name="github-activity", command=f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}",
+        cron="* * * * *", skill_dir=tmp_path, persist_dir=tmp_path / "poller",
+        env={"GITHUB_TOKEN": "test-server-credential", "GITHUB_REPOS": repo_name},
+        pass_env=("MIMIR_GITHUB_SELF_LOGIN",), trust_source="github", authority=authority,
+    )
+    assert asyncio.run(framework.run_poller(config, enqueue=enqueue, home=tmp_path / "home")) == 1
+    [event] = captured
+    assert f"Review-only triage for {repo_name}#7 at {head}." in event.content
+    assert "Leave edits and publication to Worklink." in event.content
+    [attested] = event.extra["items"]
+    assert attested["pr_remediation_review"] is True and attested["actor"] == "owner"
+    retained_merge_untouched()
+    with policy_scope(policy):
+        auth = create_auth_context(event, enforce=True, policy=policy, ifc_labels=event.ifc_labels)
+        scope, state = auth.repo_pr_action_scope, auth.repo_review_state
+        assert scope is not None and state is not None, calls
+        assert scope.pinned_review and scope.provenance == "poller_payload"
+        assert scope.event_type == "issue_comment" and scope.checkout_ref == "refs/pull/7/head"
+        assert scope.observed_head_sha == head and scope.observed_base_sha == live_base
+        assert not {"repo.write", "repo.commit", "repo.push"} & scope.allowed_operations
+        assert _valid_scoped_pr_grant(
+            auth, scope.owner, RepoPRAction.CHECKOUT, protocol, scope, state,
+            tool_name="repo_checkout",
+        )
+        token = consume_scoped_pr_checkout(auth, scope, scope.owner)
+        result = repository.checkout_scoped_pr(
+            repo_name, 7, SimpleNamespace(context=auth, pre_turn_checkout=True),
+        )
+        review = state.checkout_lease
+        try:
+            # Host precheckout acquires a fresh disposable checkout of the exact head.
+            assert result["status"] == "checked_out", result
+            assert result["candidate_commits"] == () and result["head_sha"] == head
+            assert review.review_only and review.path != lease.path
+            assert _git(review.path, "rev-parse", "HEAD") == head
+            assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocol)
+            retained_merge_untouched()
+            # The model's checkout resumes that review checkout, not the retained merge.
+            auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (
+                (str(review.path), review.recovery_id), (),
+            )
+            assert _valid_scoped_pr_grant(
+                auth, scope.owner, RepoPRAction.CHECKOUT, protocol, scope, state,
+                tool_name="repo_checkout",
+            )
+            resumed = repository.checkout_scoped_pr(repo_name, 7, SimpleNamespace(context=auth))
+            assert resumed["status"] == "resumed" and resumed["path"] == str(review.path)
+            assert resumed["head_sha"] == head and resumed["candidate_commits"] == ()
+            assert state.checkout_lease is review
+            retained_merge_untouched()
+        finally:
+            if review is not None:
+                review.revoke()
 
 
 def test_budget_gate_resume_token_requires_the_framework_lease(policy, tmp_path, monkeypatch):
@@ -3412,14 +3631,26 @@ def test_trusted_poller_issues_checkout_grant_but_http_ingress_does_not(tmp_path
     from mimir.plugins.manager import load_plugins
 
     policy = load_plugins(enable="cultivate").policy
-    _root, authority, item = _github_scope_test_setup(
+    _root, github_activity, item = _github_scope_test_setup(
         tmp_path, monkeypatch, selected_policy=policy,
     )
-    event = AgentEvent(
-        trigger="poller", channel_id="poller:github-activity",
-        service_principal=authority.canonical, service_authority=authority,
-        extra={"poller_name": "github-activity", "items": [item]},
-    )
+    # Since #2379 poller:github-activity is the pinned review issuer: a legacy
+    # remediation item mints no write scope, while a review item still gets a
+    # checkout-only grant from the trusted poller.
+    def github_activity_event(payload):
+        return AgentEvent(
+            trigger="poller", channel_id="poller:github-activity",
+            service_principal=github_activity.canonical, service_authority=github_activity,
+            extra={"poller_name": "github-activity", "items": [payload]},
+        )
+
+    assert create_auth_context(
+        github_activity_event(item), policy=policy, enforce=True,
+    ).repo_pr_action_scope is None
+    event = github_activity_event({
+        **item, "event_type": "pr_opened", "author": "collaborator",
+        "author_is_trusted": True, "pr_author_is_trusted": True,
+    })
     trusted = create_auth_context(event, policy=policy, enforce=True)
     protocol = policy.scoped_actions["cultivate"]
     assert trusted.repo_pr_action_scope is not None

@@ -186,6 +186,10 @@ def add_pr_checkout_lease_reaper_job(
 
 async def _wake_reclaimed_pr_checkouts(scheduler: Any, lease_root: Path) -> None:
     """Deliver reclaim and operator-restore wakes using fresh forge authority."""
+    from .pr_write_retirement import write_retirement_active
+
+    if write_retirement_active():
+        return  # Retired: migration preserved the outbox; legacy wakes are not sent.
     from mimir.access_control import (
         builtin_trigger_service_principal, create_server_discovered_heartbeat_scope,
         is_configured_github_repo,
