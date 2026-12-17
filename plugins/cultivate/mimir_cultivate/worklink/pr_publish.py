@@ -286,6 +286,8 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     - one proven not to have landed readmits, without charging the budget;
     - one still unseen after its settle window is resent with the same
       compare-and-swap (``_resend``);
+    - one still positively not applied at its deadline (``CI_PARK_SECONDS``
+      after the first send) settles for re-triage, without charge;
     - anything inconclusive (or a report that cannot be confirmed yet) stays
       ``publishing`` and is observed again next cycle.
     A running owner never sent anything and readmits, without charge.
@@ -303,6 +305,12 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
                     outcome, cas = _resolve_send(gen, cas)
+                    if outcome == "resend" and runtime.clock() >= cas["deadline"]:
+                        # Positively still at the expected head at the deadline: GitHub dropped the
+                        # request, or every resend was refused. Nothing blocks and nothing is charged:
+                        # the owner settles for re-triage, and the next order's own proof recognizes a
+                        # late landing as ours.
+                        raise PRPublishRefused("send_not_applied", "the send was not applied before its deadline")
                     if outcome == "resend":
                         outcome, cas = _resend(gen, cas)
                     if outcome == "landed":
@@ -455,8 +463,15 @@ class _SendPending(Exception):
 
 
 def _record_send(gen: _Generation, fields: dict[str, Any]) -> dict[str, Any]:
-    """Durable send intent, written before the last check and the send itself."""
-    cas = {**fields, "generation": gen.generation, "stage": "sending", "sent_at": int(gen.runtime.clock())}
+    """Durable send intent, written before the last check and the send itself.
+
+    ``deadline`` (the CI park's ``CI_PARK_SECONDS``, from this first send;
+    resends never extend it) bounds how long a send that is positively not
+    applied can hold the owner.
+    """
+    now = int(gen.runtime.clock())
+    cas = {**fields, "generation": gen.generation, "stage": "sending", "sent_at": now,
+           "deadline": now + CI_PARK_SECONDS}
     if gen.priors:
         cas["priors"] = gen.priors  # Still observed: any of them may land.
     gen.update("publishing", cas=cas)
@@ -1009,8 +1024,8 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     GitHub queues an accepted update-branch and documents its
     ``expected_head_sha`` check only when the request is made. An accepted
     request is never requested again: only its landing, a moved head or base,
-    or a closed PR resolves it. A request whose answer was unknown is replayed,
-    pinned to the same head, until GitHub accepts one.
+    a closed PR, or the send's deadline resolves it. A request whose answer was
+    unknown is replayed, pinned to the same head, until GitHub accepts one.
 
     The answer to a resend never resolves the earlier send, which may still
     land. Accepted, refused or unknown, the owner stays ``publishing``: no

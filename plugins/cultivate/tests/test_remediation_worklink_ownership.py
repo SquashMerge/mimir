@@ -1614,6 +1614,7 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
             "status": "passed"}
     cas = {"kind": "push", "expected": case.reviewed, "candidate": candidate, "generation": row["launch_generation"],
            "base": None, "gated_base": case.order.base_oid,
+           "deadline": int(time.time()) + pr_publish.CI_PARK_SECONDS,
            **({} if observed == "candidate_without_gate" else {"gate": gate})}
     ownership.update_pr_owner(case.home, _SLUG, 31, owner_id="delivery-1", generation=row["launch_generation"],
                               phase="publishing", cas=cas)
@@ -3172,6 +3173,99 @@ async def test_pr_remediation_publish_queued_update_is_never_requested_again(pub
     published = case.provider.head()
     assert row["result"]["published"] == published and _parents(case, published) == [case.reviewed, base]
     assert github.calls == requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["update_branch_dropped", "update_branch_replays_refused", "push_resends_refused"])
+async def test_pr_remediation_publish_unapplied_send_settles_at_its_deadline(publish_case, monkeypatch, kind):
+    """A send still not applied at its deadline settles for re-triage, uncharged: nothing blocks.
+
+    GitHub silently dropped the accepted request, or every resend was refused,
+    and the branch is still positively at the expected head. The deadline is
+    the CI park's ``CI_PARK_SECONDS`` from the first send; resends never extend
+    it. Until then nothing changes. At the deadline the owner settles stale
+    without charge or a further request, so a new triage binds a new order.
+    That order's own proof recognizes a late landing of the dropped request as
+    ours: one report, no second request.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    if kind.startswith("update_branch"):
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "late" if kind == "update_branch_dropped" else "unknown")
+
+        def update_branch(repo, number, expected_head):
+            if github.calls:
+                github.calls.append(expected_head)
+                return False  # Every replay is refused.
+            return github(repo, number, expected_head)
+
+        case.provider.update_branch = update_branch
+        requests = github.calls
+    else:
+        requests = _unknown_first_push(case, monkeypatch,
+                                       resend_code=safe_git.ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED)
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    record = case.row()["cas"]
+    deadline = record["deadline"]
+    assert deadline == record["sent_at"] + pr_publish.CI_PARK_SECONDS
+    # Before the deadline nothing changes. A resend just before it refreshes only its own settle
+    # window, never the deadline.
+    for moment in (record["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1, deadline - 1):
+        clock[0] = moment
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+        assert row["cas"]["deadline"] == deadline
+    assert len(requests) == (1 if kind == "update_branch_dropped" else 3)
+    before = list(requests)
+    clock[0] = deadline + pr_publish.SEND_SETTLE_SECONDS
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]) == ("terminal", 0, {"refused": "send_not_applied"})
+    assert requests == before and case.provider.head() == case.reviewed  # No request at the deadline.
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    if kind != "update_branch_dropped":
+        return
+    assert requests == [case.reviewed]  # Accepted: never requested again, before or at the deadline.
+    # A new triage binds a new order to the same head and base; then GitHub applies the dropped request.
+    order = replace(case.order, order_id="delivery-2")
+    assert ownership.admit_or_attach(case.home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
+                                     delivery_id="delivery-2", order=asdict(order),
+                                     expires=int(time.time()) + 3600) == "queued"
+    github.apply()
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    published = case.provider.head()
+    assert (row["owner_id"], row["phase"], row["charged"]) == ("delivery-2", "parked_ci", 0)
+    assert row["result"]["published"] == published and _parents(case, published) == [case.reviewed, base]
+    assert requests == [case.reviewed]  # Recognized by the new order's own proof: no second request.
+    assert len([text for text in case.provider.posted if "through GitHub's update-branch" in text]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_send_deadline_needs_a_positive_read(publish_case, monkeypatch):
+    """Past its deadline, an unreadable send never transitions; the first positive read settles it."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    _unknown_first_push(case, monkeypatch)
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    clock[0] = case.row()["cas"]["deadline"] + pr_publish.SEND_SETTLE_SECONDS
+    case.provider.observable = False  # gh is down: neither the PR nor its branch can be read.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["cas"]["stage"]) == ("publishing", 0, "sending")
+    case.provider.observable = True  # Positively still at the expected head: settled, uncharged.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]) == ("terminal", 0, {"refused": "send_not_applied"})
 
 
 @pytest.mark.asyncio
