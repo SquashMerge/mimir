@@ -55,6 +55,7 @@ from .models import (
     SourceKind,
 )
 from .poller_tracker import safe_adapter, safe_ref, safe_url
+from .public_handoff import TRIGGER as PUBLIC_HANDOFF_TRIGGER, PublicHandoff
 from .read_policy import (
     READ_RESOURCE_OPERATIONS,
     framework_large_tool_results_root,
@@ -8708,53 +8709,37 @@ def resolve_sink_target(
     return json.dumps(argv, ensure_ascii=True) if argv else None
 
 
-def approve_live_declassification(
-    auth_context: Any,
-    *,
-    turn_id: str | None,
-    sink_category: Any,
-    destination: Any,
-    reason: Any,
-) -> tuple[bool, str]:
-    """Approve one exact sink on the exact live admin request carrier."""
+def live_admin_approval_refusal(auth_context: Any, turn_id: str | None) -> str | None:
+    """Require the exact live carrier of an authenticated human admin request."""
     from ._context import get_current_turn
     from .models import AuthContext, InformationFlowState
 
     if not isinstance(auth_context, AuthContext):
-        return False, "missing_auth_context"
+        return "missing_auth_context"
     if "admin" not in auth_context.roles:
-        return False, "admin_required"
+        return "admin_required"
     principal = auth_context.principal
     canonical_principal = auth_context.canonical_principal
     if not isinstance(principal, str) or not principal.strip():
-        return False, "missing_authenticated_admin"
+        return "missing_authenticated_admin"
     if not isinstance(canonical_principal, str) or not canonical_principal.strip():
-        return False, "missing_authenticated_admin"
+        return "missing_authenticated_admin"
     if (
         auth_context.is_service
         or "service" in auth_context.roles
         or auth_context.service_authority is not None
         or any(value.strip().lower().startswith("service:") for value in (principal, canonical_principal))
     ):
-        return False, "service_identity_forbidden"
+        return "service_identity_forbidden"
     if (
         auth_context.trigger != "user_message"
         or auth_context.origin_trigger not in (None, "user_message", "acp_session")
         or auth_context.event_ingress is not None
     ):
-        return False, "user_origin_required"
-    if not isinstance(reason, str) or not reason.strip():
-        return False, "invalid_reason"
-    try:
-        category = SinkCategory(sink_category)
-    except (TypeError, ValueError):
-        return False, "unknown_sink_category"
-    normalized = normalize_sink_destination(category, destination)
-    if normalized is None:
-        return False, "malformed_destination"
+        return "user_origin_required"
     state = auth_context.ifc_state
     if not isinstance(state, InformationFlowState):
-        return False, "missing_ifc_state"
+        return "missing_ifc_state"
 
     turn = get_current_turn()
     if (
@@ -8765,67 +8750,100 @@ def approve_live_declassification(
         or not isinstance(getattr(turn, "auth_context", None), AuthContext)
         or turn.auth_context.ifc_state is not state
     ):
-        return False, "missing_live_turn"
+        return "missing_live_turn"
+    return None
+
+
+def audit_admin_sink_authorization(
+    auth_context: AuthContext, labels: InformationFlowLabels, *,
+    category: SinkCategory, destination: str, reason: str, **details: Any,
+) -> bool:
+    """Persist an exact-destination authorization using the existing IFC audit."""
+    source_labels = [
+        {
+            "principal": source.principal,
+            "domain": source.domain,
+            "domain_qualifier": source.domain_qualifier,
+            "resource_id": source.resource_id,
+            "bridge_instance": source.bridge_instance,
+            "sensitivity": source.sensitivity,
+            "authorized_principals": sorted(source.authorized_principals),
+            "source_kind": source.source_kind,
+            "integrity": source.integrity,
+            "integrity_effect": source.integrity_effect,
+        }
+        for source in sorted(
+            labels.sources,
+            key=lambda item: (
+                str(item.domain),
+                (item.domain_qualifier is not None, item.domain_qualifier or ""),
+                str(item.resource_id), str(item.principal), str(item.sensitivity),
+            ),
+        )
+    ]
+    try:
+        from .event_logger import log_durable_event_sync
+
+        log_durable_event_sync(
+            "ifc_declassification",
+            source_labels=source_labels,
+            labels=sorted(labels.labels),
+            source_channels=sorted(labels.source_channels),
+            authenticated_admin={
+                "principal": auth_context.principal,
+                "canonical_principal": auth_context.canonical_principal,
+                "roles": sorted(auth_context.roles),
+            },
+            reason=reason,
+            destination=destination,
+            sink_category=category.value,
+            policy_version=IFC_POLICY_VERSION,
+            outcome="approved",
+            **details,
+        )
+    except Exception as exc:
+        log.warning("ifc authorization audit failed: %s", type(exc).__name__)
+        return False
+    return True
+
+
+def approve_live_declassification(
+    auth_context: Any,
+    *,
+    turn_id: str | None,
+    sink_category: Any,
+    destination: Any,
+    reason: Any,
+) -> tuple[bool, str]:
+    """Approve one exact sink on the exact live admin request carrier."""
+    refusal = live_admin_approval_refusal(auth_context, turn_id)
+    if refusal is not None:
+        return False, refusal
+    if not isinstance(reason, str) or not reason.strip():
+        return False, "invalid_reason"
+    try:
+        category = SinkCategory(sink_category)
+    except (TypeError, ValueError):
+        return False, "unknown_sink_category"
+    normalized = normalize_sink_destination(category, destination)
+    if normalized is None:
+        return False, "malformed_destination"
 
     def durable_audit(
         labels: InformationFlowLabels, issued_at: float, expires_at: float,
     ) -> bool:
-        source_labels = [
-            {
-                "principal": source.principal,
-                "domain": source.domain,
-                "domain_qualifier": source.domain_qualifier,
-                "resource_id": source.resource_id,
-                "bridge_instance": source.bridge_instance,
-                "sensitivity": source.sensitivity,
-                "authorized_principals": sorted(source.authorized_principals),
-                "source_kind": source.source_kind,
-                "integrity": source.integrity,
-                "integrity_effect": source.integrity_effect,
-            }
-            for source in sorted(
-                labels.sources,
-                key=lambda item: (
-                    str(item.domain),
-                    (item.domain_qualifier is not None, item.domain_qualifier or ""),
-                    str(item.resource_id), str(item.principal),
-                    str(item.sensitivity),
-                ),
-            )
-        ]
-        try:
-            from .event_logger import log_durable_event_sync
+        return audit_admin_sink_authorization(
+            auth_context, labels, category=category, destination=normalized,
+            reason=reason.strip(), use_limit=1,
+            lifetime_seconds=DECLASSIFICATION_LIFETIME_SECONDS,
+            issued_at_monotonic=issued_at, expires_at_monotonic=expires_at,
+        )
 
-            log_durable_event_sync(
-                "ifc_declassification",
-                source_labels=source_labels,
-                labels=sorted(labels.labels),
-                source_channels=sorted(labels.source_channels),
-                authenticated_admin={
-                    "principal": principal,
-                    "canonical_principal": canonical_principal,
-                    "roles": sorted(auth_context.roles),
-                },
-                reason=reason.strip(),
-                destination=normalized,
-                sink_category=category.value,
-                policy_version=IFC_POLICY_VERSION,
-                outcome="approved",
-                use_limit=1,
-                lifetime_seconds=DECLASSIFICATION_LIFETIME_SECONDS,
-                issued_at_monotonic=issued_at,
-                expires_at_monotonic=expires_at,
-            )
-        except Exception as exc:
-            log.warning("ifc declassification audit failed: %s", exc)
-            return False
-        return True
-
-    approved = state.approve_sink_once(
+    approved = auth_context.ifc_state.approve_sink_once(
         fallback=auth_context.ifc_labels,
         sink_category=category.value,
         destination=normalized,
-        canonical_principal=canonical_principal,
+        canonical_principal=auth_context.canonical_principal,
         lifetime_seconds=DECLASSIFICATION_LIFETIME_SECONDS,
         durable_audit=durable_audit,
     )
@@ -10678,6 +10696,14 @@ class ToolRegistry:
             return auth
 
         service = get_trusted_service_from_auth_context(auth_context)
+        if getattr(auth_context, "trigger", None) == PUBLIC_HANDOFF_TRIGGER:
+            handoff = getattr(auth_context, "public_handoff", None)
+            if not isinstance(handoff, PublicHandoff) or not handoff.allows(tool_name, arguments or {}):
+                return finish(ToolAuthorization(
+                    tool_name=tool_name, decision=OperationDecision.RESOURCE_SCOPED,
+                    allowed=False, reason="public_handoff_scope_denied",
+                    enforcement_enabled=True, would_block=True,
+                ))
         if tool_name in {
             "read_file", "aread", "write_file", "edit_file", "replace_file",
             "ls", "als", "glob", "aglob", "grep", "agrep",
@@ -14523,6 +14549,10 @@ def can_resolve_forge_review_scope(
         and bool(principal)
         and "admin" in roles
     )
+    handoff_operator = (
+        trigger == PUBLIC_HANDOFF_TRIGGER and not is_service and ingress is None and "admin" in roles
+        and getattr(auth_context, "public_handoff", None) is not None
+    )
     poller_service = (
         trigger == "poller"
         and trusted_service is not None
@@ -14545,9 +14575,9 @@ def can_resolve_forge_review_scope(
             scheduled_service and not heartbeat_git_authority_enabled(trusted_service)
         )
     if stage == "fetch":
-        return operator_user or poller_service or heartbeat_git
+        return operator_user or handoff_operator or poller_service or heartbeat_git
     if stage == "accept":
-        return (heartbeat_git and bool(self_login) and pr_author == self_login) or operator_user or (
+        return (heartbeat_git and bool(self_login) and pr_author == self_login) or operator_user or handoff_operator or (
             poller_service
             and bool(self_login)
             and (
@@ -14833,6 +14863,23 @@ def create_auth_context(
         roles = access.roles if event_ingress is None else ()
         is_service = access.is_service
 
+    handoff = None
+    if event.trigger == PUBLIC_HANDOFF_TRIGGER:
+        # Do not carry the originating AuthContext, approvals, or roles forward.
+        # The bridge identity must still resolve to this exact admin at delivery.
+        carried = event.public_handoff
+        decision = authorize_action(event, resolver, admin=True, enforce=True)
+        if (
+            event_ingress is None
+            and isinstance(carried, PublicHandoff) and decision.allowed and not is_service
+            and carried.matches_delivery(event)
+            and decision.canonical_author == carried.requesting_admin
+        ):
+            handoff = carried
+            canonical, roles = decision.canonical_author, decision.roles
+        else:
+            roles = ()
+
     registered_service = (
         get_event_service_principal(event, policy=policy)
         if policy is not None else get_event_service_principal(event)
@@ -14908,7 +14955,7 @@ def create_auth_context(
              registered_service.authority_profile in _PR_REVIEW_SCOPE_AUTHORITY_PROFILES)
         and event_ingress is None and extra.get(HTTP_EVENT_INGRESS_EXTRA_KEY) is None
     )
-    if (operator_user or service_grants) and selected.scoped_actions:
+    if (operator_user or handoff is not None or service_grants) and selected.scoped_actions:
         scoped_pr_grants = ScopedPRGrants(
             canonical, (state.action_scope for state in repo_pr_scope_registry.review_states)
             if service_grants and repo_pr_scope_registry is not None else (),
@@ -15056,6 +15103,7 @@ def create_auth_context(
             else event.trigger
         ),
         origin_ref=event.source_id,
+        public_handoff=handoff,
         audience_provider=audience_provider,
         cross_platform_pull=cross_platform_pull,
         _plugin_slot_policy=policy if policy is not None else selected_policy_registry(),

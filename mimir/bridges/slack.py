@@ -912,6 +912,12 @@ class SlackBridge(Bridge):
             author_id=user_id,
             source_id=event.get("ts"),
             source="slack",
+            # In Slack event delivery "channel" identifies a public channel;
+            # "group", "im", "mpim", or missing metadata cannot attest this.
+            slack_public_message=(
+                channel_type == "channel" and not is_bot
+                and re.fullmatch(r"C[A-Z0-9]+", slack_channel) is not None
+            ),
             extra={
                 "bridge_instance": self.bridge_instance or (
                     "slack:" + hashlib.sha256(self.bot_token.encode()).hexdigest()[:16]
@@ -982,6 +988,21 @@ class SlackBridge(Bridge):
             self._inbound_claims.discard(source_id)
             if not accepted:
                 self._seen_ids.discard(source_id)
+
+    async def is_public_channel(self, channel_id: str) -> bool:
+        """Resolve an exact Slack destination; prefixes also cover private channels."""
+        channel = _channel_id_to_slack(channel_id)
+        if self._app is None or channel is None:
+            return False
+        try:
+            response = await self._app.client.conversations_info(channel=channel)
+        except SlackApiError:
+            return False
+        info = response.get("channel") or {}
+        return (
+            info.get("id") == channel
+            and info.get("is_channel") is True and info.get("is_private") is False
+        )
 
     def _release_inbound_claim(self, source_id: str | None) -> None:
         if source_id and source_id in self._inbound_claims:

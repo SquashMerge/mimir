@@ -210,7 +210,7 @@ def _names(value: str) -> frozenset[str]:
 
 
 _FLOWS = {
-    "neither": _names("""approve_declassification request_operator_approval write_todos
+    "neither": _names("""approve_declassification handoff_public_action request_operator_approval write_todos
         task hands_request_scope"""),
     "source": _names("""memory_query memory_get proposal_diff file_search
         get_turn bash_jobs_list bash_job_output fetch_channel_history list_channels
@@ -338,7 +338,7 @@ _CATALOG_OPEN = _names("""commitment_list memory_query memory_get web_search fet
 _CATALOG_RESOURCE = (_READ_RESOURCE_OPERATIONS | _WRITE_RESOURCE_OPERATIONS
                      | _names("hands_read"))
 _CATALOG_ADMIN = _names("""chainlink_issue_show operator_alert
-    approve_declassification list_channels list_schedules add_schedule
+    approve_declassification handoff_public_action list_channels list_schedules add_schedule
     set_schedule_priority set_schedule_cron remove_schedule reload_pollers open_proposal proposal_diff
     submit_proposal abandon_proposal request_mimir_update shell_exec bash_async
     bash_jobs_list bash_job_output task memory_store memory_propose
@@ -372,7 +372,7 @@ _WRITES_CODE_OR_STATE = (
         commitment_complete commitment_snooze commitment_dismiss request_mimir_update
         shell_exec bash_async Bash bash bash_exec execute aexecute
         shell hands_edit hands_shell hands_python download_files adownload_files
-        approve_declassification write_todos defer_injected_message task
+        approve_declassification handoff_public_action write_todos defer_injected_message task
         hands_request_scope send_message react
         post_message webhook ntfy_send operator_alert harness_auto_deliver
         harness_resend_nudge activity_panel_post activity_panel_edit""")
@@ -386,7 +386,7 @@ _WRITES_CODE_OR_STATE = (
 _RUNTIME_SURFACES = {
     "default": (
         ("mimir.tools.chainlink", "chainlink_issue_show"),
-        ("mimir.tools.registry", "approve_declassification request_operator_approval"),
+        ("mimir.tools.registry", "approve_declassification handoff_public_action request_operator_approval"),
         ("mimir.tools.memory", "memory_query memory_get"),
         ("mimir.tools.store", "memory_store"),
         ("mimir.tools.memory_propose", "memory_propose"),
