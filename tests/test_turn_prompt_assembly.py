@@ -2967,6 +2967,8 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("context_boundary", "mimir/acp/agent.py", "MimirAcpAgent.authenticate", "create_auth_context"): 1,
         ("context_boundary", "mimir/agent.py", "Agent.__init__", "ServerChannelAudienceProvider"): 1,
         ("context_boundary", "mimir/agent.py", "Agent._run_turn_impl", "create_auth_context"): 1,
+        # The handoff authenticates delivery again and starts with empty IFC state.
+        ("context_boundary", "mimir/agent.py", "Agent._run_public_handoff", "create_auth_context"): 1,
         ("context_boundary", "mimir/agent.py", "_create_turn_auth_context", "create_auth_context"): 1,
         ("context_rescope", "mimir/acp/agent.py", "MimirAcpAgent._auth_context_for", "replace"): 1,
         ("context_factory", "mimir/access_control.py", "create_auth_context", "AuthContext"): 1,
@@ -2997,6 +2999,10 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("producer", "mimir/agent.py", "Agent._assemble_usage_block", "_prompt_source_labels"): 1,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt", "_prompt_source_labels"): 6,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt.load_open_proposals", "_prompt_source_labels"): 1,
+        # The handoff labels only the original Slack envelope and the verified
+        # public issue target; neither producer imports the originating prompt.
+        ("producer", "mimir/agent.py", "Agent._enqueue_public_handoff", "SourceLabel"): 1,
+        ("producer", "mimir/agent.py", "Agent._check_public_handoff_target", "SourceLabel"): 1,
         ("producer", "mimir/agent.py", "Agent._select_recent_activity", "_prompt_source_labels"): 1,
         ("producer", "mimir/agent.py", "_auto_recall_source_labels", "SourceLabel"): 1,
         ("producer", "mimir/agent.py", "_initialize_ifc_labels", "SourceLabel"): 1,
