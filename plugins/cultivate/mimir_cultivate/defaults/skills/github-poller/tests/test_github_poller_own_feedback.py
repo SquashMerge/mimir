@@ -2268,6 +2268,171 @@ async def test_pr_remediation_dispatch_attaches_to_detached_leaf(fork_review, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
+    "pass", "fail", "timeout", "worker_error", "published", "root_busy",
+    "approved_after_offer", "inconsistent_review_head", "incomplete_reviews",
+])
+async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch, tmp_path, outcome):
+    import fcntl
+    from unittest.mock import AsyncMock, Mock
+
+    from mimir import repo_test_jobs
+    from mimir.models import InformationFlowLabels
+    from mimir_cultivate import forge, repository
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+    from tests.test_agent import _build_agent, _FakeAgent
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    model = _FakeAgent([])
+    agent = _build_agent(tmp_path, fake_agent=model)
+    agent._config = replace(
+        agent._config, access_control_enforced=True,
+        plugin_manager=SimpleNamespace(policy=api.policy, plugins=(), turn_preflight=None),
+    )
+    enqueue = AsyncMock(return_value=True)
+    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=lambda _: [])
+    wake = Mock()
+    agent._scheduler = SimpleNamespace(trigger_poller=wake)
+    agent._shell_completion_batch_seconds = 0
+    jobs = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", agent._on_repo_test_complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", jobs)
+    finish = asyncio.Event()
+
+    async def run(_job):
+        await finish.wait()
+        if outcome == "worker_error":
+            raise RuntimeError("fixture worker error")
+        return {"ok": outcome in {"pass", "published"}, "timed_out": outcome == "timeout"}
+
+    # A legacy test can still own the PR's checkout in-process. Exercise the
+    # real reservation, delivery, and finalization, with a stub test worker.
+    job = None
+    root_fd = None
+    if outcome == "root_busy":
+        root_fd = os.open(api.leases, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(root_fd, fcntl.LOCK_EX)
+    else:
+        reservation = object()
+        queued = jobs.enqueue(
+            repository=REPO, pull_request=372, head_sha="d" * 40, suite="focused",
+            selectors=(), channel_id="poller:github-activity", starting_turn_id="earlier-turn",
+            auth=None, labels=InformationFlowLabels(), run=run, grant_binding=reservation,
+        )
+        job = jobs.jobs[queued["job_id"]]
+
+    api.collaborators.add("third-reviewer")
+    items = []
+    api.review_rows = []
+    for review_id, reviewer in [(101, "collaborator"), (102, "assigner"), (103, "third-reviewer")]:
+        item, endpoint = api.feedback("pr_review", event_id=review_id, actor=reviewer)
+        api.records[endpoint]["state"] = item["state"] = "CHANGES_REQUESTED"
+        items.append(item)
+        api.review_rows.append(api.records[endpoint])
+    pending = api.control / "triage-deliveries-v1.json"
+
+    try:
+        # Exercise the enqueue ACK on both sides of the preflight refusal.
+        acknowledge = forge.acknowledge_remediation_delivery
+        with monkeypatch.context() as patch:
+            if outcome == "worker_error":
+                patch.setattr(forge, "acknowledge_remediation_delivery", lambda *_: None)
+            _, auth = await api.fire(items, expected=3)
+        binding = auth.repo_review_state.dispatch_binding
+        if outcome == "fail":
+            before = pending.read_bytes()
+            assert not forge.defer_remediation_review(replace(binding, delivery_transport=None), job_id=None)
+            assert not forge.defer_remediation_review(replace(binding, delivery_transport="wrong"), job_id=None)
+            assert not forge.defer_remediation_review(replace(binding, delivery_id="wrong"), job_id=None)
+            assert not forge.defer_remediation_review(replace(binding, feedback_state="COMMENTED"), job_id=None)
+            with pytest.raises(repository.RepoTestPendingRefusal):
+                repository.repo_checkout.func(REPO, 372, runtime=SimpleNamespace(context=auth))
+            assert pending.read_bytes() == before
+        for event in api.last_deliveries:
+            with policy_scope(api.policy):
+                await agent.run_turn(event)
+        if outcome == "worker_error":
+            acknowledge(api.home, (forge._triage_source(binding), binding.delivery_transport))
+        assert len(model.invocations) == 3
+        for call in model.invocations:
+            assert "framework deferred review" in str(call["state"])
+            assert "found nothing to remediate" not in str(call["state"])
+        deferred = list(json.loads(pending.read_text())["records"].values())
+        assert {row["checkout_deferral"]["review_id"] for row in deferred} == {101, 102, 103}
+        assert all(row["attempts"] == 0 and row["item"]["head_sha"] == api.head for row in deferred)
+
+        if job is not None:
+            api.now += 301
+            await api.fire()  # A poll while the original reservation is live.
+            finish.set()
+            await job.task
+            completion = enqueue.call_args.args[0]
+            assert completion.trigger == "repo_test_complete"
+            assert completion.extra["status"] == ("failed" if outcome == "worker_error" else "completed")
+            jobs.release_binding(reservation)  # Takeover may happen before publication.
+            assert jobs.pending_for_scope(REPO, 372) is None
+            await api.fire()  # Still allow the completion turn to act first.
+            wake.assert_not_called()
+            if outcome == "published":
+                api.pr["head"]["sha"] = api.alternate
+            with policy_scope(api.policy):
+                await agent.run_turn(completion)
+            wake.assert_called_once_with("github-activity", reason="repo_test_review_deferred")
+            assert all(row["attempts"] == 0 for row in json.loads(pending.read_text())["records"].values())
+        else:
+            os.close(root_fd)
+            root_fd = None
+
+        # The third reviewer approved; no new event is emitted for that review.
+        if outcome == "inconsistent_review_head":
+            api.review_rows[-1] = dict(api.review_rows[-1], commit_id=api.alternate)
+        else:
+            api.review_rows.append(dict(
+                api.review_rows[-1], id=104, state="APPROVED", submitted_at=api.stamp(api.now),
+            ))
+        if outcome == "pass":
+            api.base_tip = "b" * 40  # The published head and review stayed the same.
+        if outcome == "incomplete_reviews":
+            reviews_before_failure, api.review_rows = api.review_rows, None
+            await api.fire()
+            assert all(row["attempts"] == 0 for row in json.loads(pending.read_text())["records"].values())
+            api.review_rows = reviews_before_failure
+            api.now += 301
+        await api.fire(expected=0 if outcome == "published" else 2)
+        reviews = {}
+        for event in api.last_deliveries:
+            auth = api.authorize(event)
+            binding = auth.repo_review_state.dispatch_binding
+            if outcome == "pass":
+                assert binding.base_sha == api.base_tip
+            if outcome == "approved_after_offer" and binding.feedback_id == 101:
+                api.review_rows.append(dict(
+                    api.review_rows[0], id=105, state="APPROVED", submitted_at=api.stamp(api.now),
+                ))
+                result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+                assert result.status == "error", result.content
+                continue
+            result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+            assert result.status == "success", result.content
+            reviews[binding.feedback_id] = binding.delivery_id
+        ledger = read_pr_ledger(api.home)
+        expected = {"published": set(), "approved_after_offer": {102}}.get(outcome, {101, 102})
+        assert set(reviews) == expected
+        assert {row["status"] for row in ledger["deliveries"].values()} <= {"queued", "attached", "refused_stale"}
+        assert all(ledger["deliveries"][delivery]["status"] in {"queued", "attached"} for delivery in reviews.values())
+        api.now += 301
+        await api.fire()  # Settled or superseded reviews cannot be re-offered.
+        await api.fire()  # Remove records settled by the preceding live revalidation.
+        assert not json.loads(pending.read_text())["records"]
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+        await jobs.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
     "rejected", "failed", "ack_interrupted", "inconclusive", "partial_version", "stale",
     "partial_inline_commit", "partial_inline_location", "partial_review_commit", "partial_closing_base",
 ])

@@ -452,6 +452,15 @@ def build_turn_prompt(
                 json.dumps(checkout["preserved_prior_work"], sort_keys=True)[:4096],
             )
     for stop in prechecked_pr_stops:
+        if "review_id" in stop:
+            _add_labeled(
+                "Current PR remediation",
+                f"The framework deferred review #{stop['review_id']} on {stop['repository']} "
+                f"PR #{stop['pull_request']} (head `{stop['head_sha']}`) because the checkout "
+                "is busy. The review is queued for revalidation once the checkout is free. "
+                "End this turn without an operator alert.",
+            )
+            continue
         _add_labeled(
             "Current PR remediation",
             f"The framework found nothing to remediate on {stop['repository']} "
@@ -659,7 +668,12 @@ def build_turn_prompt(
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
-                "its publication policy. A completed run with observed counts and "
+                "its publication policy. Before publishing a retained repair, re-read "
+                "the PR's live changes-requested reviews and inline comments. Address "
+                "every still-blocking review on the published head, including feedback "
+                "received while the test was pending. Use only the authority of this turn; "
+                "the framework will re-offer deferred reviews still current after this turn. "
+                "A completed run with observed counts and "
                 "nonempty `failed_tests` blocks publication. If your repair caused the failure, "
                 "fix the code or test, re-run the focused tests, and continue when they pass. "
                 "Hold only with a class and evidence: unrelated pre-existing (same "

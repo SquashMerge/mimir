@@ -706,6 +706,8 @@ class GithubPRReviewBinding:
     source_proof: str | None = None
     ci_jobs: tuple[GithubCIFailureJob, ...] = ()
     source_stale: bool = False
+    delivery_transport: str | None = None
+    checkout_deferred: bool = False
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -4276,7 +4278,9 @@ async def run_poller(
                         if remediation_receipt is None:
                             binding = dataclasses.replace(binding, candidate_id=None)
                         else:
-                            binding = dataclasses.replace(binding, expires_at=expires_at)
+                            binding = dataclasses.replace(
+                                binding, expires_at=expires_at, delivery_transport=remediation_receipt[1],
+                            )
                             item["producer_delivery_key"] = item_extras.get("delivery_key")
                             item_extras["delivery_key"] = remediation_receipt[1]
                             presentation = (

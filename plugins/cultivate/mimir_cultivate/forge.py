@@ -2703,7 +2703,12 @@ def claim_remediation_delivery(
         if previous is not None:
             if retry_source is None:
                 return previous["expires"], None
-            if (previous["item"] != item or previous["delivery"] != binding.delivery_id
+            previous_item = previous["item"]
+            if previous.get("checkout_deferral"):
+                # The review is bound to the published head, not the old base
+                # tip. The new binding has independently verified the live base.
+                previous_item = {**previous_item, "base_sha": item["base_sha"]}
+            if (previous_item != item or previous["delivery"] != binding.delivery_id
                     or previous["proof"] != proof or previous.get("source_proof") != binding.source_proof
                     or previous.get("ci_jobs", []) != [asdict(job) for job in binding.ci_jobs]
                     or previous.get("actor") != binding.actor or previous.get("recipient") != binding.recipient
@@ -2738,6 +2743,8 @@ def claim_remediation_delivery(
             "indeterminate": previous.get("indeterminate", 0) if previous else 0,
             "noticed": False,
         }
+        if previous and previous.get("checkout_deferral"):
+            records[source]["checkout_deferral"] = previous["checkout_deferral"]
         files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
     return fixed_expiry, (source, transport)
 
@@ -2753,15 +2760,57 @@ def acknowledge_remediation_delivery(home: Path, receipt: tuple[str, str], *, ac
         record = records.get(source)
         if record is not None and record["transport"] == transport:
             record.update(attempts=record["attempts"] + int(accepted), transport=None, last_offer=int(_clock.time()))
+            if accepted and record["item"]["event_type"] == "pr_review":
+                record["accepted_transport"] = transport
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+
+
+def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | None) -> bool:
+    """Return this checkout-busy offer to the protected delivery queue, uncharged."""
+    from mimir.repo_test_jobs import get_registry
+    from .worklink.pr_ownership import protected_pr_lock
+
+    transport = binding.delivery_transport
+    if (binding.event_type != "pr_review" or binding.feedback_state != "CHANGES_REQUESTED"
+            or binding.feedback_id is None or transport is None):
+        return False
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        if files is None:
+            return False
+        records = _control_records(files, _REMEDIATION_DELIVERIES)
+        record = records.get(_triage_source(binding))
+        if record is None or record["delivery"] != binding.delivery_id:
+            return False
+        if record["transport"] != transport:
+            # The agent can see the refusal on either side of the enqueue ACK.
+            # Refund only this offer; a delayed or repeated deferral cannot
+            # release another offer or subtract from its attempts.
+            if record.get("accepted_transport") != transport:
+                return False
+            record["attempts"] -= 1
+        record.pop("accepted_transport", None)
+        # The next poll can offer it immediately once there is no lease holder.
+        due = int(_clock.time()) - _TRIAGE_RETRY_INTERVAL
+        record.update(
+            transport=None, last_offer=due, last_read=due,
+            checkout_deferral={"job_id": job_id, "review_id": binding.feedback_id},
+        )
+        files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+    test_jobs = get_registry()
+    job = test_jobs.jobs.get(job_id) if job_id and test_jobs is not None else None
+    if job is not None:
+        job.deferred_reviews = True
+    return True
 
 
 def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
     """Return only due hints; the caller must attest each as a new ingress."""
+    from mimir.repo_test_jobs import get_registry
     from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
 
     due, notices = [], []
     now = int(_clock.time())
+    test_jobs = get_registry()
     with protected_pr_lock(home, create=False) as files:
         if files is None:
             return due, notices
@@ -2791,7 +2840,15 @@ def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], 
                                                  attempts=record["attempts"],
                                                  indeterminate=record.get("indeterminate", 0))))
                 elif not record["noticed"] and due_at <= now and len(due) < 8:
-                    due.append((source, item))
+                    deferral = record.get("checkout_deferral")
+                    if deferral and test_jobs is not None:
+                        job = test_jobs.pending_for_scope(item["repo"], item["number"], include_completions=True)
+                        if job is not None:
+                            job.deferred_reviews = True
+                            continue
+                    due.append((source, {
+                        **item, "checkout_deferred_review": deferral["review_id"],
+                    } if deferral else item))
                     record["last_read"] = now
                     changed = True
         if changed:
@@ -2832,12 +2889,15 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
     try:
         actual, live_ref, oid, pr = _observed_dispatch_target(head, token, owned=owned)
         mergeable = _dispatch_mergeability(kind, pr)
+        deferral = record.get("checkout_deferral")
         stale = (pr["state"] == "closed" or actual != head or live_ref != base_ref
-                 or kind != "pr_changes_requested_stale" and oid != base_sha)
+                 or not deferral and kind != "pr_changes_requested_stale" and oid != base_sha)
         if not stale:
             try:
                 if kind in {"issue_comment", "pr_review_comment", "pr_review"}:
                     _dispatch_feedback(head, item, record["actor"], item.get("source_version"), token)
+                    if deferral:
+                        stale = not _deferred_review_is_current(head, deferral["review_id"], record["recipient"], token)
                 elif kind == "pr_ci_failure" and owned:
                     _require_current_ci(
                         _live_remediation_ci(head, token), record.get("source_proof"),
@@ -3865,6 +3925,14 @@ def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str) -> lis
     raise PRRemediationDeferred("incomplete PR review evidence")
 
 
+def _deferred_review_is_current(head: GithubPRHead, review_id: int, recipient: str, token: str) -> bool:
+    reviews = _remediation_pr_rows(head, "reviews", token)
+    return any(
+        row["id"] == review_id and row.get("commit_id") == head.head_sha
+        for row in remediation_blocking_reviews(reviews, recipient)
+    )
+
+
 def _reviewed_pr_base(home: Path, head: GithubPRHead, reviewed: str, review: dict) -> tuple[str, str] | None:
     """Use protected provider observations bracketing the submitted review."""
     from mimir.access_control import _valid_git_branch
@@ -4059,6 +4127,7 @@ def bind_remediation_review(
     feedback_text = ""
     actionable = True
     complete = False
+    checkout_deferred = item.get("checkout_deferred_review") is not None
     if kind in GITHUB_PR_FEEDBACK_TYPES:
         if not actor or actor == recipient:
             return None
@@ -4074,6 +4143,11 @@ def bind_remediation_review(
                           _feedback_head_bound(home, live, at, _source_key(head, kind, raw["id"], version)))
         matched = version is not None and item.get("source_version", version) == version
         actionable = matched and head_bound is True
+        if actionable and checkout_deferred:
+            try:
+                actionable = _deferred_review_is_current(head, raw["id"], recipient, token)
+            except PRRemediationDeferred:
+                actionable = False  # Incomplete listing; keep the durable retry pending.
         # An unmatched writable digest could describe an incomplete listing,
         # not a proven previous version. It cannot acknowledge the hint.
         complete = matched and head_bound is False
@@ -4173,7 +4247,8 @@ def bind_remediation_review(
         candidate_id=candidate_id, delivery_id=delivery_id, expires_at=expiry,
         derived_version=derived_version, ordinary_author=ordinary_author,
         discovery_complete=complete or actionable and configured is False, source_proof=source_proof,
-        ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale, **feedback_fields,
+        ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
+        checkout_deferred=checkout_deferred, **feedback_fields,
     )
     goal = {
         "pr_ci_failure": "Inspect the current failing checks and report whether they concern this PR.",
@@ -4252,6 +4327,10 @@ def _dispatch_live_review(
             raw = _dispatch_feedback(binding.head, {
                 "event_type": binding.event_type, "url": binding.feedback_url,
             }, binding.actor, binding.feedback_version, token)
+            if binding.checkout_deferred and not _deferred_review_is_current(
+                binding.head, binding.feedback_id, binding.recipient, token,
+            ):
+                raise _StaleRemediationSource("the deferred changes-requested review is no longer current")
             sources.append((binding.event_type, raw))
         elif not owned:
             raise _StaleRemediationSource(_FRESH_HANDOFF)

@@ -1175,6 +1175,11 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 **Admission and dispatch.**
 - An authenticated `worklink_run` decision admits a bounded `pr_remediation` order to the protected PR ledger (`<home>/.mimir/cultivate/pr-control`), or attaches it there.
 - The admitted order carries the reviewed head, the untrusted review and CI evidence, and the configured suites.
+- If checkout is busy, the protected triage queue retains the changes-requested review's PR,
+  published head and review ID without charging an attempt. Once the checkout is free, the
+  GitHub poller revalidates the review before re-offering it. The `repo_test` completion
+  turn wakes the poller on exit, regardless of the test outcome.
+  Settled deliveries and reviews superseded by a new published head are not re-offered.
 - CI evidence passes one proof gate (`forge.observe_remediation_ci`):
   - Actions jobs are identified by every run attempt's own job inventory;
   - cancellation is read per attempt;
