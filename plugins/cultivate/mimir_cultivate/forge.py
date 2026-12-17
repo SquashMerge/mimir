@@ -6,11 +6,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, NoReturn, Protocol
+from functools import cache
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
 from mimir.models import NormalizedPullRequestSnapshot
 from .policy import RepoPRActionScope
-from .review_checks import approval_blocker
+from .review_checks import (
+    ApprovalDecision, LocalVerifyAttestation, StarvedCIReview,
+    approval_blocker, approval_decision, local_verify_qualifier,
+)
+
+if TYPE_CHECKING:
+    from .repository import StarvedCIException
 
 
 class ForgeError(RuntimeError):
@@ -1339,6 +1346,149 @@ class GitHubForgeClient:
             ]
         )
 
+    @staticmethod
+    def _starved_ci_policy(repository: str) -> StarvedCIException | None:
+        from pathlib import Path
+
+        from yaml import YAMLError
+        from .repository import RepositoryInventory
+
+        home = os.environ.get("MIMIR_HOME", "").strip()
+        if not home:
+            return None
+        try:
+            config = RepositoryInventory.load(Path(home) / "repositories.yaml").repository(repository)
+        except (OSError, ValueError, YAMLError) as exc:
+            raise _ContentFreeForgeError(
+                "approval refused: repository review policy could not be read; next ordinary review event retries",
+            ) from exc
+        return config.starved_ci_exception if config is not None else None
+
+    def _queued_review_job_blocker(
+        self, repository: str, head: str, check: Mapping, *, min_queued_minutes: int,
+    ) -> str | None:
+        from .worklink.ci_gate import queued_runner_starvation_blocker
+
+        details_url = check.get("details_url")
+        match = re.fullmatch(
+            rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]{{0,19}})/job/([1-9][0-9]{{0,19}})",
+            details_url, re.I,
+        ) if isinstance(details_url, str) else None
+        check_id = check.get("id")
+        if match is None or type(check_id) is not int or check_id < 1:
+            return "CI queued check is not bound to a repository Actions job"
+        run_id, job_id = map(int, match.groups())
+        try:
+            job = self._request("GET", f"/repos/{repository}/actions/jobs/{job_id}")
+        except (ForgeError, requests.RequestException):
+            return "CI queued Actions job could not be read"
+        check_url = job.get("check_run_url") if isinstance(job, Mapping) else None
+        if (
+            not isinstance(job, Mapping) or job.get("id") != job_id or job.get("run_id") != run_id
+            or job.get("head_sha") != head or not isinstance(check_url, str)
+            or check_url.casefold() != f"https://api.github.com/repos/{repository}/check-runs/{check_id}".casefold()
+        ):
+            return "CI queued Actions job is not bound to the repository check and authorized head"
+        return queued_runner_starvation_blocker(
+            job, min_queued_minutes=min_queued_minutes, now=datetime.now(timezone.utc),
+        )
+
+    def _attestor_is_admin(self, repository: str, login: str, user_id: int) -> bool:
+        try:
+            permission = self._request("GET", f"/repos/{repository}/collaborators/{login}/permission")
+            user = permission.get("user") if isinstance(permission, Mapping) else None
+            return (
+                isinstance(user, Mapping) and user.get("id") == user_id
+                and isinstance(user.get("login"), str) and user["login"].casefold() == login.casefold()
+                and permission.get("permission") == "admin"
+                and self.author_is_trusted(repository, login) is True
+            )
+        except (ForgeError, requests.RequestException):
+            return False
+
+    def _qualifier_contains_head(self, repository: str, head: str, qualifier: str) -> bool:
+        try:
+            # The ancestry fields are on every page; file patches are only on
+            # page one and can exceed the adapter's response bound.
+            comparison = self._request(
+                "GET", f"/repos/{repository}/compare/{head}...{qualifier}?per_page=1&page=2",
+            )
+        except (ForgeError, requests.RequestException):
+            return False
+        merge_base = comparison.get("merge_base_commit") if isinstance(comparison, Mapping) else None
+        return (
+            isinstance(merge_base, Mapping) and merge_base.get("sha") == head
+            and comparison.get("status") == ("identical" if head == qualifier else "ahead")
+        )
+
+    def _local_verify_attestation(self, repository: str, number: int, head: str) -> LocalVerifyAttestation | str:
+        try:
+            comments = self._paginate(f"/repos/{repository}/issues/{number}/comments")
+        except (ForgeError, requests.RequestException):
+            return "CI local verify attestations could not be read"
+        blocker = "CI exception requires a passing local verify attestation"
+        admin_required = "CI local verify attestation requires a trusted repository admin"
+        ancestry_required = "CI attestation qualifier ancestry does not prove the authorized head"
+        is_admin = cache(self._attestor_is_admin)
+        for comment in reversed(comments):
+            comment_id = comment.get("id")
+            qualifier = local_verify_qualifier(comment.get("body"))
+            if qualifier is None or type(comment_id) is not int or comment_id < 1:
+                continue
+            user = comment.get("user")
+            login = user.get("login") if isinstance(user, Mapping) else None
+            user_id = user.get("id") if isinstance(user, Mapping) else None
+            if (
+                not isinstance(login, str) or not _REVIEWER.fullmatch(login)
+                or type(user_id) is not int or user_id < 1
+                or not is_admin(repository, login, user_id)
+            ):
+                if blocker != ancestry_required:
+                    blocker = admin_required
+                continue
+            if self._qualifier_contains_head(repository, head, qualifier):
+                return LocalVerifyAttestation(qualifier, comment_id)
+            blocker = ancestry_required
+        return blocker
+
+    def _review_ci(self, repository: str, head: str, *, all_check_runs: bool = False) -> tuple[object, object]:
+        check_runs = f"/repos/{repository}/commits/{head}/check-runs?per_page=100"
+        if all_check_runs:
+            # A queued rerun must not hide a completed failure on this head.
+            check_runs += "&filter=all"
+        try:
+            return (
+                self._request("GET", check_runs),
+                self._request("GET", f"/repos/{repository}/commits/{head}/status"),
+            )
+        except (ForgeError, requests.RequestException) as exc:
+            raise _ContentFreeForgeError(
+                "approval refused: CI checks could not be read; next ordinary review event retries live CI",
+            ) from exc
+
+    def _starved_approval(
+        self, repository: str, number: int, head: str, policy: StarvedCIException,
+    ) -> ApprovalDecision:
+        @cache
+        def attest() -> LocalVerifyAttestation | str:
+            return self._local_verify_attestation(repository, number, head)
+
+        evidence = StarvedCIReview(
+            policy.required_passing_checks,
+            lambda check: self._queued_review_job_blocker(
+                repository, head, check, min_queued_minutes=policy.min_queued_minutes,
+            ),
+            attest,
+        )
+        checks, statuses = self._review_ci(repository, head, all_check_runs=True)
+        decision = approval_decision(checks, statuses, expected_head=head, starved_ci=evidence)
+        if decision.attestation is not None:
+            # Comment, permission and Compare reads can take time. Recheck CI
+            # after them so a job that started or failed meanwhile still blocks.
+            checks, statuses = self._review_ci(repository, head, all_check_runs=True)
+            decision = approval_decision(checks, statuses, expected_head=head, starved_ci=evidence)
+        return decision
+
     def submit_review(
         self, scope: RepoPRActionScope, verdict: ReviewVerdict, body: str,
     ) -> ReviewProjection:
@@ -1357,16 +1507,17 @@ class GitHubForgeClient:
                 raise _ContentFreeForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
             if not isinstance(live, Mapping) or not isinstance(live.get("head"), Mapping) or live["head"].get("sha") != scope.observed_head_sha:
                 raise _ContentFreeForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
-            try:
-                checks = self._request(
-                    "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
-                )
-                statuses = self._request(
-                    "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status",
-                )
-                blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
-            except (ForgeError, requests.RequestException) as exc:
-                raise _ContentFreeForgeError("approval refused: CI checks could not be read; next ordinary review event retries live CI") from exc
+            checks, statuses = self._review_ci(repository, scope.observed_head_sha)
+            blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
+            if blocker and (policy := self._starved_ci_policy(repository)) is not None:
+                decision = self._starved_approval(repository, number, scope.observed_head_sha, policy)
+                if decision.blocker:
+                    raise _ContentFreeForgeError(
+                        f"approval refused: {decision.blocker}; next ordinary review event retries live CI",
+                    )
+                if decision.attestation is not None:
+                    body = f"{body}\n\n{decision.attestation.review_note()}"
+                blocker = None
             if blocker:
                 message = f"approval refused: {blocker}; next ordinary review event retries live CI"
                 if blocker in _CONTENT_FREE_APPROVAL_BLOCKERS:

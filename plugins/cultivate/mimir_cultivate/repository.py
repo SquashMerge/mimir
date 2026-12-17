@@ -56,6 +56,12 @@ class RepositoryTestSuite:
 
 
 @dataclass(frozen=True)
+class StarvedCIException:
+    min_queued_minutes: int
+    required_passing_checks: frozenset[str]
+
+
+@dataclass(frozen=True)
 class RepositoryConfig:
     slug: str
     root: Path
@@ -74,6 +80,7 @@ class RepositoryConfig:
     test_timeout_s: int | None = None
     build_output_dirs: tuple[str, ...] = ("target", "node_modules")
     base_update: Literal["required", "always"] = "required"
+    starved_ci_exception: StarvedCIException | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +359,26 @@ def _parse_test_suites(
     return tuple(suites)
 
 
+def _parse_starved_ci_exception(review: object, label: str) -> StarvedCIException | None:
+    if not isinstance(review, dict) or set(review) - {"starved_ci_exception"}:
+        raise ValueError(f"{label} must be a mapping with known review settings")
+    if "starved_ci_exception" not in review:
+        return None
+    label += ".starved_ci_exception"
+    exception = review["starved_ci_exception"]
+    if not isinstance(exception, dict) or set(exception) - {"min_queued_minutes", "required_passing_checks"}:
+        raise ValueError(f"{label} must be a mapping with known exception settings")
+    minutes = exception.get("min_queued_minutes", 90)
+    if type(minutes) is not int or minutes < 90:
+        raise ValueError(f"{label}.min_queued_minutes must be an integer of at least 90")
+    required = exception.get("required_passing_checks")
+    if not isinstance(required, list) or not required or any(
+        not isinstance(name, str) or not name.strip() for name in required
+    ):
+        raise ValueError(f"{label}.required_passing_checks must list passing check names for every platform")
+    return StarvedCIException(minutes, frozenset(required))
+
+
 def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
     if not isinstance(value, list | tuple):
         raise ValueError("repository inventory repositories must be a list")
@@ -425,6 +452,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         auto_review = item.get("auto_review", "all")
         if type(auto_review) is not str or auto_review not in ("all", "requested-only"):
             raise ValueError(f"{label}.auto_review must be 'all' or 'requested-only'")
+        starved_ci_exception = _parse_starved_ci_exception(item.get("review", {}), f"{label}.review")
         base_update = item.get("base_update", "required")
         if type(base_update) is not str or base_update not in ("required", "always"):
             raise ValueError(f"{label}.base_update must be 'required' or 'always'")
@@ -435,7 +463,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         from .worklink.build_outputs import validate_build_output_dirs
 
         build_output_dirs = validate_build_output_dirs(item.get("build_output_dirs", ["target", "node_modules"]))
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "base_update", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "base_update", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs", "review"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -456,6 +484,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 worklink_base=worklink_base,
                 review_tests=review_tests,
                 auto_review=auto_review,
+                starved_ci_exception=starved_ci_exception,
                 base_update=base_update,
                 worklink_gate=worklink_gate,
                 quick_gate_command=quick_gate_command,

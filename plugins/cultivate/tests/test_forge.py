@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -920,3 +921,397 @@ def test_pr_spec_strips_external_record(tmp_path, monkeypatch) -> None:
         "labels": ["worklink:armed"], "description": plain,
     }
     assert spec(plain)["description"] == plain
+
+
+class _StarvedReview:
+    prefix = "/repos/owner/repo"
+    head = "a" * 40
+    qualifier = "d" * 40
+    platforms = ["checks (ubuntu-latest)", "tests (ubuntu-latest)", "checks (macos-latest)"]
+    user = {"login": "supervisor", "id": 7}
+
+    def __init__(self, home):
+        self.home = home
+        self.live_head = self.head
+        self.checks = [
+            {"head_sha": self.head, "name": name, "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}}
+            for name in self.platforms
+        ]
+        self.jobs = {}
+        for job_id, name in [(42, "browser (macos-latest)"), (43, "tests (macos-latest)")]:
+            self.checks.append({
+                "head_sha": self.head, "name": name, "status": "queued", "conclusion": None,
+                "id": job_id, "details_url": f"https://github.com/owner/repo/actions/runs/81/job/{job_id}",
+            })
+            self.jobs[job_id] = {
+                "id": job_id, "run_id": 81, "head_sha": self.head, "status": "queued", "conclusion": None,
+                "check_run_url": f"https://api.github.com{self.prefix}/check-runs/{job_id}",
+                "created_at": self.queued_at(100), "steps": [], "runner_id": 0, "runner_name": "",
+            }
+        self.pending = self.checks[-1]
+        self.job = self.jobs[43]
+        self.older_checks = []
+        self.statuses = {"sha": self.head, "statuses": [], "total_count": 0}
+        self.comment = {"id": 123, "user": dict(self.user), "author_association": "OWNER"}
+        self.permission = {"permission": "admin", "user": dict(self.user)}
+        self.compare = {"status": "ahead", "merge_base_commit": {"sha": self.head}}
+        self.comments = [self.comment]
+        self.trusted = True
+        self.attest_to(self.qualifier)
+        self.on_compare = lambda: None
+        self.calls = []
+        self.posts = []
+
+    @staticmethod
+    def queued_at(minutes):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+    def attest_to(self, qualifier):
+        self.qualifier = qualifier
+        self.comment["body"] = (
+            "**Supervisor local-verify attestation**\n\n"
+            f"- **Qualifier:** `{qualifier}`\n"
+            "- **Local verify:** `./tools/verify` passed (CARGO_INCREMENTAL=0, medium lease)."
+        )
+
+    def configure(self, *, opted_in="owner/repo", min_minutes=90, required=None):
+        entries = [
+            {"slug": f"owner/{name}", "root": str(self.home / name), "mode": "rw",
+             "origin": f"https://github.com/owner/{name}.git", "base_branch": "main"}
+            for name in ("repo", "other")
+        ]
+        for entry in entries:
+            if entry["slug"] == opted_in:
+                entry["review"] = {"starved_ci_exception": {
+                    "min_queued_minutes": min_minutes,
+                    "required_passing_checks": self.platforms if required is None else required,
+                }}
+        (self.home / "repositories.yaml").write_text(json.dumps({"repositories": entries}))
+
+    def collaborator(self, path, token, **kwargs):
+        login = self.comment["user"]["login"]
+        assert token == "test"
+        assert path in {f"repos/owner/repo/collaborators/{login}", f"orgs/owner/memberships/{login}"}
+        return (204, None) if self.trusted else (404, None)
+
+    def request(self, method, path, **kwargs):
+        self.calls.append((method, path))
+        if (method, path) == ("POST", f"{self.prefix}/pulls/17/reviews"):
+            self.posts.append(kwargs["body"])
+            return {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", **kwargs["body"]}
+        assert method == "GET"
+        if path == f"{self.prefix}/pulls/17":
+            return {"head": {"sha": self.live_head}}
+        if path == f"{self.prefix}/commits/{self.head}/check-runs?per_page=100":
+            return {"check_runs": self.checks, "total_count": len(self.checks)}
+        if path == f"{self.prefix}/commits/{self.head}/check-runs?per_page=100&filter=all":
+            checks = self.checks + self.older_checks
+            return {"check_runs": checks, "total_count": len(checks)}
+        if path == f"{self.prefix}/commits/{self.head}/status":
+            return self.statuses
+        for job_id, job in self.jobs.items():
+            if path == f"{self.prefix}/actions/jobs/{job_id}":
+                return job
+        if path == f"{self.prefix}/issues/17/comments?per_page=50&page=1":
+            return self.comments
+        if path == f"{self.prefix}/collaborators/{self.comment['user']['login']}/permission":
+            return self.permission
+        if path == f"{self.prefix}/compare/{self.head}...{self.qualifier}?per_page=1&page=2":
+            self.on_compare()
+            return self.compare
+        pytest.fail(f"unexpected request: {method} {path}")
+
+    def approve(self):
+        return self.client.submit_review(_runtime().context.repo_pr_action_scope, ReviewVerdict.APPROVE, "reviewed")
+
+    def assert_refused(self, reason):
+        with pytest.raises(forge._ContentFreeForgeError, match=reason) as error:
+            self.approve()
+        assert "next ordinary review event retries" in str(error.value)
+        assert "secret upstream data" not in str(error.value)
+        assert not self.posts
+
+
+@pytest.fixture
+def starved_review(tmp_path, monkeypatch):
+    from mimir import pollers
+
+    state = _StarvedReview(tmp_path)
+    state.configure()
+    state.client = forge.GitHubForgeClient(token="test")
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(state.client, "_confirm_effect_identity", lambda scope: None)
+    monkeypatch.setattr(state.client, "_request", state.request)
+    monkeypatch.setattr(pollers, "_github_api_attestation", state.collaborator)
+    return state
+
+
+@pytest.mark.parametrize("same_commit", [False, True])
+def test_pr_submit_review_records_the_starved_exception(monkeypatch, starved_review, same_commit):
+    state = starved_review
+    if same_commit:
+        state.attest_to(state.head)
+        state.compare["status"] = "identical"
+    monkeypatch.setattr(forge, "_client", lambda scope: state.client)
+    result = forge.pr_submit_review.func("owner/repo", 17, ReviewVerdict.APPROVE, "reviewed", runtime=_runtime())
+    body = f"reviewed\n\nci-exception: starved-attested qualifier={state.qualifier} attestation=123"
+    assert result["body"] == body
+    assert state.posts == [{"commit_id": state.head, "event": "APPROVE", "body": body}]
+    assert ("GET", f"{state.prefix}/compare/{state.head}...{state.qualifier}?per_page=1&page=2") in state.calls
+    assert state.calls[-2:] == [
+        ("GET", f"{state.prefix}/pulls/17"), ("POST", f"{state.prefix}/pulls/17/reviews"),
+    ]
+
+
+@pytest.mark.parametrize("other_repo_opted_in", [False, True])
+def test_starved_exception_is_off_by_default_and_scoped(starved_review, other_repo_opted_in, monkeypatch):
+    state = starved_review
+    enabled = state.client._starved_ci_policy("owner/repo")
+    state.configure(opted_in="owner/other" if other_repo_opted_in else None)
+
+    def assert_default_block():
+        with pytest.raises(forge.ForgeError, match="CI checks not green"):
+            state.approve()
+        assert all("/commits/" in path or path.endswith("/pulls/17") for _, path in state.calls)
+        assert not state.posts
+
+    assert enabled is not None
+    assert_default_block()
+    # A permissive fallback or policy taken from another repository would approve.
+    if other_repo_opted_in:
+        from mimir_cultivate.repository import RepositoryInventory
+
+        original = RepositoryInventory.repository
+        monkeypatch.setattr(RepositoryInventory, "repository", lambda self, _: original(self, "owner/other"))
+    else:
+        monkeypatch.setattr(state.client, "_starved_ci_policy", lambda _: enabled)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        assert_default_block()
+
+
+def test_opted_in_repository_does_not_use_the_exception_when_ci_is_green(starved_review):
+    state = starved_review
+    for row in state.checks[-2:]:
+        row.update(status="completed", conclusion="success")
+    assert state.approve().body == "reviewed"
+    assert [path for _, path in state.calls if path.startswith(f"{state.prefix}/issues/")] == []
+
+
+def test_starved_approval_missing_attestation_refuses_and_retries(starved_review):
+    state = starved_review
+    state.comments.clear()
+    state.assert_refused("requires a passing local verify attestation")
+    state.comments.append(state.comment)
+    assert "ci-exception: starved-attested" in state.approve().body
+
+
+def test_starved_approval_refuses_the_pr_authors_say_so(starved_review):
+    state = starved_review
+    state.comment["user"]["login"] = "author"
+    state.permission = {"permission": "write", "user": dict(state.comment["user"])}
+    state.assert_refused("requires a trusted repository admin")
+    assert not any("/compare/" in path for _, path in state.calls)
+
+
+@pytest.mark.parametrize("target, field, value, reason, method, old, new", [
+    ("permission", "permission", "maintain", "trusted repository admin",
+     "_attestor_is_admin", 'permission.get("permission") == "admin"', "True"),
+    ("permission", "user", {"id": 8, "login": "supervisor"}, "trusted repository admin",
+     "_attestor_is_admin", 'and user.get("id") == user_id', ""),
+    ("permission", "user", {"id": 7, "login": "different"}, "trusted repository admin",
+     "_attestor_is_admin", 'and user["login"].casefold() == login.casefold()', ""),
+    ("compare", "merge_base_commit", {"sha": "e" * 40}, "qualifier ancestry",
+     "_qualifier_contains_head", 'and merge_base.get("sha") == head', ""),
+    ("compare", "status", "diverged", "qualifier ancestry",
+     "_qualifier_contains_head", 'and comparison.get("status") == ("identical" if head == qualifier else "ahead")', ""),
+    ("pending", "details_url", "https://github.com/other/repo/actions/runs/81/job/43", "repository Actions job",
+     "_queued_review_job_blocker", "{re.escape(repository)}", "{'(?:owner|other)/repo'}"),
+    ("job", "id", 44, "not bound to the repository check and authorized head",
+     "_queued_review_job_blocker", 'or job.get("id") != job_id', ""),
+    ("job", "run_id", 84, "not bound to the repository check and authorized head",
+     "_queued_review_job_blocker", 'or job.get("run_id") != run_id', ""),
+    ("job", "head_sha", "e" * 40, "not bound to the repository check and authorized head",
+     "_queued_review_job_blocker", 'or job.get("head_sha") != head', ""),
+    ("job", "check_run_url", "https://api.github.com/repos/other/repo/check-runs/43",
+     "not bound to the repository check and authorized head",
+     "_queued_review_job_blocker",
+     'or check_url.casefold() != f"https://api.github.com/repos/{repository}/check-runs/{check_id}".casefold()', ""),
+    ("comment", "id", None, "passing local verify attestation",
+     "_local_verify_attestation", " or type(comment_id) is not int or comment_id < 1", ""),
+])
+def test_starved_approval_forge_identity_and_ancestry_mutants(
+    monkeypatch, starved_review, target, field, value, reason, method, old, new,
+):
+    from test_ci_live_guards import mutate
+
+    getattr(starved_review, target)[field] = value
+    starved_review.assert_refused(reason)
+    mutate(monkeypatch, forge.GitHubForgeClient, method, old, new)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        starved_review.assert_refused(reason)
+
+
+def test_starved_approval_requires_existing_collaborator_trust(starved_review, monkeypatch):
+    from test_ci_live_guards import mutate
+
+    state = starved_review
+    state.trusted = False
+    state.assert_refused("trusted repository admin")
+    mutate(monkeypatch, forge.GitHubForgeClient, "_attestor_is_admin",
+           "and self.author_is_trusted(repository, login) is True", "")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        state.assert_refused("trusted repository admin")
+
+
+@pytest.mark.parametrize("path,method,reason", [
+    ("/collaborators/", "_attestor_is_admin", "trusted repository admin"),
+    ("/compare/", "_qualifier_contains_head", "qualifier ancestry"),
+])
+def test_starved_approval_refuses_unavailable_forge_attestation(
+    monkeypatch, starved_review, path, method, reason,
+):
+    from test_ci_live_guards import mutate
+
+    def request(http_method, endpoint, **kwargs):
+        if path in endpoint:
+            raise forge.ForgeError("secret upstream data")
+        return starved_review.request(http_method, endpoint, **kwargs)
+
+    monkeypatch.setattr(starved_review.client, "_request", request)
+    starved_review.assert_refused(reason)
+    mutate(monkeypatch, forge.GitHubForgeClient, method, "return False", "return True")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        starved_review.assert_refused(reason)
+
+
+@pytest.mark.parametrize("evidence,field", [("pending", "head_sha"), ("statuses", "sha")])
+def test_starved_approval_cannot_default_missing_head_to_authorized_head(
+    monkeypatch, starved_review, evidence, field,
+):
+    from mimir_cultivate import review_checks
+    from test_ci_live_guards import mutate
+
+    del getattr(starved_review, evidence)[field]
+    reason = "does not match the authorized head"
+    starved_review.assert_refused(reason)
+    mutate(monkeypatch, review_checks, "approval_decision",
+           "head_default = expected_head if starved_ci is None else None", "head_default = expected_head")
+    monkeypatch.setattr(forge, "approval_decision", review_checks.approval_decision)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        starved_review.assert_refused(reason)
+
+
+@pytest.mark.parametrize("field,value,reason,fn,old,new", [
+    ("runner_id", 321, "has a runner", "_runner_starved", 'and job["runner_id"] == 0', ""),
+    ("runner_id", False, "has a runner", "_runner_starved", 'type(job.get("runner_id")) is int and ', ""),
+    ("runner_name", "self-hosted", "has a runner", "_runner_starved", 'and job.get("runner_name") in ("", None)', ""),
+    ("steps", [{"status": "queued", "started_at": "2026-12-16T00:00:00Z"}], "has run steps",
+     "_runner_starved", "return False", "return True"),
+    ("steps", None, "lacks runner starvation evidence", "_runner_starved",
+     "and isinstance(steps, list) and all(", "or steps is None or isinstance(steps, list) and all("),
+    ("steps", [{"status": "queued", "completed_at": "2026-12-16T00:00:00Z"}], "has run steps",
+     "_runner_starved", 'and step.get("completed_at") is None', ""),
+    ("steps", [{"status": "queued", "conclusion": "failure"}], "has run steps",
+     "_runner_starved", 'and step.get("conclusion") is None', ""),
+    ("steps", [{"status": "unknown"}], "lacks runner starvation evidence",
+     "_runner_starved", 'step.get("status") == "queued" and ', ""),
+    ("steps", [{"status": []}], "runner starvation evidence is malformed",
+     "queued_runner_starvation_blocker", 'return "CI job runner starvation evidence is malformed"', "return None"),
+    ("status", "in_progress", "no longer queued", "queued_runner_starvation_blocker",
+     'job.get("status") != "queued" or ', ""),
+    ("conclusion", "failure", "no longer queued", "queued_runner_starvation_blocker",
+     ' or job.get("conclusion") is not None', ""),
+])
+def test_starved_approval_requires_live_unassigned_job_with_no_steps_run(
+    monkeypatch, starved_review, field, value, reason, fn, old, new,
+):
+    from mimir_cultivate.worklink import ci_gate
+    from test_ci_live_guards import mutate
+
+    starved_review.job[field] = value
+    starved_review.assert_refused(reason)
+    mutate(monkeypatch, ci_gate, fn, old, new)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        starved_review.assert_refused(reason)
+
+
+@pytest.mark.parametrize("min_minutes,age", [(90, 89), (120, 100)])
+def test_starved_approval_uses_configured_queue_threshold(starved_review, monkeypatch, min_minutes, age):
+    from mimir_cultivate.worklink import ci_gate
+    from test_ci_live_guards import mutate
+
+    state = starved_review
+    state.configure(min_minutes=min_minutes)
+    for job in state.jobs.values():
+        job["created_at"] = state.queued_at(age)
+    state.assert_refused("not been queued for the required time")
+    mutate(monkeypatch, ci_gate, "queued_runner_starvation_blocker",
+           "if queued_seconds < min_queued_minutes * 60:", "if False:")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        state.assert_refused("not been queued for the required time")
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "startup_failure"])
+def test_starved_approval_rechecks_for_failures_after_attestation(starved_review, monkeypatch, conclusion):
+    from test_ci_live_guards import mutate
+
+    state = starved_review
+    state.pending["name"] = "secret upstream data"
+    state.on_compare = lambda: state.pending.update(status="completed", conclusion=conclusion)
+    state.assert_refused("non-passing completed check")
+    state.pending.update(status="queued", conclusion=None)
+    mutate(monkeypatch, forge.GitHubForgeClient, "_starved_approval",
+           "if decision.attestation is not None:", "if False:")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        state.assert_refused("non-passing completed check")
+
+
+def test_queued_rerun_does_not_hide_a_failed_check(starved_review, monkeypatch):
+    from test_ci_live_guards import mutate
+
+    state = starved_review
+    state.older_checks.append({**state.pending, "id": 40, "status": "completed", "conclusion": "failure"})
+    state.assert_refused("non-passing completed check")
+    mutate(monkeypatch, forge.GitHubForgeClient, "_review_ci", "if all_check_runs:", "if False:")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        state.assert_refused("non-passing completed check")
+
+
+@pytest.mark.parametrize("change", ["head", "status"])
+def test_starved_approval_rechecks_live_pr_and_commit_status(starved_review, change):
+    state = starved_review
+    if change == "head":
+        state.on_compare = lambda: setattr(state, "live_head", "e" * 40)
+        with pytest.raises(forge._ContentFreeForgeError, match="reviewed PR head is no longer current"):
+            state.approve()
+        assert not state.posts
+    else:
+        state.on_compare = lambda: state.statuses.update(
+            statuses=[{"context": "secret upstream data", "state": "error"}], total_count=1,
+        )
+        state.assert_refused("non-passing commit status")
+
+
+@pytest.mark.parametrize("minimum,required", [(89, None), (True, None), (90, []), (90, [" "])])
+def test_starved_ci_exception_configuration_rejects_invalid_minimum_or_platforms(
+    starved_review, minimum, required,
+):
+    starved_review.configure(min_minutes=minimum, required=required)
+    starved_review.assert_refused("repository review policy could not be read")
+
+
+@pytest.mark.parametrize("minimum,required,old,new", [
+    (89, None, "if type(minutes) is not int or minutes < 90:", "if False:"),
+    (90, [], " or not required or any(", " or any("),
+])
+def test_starved_ci_config_mutants(monkeypatch, starved_review, minimum, required, old, new):
+    from mimir_cultivate import repository
+    from test_ci_live_guards import mutate
+
+    starved_review.configure(min_minutes=minimum, required=required)
+    reason = "repository review policy could not be read"
+    starved_review.assert_refused(reason)
+    mutate(monkeypatch, repository, "_parse_starved_ci_exception", old, new)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        starved_review.assert_refused(reason)
