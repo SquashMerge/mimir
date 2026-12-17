@@ -2999,9 +2999,9 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("producer", "mimir/agent.py", "Agent._assemble_usage_block", "_prompt_source_labels"): 1,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt", "_prompt_source_labels"): 6,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt.load_open_proposals", "_prompt_source_labels"): 1,
-        # The handoff labels only the original Slack envelope and the verified
+        # The handoff labels only the bridge-attested request text and the verified
         # public issue target; neither producer imports the originating prompt.
-        ("producer", "mimir/agent.py", "Agent._enqueue_public_handoff", "SourceLabel"): 1,
+        ("producer", "mimir/public_handoff.py", "slack_handoff_payload_labels", "SourceLabel"): 1,
         ("producer", "mimir/agent.py", "Agent._check_public_handoff_target", "SourceLabel"): 1,
         ("producer", "mimir/agent.py", "Agent._select_recent_activity", "_prompt_source_labels"): 1,
         ("producer", "mimir/agent.py", "_auto_recall_source_labels", "SourceLabel"): 1,
