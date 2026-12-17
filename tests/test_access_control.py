@@ -20777,6 +20777,9 @@ def test_non_acp_execution_decisions_are_unchanged(monkeypatch: pytest.MonkeyPat
         "hands_request_scope",
     }
     admin_catalog.add("memory_propose")
+    flows[access_control.ToolFlowDirection.NEITHER].add("handoff_public_action")
+    decisions[OperationDecision.ADMIN_REQUIRED].add("handoff_public_action")
+    admin_catalog.add("handoff_public_action")
     decisions[OperationDecision.ADMIN_REQUIRED].add("memory_propose")
     decisions[OperationDecision.RESOURCE_SCOPED].add("replace_file")
     decisions[OperationDecision.ADMIN_REQUIRED].add("set_schedule_cron")

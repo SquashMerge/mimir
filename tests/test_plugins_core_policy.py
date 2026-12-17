@@ -45,6 +45,7 @@ def test_all_frozen_core_descriptors_come_from_registrations() -> None:
         name: row for name, row in oracle["descriptors"].items()
         if name not in _retired_forge_and_repository(oracle)
     }
+    expected["handoff_public_action"] = expected["approve_declassification"]
     registry = core_policy_registry()
     assert registry.frozen
     assert len(oracle["descriptors"]) == 103
@@ -99,6 +100,7 @@ def test_core_flow_registration_includes_native_aliases_and_descriptorless_tools
     removed = _retired_forge_and_repository(expected) | {"mimir_get_turn"}
     expected = {name: flow for name, flow in expected["tables"]["flow"].items()
                 if name not in removed}
+    expected["handoff_public_action"] = "neither"
     assert dict(registry.flow) == expected
     assert set(policy._TOOL_FLOW_MAP) == set(expected)
     descriptorless = set(expected) - set(TOOL_DESCRIPTORS)

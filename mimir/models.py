@@ -11,6 +11,7 @@ import json
 import time
 import threading
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import InitVar, dataclass, field, fields as dataclass_fields
 from enum import StrEnum
 from pathlib import Path
@@ -19,11 +20,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 from pydantic import PlainSerializer
 
 if TYPE_CHECKING:
+    from .public_handoff import PublicHandoff
     from .channel_audience import ChannelAudienceProvider
     from .prompts import TurnTimeoutDisplay
     from .proposals import PollerProposalScope
 else:
     ChannelAudienceProvider = Any
+    PublicHandoff = Any
     TurnTimeoutDisplay = Any
     PollerProposalScope = Any
 
@@ -1047,6 +1050,17 @@ class IngestedURLState:
             return frozenset(self._urls)
 
 
+@dataclass(frozen=True)
+class SlackHandoffOrigin:
+    """Bridge-attested Slack message metadata, not generic event input."""
+
+    channel_type: str | None
+    channel_id: str
+    author: str
+    text: str = field(repr=False)
+    refusal: str | None = None
+
+
 @dataclass
 class AgentEvent:
     """Inbound event from a bridge, scheduler tick, or HTTP injection.
@@ -1100,6 +1114,9 @@ class AgentEvent:
     # ACL accumulated from the authoritative turns in a completed channel
     # session. Only the server-owned synthesis constructor sets this carrier.
     source_session_acl: "SessionACL | None" = None
+    # Typed bridge/internal metadata; generic /event never copies either field.
+    slack_handoff_origin: SlackHandoffOrigin | None = field(default=None, repr=False)
+    public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1241,6 +1258,7 @@ class AuthContext(_AuthContextAuthoritySlot):
     # model-facing tool arguments and cannot be changed after construction.
     origin_trigger: str | None = None
     origin_ref: str | None = None
+    public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
     # Mutable only through its monotonic merge API. Keeping this cell on the
     # frozen carrier lets later forked requests observe post-tool taint without
     # making identity, roles, or any authority field mutable.
@@ -1609,6 +1627,10 @@ class TurnContext:
         return replace(auth, plugin_slots=self.plugin_slots)
     # Server-owned chat trust delivery and ingress binding (never model arguments).
     operator_ingress_event: AgentEvent | None = None
+    enqueue_public_handoff: Callable[..., Awaitable[str]] | None = field(default=None, repr=False)
+    public_handoff_result: str | None = None
+    public_handoff_queued: bool = False
+    public_handoff_action_started: bool = False
     trust_notice_sender: Any = None
     trust_owner_loop: Any = None
     trust_cleared_notice: bool = False
