@@ -1007,7 +1007,11 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     """Repeat an unseen send with the same compare-and-swap, only through the checks of a new write.
 
     A resend is a new write: the destination and the applicable base are
-    revalidated at its boundary, exactly as before the original send.
+    revalidated. As in ``_publish``, the base is read last, after all
+    preparation (attestation, destination, checkout, capture) and the resend's
+    record, immediately before the write (``_resend_base``). A refusal there
+    writes nothing and keeps the earlier send's record, since that send may
+    still land; it is never withdrawn.
     - A base-update order whose base moved settles stale (D6): nothing is
       sent against a base this order did not verify.
     - PR repair never re-sends a candidate gated against a base that has since
@@ -1043,29 +1047,24 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
 
     live = _live(gen)
     if cas.get("kind") == "update_branch":
-        _require_base(gen)  # GitHub merges the base it holds when it applies the request.
         if cas.get("accepted"):
+            _require_base(gen)  # Nothing is written; a moved base still settles the order (D6).
             return "pending", cas
         attested = runtime.provider.handoff_attested(order, cas["expected"])
         if attested is False:
             raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
         if attested is not True or _destination(gen, live, cas["expected"]) is None:
             return "pending", cas
-        cas = resending()
+        earlier, cas = cas, resending()
+        # The last read before the request: GitHub merges the base it holds when it applies it.
+        if (verdict := _resend_base(gen, earlier)) is not None:
+            return verdict
         if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is True:
             cas = _record_stage(gen, cas, "sending", accepted=True)
         return "pending", cas
     target = _destination(gen, live, cas["expected"])
     if target is None:
         return "pending", cas
-    if order.base_update is not None:
-        _require_base(gen)
-    else:
-        tip = runtime.provider.base_tip(gen.repo, order.base_ref)
-        if not isinstance(tip, str) or not _OID.fullmatch(tip):
-            return "pending", cas
-        if tip != cas["gated_base"]:
-            return "rebase", _record_stage(gen, cas, "superseded")
     candidate = _resolve(gen.mirror, cas["candidate"])
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
@@ -1077,7 +1076,10 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
         finally:
             os.close(fd)
         with publication:
-            cas = resending()
+            earlier, cas = cas, resending()
+            # The last read before the push, after checkout, capture and the record (as in _publish).
+            if (verdict := _resend_base(gen, earlier)) is not None:
+                return verdict
             try:
                 publication.push_existing_pr(target[0], credential=target[1], candidate_oid=candidate)
             except ExistingPRPushRefusal:
@@ -1085,6 +1087,36 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     finally:
         checkout.retire()
     return "landed", _record_stage(gen, cas, "acknowledged")
+
+
+def _resend_base(gen: _Generation, earlier: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """A resend's final base check, immediately before its write; None lets the write proceed.
+
+    Otherwise nothing is written, and the earlier send's record is kept as it
+    was, never withdrawn: that send may still land.
+    - PR repair whose base moved supersedes it (``rebase``): the next
+      generation merges the new tip and re-gates.
+    - An unobservable base keeps it pending.
+    - A base-update order whose base moved settles stale (D6).
+    """
+    if gen.order.base_update is None:
+        tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+        if not isinstance(tip, str) or not _OID.fullmatch(tip):
+            return "pending", _keep_earlier(gen, earlier)
+        if tip != earlier["gated_base"]:
+            return "rebase", _record_stage(gen, earlier, "superseded")
+        return None
+    try:
+        _require_base(gen)
+    except (PRPublishRefused, PRPublishDeferred):
+        _keep_earlier(gen, earlier)
+        raise
+    return None
+
+
+def _keep_earlier(gen: _Generation, earlier: dict[str, Any]) -> dict[str, Any]:
+    gen.update("publishing", cas=earlier)
+    return earlier
 
 
 def _resume_point(row: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:

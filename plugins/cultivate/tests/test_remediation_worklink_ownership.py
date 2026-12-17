@@ -3269,6 +3269,128 @@ async def test_pr_remediation_publish_send_deadline_needs_a_positive_read(publis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", [
+    "push_repair_capture", "push_merge_capture", "update_branch_attestation", "update_branch_destination",
+])
+async def test_pr_remediation_publish_resend_rechecks_the_base_at_its_write_boundary(publish_case, monkeypatch, when):
+    """The base advances while a resend is prepared; the PR head is unchanged.
+
+    As for the original send, the base is read last: after attestation,
+    destination, checkout, capture and the resend's record, immediately before
+    the write. Nothing is written against the moved base. The earlier send's
+    record is kept exactly as it was, never withdrawn, because that send may
+    still land. PR repair supersedes it and resumes; a base-update order
+    settles for re-derivation (D6).
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    github = None
+    if when == "push_merge_capture":
+        merged = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", merged)
+        _UpdateBranch(case, monkeypatch)  # Supplies the live base tip.
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", merged, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif when.startswith("update_branch"):
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    earlier = case.row()["cas"]
+    if github is not None:
+        github.mode = "apply"  # A request now would be applied, merging GitHub's current (newer) base.
+    moved = []
+    if when.startswith("push"):
+        real_capture = safe_git.ControllerGitPublication.capture.__func__
+
+        def capture(cls, fd, mirror, branch, metadata_root):
+            publication = real_capture(cls, fd, mirror, branch, metadata_root)
+            if not moved:
+                moved.append(_advance_base(case, "late.txt", "late\n"))  # During the resend's capture.
+            return publication
+
+        monkeypatch.setattr(safe_git.ControllerGitPublication, "capture", classmethod(capture))
+    else:
+        name = "handoff_attested" if when.endswith("attestation") else "push_target"
+        real = getattr(case.provider, name)
+
+        def hooked(*args):
+            if not moved:
+                moved.append(_advance_base(case, "late.txt", "late\n"))  # During the replay's preparation.
+            return real(*args)
+
+        setattr(case.provider, name, hooked)
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    outcome = await case.drain()
+    row = case.row()
+    [tip] = moved
+    assert row["charged"] == 0
+    if when == "push_repair_capture":
+        # Superseded, never re-sent: the next generation merges the new tip, re-gates and publishes.
+        published = case.provider.head()
+        assert outcome == "parked_ci" and sends == [earlier["candidate"], published]
+        assert _parents(case, published) == [earlier["candidate"], tip]
+        [prior] = row["cas"]["priors"]
+        assert prior["stage"] == "superseded"
+        assert {k: v for k, v in prior.items() if k != "stage"} == {k: v for k, v in earlier.items() if k != "stage"}
+        return
+    # Nothing written; the order settles (D6), with the earlier send's record kept as it was.
+    assert outcome is None and (row["phase"], row["result"]) == ("terminal", {"refused": "base_moved"})
+    assert case.provider.head() == case.reviewed and row["cas"] == earlier
+    assert sends == ([] if github is not None else [earlier["candidate"]])
+    assert github is None or github.calls == [case.reviewed]
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_replacement_order_may_request_while_the_dropped_one_is_queued(
+    publish_case, monkeypatch,
+):
+    """Owner ruling (Jason, 2026-12-17): a possible duplicate update-branch application is accepted.
+
+    GitHub offers no proof that a queued request had no effect, so after the
+    deadline the replacement order requests again while the first may still be
+    queued. When both apply with the base unchanged, the second merges nothing:
+    one merge, one report, by the replacement's own proof.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, "late")  # Accepted and queued, but not applied yet.
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    clock[0] = case.row()["cas"]["deadline"] + pr_publish.SEND_SETTLE_SECONDS
+    assert await case.drain() is None
+    assert case.row()["result"] == {"refused": "send_not_applied"} and case.row()["charged"] == 0
+    order = replace(case.order, order_id="delivery-2")
+    assert ownership.admit_or_attach(case.home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
+                                     delivery_id="delivery-2", order=asdict(order),
+                                     expires=int(time.time()) + 3600) == "queued"
+    # The replacement drains while the first request is still queued: it requests again.
+    assert await case.drain() == "publishing"
+    assert github.calls == [case.reviewed, case.reviewed]
+    github.apply()  # The first request applies...
+    first = case.provider.head()
+    github.apply()  # ...then the second: the base is unchanged, so there is nothing to merge.
+    assert case.provider.head() == first and _parents(case, first) == [case.reviewed, base]
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["owner_id"], row["phase"], row["charged"], row["result"]["published"]) == (
+        "delivery-2", "parked_ci", 0, first)
+    assert len([text for text in case.provider.posted if "through GitHub's update-branch" in text]) == 1
+
+
+@pytest.mark.asyncio
 async def test_pr_remediation_publish_refused_push_resend_keeps_observing_the_original(publish_case, monkeypatch):
     """A refused push resend says nothing about the earlier push, which may still land: no transition.
 
