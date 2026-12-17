@@ -808,6 +808,51 @@ Use `[]` to opt out. `mimir worklink config-describe` reports retained-attempt
 and build-output allocated bytes. See [build-output retention](worklink-build-output-retention.md)
 for safety, executor-image requirements, and operator verification.
 
+#### Starved CI Exception for GitHub Review Approval
+
+`pr_submit_review` can approve with runner-starved Actions jobs only if the
+repository's entry in `repositories.yaml` explicitly opts in. Omit
+`review.starved_ci_exception` to keep requiring green CI. For example:
+
+```yaml
+review:
+  starved_ci_exception:
+    min_queued_minutes: 90
+    required_passing_checks:
+      - checks (ubuntu-latest)
+      - tests (ubuntu-latest)
+      - browser (ubuntu-latest)
+      - checks (macos-latest)
+```
+
+List the exact GitHub Actions check names that must succeed, with at least one
+from each required platform. All listed checks must report `success` at the
+reviewed head. Other completed checks may also be neutral or skipped. Any
+failed check or non-passing commit status blocks approval. All unfinished
+checks must still be queued with no runner assigned and no steps run. A queued
+rerun cannot hide an earlier failure at that head. The minimum is 90 minutes
+(the default); a repository can require a longer wait.
+
+The supervisor's PR conversation comment must attest that full `./tools/verify`
+passed with `CARGO_INCREMENTAL=0` under a medium heavy-run lease and name the
+full SHA of the verified qualifier commit. The existing supervisor
+local-verify report format is supported. A minimal comment is:
+
+```markdown
+**Supervisor local-verify attestation**
+
+- **Qualifier:** `0123456789abcdef0123456789abcdef01234567`
+- **Local verify:** `./tools/verify` passed (CARGO_INCREMENTAL=0, medium lease).
+```
+
+GitHub must identify the commenter as a trusted collaborator with repository
+admin permission. The qualifier must be visible to GitHub's Compare API, which
+must confirm that it equals or descends from the exact PR head. Tree equivalence
+alone does not establish commit ancestry. An approval using the exception
+records `ci-exception: starved-attested qualifier=<sha> attestation=<comment-id>`
+in its review body. This setting governs the typed approval tool only; Worklink
+publication and GitHub's required-check and merge rules still apply.
+
 #### Repository Formatting
 
 Declare a formatter explicitly in the repository's `repositories.yaml` entry:

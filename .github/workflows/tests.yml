@@ -899,8 +899,9 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.11.12"
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          # The self-hosted runner keeps a persistent local uv cache. The three matrix jobs restoring the
+          # Actions cache into that one shared directory at once corrupted a cached wheel (2026-12-16).
+          enable-cache: false
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
