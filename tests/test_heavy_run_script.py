@@ -1450,6 +1450,351 @@ def _tickets(queue: Path) -> list[Path]:
     return sorted(path for path in queue.glob("*") if path.name.isdigit())
 
 
+def test_host_memory_wait_keeps_small_fifo_position_and_heartbeat(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 24.9)
+    queue = _slot(tmp_path, "small.queue")
+    first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
+    second_in = tmp_path / "second-in"
+    options = dict(MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25", MIMIR_HEAVY_SMALL_SLOTS="1")
+    first = start(sys.executable, "-c", _marking_payload(first_in, first_go),
+                  script=SMALL_SCRIPT, **options)
+    head = queue / "000000000001"
+    reason = head / "wait_reason"
+    _wait(lambda: reason.exists() or first_in.exists())
+    assert not first_in.exists() and reason.read_text().strip() == "host_memory"
+    assert not _slot(tmp_path, "small.lease").exists()
+
+    second = start("touch", str(second_in), script=SMALL_SCRIPT, **options)
+    _wait(lambda: len(_tickets(queue)) == 2 or second_in.exists())
+    assert _tickets(queue)[0] == head and len(_tickets(queue)) == 2
+    follower = _tickets(queue)[1]
+    follower_beat = follower / "heartbeat"
+    head_beat = head / "heartbeat"
+    beat = int(head_beat.read_text())
+    _wait(lambda: follower_beat.exists() and int(follower_beat.read_text()) > 0
+          and int(head_beat.read_text()) > beat)
+    assert not (follower / "wait_reason").exists()
+    assert not first_in.exists() and not second_in.exists()
+
+    module._write_host_memory(snapshot, 25)  # Exactly at the floor admits.
+    _wait(lambda: first_in.exists() or second_in.exists())
+    assert first_in.exists() and not second_in.exists()
+    assert not head.exists()
+    first_go.touch()
+    assert first.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert second.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert second_in.exists() and not _tickets(queue)
+    records = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
+    by_cmd = {record["cmd"]: record for record in records}
+    memory_waiter = by_cmd[Path(sys.executable).name]
+    assert memory_waiter["wait_reason"] == "host_memory" and memory_waiter["wait_s"] > 0
+    assert memory_waiter["cap_killed"] is False
+    assert "wait_reason" not in by_cmd["touch"]
+
+
+def test_host_memory_reason_clears_when_only_the_slot_is_blocking(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 25)
+    options = dict(MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25", MIMIR_HEAVY_SMALL_SLOTS="1")
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go),
+                   script=SMALL_SCRIPT, **options)
+    _wait(held_in.exists)
+    module._write_host_memory(snapshot, 20)
+    waited_in = tmp_path / "waited-in"
+    waiter = start("touch", str(waited_in), script=SMALL_SCRIPT, **options)
+    reason = _slot(tmp_path, "small.queue") / "000000000001" / "wait_reason"
+    _wait(reason.exists)
+
+    module._write_host_memory(snapshot, 26)
+    _wait(lambda: not reason.exists())
+    assert reason.parent.is_dir() and not waited_in.exists()
+    held_go.touch()
+    assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert waiter.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert waited_in.exists()
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale", "unreadable"])
+def test_host_memory_snapshot_failure_admits_a_small_job(tmp_path: Path, fault: str) -> None:
+    snapshot = _slot(tmp_path, "hostmem")
+    if fault == "stale":
+        snapshot.write_text(json.dumps({"time": time.time() - 61, "free_gib": 1,
+                                        "source": "macos-memory-pressure"}))
+    elif fault == "unreadable":
+        snapshot.write_text("{")
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="3")
+    assert result.returncode == 0, result.stderr
+    assert f"host memory snapshot {fault}" in result.stderr
+    assert "wait_reason" not in json.loads(_slot(tmp_path, "metrics").read_text())
+
+
+def test_host_memory_snapshot_failure_is_logged_once_per_job(tmp_path: Path, capsys) -> None:
+    gate = _helper().SmallMemoryGate(str(tmp_path / "heavy.lock"), 25)
+    assert not gate.blocked()
+    assert not gate.blocked()
+    assert capsys.readouterr().err.count("host memory snapshot missing") == 1
+    assert not gate.waited
+
+
+@pytest.mark.parametrize("free_gib, blocked", [(24.9, True), (25, False)])
+def test_host_memory_gate_blocks_strictly_below_the_floor(tmp_path: Path, free_gib, blocked) -> None:
+    module = _helper()
+    gate = module.SmallMemoryGate(str(tmp_path / "heavy.lock"), 25)
+    module._write_host_memory(gate.path, free_gib)
+    assert gate.blocked() is blocked
+    assert gate.waited is blocked
+
+
+def test_host_memory_wait_reason_write_failure_does_not_abort_acquisition(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    gate = module.SmallMemoryGate(base, 25)
+    module._write_host_memory(gate.path, 1)
+    real_write = module._write
+
+    def write(fd, name, value):
+        if name == "wait_reason":
+            raise PermissionError("cannot publish reason")
+        real_write(fd, name, value)
+
+    def recover(_seconds):
+        module._write_host_memory(gate.path, 25)
+
+    monkeypatch.setattr(module, "_write", write)
+    _patch_lease_clock(module, monkeypatch, recover)
+    hb = module.Heartbeat()
+    try:
+        assert module._acquire_small(base, 1, 600, 0.03, hb, gate)
+        assert gate.waited and list(hb.held) == [_slot(tmp_path, "small.lease")]
+    finally:
+        for path, fd in hb.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("threshold", [None, "0"])
+@pytest.mark.parametrize("has_snapshot", [False, True])
+def test_host_memory_gate_is_off_at_zero_or_unset(tmp_path: Path, threshold, has_snapshot) -> None:
+    if has_snapshot:
+        _helper()._write_host_memory(_slot(tmp_path, "hostmem"), 0)
+    options = {} if threshold is None else {"MIMIR_HEAVY_SMALL_MIN_FREE_GIB": threshold}
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_TIMEOUT="3", **options)
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    assert "wait_reason" not in json.loads(_slot(tmp_path, "metrics").read_text())
+
+
+def test_host_memory_gate_is_ignored_without_a_lease(tmp_path: Path) -> None:
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_FILE="",
+                  MIMIR_HEAVY_SMALL_MIN_FREE_GIB="not-used")
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("tier", ["medium", "large"])
+def test_host_memory_gate_does_not_apply_to_main_lanes(tmp_path: Path, tier: str) -> None:
+    _helper()._write_host_memory(_slot(tmp_path, "hostmem"), 1)
+    result = _run(tmp_path, "true", MIMIR_HEAVY_TIER=tier, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="3")
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    record = json.loads(_slot(tmp_path, "metrics").read_text())
+    assert record["tier"] == tier and "wait_reason" not in record
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({}, (1, "")),
+    ({"time": 940}, (1, "")),  # Exactly 60 seconds old.
+    ({"time": 939.9}, (None, "stale or clock-skewed")),
+    ({"time": 1005}, (1, "")),
+    ({"time": 1005.1}, (None, "stale or clock-skewed")),
+    ({"time": True}, (None, "invalid")),
+    ({"time": float("nan")}, (None, "stale or clock-skewed")),
+    ({"time": 10 ** 310}, (None, "unreadable")),
+    ({"free_gib": True}, (None, "invalid")),
+    ({"free_gib": "1"}, (None, "invalid")),
+    ({"free_gib": -0.1}, (None, "invalid")),
+    ({"free_gib": float("inf")}, (None, "invalid")),
+    ({"source": "vm"}, (None, "invalid")),
+])
+def test_host_memory_snapshot_requires_a_valid_fresh_reading(
+    tmp_path: Path, monkeypatch, changes: dict, expected: tuple,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 1000.0))
+    snapshot = _slot(tmp_path, "hostmem")
+    snapshot.write_text(json.dumps({"time": 1000, "free_gib": 1,
+                                    "source": "macos-memory-pressure", **changes}))
+    assert module._read_host_memory(snapshot) == expected
+
+
+@pytest.mark.parametrize("size, expected", [(1024, (1, "")), (1025, (None, "unreadable"))])
+def test_host_memory_snapshot_caps_even_valid_json(tmp_path: Path, size: int, expected: tuple) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 1)
+    snapshot.write_bytes(snapshot.read_bytes().ljust(size))
+    assert module._read_host_memory(snapshot) == expected
+
+
+def test_host_memory_snapshot_does_not_follow_a_symlink(tmp_path: Path) -> None:
+    module = _helper()
+    target = tmp_path / "other"
+    module._write_host_memory(target, 1)
+    snapshot = _slot(tmp_path, "hostmem")
+    snapshot.symlink_to(target)
+    assert module._read_host_memory(snapshot) == (None, "unreadable")
+
+
+def test_host_memory_snapshot_never_waits_on_or_reads_a_fifo(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    record = tmp_path / "record"
+    module._write_host_memory(record, 1)
+    os.mkfifo(snapshot)
+    # Leave a valid reading buffered so accepting a non-regular file is visible.
+    reader = os.open(snapshot, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        snapshot.write_bytes(record.read_bytes())
+        real_open = os.open
+
+        def nonblocking_open(path, flags):
+            assert flags & os.O_NONBLOCK
+            return real_open(path, flags)
+
+        monkeypatch.setattr(module.os, "open", nonblocking_open)
+        assert module._read_host_memory(snapshot) == (None, "unreadable")
+    finally:
+        os.close(reader)
+
+
+@pytest.mark.parametrize("replace_fails", [False, True])
+def test_host_memory_snapshot_is_atomically_replaced(tmp_path: Path, monkeypatch, replace_fails) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 26)
+    old = snapshot.read_bytes()
+    real_replace = os.replace
+    staged_paths = []
+
+    def inspect_staging(source, target):
+        staged = Path(source)
+        staged_paths.append(staged)
+        assert staged != snapshot and staged.parent == snapshot.parent
+        assert target == snapshot and snapshot.read_bytes() == old
+        assert json.loads(staged.read_text())["free_gib"] == 9.5
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o644
+        if replace_fails:
+            raise PermissionError("replacement denied")
+        real_replace(source, target)
+
+    monkeypatch.setattr(module.os, "replace", inspect_staging)
+    previous = os.umask(0o077)
+    try:
+        if replace_fails:
+            with pytest.raises(PermissionError):
+                module._write_host_memory(snapshot, 9.5)
+            assert snapshot.read_bytes() == old
+        else:
+            module._write_host_memory(snapshot, 9.5)
+            assert module._read_host_memory(snapshot) == (9.5, "")
+    finally:
+        os.umask(previous)
+    assert len(staged_paths) == 1 and not staged_paths[0].exists()
+
+
+@pytest.mark.parametrize("total, pressure, expected", [
+    (b"68719476736\n", b"System-wide memory free percentage: 50%\n", 32),
+    (b"68719476736\n", b"System-wide memory free percentage: 100%\n", 64),
+    (b"68719476736\n", b"System-wide memory free percentage: 101%\n", None),
+    (b"68719476736\n", b"unexpected output", None),
+    (b"0\n", b"System-wide memory free percentage: 50%\n", None),
+])
+def test_host_memory_publisher_measures_macos_free_gib(monkeypatch, total, pressure, expected) -> None:
+    module = _helper()
+    commands = {("/usr/sbin/sysctl", "-n", "hw.memsize"): total,
+                ("/usr/bin/memory_pressure",): pressure}
+
+    def output(command, *, stderr, timeout):
+        assert timeout == 2
+        return commands.pop(tuple(command))
+
+    monkeypatch.setattr(module.subprocess, "check_output", output)
+    if expected is None:
+        with pytest.raises(ValueError, match="invalid macOS memory reading"):
+            module._macos_free_gib()
+    else:
+        assert module._macos_free_gib() == expected
+    assert not commands
+
+
+def test_host_memory_publisher_retries_without_overwriting_last_sample(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    snapshot = _slot(tmp_path, "hostmem")
+    readings = iter([10, None, None, 30, None])
+    observed = []
+
+    def sample():
+        reading = next(readings)
+        if reading is None:
+            raise subprocess.TimeoutExpired("memory_pressure", 2)
+        return reading
+
+    def sleep(seconds):
+        assert seconds == 5
+        observed.append(json.loads(snapshot.read_text())["free_gib"])
+
+    monkeypatch.setattr(module, "_macos_free_gib", sample)
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, sleep=sleep))
+    with pytest.raises(StopIteration):
+        module._publish_host_memory()
+    assert observed == [10, 10, 10, 30, 30]
+    assert capsys.readouterr().err.count("cannot refresh host memory snapshot") == 2
+
+
+@pytest.mark.parametrize("platform, base, error", [
+    ("linux", "/would-be-a-lock", "requires the macOS host"),
+    ("darwin", "", "requires MIMIR_HEAVY_LOCK_FILE"),
+])
+def test_host_memory_publisher_requires_macos_and_a_shared_base(
+    monkeypatch, platform, base, error,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", base)
+    monkeypatch.setattr(module, "_macos_free_gib", lambda: pytest.fail("tried to sample memory"))
+    with pytest.raises(ValueError, match=error):
+        module._publish_host_memory()
+
+
+def test_host_memory_publisher_entry_point_needs_no_lease(tmp_path: Path) -> None:
+    result = _run(tmp_path, "--publish-host-memory", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_LOCK_FILE="", MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 1, result
+    assert "host memory publisher requires" in result.stderr
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+def test_host_memory_publisher_does_not_run_under_the_lease_timeout(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\n[ "$2" = --publish-host-memory ]\n')
+    python.chmod(0o755)
+    result = _run(tmp_path, "--publish-host-memory", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_PYTHON=str(python), MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 0, result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
 def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
     # One small slot, so the second small job must queue in the small FIFO.
     first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
@@ -1778,6 +2123,7 @@ def test_small_non_pytest_job_can_run_with_ambient_xdist_defaults(tmp_path: Path
 @pytest.mark.parametrize("name,value", [
     ("MIMIR_HEAVY_SMALL_SLOTS", "0"), ("MIMIR_HEAVY_SMALL_MAX_S", "nan"),
     ("MIMIR_HEAVY_SMALL_MAX_S", "0"), ("MIMIR_HEAVY_SMALL_GRACE_S", "inf"),
+    ("MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "-1"), ("MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "1.5"),
 ])
 def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: str) -> None:
     result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')", script=SMALL_SCRIPT,
