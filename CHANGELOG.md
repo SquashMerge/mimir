@@ -8,6 +8,14 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc35] — 2026-12-18
+
+- Resume a pull request's changes-requested review after a `repo_test` job that held its checkout completes. The deferred review is re-offered uncharged instead of being dropped.
+
+- Add an opt-in small-lane heavy-run memory gate using a shared macOS host snapshot; memory waits retain FIFO order and are visible in lease metrics.
+
+- Restore PR remediation: GitHub poller fires now run remediation binding and claims under the scheduler's plugin policy, so a configured repository's change-requested review gets a PR triage candidate and a Worklink `pr_remediation` order again. Since 1.0.0rc34, no candidate was ever issued.
+
 ## [1.0.0rc34] — 2026-12-17
 
 - Re-observe the tracker after a non-contention `chainlink locks claim` refusal instead of stranding the leaf. If our claimant holds no reservation and the claim history is unchanged, the claim had no effect and fails normally. A reservation that did not exist before the send is confirmed. Unreadable or partial evidence still refuses with `protected_admission_recovery_required`. The new `mimir worklink reconcile-admission <issue>` re-observes such an admission and settles it or rolls it back once the tracker is readable (#2379).
