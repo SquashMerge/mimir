@@ -402,9 +402,14 @@ lease chosen earlier, rerun setup with `--heavy-lock-dir none`.
    mimir needs its own copy of `scripts/heavy_run.sh` and `scripts/heavy_run.py`.
    Worklink adds two cases of its own: `repo_test` runs its legs under the lease
    (except focused Rust runs), and its `pytest` guard leases a non-focused
-   `pytest` run. A gate leg is leased only when written as
-   `sh scripts/heavy_run.sh …`. Anything else runs outside the queue, unseen
-   by it.
+   `pytest` run. For a gate, Worklink takes the lease itself, with queue time
+   accounted separately from run time, only when the **whole** gate command is
+   a standalone `sh scripts/heavy_run.sh …` or an `&&` chain in which every leg
+   is one (`/bin/sh` and `./scripts/heavy_run.sh` also match). Any other shell
+   syntax, such as a redirection, pipe, `;`, variable or glob, or a chain with
+   an unwrapped leg, makes the whole gate run as one ordinary shell command
+   without that controller-managed lease. Wrapping only some legs isn't enough.
+   Anything that never reaches the wrapper runs outside the queue, unseen by it.
 4. Join every other participant the same way. A self-hosted CI runner or a
    script on the host sets `MIMIR_HEAVY_LOCK_FILE=<dir>/heavy.lock`, the file
    the bots see as `/mimir-heavy-locks/heavy.lock`. It needs Python 3 and a
