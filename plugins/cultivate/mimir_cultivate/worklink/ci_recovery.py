@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 from typing import TYPE_CHECKING, Callable
@@ -65,15 +66,12 @@ def save_checkpoint(
     claims: ChainlinkClaims | None = None,
     expected_lock: dict | None | object = _OBSERVE_RESERVATION,
 ) -> None:
-    from .orchestrator import _evidence_json
-
     path = checkpoint_path(home, claim.issue_id)
-    payload = {
-        "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
-        "evidence": _evidence_json(evidence),
-        "publication": publication.recovery_state() if publication is not None else publication_capture,
-        "starved_reruns": _rerun_record(starved_reruns) if starved_reruns is not None else None,
-    }
+    payload = _checkpoint_record(
+        state, claim, evidence,
+        publication.recovery_state() if publication is not None else publication_capture,
+        starved_reruns,
+    )
     if protect_bound_leaf:
         from .autonomy import observe_ci_reservation
         from .pr_ownership import mark_leaf_ci
@@ -95,6 +93,19 @@ def save_checkpoint(
         publication.preserve_metadata = True
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, payload)
+
+
+def _checkpoint_record(
+    state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
+    capture: dict | None, reruns: StarvedReruns | None,
+) -> dict:
+    from .orchestrator import _evidence_json
+
+    return {
+        "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
+        "evidence": _evidence_json(evidence), "publication": capture,
+        "starved_reruns": _rerun_record(reruns) if reruns is not None else None,
+    }
 
 
 def _rerun_record(reruns: StarvedReruns) -> dict:
@@ -671,6 +682,110 @@ async def _report_ci_resume_lock_failure(
     # An unavailable channel must not silence the unsafe lock or suppress the next notice attempt.
     _log.warning("Worklink #%d: %s (operator notice not delivered)", issue_id, reason)
     return result
+
+
+def recover_transient_block(home: Path, issue_id: int, repo: Path) -> WorklinkRunResult:
+    """Restore a retired CI checkpoint blocked by the old transient-read policy."""
+    from .autonomy import _locked_tracker_claims, chainlink_bin, current_agent_id
+    from .ci_gate import _PR
+    from .control import operator_stop_requested
+    from .factory_state import factory_issue_resource_lock
+    from .orchestrator import WorklinkRunResult, _log_event, _repo_slug, _runner_for_home, _write_evidence
+    from .pr_ownership import _bound_leaf, locked_pr_ledger, protected_leaf_claim_refusal, protected_pr_lock
+    from .run_state import run_state_path
+
+    try:
+        with factory_issue_resource_lock(home, issue_id) as acquired:
+            if not acquired:
+                raise ValueError("CI continuation resource lock unavailable")
+            path = checkpoint_path(home, issue_id)
+            if os.path.lexists(run_state_path(home, issue_id)) or os.path.lexists(path):
+                raise ValueError("retained run or CI checkpoint requires ordinary reconciliation first")
+            binary = chainlink_bin()
+            runner = _runner_for_home(home, binary)
+            claims = ChainlinkClaims(
+                chainlink_bin=binary, agent_id=current_agent_id(home), runner=runner, home_path=home,
+            )
+            repo_slug = _repo_slug(repo, runner=runner)
+            with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+                claim = latest_ci_claim(claims, issue_id)
+                if (claim is None or issue_id in claims._active_worklink_lock_ids(require_identity=True)
+                        or operator_stop_requested(home, issue_id, claim.attempt)):
+                    raise ValueError("CI recovery requires the latest claim to be quiescent and not stopped")
+                evidence_path = home / "state/worklink/evidence" / f"{issue_id}-{claim.attempt}.json"
+                evidence = _evidence(json.loads(evidence_path.read_text(encoding="utf-8")))
+                reason = evidence.blocked_reason
+                prefix = f"CI was not observed for {evidence.pr_url} at head {evidence.head_sha}: "
+                if (evidence.status != "blocked" or evidence.ci_outcome is not None
+                        or reason != evidence.failure_reason or not isinstance(reason, str)
+                        or re.fullmatch(
+                            re.escape(prefix) + r"[1-9][0-9]* consecutive transient forge read failures: .*; "
+                            r"(?:CI wait deadline expired; )?operator action required: restore forge access and retry CI",
+                            reason, re.DOTALL,
+                        ) is None):
+                    raise ValueError("latest attempt was not blocked by the retired transient CI read policy")
+                comments = claims._issue_comments(issue_id, strict=True)
+                latest_block = next((text for text in reversed(comments) if text.startswith("WORKLINK_BLOCKED ")), None)
+                if latest_block != f"WORKLINK_BLOCKED {reason}":
+                    raise ValueError("tracker block differs from the recorded transient CI read failure")
+                match = _PR.fullmatch(evidence.pr_url or "")
+                if match is None or repo_slug is None or repo_slug.casefold() != match[1].casefold():
+                    raise ValueError("operator repository differs from the blocked CI publication")
+
+                labels = claims._issue_labels(issue_id, strict=True)
+                if labels.intersection({"worklink:ready", "worklink:review", "worklink:failed",
+                                        "worklink:in-progress", "worklink:ci-runner-starved"}):
+                    raise ValueError("CI recovery would replace an active Worklink label")
+                owner = f"{issue_id}/{claim.attempt}"
+                with locked_pr_ledger(files) as ledger:
+                    row = _bound_leaf(ledger, issue_id, claim.attempt, evidence.pr_url)
+                    if (row is None or owner in ledger["publication_releases"]
+                            or row["head_ref"] != f"refs/heads/{evidence.branch}"
+                            or (row["ci"] or {}).get("head") != evidence.head_sha):
+                        raise ValueError("blocked evidence differs from the protected CI publication")
+                    state = WorklinkRunState(
+                        issue_id=issue_id, attempt=claim.attempt, backend=evidence.backend,
+                        compute_name="local_subprocess", handle_substrate="controller", handle_identifier="0",
+                        branch=evidence.branch, base_ref=evidence.base_ref, local_base=evidence.base_ref,
+                        repo=str(repo), repo_url=f"https://github.com/{match[1]}.git",
+                        test_command=None, started_at=evidence.started_at, checkout=evidence.checkout,
+                        phase="ci_wait", test_env=evidence.test_env, ci_deadline_at=row["ci"]["deadline"],
+                    )
+                    parked = replace(evidence, status="ci_waiting", blocked_reason=None,
+                                     failure_reason="Rechecking the published head after a transient forge read block")
+                    # Terminal cleanup discarded the original capture and rerun
+                    # accounting. Neither can be recreated from the checkout.
+                    payload = _checkpoint_record(state, claim, parked, None, None)
+                    _parse_checkpoint(path, payload, authority_home=None)
+                    checkpoint = _checkpoint_identity(payload)
+                    binding = ledger["leaf_bindings"][owner]
+                    if row["phase"] == "terminal":
+                        if "worklink:blocked" not in labels or protected_leaf_claim_refusal(ledger, issue_id) is not None:
+                            raise ValueError("CI recovery requires a retired, blocked attempt")
+                        row["phase"] = "parked_ci"
+                        binding.update(checkpoint=checkpoint, payload=payload)
+                    elif (row["phase"] != "parked_ci" or binding["checkpoint"] != checkpoint
+                            or binding.get("terminal") is not None):
+                        raise ValueError("CI recovery cannot replace another checkpoint")
+
+                # Commit the checkpoint before removing the block, so a failed
+                # label write can be retried against the same protected record.
+                if "worklink:ci-waiting" not in labels:
+                    claims._run("issue", "label", str(issue_id), "worklink:ci-waiting")
+                    labels = claims._issue_labels(issue_id, strict=True)
+                    if "worklink:ci-waiting" not in labels:
+                        raise RuntimeError("CI waiting label was not confirmed")
+                if "worklink:blocked" in labels:
+                    claims._run("issue", "unlabel", str(issue_id), "worklink:blocked")
+                    if "worklink:blocked" in claims._issue_labels(issue_id, strict=True):
+                        raise RuntimeError("retired transient CI block was not removed")
+            evidence_path = _write_evidence(home, parked, review_ready=False)
+            _log_event("worklink_ci_transient_block_recovered", issue_id=issue_id, attempt=claim.attempt,
+                       pr_url=parked.pr_url, head_sha=parked.head_sha)
+            return WorklinkRunResult(issue_id, claim.attempt, "ci_waiting", pr_url=parked.pr_url,
+                                     evidence_path=evidence_path, reason="next reaper tick rechecks live CI")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+        return WorklinkRunResult(issue_id, None, "refused", reason=str(exc))
 
 
 async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
