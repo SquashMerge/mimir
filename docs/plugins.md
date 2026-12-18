@@ -283,7 +283,8 @@ choice, and existing manifests without a value become enabled without `--force`.
 When disabled, tracker triage files plain leaves; existing ready, actionable epics
 produce a deduplicated operator notice naming their IDs rather than stalling silently.
 Pass `--heavy-lock-dir <host dir>` to join a heavy-run lease shared with other
-agents on the same host. Setup mounts the directory into the agent at
+agents on the same host; [Sharing a host's heavy-run lease](#sharing-a-hosts-heavy-run-lease)
+covers what to decide first. Setup mounts the directory into the agent at
 `/mimir-heavy-locks` and sets `MIMIR_HEAVY_LOCK_FILE=/mimir-heavy-locks/heavy.lock`
 and `MIMIR_HEAVY_LOCK_TIMEOUT=14400`. Override the timeout with
 `--heavy-lock-timeout <seconds>` (ASCII digits, 60..86400). It covers queueing
@@ -367,6 +368,86 @@ Installing without selecting does not activate or import the provider.
 Selecting without installing it fails startup. The retired `MIMIR_CODING_ENABLED`
 flag cannot enable coding. Core alone keeps the chainlink tracker, ACP, hands,
 proposal PR lane and generic shell.
+
+#### Sharing a host's heavy-run lease
+
+The heavy-run lease is a host-wide queue for heavy commands such as full test
+suites and builds. Bots, CI runners and scripts on one machine can share it so
+their heavy jobs take turns instead of competing for CPU and memory. It is off
+by default. This section covers what a deployer decides and does. The details
+are in the `--heavy-lock-dir` paragraph above and in the configuration
+reference: the `MIMIR_HEAVY_*` rows of its environment table and
+[Heavy-run lanes](configuration.md#heavy-run-lanes).
+
+**To not use it,** do nothing. With `MIMIR_HEAVY_LOCK_FILE` unset or empty,
+`scripts/heavy_run.sh` runs its command directly, with no queue and no wait,
+and Worklink takes no lease for builders, gates or `repo_test`
+(`scripts/heavy-small.sh` still applies its small-lane run limits). To leave a
+lease chosen earlier, rerun setup with `--heavy-lock-dir none`.
+
+**To use it:**
+
+1. Create one host directory for the lease, writable by every participant,
+   including container uids 1001 and 1002, and not sticky: on Linux, mode
+   `0777`, not `1777`.
+2. Pass `--heavy-lock-dir <dir>` (and optionally `--heavy-lock-timeout`) to
+   `mimir cultivate setup` for each bot on the host. Setup mounts the directory
+   at `/mimir-heavy-locks` and sets `MIMIR_HEAVY_LOCK_FILE` and
+   `MIMIR_HEAVY_LOCK_TIMEOUT`. Of the lease settings, Worklink forwards only
+   those two and `MIMIR_HEAVY_TIER` to builder sessions, gates and `repo_test`
+   legs (`repo_test` also passes on a timeout-tool override); the rest never
+   reach them.
+3. Route the repository's heavy commands through the wrapper. The lease sees
+   only commands run as `sh scripts/heavy_run.sh …`; a repository other than
+   mimir needs its own copy of `scripts/heavy_run.sh` and `scripts/heavy_run.py`.
+   Worklink adds two cases of its own: `repo_test` runs its legs under the lease
+   (except focused Rust runs), and its `pytest` guard leases a non-focused
+   `pytest` run. A gate leg is leased only when written as
+   `sh scripts/heavy_run.sh …`. Anything else runs outside the queue, unseen
+   by it.
+4. Join every other participant the same way. A self-hosted CI runner or a
+   script on the host sets `MIMIR_HEAVY_LOCK_FILE=<dir>/heavy.lock`, the file
+   the bots see as `/mimir-heavy-locks/heavy.lock`. It needs Python 3 and a
+   `timeout` that accepts `-k`: GNU coreutils (`gtimeout` on macOS), or the tool
+   named by `MIMIR_HEAVY_TIMEOUT_TOOL`. Settings that shape the queue, such as
+   `MIMIR_HEAVY_MAIN_SLOTS` and `MIMIR_HEAVY_SMALL_SLOTS`, should match on every
+   participant; Worklink doesn't forward them, so bots always use the defaults.
+   Each setting's row says what a mismatch does.
+5. Update every participant before relying on newer lease behavior. Mixed mimir
+   versions can share a lease, but each caller follows only the rules its own
+   helper knows: for example, an older helper that is waiting sees only the
+   first main slot and can start beside a medium job.
+
+Each command picks a tier with `MIMIR_HEAVY_TIER`:
+
+- `medium`, the default, holds one main slot, so two medium jobs can run side
+  by side.
+- `large` holds every main slot and waits for running small jobs, so it runs
+  alone. Use it for anything whose timing or footprint is measured.
+- `small` (`scripts/heavy-small.sh`) is a separate lane with its own slots and
+  a wall-clock cap, for short jobs such as lint and focused tests.
+
+Worklink's controller and relay use only `medium` and `large`.
+
+**The small-lane memory gate** (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`; see
+[Small-lane memory gate](configuration.md#small-lane-memory-gate)) holds the
+next small-tier job while host free memory is below a floor. Check its scope
+before turning it on:
+
+- It affects only small-tier jobs. Worklink's own leases are never small-tier,
+  and Worklink doesn't forward this variable, so a deployment whose only
+  participants are bots gets nothing from it. It is for small-tier callers on
+  the host, such as scripts and other agents' wrappers.
+- It needs the publisher, `sh scripts/heavy-small.sh --publish-host-memory`,
+  running on a macOS host under a supervisor such as `launchd`. The publisher
+  refuses any other platform; when the bots run in a VM on a Mac, run it on the
+  Mac. On a Linux host, leave the variable unset. Without a fresh snapshot the
+  gate admits jobs as usual and logs why.
+- Setup has no flag for the floor or the publisher. Set the variable on each
+  small-tier caller and run the publisher yourself.
+- The value must be a non-negative integer. Anything else makes every
+  small-tier job on a configured lease exit at startup with
+  `heavy_run: cannot use configured lease`.
 
 #### Upgrading a coding deployment
 
