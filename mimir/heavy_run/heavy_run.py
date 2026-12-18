@@ -41,11 +41,12 @@ looks at slot 2 or the queue) can take slot 1 and run beside the slot-2
 medium. v2 large jobs are not affected; they wait for both slots. Use the
 medium tier only once every participant on the lease runs this helper.
 
-Jobs start in ticket order (owner design, 2026-11-21). Each waiter takes a
-FIFO ticket in ``<file>.queue/``; only the lowest live ticket may take slots. A
-large job at the head takes whichever slot is free and holds it while waiting for
-the other, so later medium jobs cannot starve it. The cost is that a slot can sit
-idle while a large job waits for the second one. Ticket order is best-effort
+Each waiter takes a FIFO ticket in ``<file>.queue/``. A medium job can opt into
+``MIMIR_HEAVY_EXCLUSIVE_CLASS``: jobs with the same class cannot share the main
+pool. Medium waiters may pass earlier medium tickets blocked by a held class;
+those tickets keep their position. The guarantee requires class-aware helpers.
+A large job never bypasses another ticket and cannot be bypassed. At the head
+it holds free slots while waiting for the rest. Ticket order is best-effort
 arrival order (see ``Queue``): a delayed enqueuer can land ahead of an earlier
 waiter, and a waiter that loses the head gives back any reserved slot, so the
 lease can be reordered but never wedged.
@@ -73,12 +74,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
 import uuid
 
 
 _pending_signal: int | None = None
 
 TIERS = ("medium", "large")
+EXCLUSIVE_CLASS_ENV = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
 SMALL_CAP_EXIT = 125
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _HOST_MEMORY_SOURCE = "macos-memory-pressure"
@@ -109,6 +112,13 @@ def _seconds(name: str, default: str) -> float:
     value = float(os.environ.get(name, default))
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
+    return value
+
+
+def validate_exclusive_class(value: str) -> str:
+    """Validate a configured token without echoing an invalid value."""
+    if not isinstance(value, str) or (value and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value) is None):
+        raise ValueError(f"{EXCLUSIVE_CLASS_ENV} must be empty or match [a-z0-9][a-z0-9-]{{0,31}}")
     return value
 
 
@@ -354,16 +364,23 @@ class Lease:
         finally:
             os.close(fd)
 
-    def holder_tier(self) -> str | None:
-        """None if free; the holder's tier if held. Unknown counts as large."""
+    def owner(self) -> dict | None:
+        """None if absent; an empty dict if the record is unpublished or malformed."""
         try:
             fd = os.open(self.path, _DIRECTORY_FLAGS)
         except FileNotFoundError:
             return None
         try:
-            tier = _read_owner(fd).get("tier")
+            return _read_owner(fd)
         finally:
             os.close(fd)
+
+    def holder_tier(self) -> str | None:
+        """None if free; the holder's tier if held. Unknown counts as large."""
+        owner = self.owner()
+        if owner is None:
+            return None
+        tier = owner.get("tier")
         return tier if tier in TIERS else "large"
 
     def published_tier(self) -> str | None:
@@ -374,14 +391,7 @@ class Lease:
         published record without a known tier is a legacy whole-machine lease and
         counts as large.
         """
-        try:
-            fd = os.open(self.path, _DIRECTORY_FLAGS)
-        except FileNotFoundError:
-            return None
-        try:
-            owner = _read_owner(fd)
-        finally:
-            os.close(fd)
+        owner = self.owner()
         if not owner:
             return None
         tier = owner.get("tier")
@@ -485,7 +495,8 @@ def _command_summary(command: list[str]) -> str | None:
     return _display(os.path.basename(command[0].rstrip("/")) or command[0])
 
 
-def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
+def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
+          exclusive_class: str | None = None) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
@@ -496,14 +507,34 @@ def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
     label = _owner_label()
     if label is not None:
         owner["label"] = label
+    if exclusive_class is not None:
+        owner["exclusive_class"] = exclusive_class
     _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
+
+
+def _medium_class(owner: dict) -> str | None:
+    value = owner.get("exclusive_class")
+    if owner.get("tier") == "medium" and isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _ticket_wait_reason(fd: int, reason: str | None) -> None:
+    try:
+        if reason is None:
+            os.unlink("wait_reason", dir_fd=fd)
+        else:
+            _write(fd, "wait_reason", reason + "\n")
+    except OSError:
+        pass  # Display-only; a failed update must not abort admission.
 
 
 class Heartbeat:
     def __init__(self) -> None:
         self.held: dict[Path, int] = {}
         self.counter = 0
+        self.wait_reason: str | None = None
 
     def beat(self) -> None:
         self.counter += 1
@@ -515,12 +546,10 @@ class Queue:
     """FIFO tickets (owner design, 2026-11-21).
 
     Each waiter creates a ticket directory ``<file>.queue/<n>`` (atomic mkdir,
-    n = highest waiting ticket + 1) and heartbeats it like a lease. Only the
-    lowest live ticket may take slots; once a job holds what it needs it drops
-    its ticket. So jobs start in ticket order: a large job at the head takes
-    one free slot and holds it while it waits for the other, and nobody behind
-    it can overtake. A ticket whose heartbeat stops goes stale and is broken
-    exactly like a lease, so a crashed waiter cannot block the queue.
+    n = highest waiting ticket + 1) and heartbeats it like a lease. A job drops
+    its ticket once it holds the slots it needs. A ticket whose heartbeat
+    stops goes stale and is broken exactly like a lease. Medium waiters can
+    skip earlier tickets only while their class is held.
 
     Numbering comes from a directory snapshot, so it is best-effort order, not
     a reservation: an enqueuer delayed between the snapshot and its mkdir can
@@ -532,7 +561,7 @@ class Queue:
     def __init__(self, base: str, stale: float):
         self.dir = Path(base + ".queue").absolute()
         self.stale = stale
-        self._ahead: Lease | None = None
+        self._ahead: dict[Path, Lease] = {}
 
     def _ensure_dir(self) -> None:
         try:
@@ -570,17 +599,24 @@ class Queue:
 
     def at_head(self, mine: Path) -> bool:
         """True when no live ticket is ahead of ours. Breaks stale ones."""
-        waiting = self._waiting()
-        if not waiting or waiting[0] >= mine.name:
-            self._ahead = None
-            return True
-        path = self.dir / waiting[0]
-        if self._ahead is None or self._ahead.path != path:
-            self._ahead = Lease(path, self.stale)
-        self._ahead.probe_stale()
-        # A separate existence lookup may disagree with the listing. Wait
-        # for the oldest name to leave the queue before trying to take slots.
-        return False
+        return self.turn(mine)[0]
+
+    def turn(self, mine: Path, can_bypass: Callable[[dict], bool] | None = None) -> tuple[bool, bool]:
+        """Return (eligible by ticket order, bypassed any earlier tickets)."""
+        previous, self._ahead = self._ahead, {}
+        bypassed = False
+        for name in self._waiting():
+            if name >= mine.name:
+                break
+            path = self.dir / name
+            ahead = self._ahead[path] = previous.get(path) or Lease(path, self.stale)
+            ahead.probe_stale()
+            # If the record is missing, wait for the name to leave the queue.
+            # An initializing ticket can belong to any tier or class.
+            if can_bypass is None or not can_bypass(ahead.owner() or {}):
+                return False, bypassed
+            bypassed = True
+        return True, bypassed
 
 
 def _main_slot_number(base: str, name: str) -> int | None:
@@ -608,8 +644,8 @@ def _other_main_slots(base: str, configured: int, stale: float) -> list[Lease]:
 
 
 def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
-             slots: int = 2) -> None:
-    """Take one main slot (medium) or all of them (large), in FIFO order.
+             slots: int = 2, *, exclusive_class: str | None = None) -> None:
+    """Take one main slot (medium) or all of them (large), in eligible ticket order.
 
     ``slots`` (MIMIR_HEAVY_MAIN_SLOTS, default 2) may differ between participants
     during a rollout. A large job therefore also waits for every higher-numbered
@@ -631,42 +667,83 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, tier, "ticket", interval)
+    _hold(tfd, tier, "ticket", interval, exclusive_class=exclusive_class)
     _report("queued")
     next_beat = time.monotonic() + interval
+    blocked = False
 
-    def take(lease: Lease, role: str) -> bool:
+    def record_class_wait(waiting: bool) -> None:
+        nonlocal blocked
+        if waiting != blocked:
+            blocked = waiting
+            reason = f"exclusive_class:{exclusive_class}" if waiting else None
+            if reason is not None:
+                hb.wait_reason = reason
+            _ticket_wait_reason(tfd, reason)
+
+    def class_blocked(name: str, *, reserved: Lease | None = None) -> bool:
+        others = [other_probes.setdefault(lease.path, lease)
+                  for lease in _other_main_slots(base, slots, stale)]
+        for lease in leases + others:
+            if lease is reserved:
+                continue
+            owner = lease.owner()
+            if owner is None:
+                continue
+            same_class = _medium_class(owner) == name
+            if same_class or (reserved is not None and not owner):
+                lease.probe_stale()
+                if same_class and reserved is not None:
+                    record_class_wait(True)
+                return True
+        return False
+
+    def can_bypass(owner: dict) -> bool:
+        earlier_class = _medium_class(owner)
+        return earlier_class is not None and class_blocked(earlier_class)
+
+    def drop(path: Path) -> None:
+        fd = hb.held.pop(path)
+        try:
+            _release(path, fd)
+        finally:
+            os.close(fd)
+
+    def take(lease: Lease, role: str, *, bypassed: bool = False) -> bool:
         fd = lease.try_take()
         if fd is None:
             return False
         hb.held[lease.path] = fd
-        _hold(fd, tier, role, interval)
+        # Check again with our directory in place. Two racing claimants
+        # (e.g. after a delayed enqueuer arrives with a lower ticket number)
+        # cannot both miss the other: the second reservation sees either the
+        # published class or the other's still-unpublished slot.
+        if exclusive_class is not None and class_blocked(exclusive_class, reserved=lease):
+            drop(lease.path)
+            return False
+        # The slot we just took might have freed an earlier ticket's class.
+        if bypassed and not queue.turn(ticket, can_bypass)[0]:
+            drop(lease.path)
+            return False
+        _hold(fd, tier, role, interval, exclusive_class=exclusive_class)
         return True
-
-    def done() -> None:
-        fd = hb.held.pop(ticket)
-        try:
-            _release(ticket, fd)
-        finally:
-            os.close(fd)
 
     def give_back() -> None:
         # Only a large job keeps a slot before its command starts, and only as
         # the head of the queue. Its command has not started, so this is safe.
-        for path in reversed([lease.path for lease in leases]):
-            fd = hb.held.pop(path, None)
-            if fd is not None:
-                try:
-                    _release(path, fd)
-                finally:
-                    os.close(fd)
+        for lease in reversed(leases):
+            if lease.path in hb.held:
+                drop(lease.path)
 
     while True:
         _check_signal()
         if time.monotonic() >= next_beat:
             hb.beat()  # Keep our ticket and any slot we already hold alive.
             next_beat = time.monotonic() + interval
-        if not queue.at_head(ticket):
+        record_class_wait(exclusive_class is not None and class_blocked(exclusive_class))
+        turn, bypassed = (queue.turn(ticket, can_bypass if tier == "medium" else None)
+                          if not blocked else (False, False))
+        if not turn:
             # Ticket numbers come from a directory snapshot, so a delayed
             # enqueuer can publish a lower number ahead of this job. Holding a
             # slot while another job is head could form a cycle with it that
@@ -692,18 +769,18 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
                 for other in others:
                     other.probe_stale()
                 if not any(other.path.exists() for other in others):
-                    done()
+                    drop(ticket)
                     return
         else:
-            if take(slot1, "slot1"):
-                done()
+            if take(slot1, "slot1", bypassed=bypassed):
+                drop(ticket)
                 return
             # Slot k > 1 only beside mediums: a v1 or unknown lower holder
             # counts as large and must keep the machine to itself.
             for number in range(2, slots + 1):
                 if all(lower.holder_tier() == "medium" for lower in leases[:number - 1]):
-                    if take(leases[number - 1], f"slot{number}"):
-                        done()
+                    if take(leases[number - 1], f"slot{number}", bypassed=bypassed):
+                        drop(ticket)
                         return
                 leases[number - 1].probe_stale()
         time.sleep(min(interval, 0.1))
@@ -900,13 +977,7 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         blocked = at_head and memory_gate is not None and memory_gate.blocked()
         if blocked != memory_blocked:
             memory_blocked = blocked
-            try:
-                if blocked:
-                    _write(tfd, "wait_reason", _MEMORY_WAIT_REASON + "\n")
-                else:
-                    os.unlink("wait_reason", dir_fd=tfd)
-            except OSError:
-                pass  # Display-only; a failed update must not abort admission.
+            _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
         if at_head and not blocked:
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
@@ -1087,14 +1158,14 @@ def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> Non
 
 def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
                     cap_killed: bool, command: list[str], promoted: bool = False,
-                    *, memory_waited: bool = False) -> None:
+                    *, wait_reason: str | None = None) -> None:
     path = base + ".metrics"
     record = {"time": time.time(), "tier": tier, "wait_s": wait_s,
               "run_s": run_s, "cap_killed": cap_killed}
     if promoted:
         record["promoted_from"] = "small"
-    if memory_waited:
-        record["wait_reason"] = _MEMORY_WAIT_REASON
+    if wait_reason is not None:
+        record["wait_reason"] = wait_reason
     # Display-only attribution so a slow or cap-killed job can be traced to its owner.
     for key, value in (("label", _owner_label()), ("cmd", _command_summary(command))):
         if value is not None:
@@ -1127,14 +1198,16 @@ def _report(event: str) -> None:
         os.write(int(os.environ["MIMIR_HEAVY_REPORT_FD"]), (event + "\n").encode())
 
 
-def _relay_run(command: list[str]) -> int:
+def _relay_run(command: list[str], tier: str, exclusive_class: str | None) -> int:
     """Worklink owns acquisition; the worker owns only command execution."""
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(os.environ["WORKLINK_LEASE_SOCKET"])
-        connection.sendall((json.dumps({
-            "auth": os.environ["WORKLINK_LEASE_AUTH"],
-            "tier": os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium",
-        }) + "\n").encode())
+        request = {"auth": os.environ["WORKLINK_LEASE_AUTH"], "tier": tier}
+        # An explicit empty value clears the controller's default. Omit the
+        # field for older relay servers when there is no request to override it.
+        if exclusive_class is not None:
+            request["exclusive_class"] = exclusive_class
+        connection.sendall((json.dumps(request) + "\n").encode())
         with connection.makefile("rb") as source:
             if source.readline(64) != b"acquired\n":
                 raise ValueError("controller refused heavy lease")
@@ -1168,10 +1241,15 @@ def _relay_run(command: list[str]) -> int:
 def run(command: list[str]) -> int:
     tier = os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium"
     small = tier == "small"
-    if os.environ.get("WORKLINK_LEASE_SOCKET"):
+    relay = os.environ.get("WORKLINK_LEASE_SOCKET")
+    exclusive_class = os.environ.get(EXCLUSIVE_CLASS_ENV)
+    if exclusive_class is not None and (relay or os.environ.get("MIMIR_HEAVY_LOCK_FILE")):
+        validate_exclusive_class(exclusive_class)
+    if relay:
         if small:
             raise ValueError("Worklink lease relay does not support the small lane")
-        return _relay_run(command)
+        return _relay_run(command, tier, exclusive_class)
+    main_class = (exclusive_class or None) if tier == "medium" else None
     base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
             else os.environ["MIMIR_HEAVY_LOCK_FILE"])
     memory_gate = None
@@ -1238,7 +1316,8 @@ def run(command: list[str]) -> int:
                       "queues as medium and runs after it", file=sys.stderr, flush=True)
                 tier, small, promoted = "medium", False, True
             if not small:
-                _acquire(base, tier, stale, interval, hb, main_slots)
+                _acquire(base, tier, stale, interval, hb, main_slots,
+                         exclusive_class=main_class)
             if tier == "large":
                 _drain_small(base, stale, interval, hb)
             acquired = time.monotonic()
@@ -1302,8 +1381,10 @@ def run(command: list[str]) -> int:
         if base:
             wait_s = (acquired if acquired is not None else finished) - queued
             run_s = finished - started if child is not None else None
+            wait_reason = (_MEMORY_WAIT_REASON if memory_gate is not None and memory_gate.waited
+                           else hb.wait_reason)
             _append_metrics(base, tier, wait_s, run_s, cap_killed, command, promoted,
-                            memory_waited=memory_gate is not None and memory_gate.waited)
+                            wait_reason=wait_reason)
         if cap_killed:
             print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
                   "a killed cargo/nextest run may leave the target dir inconsistent: "

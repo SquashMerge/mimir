@@ -411,6 +411,7 @@ _HOST_ONLY_ENV = frozenset(
         "MIMIR_HEAVY_LOCK_TIMEOUT",
         "MIMIR_HEAVY_LOCK_HELD",
         "MIMIR_HEAVY_TIER",
+        "MIMIR_HEAVY_EXCLUSIVE_CLASS",
         "MIMIR_TRACING_ENABLED",
         "MIMIR_OTLP_ENDPOINT",
         "MIMIR_OTEL_SERVICE_NAME",
@@ -558,11 +559,10 @@ def _clear_host_mimir_environment():
     ``MIMIR_MALLOC_TRIM_CRON`` must not let a deployment override change the
     suite's default-registration assertions.
 
-    ``MIMIR_HEAVY_LOCK_FILE``/``MIMIR_HEAVY_LOCK_TIMEOUT``/``MIMIR_HEAVY_LOCK_HELD``/
-    ``MIMIR_HEAVY_TIER`` are set when the suite itself runs under scripts/heavy_run.sh (Worklink gates,
-    factory verify). Left
-    set, every Worklink worker environment gains the lease path and exact-env
-    assertions fail only on a deployment. Tests that exercise them set them.
+    Heavy-run lease settings can be set when the suite itself runs under
+    scripts/heavy_run.sh (Worklink gates, factory verify). Left set, Worklink
+    worker environments gain lease settings and exact-env assertions fail
+    only on a deployment. Tests that exercise them set them explicitly.
 
     Same shape as the SAGA_CONFIG cleanup proposed in chainlink #129's
     PR #75 precedent. Session-scoped so we don't churn os.environ on

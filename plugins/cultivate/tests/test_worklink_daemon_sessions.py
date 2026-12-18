@@ -80,6 +80,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     monkeypatch.delenv("MIMIR_WORKLINK_REASONING_EFFORT", raising=False)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "lease"))
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "60")
+    monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
     for name in list(os.environ):
         if name.startswith("GIT_"):
             monkeypatch.delenv(name)
@@ -338,7 +339,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
 
     # Keep the real job admission and relay contract; fake the service host,
     # scheduler and payload rather than launching a live worker.
-    services, job_launches, lease_tiers = {}, [], []
+    services, job_launches, lease_requests = {}, [], []
 
     async def start_jobs(controller, sid, *, policy, checkout, environment, deadline_ms):
         logs = Path(environment["HOME"]) / "fake-jobs"
@@ -360,8 +361,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             assert services[sid].stopping
             assert all(job.done.is_set() for job in services[sid].jobs.values())
 
-    async def fake_hold(relay, tier, writer, disconnected):
-        lease_tiers.append(tier)
+    async def fake_hold(relay, tier, exclusive_class, writer, disconnected):
+        lease_requests.append((tier, exclusive_class))
         relay.queued_since = time.monotonic()
         await asyncio.sleep(0)
         relay._stop_wait()
@@ -555,11 +556,12 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                 job = await job_request("start", argv=step["argv"], cwd=str(lease.path), tier=step["tier"])
                 finished = await job_request("wait", id=job["id"], timeout=10)
                 assert finished["exit_code"] == 0 and finished["log"] == "fixture result"
-            assert lease_tiers == [expected_tier] * len(steps)
+            assert lease_requests == [(expected_tier, "rust-lib")] * len(steps)
             assert [argv for argv, _, _ in job_launches] == expected_argv
             for _, cwd, job_env in job_launches:
                 assert cwd == lease.path
                 assert job_env["MIMIR_HEAVY_TIER"] == expected_tier
+                assert job_env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
                 assert job_env["MIMIR_HEAVY_LOCK_HELD"] == "1"
                 if case == "shared_env":
                     assert job_env["RUSTUP_HOME"] == "/opt/fixture-rust"

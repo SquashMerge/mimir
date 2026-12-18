@@ -95,13 +95,13 @@ def heavy_lock_environment(environ: Mapping[str, str] | None = None) -> dict[str
 
     scripts/heavy_run.sh serializes heavy commands across the host and its
     containers through a directory both can write. The controller's lease path
-    and optional timeout and tier are not credentials. Without the path,
-    builders and gates cannot join the operator's lease. An unset or empty path
-    means no lease (and no forwarded timeout or tier). A malformed or
-    controller-home path, or an invalid timeout or tier for a configured lease,
-    fails closed. An unset tier means the helper's default, medium (one of two
-    main slots, since 2026-12-15); set MIMIR_HEAVY_TIER=large to run alone.
+    and optional timeout, tier and class are not credentials. Without the path,
+    builders and gates cannot join the operator's lease and no settings are
+    forwarded. Invalid settings for a configured lease fail closed. An unset
+    tier means the helper's default, medium (one of two main slots).
     """
+    from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_class
+
     environ = os.environ if environ is None else environ
     value = environ.get(HEAVY_LOCK_ENV, "")
     if not value:
@@ -115,6 +115,8 @@ def heavy_lock_environment(environ: Mapping[str, str] | None = None) -> dict[str
         result[HEAVY_LOCK_TIMEOUT_ENV] = validate_heavy_lock_timeout(environ[HEAVY_LOCK_TIMEOUT_ENV])
     if HEAVY_LOCK_TIER_ENV in environ:
         result[HEAVY_LOCK_TIER_ENV] = validate_heavy_lock_tier(environ[HEAVY_LOCK_TIER_ENV])
+    if EXCLUSIVE_CLASS_ENV in environ:
+        result[EXCLUSIVE_CLASS_ENV] = validate_exclusive_class(environ[EXCLUSIVE_CLASS_ENV])
     return result
 
 
