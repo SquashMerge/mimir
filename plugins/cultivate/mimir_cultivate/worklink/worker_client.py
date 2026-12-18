@@ -404,7 +404,7 @@ class WorkerClient:
         """
         from dataclasses import asdict
         from .daemon_gate import prepare_daemon_health
-        from .backends.base import SessionAdmissionError, SessionNotAdmittedError
+        from .backends.base import SessionAdmissionError, SessionAdmissionTimeoutError, SessionNotAdmittedError
 
         health = await asyncio.to_thread(prepare_daemon_health, dict(os.environ))
         if health.get("ok") is not True:
@@ -417,13 +417,22 @@ class WorkerClient:
             })
         except (OSError, RuntimeError, ValueError) as exc:
             timeout = isinstance(exc, (SessionHelperTimeoutError, TimeoutError))
+            # Only a timeout reported by the helper proves it has stopped
+            # attempting admission. A socket deadline can race a late helper;
+            # keep its existing recovery rules.
+            error_type = (
+                SessionAdmissionTimeoutError
+                if isinstance(exc, SessionHelperTimeoutError) and request.kind == "leaf"
+                else SessionAdmissionError
+            )
             timeout_reason = (str(exc) if isinstance(exc, SessionHelperTimeoutError)
                               else "OpenCode session create RPC timed out")
             try:
                 recovered, retained_stage = await self._recover_session_admission(str(generation))
             except SessionAdmissionError as recovery_error:
                 if timeout:
-                    recovery_error.args = (f"{timeout_reason}; admission recovery unverified",)
+                    raise error_type(uncertain=True, generation=str(generation),
+                                     reason=f"{timeout_reason}; admission recovery unverified") from None
                 raise recovery_error from None
             # A checkpoint in `created` is an identity for cleanup, not a
             # successful create. An explicit timeout is a failed create even
@@ -435,8 +444,8 @@ class WorkerClient:
                 raise SessionNotAdmittedError(uncertain=False, generation=str(generation),
                                               handle=recovered, reason=reason) from None
             if timeout or recovered is None:
-                raise SessionAdmissionError(uncertain=recovered is not None, generation=str(generation),
-                                           handle=recovered, reason=timeout_reason if timeout else None) from None
+                raise error_type(uncertain=recovered is not None, generation=str(generation),
+                                 handle=recovered, reason=timeout_reason if timeout else None) from None
             if retained_stage == "created":
                 raise SessionAdmissionError(uncertain=False, generation=str(generation), handle=recovered) from None
             return recovered

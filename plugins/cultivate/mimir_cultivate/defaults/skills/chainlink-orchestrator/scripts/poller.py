@@ -70,7 +70,7 @@ from mimir_cultivate.worklink.detached_dispatch import launch_detached_worklink
 from mimir_cultivate.worklink.pr_ownership import (
     PRControlError, register_issue_waiter, retire_unspawned_issue_waiter,
 )
-from mimir_cultivate.worklink.run_state import local_phase_lock_ids
+from mimir_cultivate.worklink.run_state import LEAF_ADMISSION_TIMEOUT, list_run_states, local_phase_lock_ids
 
 
 READY_LABEL = "worklink:ready"
@@ -480,6 +480,25 @@ def _kick_pr_drain(home: Path, repo: str, state_dir: Path) -> bool:
     return True
 
 
+def _recheck_admission_timeouts(home: Path, repo: str, state_dir: Path, tick_budget: TickBudget) -> None:
+    """Recheck reserved attempts independently of the fresh-dispatch queue and cap."""
+    run_bin = shlex.split(os.environ.get("WORKLINK_RUN_BIN") or "mimir")
+    for state in list_run_states(home):
+        if tick_budget.hard_exhausted():
+            break
+        if state.phase != LEAF_ADMISSION_TIMEOUT:
+            continue
+        try:
+            launch_detached_worklink(
+                command="run", issue_id=state.issue_id, home=home, repo=repo, state_dir=state_dir,
+                run_bin=run_bin, popen=_start_detached_child, log_name=f"admission-{state.issue_id}.log",
+                argv=[*run_bin, "worklink", "run", str(state.issue_id), "--home", str(home),
+                      "--repo", repo, "--autonomous", "--reconcile-admission-timeout"],
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            _emit({"signal": "worklink_admission_recheck_failed", "issue_id": state.issue_id, "reason": str(exc)})
+
+
 def _deliver_factory_transitions(state_dir: Path, tick_budget: TickBudget) -> None:
     """Offer factory milestones until the framework acknowledges them."""
     with failure_state_transaction(state_dir) as state:
@@ -741,6 +760,8 @@ def main() -> int:
         return 0
     except (OSError, subprocess.SubprocessError) as exc:
         _emit({"signal": "worklink_lock_reconciliation_degraded", "reason": str(exc)})
+    if repo:
+        _recheck_admission_timeouts(home, repo, state_dir, tick_budget)
     # Detached workers and this reader must resolve the ledger from the same trusted home.
     try:
         reminder_ids = reconcile_leaf_incident_labels(

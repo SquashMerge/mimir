@@ -391,6 +391,28 @@ def _clean_park_path(home: Path, claim: ClaimRecord) -> Path:
     return home / "state" / "worklink" / "clean-parks" / f"{claim.issue_id}-{claim.attempt}.json"
 
 
+def _admission_timeout_credit_path(home: Path, issue_id: int, attempt: int) -> Path:
+    return home / "state" / "worklink" / "admission-timeout-credits" / f"{issue_id}-{attempt}.json"
+
+
+def admission_timeout_credited(home: Path, issue_id: int, attempt: int, agent_id: str, claimed_at: datetime) -> bool:
+    credit = _read_factory_record_path(_admission_timeout_credit_path(home, issue_id, attempt))
+    return credit is not None and credit[0] == {"agent_id": agent_id, "claimed_at": claimed_at.isoformat()}
+
+
+def record_admission_timeout_credit(home: Path, claim: ClaimRecord) -> None:
+    """Credit a controller-observed timeout without trusting an unbounded comment marker."""
+    path = _admission_timeout_credit_path(home, claim.issue_id, claim.attempt)
+    identity = {"agent_id": claim.agent_id, "claimed_at": claim.claimed_at.isoformat()}
+    credit = _read_factory_record_path(path)
+    if credit is not None:
+        if credit[0] != identity:
+            raise ValueError("admission timeout credit belongs to a different claim")
+        return
+    _require_safe_directory(path.parent, create=True)
+    atomic_write_json(path, identity, mode=0o600)
+
+
 def _archived_park(record: FactoryRunRecord) -> bool:
     """Validate archived facts without consulting mutable checkout state."""
     status = record.status
@@ -1508,6 +1530,8 @@ class ChainlinkClaims:
             lease_keys.add(key)
         forgiven.update(lease_keys)
         home = home_path if home_path is not None else self.home_path
+        if home is not None:
+            forgiven.update(key for key in active_claims - forgiven if admission_timeout_credited(home, *key))
         clean_parks = {
             key for record in records
             if record.generation == generation
