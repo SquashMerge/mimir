@@ -102,7 +102,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 if TYPE_CHECKING:
     from .plugins.registry import PolicyRegistry
 
-from .plugins.core import scoped_policy_call
+from .plugins.core import policy_scope, scoped_policy_call
 from .billing import Priority, normalize_priority
 from .config import trusted_github_bot_logins
 from .access_control import (
@@ -3076,6 +3076,7 @@ async def run_poller(
     enqueue: Callable[..., Awaitable[bool]],
     timeout: float = POLLER_TIMEOUT_SECONDS,
     home: Path | None = None,
+    policy: PolicyRegistry | None = None,
     operator_notice: Callable[[str], Awaitable[None]] | None = None,
     operator_live_notice: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> int:
@@ -3103,6 +3104,8 @@ async def run_poller(
     ``home`` is the authoritative agent home path supplied by the scheduler
     from ``Config.home``. It is injected as ``MIMIR_HOME`` for pollers that
     need to resolve files under the agent home without depending on host env.
+    ``policy`` is the scheduler's frozen runtime policy used for PR review
+    operations that need the selected plugin's repository inventory.
 
     Logs ``poller_complete`` (or ``poller_timeout`` for partial ticks) at the end so the operator
     can audit "did the poll cycle run?" even when nothing was emitted.
@@ -3322,9 +3325,14 @@ async def run_poller(
     pr_review_backend = None
     if (poller.name == "github-activity" and poller.trust_source == "github"
             and github_pr_review_issuer(authority)):
-        # Discovery stamped this authority from the selected Cultivate
-        # manifest. Scheduler callbacks need not have a turn policy installed.
+        # Discovery stamped this authority from the selected Cultivate manifest.
         from mimir_cultivate import forge as pr_review_backend
+
+    def review_in_fire(function, *args):
+        # Scheduler callbacks need not have a turn policy installed. Select it
+        # inside the worker so the scheduler and enqueue callback stay unscoped.
+        with policy_scope(policy):
+            return _github_attest_in_fire(github_fire, function, *args)
 
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
@@ -3402,7 +3410,7 @@ async def run_poller(
 
     if pr_review_backend is not None:
         await run_in_pool(
-            _ATTESTATION_POOL, _github_attest_in_fire, github_fire,
+            _ATTESTATION_POOL, review_in_fire,
             pr_review_backend.sample_remediation_pr_heads, Path(env["MIMIR_HOME"]),
             env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
         )
@@ -4012,7 +4020,8 @@ async def run_poller(
     if pr_review_backend is not None:
         try:
             pending, notices = await asyncio.to_thread(
-                pr_review_backend.pending_remediation_deliveries, Path(env["MIMIR_HOME"]),
+                review_in_fire, pr_review_backend.pending_remediation_deliveries,
+                Path(env["MIMIR_HOME"]),
             )
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
@@ -4242,7 +4251,7 @@ async def run_poller(
                     if trusted is True:
                         try:
                             verified = await run_in_pool(
-                                _ATTESTATION_POOL, attest_in_fire,
+                                _ATTESTATION_POOL, review_in_fire,
                                 pr_review_backend.bind_remediation_review,
                                 Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
                                 env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
@@ -4267,7 +4276,8 @@ async def run_poller(
                         if len(batch) == 1 and binding.candidate_id is not None:
                             try:
                                 reservation = await asyncio.to_thread(
-                                    pr_review_backend.claim_remediation_delivery, binding, retry_source,
+                                    review_in_fire, pr_review_backend.claim_remediation_delivery,
+                                    binding, retry_source,
                                 )
                             except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
@@ -4327,7 +4337,7 @@ async def run_poller(
             # Retire only if the provider conclusively invalidates that key.
             try:
                 await run_in_pool(
-                    _ATTESTATION_POOL, attest_in_fire, pr_review_backend.settle_stale_remediation_retry,
+                    _ATTESTATION_POOL, review_in_fire, pr_review_backend.settle_stale_remediation_retry,
                     Path(env["MIMIR_HOME"]), retry_source, env.get("GITHUB_TOKEN", ""),
                 )
             except (OSError, RuntimeError, ValueError, TypeError, KeyError):

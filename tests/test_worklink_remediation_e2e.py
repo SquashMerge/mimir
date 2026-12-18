@@ -1,15 +1,17 @@
-"""Composed retained-remediation coverage across the production seams."""
+"""Composed Worklink remediation coverage across the production seams."""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import pwd
 import grp
 import select
+import shlex
 import shutil
 import socket
 import stat
@@ -35,7 +37,7 @@ from mimir.event_logger import init_logger
 from mimir.models import InformationFlowLabels, TurnContext
 from mimir.pollers import discover_pollers, run_poller
 from mimir.readonly_backend import FileToolRouter, WriteGuardBackend, build_file_tool_routes
-from mimir.plugins.core import policy_scope
+from mimir.plugins.core import core_policy_registry, policy_scope, selected_policy_registry
 from mimir.plugins.manager import load_plugins
 from mimir_cultivate.worklink.backends.feature_factory import FactoryStatus
 from mimir_cultivate.worklink.compute import LaunchHandle
@@ -54,6 +56,198 @@ class _CapturingEnqueue:
     async def __call__(self, event, **_kwargs: object) -> bool:
         self.events.append(event)
         return True
+
+
+async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
+    from mimir import event_logger, pollers
+    from mimir.plugins.skills import PluginSkill, install_skill
+    from mimir.scheduler import Scheduler
+    from mimir_cultivate import forge
+
+    home = tmp_path / "home"
+    home.mkdir()
+    # Give PR control a private home even when pytest's temp root is setgid.
+    home.chmod(0o700)
+    root = tmp_path / "checkout"
+    root.mkdir()
+    repo, bot = "owner/repo", "mimir-bot"
+    head, base = "a" * 40, "b" * 40
+    token = "offline-provider-token"
+    origin = f"https://github.com/{repo}.git"
+    for key, value in {
+        "MIMIR_HOME": str(home), "WORKLINK_REPO": str(root),
+        "GITHUB_TOKEN": token, "GITHUB_REPOS": repo, "MIMIR_GITHUB_SELF_LOGIN": bot,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
+        home / "logs" / "events.jsonl", "scheduler-pr-remediation",
+    ))
+
+    inventory = home / "repositories.yaml"
+    record = dict(slug=repo, root=str(root), mode="rw", origin=origin, base_branch="main")
+    inventory.write_text(json.dumps({"repositories": [record]}), encoding="utf-8")
+
+    pr_url = f"https://github.com/{repo}/pull/7"
+    pr = dict(number=7, html_url=pr_url, state="open", user={"login": bot},
+              head={"sha": head, "ref": "worklink/7", "repo": {"full_name": repo}},
+              base={"sha": base, "ref": "main", "repo": {"full_name": repo}})
+    actor = bot if case == "own_feedback" else "collaborator"
+    review = dict(id=101, html_url=f"{pr_url}#pullrequestreview-101", user={"login": actor},
+                  state="CHANGES_REQUESTED", body="Please fix file.txt.",
+                  submitted_at=datetime.now(timezone.utc).isoformat(),
+                  commit_id=base if case == "stale_head" else head)
+    endpoints = {
+        f"repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=100": (200, [pr]),
+        f"repos/{repo}/pulls/7": (200, pr),
+        f"repos/{repo}/pulls/7/reviews/101": (200, review),
+        f"repos/{repo}/pulls/7/comments?per_page=100&page=1": (200, []),
+        f"repos/{repo}/commits/{head}/check-runs?filter=all&per_page=100": (
+            200, {"check_runs": [], "total_count": 0},
+        ),
+        f"repos/{repo}/actions/runs?head_sha={head}&per_page=100": (
+            200, {"workflow_runs": [], "total_count": 0},
+        ),
+        f"repos/{repo}/git/ref/heads/main": (
+            200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}},
+        ),
+        f"repos/{repo}/collaborators/{actor}": (404 if case == "untrusted_author" else 204, None),
+        f"orgs/owner/memberships/{actor}": (404, None),
+    }
+
+    def api_read(endpoint, credential, **_kwargs):
+        assert credential == token
+        return endpoints[endpoint]
+
+    monkeypatch.setattr(pollers, "_github_api_attestation", api_read)
+    client = forge.GitHubForgeClient(token=token)
+
+    def request(method, endpoint, **_kwargs):
+        assert method == "GET"
+        return api_read(endpoint.lstrip("/"), token)[1]
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+
+    selected = load_plugins(enable="cultivate").policy
+    [candidate] = selected.selected_plugin_candidates
+    install_skill(home, PluginSkill(candidate, "github-poller", "github", False))
+    captured = []
+
+    async def enqueue(event, **_kwargs):
+        captured.append((event, selected_policy_registry()))
+        return True
+
+    scheduler = Scheduler(home / "scheduler.yaml", enqueue, home=home, policy=selected)
+    scheduler.add_poller_jobs(home / "skills")
+    config = scheduler._pollers["github-activity"]
+    item = dict(prompt=review["body"], repo=repo, number=7, event_type="pr_review",
+                url=review["html_url"], state=review["state"], head_sha=head)
+    emitter = tmp_path / "emit-review.py"
+    emitter.write_text(f"print({json.dumps(item)!r})\n", encoding="utf-8")
+    scheduler._pollers[config.name] = replace(
+        config, command=f"{shlex.quote(sys.executable)} {shlex.quote(str(emitter))}",
+    )
+
+    # The inventory can change while an already-registered poller is running.
+    if case == "unconfigured":
+        inventory.write_text("repositories: []", encoding="utf-8")
+    elif case == "invalid_inventory":
+        record["origin"] = "https://github.com/owner/other.git"
+        inventory.write_text(json.dumps({"repositories": [record]}), encoding="utf-8")
+    elif case == "malformed_yaml":
+        inventory.write_text("repositories: [", encoding="utf-8")
+    elif case == "unreadable_inventory":
+        inventory.unlink()
+        inventory.mkdir()
+    elif case == "no_target":
+        monkeypatch.delenv("WORKLINK_REPO")
+        monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+    elif case == "wrong_target":
+        monkeypatch.setenv("WORKLINK_REPO", str(home))
+    elif case == "target_changed":
+        bind = forge.bind_remediation_review
+
+        def bind_before_target_changes(*args):
+            result = bind(*args)
+            assert result is not None and result[0].candidate_id is not None
+            monkeypatch.setenv("WORKLINK_REPO", str(home))
+            return result
+
+        monkeypatch.setattr(forge, "bind_remediation_review", bind_before_target_changes)
+
+    assert selected_policy_registry() is core_policy_registry()
+    await scheduler._fire_poller(poller_name=config.name)
+    assert selected_policy_registry() is core_policy_registry()
+
+    [(event, enqueue_policy)] = captured
+    assert enqueue_policy is core_policy_registry()
+    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "configured", "unconfigured", "no_target", "wrong_target", "target_changed",
+    "invalid_inventory", "malformed_yaml", "unreadable_inventory",
+    "untrusted_author", "own_feedback", "stale_head",
+])
+async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case):
+    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch, case)
+    event = fire.event
+    bindings = event.repo_pr_action_scope or ()
+    deliveries = fire.home / ".mimir" / "cultivate" / "pr-control" / "triage-deliveries-v1.json"
+    if case != "configured":
+        assert all(binding.candidate_id is None for binding in bindings)
+        assert "PR triage candidate ID" not in event.content
+        assert not deliveries.exists()
+        if case == "wrong_target":
+            [binding] = bindings
+            # Only a definitive target mismatch completes discovery on this actionable review.
+            assert binding.discovery_complete
+        if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory"}:
+            assert event.content.startswith("PR triage deferred:")
+        return
+
+    [binding] = bindings
+    assert binding.candidate_id is not None
+    assert f"PR triage candidate ID: {binding.candidate_id}" in event.content
+    [delivery] = json.loads(deliveries.read_text(encoding="utf-8"))["records"].values()
+    assert delivery["delivery"] == binding.delivery_id
+    assert delivery["attempts"] == 1 and delivery["item"]["head_sha"] == fire.head
+
+
+@pytest.mark.asyncio
+async def test_scheduler_review_admits_pr_remediation_order(tmp_path, monkeypatch):
+    from langchain.tools import ToolRuntime
+
+    from mimir_cultivate.registration import worklink_run
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
+    [binding] = fire.event.repo_pr_action_scope
+    assert binding.candidate_id is not None
+
+    # The turn installs its own policy after the scheduler has delivered the candidate.
+    with policy_scope(fire.policy):
+        auth = _create_turn_auth_context(
+            fire.event, None, policy_version=None, enforce=True,
+            ifc_labels=_initialize_ifc_labels(fire.event, policy=fire.policy), policy=fire.policy,
+        )
+        runtime = ToolRuntime(
+            state={}, context=auth, config={}, stream_writer=lambda _: None,
+            tool_call_id="worklink_run", store=None,
+        )
+        result = await worklink_run.ainvoke({
+            "name": "worklink_run", "type": "tool_call", "id": "worklink_run",
+            "args": {"runtime": runtime, "pr_remediation": {
+                "candidate_id": binding.candidate_id, "decision": "code_change",
+                "requested_changes": "Fix file.txt.",
+            }},
+        })
+    assert result.status == "success", result.content
+    order = read_pr_ledger(fire.home)["deliveries"][binding.delivery_id]
+    assert order["status"] == "queued"
+    assert order["order"]["head_oid"] == fire.head
+    assert order["order"]["reviews"][0]["provider_id"] == fire.review_id
 
 
 class _ScriptedModel(GenericFakeChatModel):
