@@ -162,6 +162,7 @@ from mimir_cultivate.forge import (
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, BASE_MERGE_LIMIT_EVENT, RepositoryInventory
+from mimir_cultivate.worklink.ci_gate import QUEUED_JOB_TOO_YOUNG
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
@@ -188,6 +189,7 @@ FIRST_RUN_LOOKBACK = timedelta(hours=1)
 BODY_PREVIEW_CHARS = 300
 
 AUTO_REVIEW_CI_WAIT = timedelta(hours=1)
+STARVED_CI_WAIT_MARGIN_MINUTES = 5
 REVIEW_REQUEST_MAX_ATTEMPTS = 3
 # Infrastructure failures before work have a separate, larger wedge guard.
 # Backoff starts at one poll interval and doubles up to two hours; six failed
@@ -201,9 +203,10 @@ REVIEW_REQUEST_INFRA_BACKOFF_CAP = timedelta(hours=2)
 REVIEW_ENQUEUE_GRACE = timedelta(minutes=5)
 
 _RECOVERY_STATE_FILE = ".recovery.json"
+_CI_REVIEW_FOLLOWUP_EVENTS = frozenset({"pr_checks_completed", "pr_ci_starved_retry"})
 _REVIEW_TURN_EVENT_TYPES = frozenset({
-    "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
-})
+    "pr_opened", "pr_synchronize", "pr_review_requested",
+}) | _CI_REVIEW_FOLLOWUP_EVENTS
 _CHANGES_REQUESTED_TURN_EVENT_TYPES = frozenset({"pr_changes_requested_stale"})
 
 # Unresolved review feedback is re-reminded on elapsed time rather than poll
@@ -751,7 +754,7 @@ def _review_recovery_state(
             pending = True
             continue
         if event_types == _REVIEW_TURN_EVENT_TYPES and not any(
-            item.get("event_type") != "pr_checks_completed"
+            item.get("event_type") not in _CI_REVIEW_FOLLOWUP_EVENTS
             and (request_at is None or item.get("review_request_at") == request_at)
             for item in matches
         ):
@@ -929,8 +932,7 @@ REVIEW_NEEDED_EVENT_TYPES = frozenset({
     "pr_synchronize",           # push to an existing PR (re-review)
     "pr_review_requested",      # the agent's login was added to
                                 # ``requested_reviewers`` on an open PR
-    "pr_checks_completed",      # legacy CI follow-up already in recovery state
-})
+}) | _CI_REVIEW_FOLLOWUP_EVENTS
 
 _REVIEW_BRIEF = (
     "Goal: review the bound PR at its current head. A submitted verdict lets the author act.\n"
@@ -1884,6 +1886,7 @@ def _check_prs(
     auto_review: str = "all",
     review_heads: dict[str, dict] | None = None,
     now: datetime | None = None,
+    starved_ci_wait_minutes: int | None = None,
 ) -> int:
     """New pull requests."""
     data = _gh_api(
@@ -1934,7 +1937,7 @@ def _check_prs(
         if _review_pr_head(
             repo, token, me, pr, review_heads, now, origin="pr_opened",
             related_comment=review_context.get(str(number), ""),
-            trust_cache=trust_cache, tick_budget=tick_budget,
+            trust_cache=trust_cache, tick_budget=tick_budget, starved_ci_wait_minutes=starved_ci_wait_minutes,
         ):
             count += 1
             review_needed_pr_numbers.add(str(number))
@@ -2245,6 +2248,7 @@ def _check_pr_pushes(
     tick_budget: "TickBudget | None" = None,
     auto_review: str = "all",
     now: datetime | None = None,
+    starved_ci_wait_minutes: int | None = None,
 ) -> tuple[int, dict[str, str], dict[str, dict]]:
     """Track head changes and reconcile pending reviews on open PRs."""
     # ``per_page=100`` (vs GitHub's 30 default) gives ~3× headroom against
@@ -2325,7 +2329,8 @@ def _check_pr_pushes(
                 # Reconcile review submission before treating a removed
                 # request as cancelled. GitHub removes it on submission too.
                 if _review_pr_head(repo, token, me, pr, review_heads, now, origin="",
-                                   trust_cache=trust_cache, tick_budget=tick_budget):
+                                   trust_cache=trust_cache, tick_budget=tick_budget,
+                                   starved_ci_wait_minutes=starved_ci_wait_minutes):
                     count += 1
             continue
         if prev_sha and prev_sha != current_sha and (auto_review == "all" or explicitly_requested):
@@ -2337,7 +2342,7 @@ def _check_pr_pushes(
         if _review_pr_head(
             repo, token, me, pr, review_heads, now, origin=origin,
             previous_head=prev_sha, related_comment=review_context.get(key, ""),
-            trust_cache=trust_cache, tick_budget=tick_budget,
+            trust_cache=trust_cache, tick_budget=tick_budget, starved_ci_wait_minutes=starved_ci_wait_minutes,
         ):
             count += 1
             review_needed_pr_numbers.add(key)
@@ -2389,10 +2394,18 @@ def _ci_pending_review_marker(repo: str, number: int, head: str, reviewer: str) 
     return "ci-pending:" + hashlib.sha256(identity.encode()).hexdigest()[:16]
 
 
+def _ci_pending_review_guidance(marker: str) -> str:
+    return (
+        f" If CI alone prevents approval and you submit COMMENTED, put {marker} on its own "
+        "line in the review body. Do not include it for unresolved code findings or questions."
+    )
+
+
 def _review_pr_head(
     repo: str, token: str, me: str, pr: dict, review_heads: dict[str, dict], now: datetime,
     *, origin: str, previous_head: str | None = None, related_comment: str = "",
     trust_cache: dict | None = None, tick_budget: TickBudget | None = None,
+    starved_ci_wait_minutes: int | None = None,
 ) -> bool:
     """Reconcile a trusted candidate against its immutable head and CI."""
     head = (pr.get("head") or {}).get("sha")
@@ -2401,6 +2414,8 @@ def _review_pr_head(
     number = pr["number"]
     key = f"{number}:{head}"
     entry = review_heads.get(key, {})
+    # Retain the CI re-offer across ordinary requests and review submissions.
+    head_state = {"starved_retry_offered": True} if entry.get("starved_retry_offered") else {}
     if not origin and not entry.get("event_type") and not entry.get("request_removed_at"):
         return False
 
@@ -2409,7 +2424,7 @@ def _review_pr_head(
     if reviewed_at is not None and not requested:
         return False
     if reviewed_at is None and not entry.get("event_type") and not entry.get("request_removed_at"):
-        entry = {"event_type": origin, "previous_head": previous_head}
+        entry = {**head_state, "event_type": origin, "previous_head": previous_head}
         review_heads[key] = entry
     if pr.get("draft"):
         return False
@@ -2425,9 +2440,9 @@ def _review_pr_head(
         submitted_at = _parse_utc_datetime(str(prior_review.get("submitted_at") or "")) or now
         if reviewed_at is None or submitted_at > reviewed_at:
             reviewed_at = submitted_at
-            # A real submission settles all earlier triggers, including a lost
-            # response from the submission tool. Keep no delivery state for them.
-            entry = {"reviewed_at": submitted_at.isoformat()}
+            # A real submission delivers the ordinary review, including after
+            # a lost tool response. CI-only follow-ups are reconciled separately.
+            entry = {**head_state, "reviewed_at": submitted_at.isoformat()}
             review_heads[key] = entry
     if reviewed_at is not None:
         if not requested:
@@ -2438,7 +2453,7 @@ def _review_pr_head(
         if requested_at is None:
             return False
         if entry.get("request_at") != requested_at:
-            entry = {"reviewed_at": reviewed_at.isoformat(), "request_at": requested_at,
+            entry = {**head_state, "reviewed_at": reviewed_at.isoformat(), "request_at": requested_at,
                      "event_type": "pr_review_requested"}
             review_heads[key] = entry
 
@@ -2450,12 +2465,12 @@ def _review_pr_head(
             ) if requested else None
             if requested_at is None:
                 return False
-            entry = {"event_type": "pr_review_requested", "request_at": requested_at}
+            entry = {**head_state, "event_type": "pr_review_requested", "request_at": requested_at}
             review_heads[key] = entry
         elif entry.get("event_type") == "pr_review_requested" and not requested:
             # Keep the cancellation boundary so a re-added request starts a
             # fresh activity without inheriting the removed request's attempts.
-            review_heads[key] = {"request_removed_at": now.isoformat()}
+            review_heads[key] = {**head_state, "request_removed_at": now.isoformat()}
             return False
 
     refusal_key = _review_recovery_key({
@@ -2471,7 +2486,7 @@ def _review_pr_head(
         if newer_request is None:
             return False
         requested_at = newer_request
-        entry = {**({"reviewed_at": reviewed_at.isoformat()} if reviewed_at else {}),
+        entry = {**head_state, **({"reviewed_at": reviewed_at.isoformat()} if reviewed_at else {}),
                  "event_type": "pr_review_requested", "request_at": newer_request}
         review_heads[key] = entry
 
@@ -2514,20 +2529,25 @@ def _review_pr_head(
         waiting_since = now
         entry["waiting_since"] = now.isoformat()
     ci = _head_ci_state(repo, head, token)
-    if ci != "completed" and now - waiting_since < AUTO_REVIEW_CI_WAIT:
+    wait_seconds = (
+        starved_ci_wait_minutes * 60 if starved_ci_wait_minutes is not None else AUTO_REVIEW_CI_WAIT.total_seconds()
+    )
+    if ci != "completed" and (now - waiting_since).total_seconds() < wait_seconds:
         return False
     attempt = charged + 1
 
+    wait_description = (
+        "one hour" if starved_ci_wait_minutes is None else f"{starved_ci_wait_minutes} minutes"
+    )
     ci_state = (
         "CI has completed on this head." if ci == "completed" else
-        f"CI is {ci} on this head after waiting one hour. State this limitation in the review."
+        f"CI is {ci} on this head after waiting {wait_description}. State this limitation in the review."
     )
-    if ci != "completed" and me:
-        marker = _ci_pending_review_marker(repo, number, head, me)
-        ci_state += (
-            f" If CI alone prevents approval and you submit COMMENTED, put {marker} on its own "
-            "line in the review body. Do not include it for unresolved code findings or questions."
-        )
+    if ci != "completed":
+        if starved_ci_wait_minutes is not None:
+            ci_state += " Check the live CI and follow the scoped starved-CI approval guidance if present."
+        if me:
+            ci_state += _ci_pending_review_guidance(_ci_pending_review_marker(repo, number, head, me))
     title = pr.get("title", "")
     url = pr.get("html_url", "")
     if event_type == "pr_synchronize":
@@ -2561,7 +2581,7 @@ def _review_pr_head(
             entry["unconfirmed_deliveries"] = missing_handoffs + 1
         else:
             # Without an identity there is no safe attribution for replay.
-            review_heads[key] = {"reviewed_at": now.isoformat()}
+            review_heads[key] = {**head_state, "reviewed_at": now.isoformat()}
     return emitted is True
 
 
@@ -3443,6 +3463,45 @@ def _handle_trusted_ci_attention(
     return 1, state
 
 
+def _reoffer_starved_review(
+    repo: str, token: str, me: str, pr: dict, head_sha: str, marker: str,
+    observed_at: datetime, wait_minutes: int, review_head: dict, *,
+    trust_cache: dict | None, tick_budget: TickBudget | None,
+) -> bool:
+    """Re-offer a queue-age refusal without spending the ordinary review budget."""
+    number = pr["number"]
+    review = _latest_current_head_review(repo, number, head_sha, me, token)
+    if not review or review.get("state") != "COMMENTED":
+        return False
+    lines = str(review.get("body") or "").splitlines()
+    if marker not in lines or QUEUED_JOB_TOO_YOUNG not in lines:
+        return False
+    submitted_at = _parse_utc_datetime(str(review.get("submitted_at") or ""))
+    # A job already queued at the refusal has had a full additional wait. Do
+    # not infer job age from waiting_since or treat this delay as CI evidence.
+    if submitted_at is None or (observed_at - submitted_at).total_seconds() < wait_minutes * 60:
+        return False
+    if _activity_postdates_review(review_head.get("request_at"), review):
+        return False  # Let a fresh explicit request take precedence.
+    if _review_has_pending_turn(repo, number, head_sha):
+        return False
+    prompt = (
+        f"Starved-CI follow-up for {repo} PR #{number} on unchanged head {head_sha}. "
+        "Your earlier approval was refused because a queued job was too young. "
+        "Recheck live CI and current PR feedback, then follow the scoped approval guidance. "
+        "Reuse your source review if no new feedback needs review."
+    )
+    return _emit_pr_review_needed(
+        prompt + _ci_pending_review_guidance(marker) + f"\n{pr.get('html_url', '')}",
+        token=token, reviewer=me, current_head_reviewed=False,
+        event_type="pr_ci_starved_retry", reason="queued_job_too_young",
+        repo=repo, number=number, url=pr.get("html_url", ""), requested_reviewer=me,
+        author=(pr.get("user") or {}).get("login"), delivery_key=f"{marker}:starved_retry",
+        **_pr_scope_fields(pr, repo, token=token, me=me,
+                           trust_cache=trust_cache, tick_budget=tick_budget),
+    )
+
+
 def _check_pr_ci_failures(
     repo: str,
     since: str,
@@ -3456,6 +3515,7 @@ def _check_pr_ci_failures(
     trust_cache: dict | None = None,
     review_heads: dict[str, dict] | None = None,
     ownership: _RemediationOwnership | None = None,
+    starved_ci_wait_minutes: int | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Route newly completed check failures and unexplained cancellations.
 
@@ -3470,6 +3530,7 @@ def _check_pr_ci_failures(
     window_since = prior_checked if isinstance(prior_checked, str) else since
     since_dt = _parse_utc_datetime(window_since)
     trust_cache = trust_cache if trust_cache is not None else {}
+    review_heads = review_heads if review_heads is not None else {}
     ownership = ownership or _RemediationOwnership(repo, me, token, tick_budget)
     prs = _gh_api(
         f"repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=100",
@@ -3602,7 +3663,8 @@ def _check_pr_ci_failures(
             )
             for run in cancelled if classify_cancelled_run(run, runs) == "UNKNOWN"
         ]
-        review_head = (review_heads or {}).get(f"{number}:{head_sha}")
+        review_head_key = f"{number}:{head_sha}"
+        review_head = review_heads.get(review_head_key)
         # A submitted review may clear requested_reviewers. Retain completion
         # markers for the PR's open lifetime, including across head changes.
         checks_concluded = all(
@@ -3611,10 +3673,22 @@ def _check_pr_ci_failures(
             and bool(item.get("conclusion"))
             for item in [*checks, *runs]
         )
+        review_eligible = trusted_pr and me and not pr.get("draft")
+        if (starved_ci_wait_minutes is not None and review_eligible
+                and not (review_head or {}).get("starved_retry_offered")
+                and any(isinstance(check, dict) and check.get("head_sha") == head_sha
+                        and check.get("status") == "queued" for check in checks)):
+            marker = _ci_pending_review_marker(repo, number, head_sha, me)
+            if _reoffer_starved_review(
+                repo, token, me, pr, head_sha, marker, observed_at, starved_ci_wait_minutes, review_head or {},
+                trust_cache=trust_cache, tick_budget=tick_budget,
+            ):
+                review_heads.setdefault(review_head_key, {})["starved_retry_offered"] = True
+                count += 1
         followup_checks = None
         followup_generation = None
         review = None
-        if (trusted_pr and me and not pr.get("draft") and checks_concluded
+        if (review_eligible and checks_concluded
                 and failures is not None and type(total_runs) is int and total_runs == len(runs)
                 and all(run.get("head_sha") == head_sha for run in runs)):
             if owned:
@@ -3680,8 +3754,11 @@ def _check_pr_ci_failures(
                     not isinstance(review_head, dict)
                     or pending_marker in str(review.get("body") or "").splitlines()
                 )
+                request_at = review_head.get("request_at") if isinstance(review_head, dict) else None
                 if (pending_ci_only or ci_only_review) and not (
-                    isinstance(review_head, dict) and review_head.get("request_at")
+                    request_at and (
+                        starved_ci_wait_minutes is None or _activity_postdates_review(request_at, review)
+                    )
                     or _review_has_pending_turn(repo, number, head_sha)
                 ):
                     status_data = _gh_api(f"repos/{repo}/commits/{head_sha}/status", token)
@@ -4722,13 +4799,19 @@ def _poll() -> None:
             repo, since, token, me, trust_cache=trust_cache, tick_budget=budget,
         )
         review_heads = review_heads_all.setdefault(repo.casefold(), {})
+        repo_config = inventory.repository(repo)
+        starved_policy = repo_config.starved_ci_exception if repo_config is not None else None
+        starved_ci_wait_minutes = (
+            starved_policy.min_queued_minutes + STARVED_CI_WAIT_MARGIN_MINUTES
+            if starved_policy is not None else None
+        )
         pr_opened_count = _check_prs(
             repo, since, token, me, trust_cache, surfaced_untrusted,
             review_needed_pr_numbers=review_needed_pr_numbers,
             review_context=review_context,
             tick_budget=budget,
             auto_review=_auto_review_mode(inventory, repo),
-            review_heads=review_heads, now=observed_at,
+            review_heads=review_heads, now=observed_at, starved_ci_wait_minutes=starved_ci_wait_minutes,
         )
         total += pr_opened_count
         total += _check_pr_review_comments(
@@ -4754,7 +4837,7 @@ def _poll() -> None:
             review_context=review_context,
             tick_budget=budget,
             auto_review=_auto_review_mode(inventory, repo),
-            now=observed_at,
+            now=observed_at, starved_ci_wait_minutes=starved_ci_wait_minutes,
         )
         total += push_count
         total += _check_issue_comments(
@@ -4791,7 +4874,6 @@ def _poll() -> None:
         total += cr_count
         new_cr_all[repo] = new_repo_cr
         repo_mergeability = mergeability_all.get(repo, {}) or {}
-        repo_config = inventory.repository(repo)
         mergeability_count, new_repo_mergeability = _check_own_mergeability(
             repo, token, me, repo_mergeability,
             now=observed_at,
@@ -4814,6 +4896,7 @@ def _poll() -> None:
             trust_cache=trust_cache,
             review_heads=review_heads,
             ownership=ownership,
+            starved_ci_wait_minutes=starved_ci_wait_minutes,
         )
         total += ci_count
         new_ci_failures_all[repo] = new_repo_ci

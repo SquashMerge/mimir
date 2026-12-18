@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from mimir.models import AuthContext, TurnInteractivity
+from mimir.models import AgentEvent, AuthContext, TurnInteractivity
 from mimir.prompt_safety import sanitize_prompt_field
+from mimir.prompts import uses_github_activity_brief
 
 from .worklink.factory_state import list_factory_records
-from .policy import RepoPRActionScope, RepoPRScopeProvenance
+from .policy import RepoPRAction, RepoPRActionScope, RepoPRScopeProvenance, RepoPRScopeRegistry
 
 
 _PR_URL = re.compile(
@@ -78,6 +79,10 @@ def register_prompt_provider(registrar: object) -> None:
         "coding_review_guidance", "feedback", 1024, coding_review_applies,
         render_coding_review_guidance, static=True,
     )
+    registrar.register_prompt_provider(
+        "starved_ci_review_guidance", "github_review_exceptions", _STARVED_REVIEW_PROMPT_BYTES,
+        starved_ci_review_applies, render_starved_ci_review_guidance,
+    )
 
 
 def coding_review_applies(auth: AuthContext, event: object) -> bool:
@@ -99,3 +104,54 @@ def render_coding_review_guidance(auth: AuthContext, event: object, reader: obje
         "capability is available. To read the spec of record for the PR you are "
         "remediating, call `pr_spec` only if that capability is listed for this turn."
     )
+
+
+_STARVED_REVIEW_PROMPT_BYTES = 4096
+
+
+def starved_ci_review_applies(auth: AuthContext, event: AgentEvent) -> bool:
+    return auth.is_service and uses_github_activity_brief(event)
+
+
+def render_starved_ci_review_guidance(auth: AuthContext, event: AgentEvent, reader: object) -> str:
+    """Describe the exception for review targets issued by the server on this turn."""
+    registry = auth.repo_pr_scope_registry
+    scopes = registry.action_scopes if isinstance(registry, RepoPRScopeRegistry) else (auth.repo_pr_action_scope,)
+    review_targets = sorted({
+        (scope.canonical_repo, scope.pr_number)
+        for scope in scopes
+        if isinstance(scope, RepoPRActionScope) and RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+    })
+    if not review_targets:
+        return ""
+    home = getattr(reader, "home", None)
+    if not isinstance(home, Path) or not home.is_absolute():
+        return ""
+
+    from .repository import RepositoryInventory
+    from .worklink.ci_gate import QUEUED_JOB_TOO_YOUNG
+
+    inventory = RepositoryInventory.load(home / "repositories.yaml")
+    guidance = (
+        "**Starved-CI approval exception:** Only for the PRs listed below, if there are no "
+        "blocking source findings or unresolved review questions, every completed check passed, "
+        "there is at least one unfinished check, and all unfinished checks on the exact reviewed "
+        "head are queued, submit `APPROVE` via "
+        "`pr_submit_review`. The forge verifies runner starvation, the required platform passes "
+        "and the trusted admin attestation. If it refuses, submit a `COMMENT` review explaining "
+        "the refusal reason. Use the event's `ci-pending:` marker when CI alone blocks approval. "
+        f"For the queue-age refusal, include this exact reason on its own line: {QUEUED_JOB_TOO_YOUNG}\n\n"
+        "PRs covered by this exception:\n"
+    )
+    lines = []
+    size = len(guidance.encode())
+    for repository, number in review_targets:
+        config = inventory.repository(repository)
+        if config is None or config.starved_ci_exception is None:
+            continue
+        line = f"- `{config.slug}#{number}`\n"
+        size += len(line.encode())
+        if size > _STARVED_REVIEW_PROMPT_BYTES:
+            break  # Never truncate a PR selector into a different target.
+        lines.append(line)
+    return guidance + "".join(lines) if lines else ""

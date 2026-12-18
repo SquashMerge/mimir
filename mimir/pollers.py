@@ -259,7 +259,9 @@ _GITHUB_ACTOR_EVENT_TYPES = {
     "pr_synchronize": "server-linked head commit author or committer",
     "pr_review_requested": "review requester",
     "pr_checks_completed": "pull request author",
+    "pr_ci_starved_retry": "pull request author",
 }
+_GITHUB_CI_REVIEW_FOLLOWUP_EVENTS = frozenset({"pr_checks_completed", "pr_ci_starved_retry"})
 _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES = {
     "pr_changes_requested_stale": "derived from live review and pull request state",
     "pr_ci_failure": "derived from checks on the agent's live pull request head",
@@ -991,7 +993,7 @@ def _github_content_author(
             endpoint = f"repos/{repo}/compare/{previous_head}...{new_head}"
     elif event_type == "pr_review_requested":
         endpoint = f"repos/{repo}/issues/{number}/timeline?per_page=100"
-    elif event_type == "pr_checks_completed" and path[2] == "pull" and not fragment:
+    elif event_type in _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS and path[2] == "pull" and not fragment:
         endpoint = f"repos/{repo}/pulls/{number}"
     if endpoint is None:
         return None
@@ -1039,9 +1041,11 @@ def _github_content_author(
         if not matching:
             return None
         user = matching[-1].get("user")
-    elif event_type == "pr_checks_completed":
+    elif event_type in _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS:
+        head_sha = extras.get("head_sha")
         if (not isinstance(payload, dict) or not isinstance(payload.get("head"), dict)
-                or payload["head"].get("sha") != extras.get("head_sha")):
+                or not isinstance(head_sha, str) or not head_sha
+                or payload["head"].get("sha") != head_sha):
             return None
         user = payload.get("user")
     else:

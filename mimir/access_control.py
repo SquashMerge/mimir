@@ -1431,6 +1431,7 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
             continue
         if pinned_issuer and item.get("event_type") not in (
             "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
+            "pr_ci_starved_retry",
         ):
             continue  # This issuer has no route to legacy write scopes.
         if item.get("event_type") in {
