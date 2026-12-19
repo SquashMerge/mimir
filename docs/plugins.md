@@ -153,6 +153,18 @@ startup both seed/reconcile before checking that the daemon has a usable login.
 A missing, API-key-only or invalid agent login repeats the existing deployment
 Codex login guidance. `--no-start` builds/provisions without probing the daemon.
 
+If `codex login` changes to a **different ChatGPT account**, explicitly adopt
+that account for Worklink. From the same deployment, run as the `mimir` controller:
+
+```bash
+docker compose exec --user mimir agent mimir worklink codex-reconcile --adopt-agent-account
+```
+
+The command lists the daemon's OpenAI credentials by account fingerprint,
+replaces the differing active credential with the agent's login, and leaves an
+already matching account unchanged. Automatic reconciliation refuses an account
+mismatch, even after a daemon restart.
+
 Reconciliation also runs before each leaf build and factory epic launch, and every
 15 minutes by default (`MIMIR_WORKLINK_CODEX_RECONCILE_CRON`, default `*/15 * * * *`).
 The newer access-token JWT expiry wins during legacy migration. All imports use
