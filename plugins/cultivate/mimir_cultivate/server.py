@@ -202,7 +202,7 @@ def reattach_inflight_worklink_runs(
     from .worklink.factory_state import (
         factory_process_is_verified_dead, list_factory_records, report_retained_factory_records,
     )
-    from .worklink.run_state import process_is_alive, reattach_dispatch_argv
+    from .worklink.run_state import LEAF_ADMISSION_TIMEOUT, process_is_alive, reattach_dispatch_argv
     from .worklink.dispatch_failures import dispatch_failure_state_dir, record_failure
     from .worklink.detached_dispatch import launch_detached_worklink
 
@@ -252,6 +252,8 @@ def reattach_inflight_worklink_runs(
     from .worklink.execution_policy import execution_for_backend
     registry = BackendRegistry()
     for state in states:
+        if state.phase == LEAF_ADMISSION_TIMEOUT:
+            continue  # The ready poller retries these without creating a boot-time incident.
         if (state.handle_substrate == "controller" and state.phase == "ci_wait"
                 and state.ci_deadline_at is not None and process_is_alive(state)):
             continue  # A server restart need not have killed detached waiters.

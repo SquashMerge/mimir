@@ -4178,6 +4178,273 @@ async def test_leaf_session_admission_retry_budget(tmp_path, monkeypatch, failur
     assert observations == ([] if failure in {"create-timeout", "unverified-create"} else launches)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "retired", "live", "unreadable", "cancel-unverified", "release-unverified",
+    "known-session", "continuation", "helper-timeout", "socket-timeout", "unrelated-refusal", "stopped",
+    "changed-at-handoff", "no-lock-at-handoff",
+])
+async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario):
+    from mimir_cultivate.worklink import autonomy, daemon_gate, identities, orchestrator as orch
+    from mimir_cultivate.worklink.control import _mark_operator_stop
+    from mimir_cultivate.worklink.dispatch_failures import (
+        dispatch_failure_state_dir, failure_state_transaction, load_failure_state, pending_failure_alerts,
+    )
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    repo, checkout = tmp_path / "repo", tmp_path / "checkout"
+    checkout.mkdir()
+    calls, tracker = _orchestrator_runner(repo, checkout, files_stdout="", track_claims=True)
+    (tmp_path / "worklink.yaml").write_text(
+        "defaults:\n  max_claim_attempts: 1\n  allow_autonomous_local_subprocess: true\n")
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
+    monkeypatch.setattr(orch, "_cultivate_selected", lambda: False)
+    monkeypatch.setattr(orch, "_create_backend_checkout", lambda *args, attempt, **kwargs:
+                        CheckoutLease(441, attempt, repo, checkout, f"issue/441-a{attempt}", "main",
+                                      isolated_checkout=True))
+    monkeypatch.setattr(orch.WorklinkRunner, "_preserve_unpublished_attempt", lambda *args: None)
+    monkeypatch.setattr(orch, "_sweep_retained_attempts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon_gate, "prepare_daemon_health",
+                        lambda env: {"ok": True, "launch_generation": "fixture-generation"})
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.getuid()))
+    if scenario == "changed-at-handoff":
+        monkeypatch.setattr(orch, "_require_admission_timeout_lock",
+                            lambda *args: {"agent_id": TRACKER_LOCK_CLAIMANT, "claimed_at": "different-lock"})
+    if scenario == "no-lock-at-handoff":
+        monkeypatch.setattr(orch, "claim_lock_identity", lambda *args: None)
+
+    labels = {"worklink:ready"}
+    effects = []
+    creates = probes = 0
+    healthy = False
+    live = scenario in {"live", "unreadable", "cancel-unverified", "release-unverified", "known-session", "continuation"}
+    session_id = "ses_timeout"
+    extra_comment = None
+    comment_after_cleanup = None
+    fail_tracker_release = False
+
+    def runner(args, **kwargs):
+        if args == ["chainlink", "locks", "release", "441"] and fail_tracker_release:
+            return cp(args, returncode=1, stderr="release denied")
+        result = tracker(args, **kwargs)
+        if args[:4] == ["chainlink", "issue", "show", "441"]:
+            data = json.loads(result.stdout)
+            data["labels"] = ["worklink", *sorted(labels)]
+            if extra_comment:
+                data["comments"].append(extra_comment)
+            return cp(args, stdout=json.dumps(data))
+        if args[:4] == ["chainlink", "issue", "label", "441"]:
+            labels.add(args[-1])
+            effects.append(args[-1])
+        if args[:4] == ["chainlink", "issue", "unlabel", "441"]:
+            labels.discard(args[-1])
+        if args == ["chainlink", "locks", "release", "441"]:
+            effects.append("locks_release")
+        return result
+
+    class Executor:
+        def sendmsg(self, buffers, ancillary):
+            self.request = json.loads(buffers[0])
+
+        def recv(self, limit):
+            nonlocal creates, probes, live, extra_comment
+            request = self.request
+            assert (request["issue"], request["path"], request["generation"]) == (
+                441, str(checkout), "fixture-generation")
+            operation, sid = request["op"], request.get("opencode_session_id")
+            effects.append(operation)
+            if operation == "session_create":
+                creates += 1
+                probes = 0
+                if scenario == "retired":
+                    live = True
+                if scenario == "continuation" and creates == 1:
+                    response = {"opencode_session_id": "ses_initial"}
+                elif scenario == "unrelated-refusal":
+                    response = {"admission_state": "refused"}
+                elif scenario == "socket-timeout":
+                    raise TimeoutError("create RPC reply lost")
+                else:
+                    response = {"session_timeout": "helper" if scenario == "helper-timeout" else "create"}
+            elif operation == "session_observe" and sid is None:
+                probes += 1
+                if probes == 1 and scenario == "retired":
+                    response = {"admission_state": "retained", "opencode_session_id": session_id,
+                                "retained_admission_state": "admitted"}
+                elif (probes == 1 and scenario != "known-session") or (scenario in {"unreadable", "stopped"} and not healthy):
+                    # A reply whose record cannot be trusted. Real recovery must
+                    # keep the lock instead of interpreting it as absence.
+                    response = {"admission_state": "absent", "unexpected_field": True}
+                elif live:
+                    response = {"admission_state": "retained", "opencode_session_id": session_id,
+                                "retained_admission_state": "dispatching"}
+                else:
+                    response = {"admission_state": "absent"}
+            elif operation == "session_observe":
+                assert sid == "ses_initial"
+                response = {"opencode_session_id": sid, "execution_state": "succeeded", "cancellation_state": "none"}
+            elif operation == "session_cancel":
+                assert sid in {"ses_initial", session_id}
+                response = {"cancellation_state": "unverified" if scenario == "cancel-unverified" and not healthy
+                            else "verified"}
+            else:
+                assert operation == "session_release" and sid in {"ses_initial", session_id}
+                released = scenario != "release-unverified" or healthy
+                if scenario == "retired":
+                    # The helper retires it, but the acknowledgement is lost.
+                    live = False
+                    raise TimeoutError("release RPC reply lost")
+                if released and sid == session_id:
+                    live = False
+                    extra_comment = comment_after_cleanup
+                response = {"released": released}
+            return json.dumps(response).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(WorkerClient, "_connect", lambda *args: Executor())
+    claims = ChainlinkClaims(agent_id="agent", runner=runner, home_path=tmp_path, max_attempts=1)
+    state_dir = dispatch_failure_state_dir(tmp_path)
+
+    def controller(repository=repo):
+        return WorklinkRunner(home=tmp_path, repo=repository, runner=runner, agent_id="agent")
+
+    async def recheck(repository=repo):
+        return await controller(repository).reattach(441, autonomous=True, admission_timeout_only=True)
+
+    async def run():
+        return await controller().run(441, backend_name="opencode", autonomous=True)
+
+    # The timeout credit is independent of the existing two-credit limit for
+    # certain SessionNotAdmittedError refusals.
+    for attempt in range(1, 4 if scenario == "retired" else 2):
+        effects.clear()
+        result = await run()
+        if scenario in {"changed-at-handoff", "no-lock-at-handoff"}:
+            assert result.reason == "protected_admission_recovery_required"
+            assert load_run_state(tmp_path, 441).phase == "claiming"
+            assert labels == {"worklink:in-progress"} and "441" in tracker.locks.table
+            assert not load_failure_state(state_dir)["issues"]
+            return
+        assert result.attempt == attempt, result.reason
+        ledger = load_failure_state(state_dir)["issues"]["441"]
+        actual_charge = claims.attempts_used(claims._issue_comments(441, strict=True))
+        if scenario in {"unrelated-refusal", "socket-timeout"}:
+            assert result.status == "failed"
+            assert ledger["failure_kind"] == "operator_required"
+            assert ledger["attempt_consumed"] and actual_charge == 1
+            assert "worklink:blocked" in effects
+            before = list(effects)
+            assert (await recheck()).reason == "no pending session admission timeout"
+            assert effects == before
+            return
+
+        assert ledger["failure_kind"] == "session_not_admitted"
+        assert ledger["active"] is ledger["attempt_consumed"] is False
+        assert result.status == "refused", result.reason
+        message = ("OpenCode session helper timed out under load" if scenario == "helper-timeout"
+                   else "OpenCode session creation timed out inside the helper")
+        assert message in ledger["terminal_error"]
+        assert actual_charge == 0
+        assert pending_failure_alerts(state_dir)[1] == []
+        assert "worklink:blocked" not in effects
+
+        if scenario in {"unreadable", "cancel-unverified", "release-unverified", "stopped"}:
+            assert labels == {"worklink:in-progress"}
+            assert "locks_release" not in effects
+            retained = load_run_state(tmp_path, 441)
+            assert retained.phase == "admission_timeout"
+            assert (await run()).attempt is None  # No second builder while retained.
+            # An expired heartbeat is not evidence that the daemon session ended.
+            claims.clock = lambda: datetime.now(UTC) + timedelta(days=1)
+            assert not autonomy.reap_stale_claims_for_home(tmp_path, claims=claims).reaped
+            assert "worklink:blocked" not in effects
+            assert "441" in tracker.locks.table
+            pending = await recheck()
+            assert pending.reason == "session admission timeout recovery pending; next poll rechecks"
+            assert "locks_release" not in effects
+            healthy = True
+            if scenario == "unreadable":
+                # Recheck must use the same repository, claim and reservation.
+                # Prove each rejection before any daemon or tracker mutation.
+                claim = claim_records_from_comments(claims._issue_comments(441, strict=True))[-1]
+                assert claims.attempts_used([replace(claim, agent_id="another-agent").to_comment()]) == 1
+                before = list(effects)
+                await recheck(tmp_path / "other-repo")
+                path = orch.run_state_path(tmp_path, 441)
+                path.write_text(json.dumps(replace(retained, issue_id=442).to_json()))
+                assert (await recheck()).reason == "retained timeout belongs to another issue"
+                path.write_text(json.dumps(retained.to_json()))
+                extra_comment = replace(claim, attempt=attempt + 1).to_comment()
+                await recheck()
+                another_claim = replace(claim, agent_id="another-agent",
+                                        claimed_at=claim.claimed_at + timedelta(seconds=1))
+                extra_comment = another_claim.to_comment()
+                await recheck()
+                extra_comment = None
+                original_lock = tracker.locks.table["441"].copy()
+                tracker.locks.acquire("441")
+                await recheck()
+                tracker.locks.table["441"] = original_lock
+                assert effects == before
+                comment_after_cleanup = another_claim.to_comment()
+                assert (await recheck()).reason == pending.reason
+                assert effects[-1] == "session_release" and labels == {"worklink:in-progress"}
+                comment_after_cleanup = extra_comment = None
+                fail_tracker_release = True
+                assert (await recheck()).reason == pending.reason
+                assert load_run_state(tmp_path, 441) is not None and "441" in tracker.locks.table
+                # The release-only reaper path has no incident callback.
+                assert labels == {"worklink:ready"}
+                assert not autonomy.reap_stale_claims_for_home(tmp_path, claims=claims).reaped
+                assert ["chainlink", "locks", "steal", "441"] not in calls
+                fail_tracker_release = False
+            if scenario == "stopped":
+                _mark_operator_stop(tmp_path, 441, attempt)
+            result = await recheck()
+
+        if scenario == "stopped":
+            assert result.status == "stopped"
+            assert not labels and not tracker.locks.table
+            assert load_run_state(tmp_path, 441) is None
+            return
+        assert result.reason == "session_not_admitted"
+        assert labels == {"worklink:ready"}
+        assert "worklink:blocked" not in effects
+        assert load_run_state(tmp_path, 441) is None
+        assert not tracker.locks.table
+        assert creates == attempt + int(scenario == "continuation")
+        assert not live
+        if scenario in {"retired", "live", "unreadable", "cancel-unverified", "release-unverified",
+                        "known-session", "continuation"}:
+            assert effects.index("session_cancel") < effects.index("session_release") < effects.index("worklink:ready")
+        if scenario == "retired":
+            assert probes == 2 and effects[-4:] == ["session_release", "session_observe", "worklink:ready", "locks_release"]
+        if scenario == "known-session":
+            assert probes == 1
+        assert effects.index("worklink:ready") < effects.index("locks_release")
+        if scenario == "unreadable":
+            # Simulate a TTL reaper which read the lock and in-progress label
+            # before timeout recovery settled them and removed its pointer.
+            def stale_runner(args, **kwargs):
+                if args == ["chainlink", "locks", "list", "--json"]:
+                    return cp(args, stdout=json.dumps({"locks": {"441": original_lock}}))
+                result = runner(args, **kwargs)
+                if args[:4] == ["chainlink", "issue", "show", "441"]:
+                    data = json.loads(result.stdout)
+                    data["labels"] = ["worklink", "worklink:in-progress"]
+                    return cp(args, stdout=json.dumps(data))
+                return result
+
+            claims.runner = stale_runner
+            assert not autonomy.reap_stale_claims_for_home(tmp_path, claims=claims).reaped
+            assert load_failure_state(state_dir)["issues"]["441"]["failure_kind"] == "session_not_admitted"
+            assert "worklink:blocked" not in effects
+        with failure_state_transaction(state_dir) as state:
+            state["issues"]["441"]["retry_after"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+
 def test_session_admission_retry_refuses_ambiguous_claim(tmp_path):
     from mimir_cultivate.worklink.orchestrator import _session_admission_retry_marker
 

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 RUN_STATE_VERSION = 2
+LEAF_ADMISSION_TIMEOUT = "admission_timeout"
 
 
 @dataclass(frozen=True)
@@ -78,9 +79,13 @@ class WorklinkRunState:
     executor_process_epoch: str | None = None
     children_reaped: bool = False
     ci_deadline_at: str | None = None  # Absolute deadline for this published head.
+    admission_timeout_lock: dict[str, str] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.admission_timeout_lock is None:
+            payload.pop("admission_timeout_lock")
+        return payload
 
     @classmethod
     def from_json(cls, data: Any) -> "WorklinkRunState":
@@ -112,8 +117,14 @@ class WorklinkRunState:
         if epoch is not None and (instance is None or not valid_process_epoch(epoch)):
             raise ValueError("invalid executor process epoch")
         sid, generation = data.get("opencode_session_id"), data.get("launch_generation")
+        timeout_lock = data.get("admission_timeout_lock")
+        if phase == LEAF_ADMISSION_TIMEOUT:
+            if (data["handle_substrate"] != "opencode_daemon" or not isinstance(timeout_lock, dict)
+                    or timeout_lock.keys() != {"agent_id", "claimed_at"}
+                    or not all(isinstance(value, str) and value for value in timeout_lock.values())):
+                raise ValueError("invalid admission timeout reservation")
         if data["handle_substrate"] == "opencode_daemon":
-            uncertain = phase == "admission_uncertain" and sid is None and identifier == "admission"
+            uncertain = phase in {"admission_uncertain", LEAF_ADMISSION_TIMEOUT} and sid is None and identifier == "admission"
             if ((not uncertain and (not isinstance(sid, str) or re.fullmatch(r"ses_[A-Za-z0-9_-]{1,128}", sid) is None
                     or sid != identifier)) or not isinstance(generation, str) or not generation
                     or len(generation) > 128 or ticks is not None or shim_pid is not None):
@@ -172,6 +183,7 @@ class WorklinkRunState:
             executor_process_epoch=epoch,
             children_reaped=reaped,
             ci_deadline_at=ci_deadline,
+            admission_timeout_lock=timeout_lock,
         )
 
 
@@ -261,7 +273,7 @@ def list_run_states(home: Path) -> list[WorklinkRunState]:
     for child in sorted(directory.glob("*.json")):
         try:
             data = json.loads(child.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             continue
         try:
             states.append(WorklinkRunState.from_json(data))
