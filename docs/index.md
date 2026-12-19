@@ -6,12 +6,41 @@ Use this index to find the right guide for deploying, operating, securing, exten
 
 ## Reading paths by audience
 
-- **Deployer (first install):** [README](../README.md) → [Non-Docker deployment guide](mimir-nondocker-guide.md) → [Configuration reference](configuration.md) → [Credentials and rotation](credentials.md) → [systemd deployment](systemd.md) / [Graceful restarts](graceful-restart.md) / [Liveness watchdog](watchdog.md).
-- **Operator (day-2 operations):** [Web UI authentication](web-ui-auth.md) & [Admin config UI](admin-config-ui.md) → [Memory doctor](memory-doctor.md) & [SAGA recall health and re-embedding](saga.md) → [Proposals](proposals.md) → [ACP editor integration](acp.md) → *(optional coding plugin)* [Plugins and Cultivate setup](plugins.md).
-- **Cultivate / Worklink operator:** [Plugins and Cultivate setup](plugins.md) → [Code-building pipeline](code-building-pipeline.md) → [Agent dev loop runbook](agent-dev-loop.md) → [Project tools (`.mimir/tools.toml`)](project-tools.md) → [Contained PR command execution (`repo_exec`)](repo-exec.md) → [PR checkout recovery](pr-checkout-recovery.md).
-- **Security reviewer:** [Authorization and information flow](authorization.md) → [Web UI authentication](web-ui-auth.md) → [Credentials and rotation](credentials.md) → [Conversation history information flow](conversation-history-information-flow.md) → [Recent activity context](recent-activity-context.md) → [Bounded escalation](bounded-escalation.md) → [ACP confinement and permissions](acp.md#providers-permissions-and-filesystems).
-- **Plugin & skill author:** [Plugins and Cultivate setup](plugins.md) → [Proposal pollers](proposal-pollers.md) → [React dashboard extensions](react-dashboard-extensions.md) → [Bounded escalation](bounded-escalation.md).
-- **Contributor:** [React dashboard UI](react-dashboard-ui.md) → [Event-log read consistency](event-log-consistency.md) → [Prompt cache report](cache-report.md) *(plus repository-level `CONTRIBUTING.md`, `SPEC.md`, and `FEEDBACK-LOOPS.md`)*.
+### Deployer (first install)
+1. [README](../README.md) — install packages, initialize a home, and start your first run.
+2. [Non-Docker deployment guide](mimir-nondocker-guide.md) — host tools, embeddings, and file-tool roots.
+3. [Configuration reference](configuration.md) — environment variables and YAML settings.
+4. [Credentials and rotation](credentials.md) — verify and rotate keys safely.
+
+### Operator (day-2 operations)
+1. [Web UI authentication](web-ui-auth.md) — sign in, manage keys, and lock down bindings.
+2. [Memory doctor](memory-doctor.md) & [SAGA recall health](saga.md) — check memory health and re-embed offline.
+3. [Graceful restarts](graceful-restart.md) & [Liveness watchdog](watchdog.md) — deploy without dropping turns and alert on stalls.
+4. [ACP editor integration](acp.md) — connect JetBrains, Zed, or VS Code to your daemon.
+
+### Cultivate / Worklink operator
+1. [Plugins and Cultivate setup](plugins.md) — install, configure, and upgrade a Cultivate coding agent.
+2. [Code-building pipeline](code-building-pipeline.md) — repository inventory, `worklink.yaml`, and review polling.
+3. [Agent dev loop runbook](agent-dev-loop.md) — pair Mimir with a local coding agent.
+4. [Project tools (`.mimir/tools.toml`)](project-tools.md) — declare per-repository build and test tools.
+
+### Security reviewer
+1. [Authorization and information flow](authorization.md) — roles, trusted services, SAGA ownership, IFC, and enablement.
+2. [Web UI authentication](web-ui-auth.md) — session cookies, RBAC, and CSRF defenses.
+3. [Conversation history information flow](conversation-history-information-flow.md) & [Bounded escalation](bounded-escalation.md) — taint boundaries on offloads and alerts.
+4. [ACP confinement and permissions](acp.md#providers-permissions-and-filesystems) — Mimir Hands execution scope.
+
+### Plugin & skill author
+1. [Plugins and Cultivate setup](plugins.md) — provider contract, manifests, and lifecycle hooks.
+2. [Proposal pollers](proposal-pollers.md) — author a research poller that opens proposal PRs.
+3. [React dashboard extensions](react-dashboard-extensions.md) — add dashboard tabs and backend API namespaces.
+
+### Contributor
+1. [React dashboard UI](react-dashboard-ui.md) — UI primitives, skin tokens, and accessibility rules.
+2. [Event-log read consistency](event-log-consistency.md) — queued event writes and the test read barrier.
+3. [Prompt cache report](cache-report.md) — inspect prompt-cache hit rates from turn logs.
+
+*(Repository-level contributor guides: `CONTRIBUTING.md`, `SPEC.md`, and `FEEDBACK-LOOPS.md`.)*
 
 ---
 
