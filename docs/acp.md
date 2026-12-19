@@ -486,6 +486,13 @@ not bypass the daemon's lexical `cwd` check for `hands_edit`, clear ingest
 labels, acknowledge taint, or grant trusted host execution. Those gates remain
 separate.
 
+The resolved-target symlink refusal is enforced by Mimir's local hosted provider
+(`mimir/acp/hosted.py`), not by the daemon. Because the daemon admits any client
+provider whose tools match the `MIMIR_HANDS_V1` names and schemas rather than
+verifying provider identity (`mimir/acp/agent.py`), a non-default provider is
+bounded only by the daemon's lexical `cwd` check and may still follow a symlink
+inside `cwd` to an external target.
+
 Empty or surprising output may be genuine or caused by confinement. Programs can
 swallow permission errors; absence of output is not proof of denial. Diagnostics
 are best effort. Query the approved set and request needed paths proactively
