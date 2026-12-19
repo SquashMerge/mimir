@@ -1,0 +1,1 @@
+- Document, for deployers, how to opt in to or stay out of the shared heavy-run lease and what the small-lane memory gate does and doesn't cover.
