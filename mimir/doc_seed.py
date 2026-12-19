@@ -19,7 +19,9 @@ Source resolution works in both a built wheel and a dev source tree:
 from __future__ import annotations
 
 import json
+import re
 from importlib import metadata
+from io import StringIO
 from pathlib import Path
 
 MANIFEST_REL = ".mimir/seeded_docs.json"
@@ -92,12 +94,20 @@ def _write_manifest(home: Path, version: str | None, seeded: set[str]) -> None:
     tmp.replace(path)
 
 
-def _write_doc(home: Path, rel: str, src: Path) -> None:
+def _doc_content(src: Path) -> bytes:
+    content = src.read_bytes()
+    if src.parent.name == "docs":
+        # The seeded README is a sibling of these docs; preserve any fragment.
+        return re.sub(rb"(?<=\]\()\.\./README\.md(?=[#)\s])", b"README.md", content)
+    return content
+
+
+def _write_doc(home: Path, rel: str, content: bytes) -> None:
     from .access_control import write_framework_file
 
     dst = home / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
-    write_framework_file(home, dst, src.read_bytes())
+    write_framework_file(home, dst, content)
 
 
 def seed_docs(home: Path, *, restore: bool = False, version: str | None = None) -> dict[str, str]:
@@ -118,7 +128,7 @@ def seed_docs(home: Path, *, restore: bool = False, version: str | None = None) 
     for rel, src in _seed_items(root):
         dst = home / rel
         if restore:
-            _write_doc(home, rel, src)
+            _write_doc(home, rel, _doc_content(src))
             seeded.add(rel)
             out[rel] = "restored"
         elif dst.exists():
@@ -127,7 +137,7 @@ def seed_docs(home: Path, *, restore: bool = False, version: str | None = None) 
         elif rel in seeded:
             out[rel] = "skipped_deleted"  # operator removed it; respect that
         else:
-            _write_doc(home, rel, src)
+            _write_doc(home, rel, _doc_content(src))
             seeded.add(rel)
             out[rel] = "created"
     _write_manifest(home, version, seeded)
@@ -155,17 +165,19 @@ def refresh_docs(home: Path, *, version: str | None = None, force: bool = False)
     for rel, src in _seed_items(root):
         dst = home / rel
         if dst.exists():
-            new = src.read_text(encoding="utf-8")
+            content = _doc_content(src)
+            # Keep the same universal-newline comparison as read_text().
+            new = StringIO(content.decode("utf-8"), newline=None).read()
             if dst.read_text(encoding="utf-8") == new:
                 out[rel] = "unchanged"
             else:
-                _write_doc(home, rel, src)
+                _write_doc(home, rel, content)
                 out[rel] = "updated"
             seeded.add(rel)
         elif rel in seeded:
             out[rel] = "skipped_deleted"
         else:
-            _write_doc(home, rel, src)
+            _write_doc(home, rel, _doc_content(src))
             seeded.add(rel)
             out[rel] = "created"
     _write_manifest(home, version, seeded)

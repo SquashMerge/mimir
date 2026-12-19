@@ -71,7 +71,7 @@ whoami.getWhoami = vi.fn(async () => {
 });
 
 const protectedBootstrap = {
-  auth: { required: true, scheme: "x-api-key", storage: "browser-localStorage" },
+  auth: { required: true, scheme: "session-cookie", cookie: "mimir_session", api_key_header: "X-API-Key" },
   server: { web_host: "0.0.0.0", public_bind: true, unauthenticated_allowed: false },
   stream_auth: {
     shape: "fetch-event-stream",

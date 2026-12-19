@@ -3159,7 +3159,7 @@ async def test_api_v1_wiki_filesystem_reads_are_off_thread(
 async def test_api_v1_web_bootstrap_limits_unauthenticated_operator_data(
     tmp_path: Path,
 ):
-    from mimir.server import _make_auth_middleware
+    from mimir.server import _make_auth_middleware, _web_session_post
 
     class _Config:
         web_host = "0.0.0.0"
@@ -3174,6 +3174,7 @@ async def test_api_v1_web_bootstrap_limits_unauthenticated_operator_data(
     a = web.Application(middlewares=[_make_auth_middleware("super-secret")])
     a["api_key"] = "super-secret"
     a["config"] = _Config()
+    a.router.add_post("/api/v1/web/session", _web_session_post)
     web_ui.register_routes(
         a,
         turns_log=tmp_path / "t.jsonl",
@@ -3183,17 +3184,31 @@ async def test_api_v1_web_bootstrap_limits_unauthenticated_operator_data(
     )
 
     async with TestClient(TestServer(a)) as client:
-        public_v1 = await (await client.get("/api/v1/web/bootstrap")).json()
-        full_v1 = await (await client.get(
-            "/api/v1/web/bootstrap", headers={"X-API-Key": "super-secret"},
+        bootstrap_url = "/api/v1/web/bootstrap"
+        public_v1 = await (await client.get(bootstrap_url)).json()
+        key_v1 = await (await client.get(
+            bootstrap_url, headers={"X-API-Key": "super-secret"},
         )).json()
+        session = await client.post(
+            "/api/v1/web/session", headers={"X-API-Key": "super-secret"},
+        )
+        assert session.status == 200
+        assert session.cookies["mimir_session"]["httponly"]
+        cookie_v1 = await (await client.get(bootstrap_url)).json()
 
     validate_api_envelope(public_v1, expect_ok=True)
     assert set(public_v1["data"]) == {"version", "auth"}
     assert public_v1["data"]["auth"] == {"required": True}
     assert "Private Agent Name" not in json.dumps(public_v1)
-    assert full_v1["data"]["ui"]["agent_name"] == "Private Agent Name"
-    assert full_v1["data"]["model"] == "private-model"
+    for full_v1 in (key_v1, cookie_v1):
+        assert full_v1["data"]["auth"] == {
+            "required": True,
+            "scheme": "session-cookie",
+            "cookie": "mimir_session",
+            "api_key_header": "X-API-Key",
+        }
+        assert full_v1["data"]["ui"]["agent_name"] == "Private Agent Name"
+        assert full_v1["data"]["model"] == "private-model"
 
 
 @pytest.mark.asyncio
