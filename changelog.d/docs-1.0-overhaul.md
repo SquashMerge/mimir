@@ -1,0 +1,1 @@
+- Documentation overhaul for 1.0: update `README.md` for accurate 1.0 setup, extras, Cultivate PyPI distribution, Web UI routes/auth, and default scheduled tasks, and add `docs/index.md` as the audience-grouped documentation index.
