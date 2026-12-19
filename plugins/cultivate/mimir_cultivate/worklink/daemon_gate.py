@@ -13,7 +13,7 @@ def prepare_daemon_health(environ: dict[str, str], *, paths: RuntimePaths | None
     """Controller preflight: reconcile before admitting any new workload."""
     from mimir.worklink_daemon_activation import resolve_activation
     from . import daemon_health as health_module
-    from ..opencode import CodexReconcileError, reconcile_codex_auth
+    from ..opencode import CODEX_ACCOUNT_MISMATCH, CodexAccountMismatch, reconcile_codex_auth
 
     def inspect():
         return (health_module.daemon_health(environ) if paths is None
@@ -24,7 +24,9 @@ def prepare_daemon_health(environ: dict[str, str], *, paths: RuntimePaths | None
         return health
     try:
         outcome = reconcile_codex_auth(environ, paths=paths)
-    except (CodexReconcileError, OSError, ValueError, RuntimeError):
+    except CodexAccountMismatch as exc:
+        return {**health, "ok": False, "codex_reason": CODEX_ACCOUNT_MISMATCH, "codex_error": str(exc)}
+    except (OSError, ValueError, RuntimeError):
         return {**health, "ok": False, "login_state": "missing" if health.get("ok") else health.get("login_state"),
                 "codex_error": "Agent Codex login unavailable; run codex login --device-auth and retry."}
     # The supervisor publishes the local login projection every five seconds.
@@ -46,6 +48,10 @@ def workload_refusal(health: dict[str, object]) -> str | None:
         return "bot_token_stale"
     if health.get("daemon_state") != "ready":
         return "daemon_down"
+    from ..opencode import CODEX_ACCOUNT_MISMATCH
+
+    if health.get("codex_reason") == CODEX_ACCOUNT_MISMATCH:
+        return CODEX_ACCOUNT_MISMATCH
     if health.get("login_state") == "expired_no_refresh":
         return "login_expired"
     return "login_missing"
@@ -70,7 +76,8 @@ def wait_for_daemon(environ: dict[str, str], *, paths: RuntimePaths = RuntimePat
 def main() -> int:
     result = wait_for_daemon(dict(os.environ))
     if result.get("daemon_enabled") and not result.get("ok"):
-        print("Worklink daemon is not ready for workloads; inspect daemon health and agent Codex login (codex login --device-auth)", file=sys.stderr)
+        detail = result.get("codex_error") or "inspect daemon health and agent Codex login (codex login --device-auth)"
+        print(f"Worklink daemon is not ready for workloads; {detail}", file=sys.stderr)
         return 1
     if result.get("daemon_warning"):
         print(result["daemon_warning"], file=sys.stderr)

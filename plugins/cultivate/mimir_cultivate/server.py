@@ -323,7 +323,8 @@ async def reconcile_startup(home: Path, log_event: Any) -> None:
     try:
         health = await asyncio.to_thread(wait_for_daemon, dict(os.environ))
         if health.get("codex_error"):
-            await log_event("worklink_codex_reconcile_failed", reason="agent_codex_login_unavailable")
+            await log_event("worklink_codex_reconcile_failed",
+                            reason=health.get("codex_reason", "agent_codex_login_unavailable"))
     except (OSError, ValueError, RuntimeError):
         await log_event("worklink_codex_reconcile_failed", reason="daemon_unavailable")
     try:
