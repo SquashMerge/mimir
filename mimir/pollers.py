@@ -87,6 +87,8 @@ import logging
 import os
 import re
 import signal
+import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -102,6 +104,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 if TYPE_CHECKING:
     from .plugins.registry import PolicyRegistry
 
+from ._atomic import atomic_write_json
 from .plugins.core import policy_scope, scoped_policy_call
 from .billing import Priority, normalize_priority
 from .config import trusted_github_bot_logins
@@ -626,7 +629,15 @@ _github_author_diagnostic_sink: contextvars.ContextVar[Any] = (
     contextvars.ContextVar("github_author_diagnostic_sink", default=None)
 )
 
-GITHUB_PR_FEEDBACK_TYPES = frozenset({"issue_comment", "pr_review_comment", "pr_review"})
+_GITHUB_FEEDBACK_FRAGMENTS = {
+    "issue_comment": "issuecomment-",
+    "pr_review_comment": "discussion_r",
+    "pr_review": "pullrequestreview-",
+}
+GITHUB_PR_FEEDBACK_TYPES = frozenset(_GITHUB_FEEDBACK_FRAGMENTS)
+_PR_REFUSAL_NOTICES_FILE = ".pr-remediation-refusals.json"
+_PR_REFUSAL_NOTICES_LIMIT = 4096
+_PR_REFUSAL_NOTICES_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -743,6 +754,76 @@ def github_feedback_locator(item: dict) -> tuple[str, int] | None:
     if parsed.scheme == "https" and parsed.netloc in {"github.com", "www.github.com"} and match:
         return match[1].lower(), int(match[2])
     return None
+
+
+def _github_pr_refusal_notice(item: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Use bounded source hints for notice deduplication only."""
+    kind = item["event_type"]
+    repo, number, url = item.get("repo"), item.get("number"), item.get("url")
+    locator = github_feedback_locator(item) if isinstance(url, str) and len(url) <= 512 else None
+    if not (isinstance(repo, str) and len(repo) <= 150 and same_github_repo(repo, repo)):
+        repo = locator[0] if locator else None
+    if not (type(number) is int and 0 < number < 10**19):
+        number = locator[1] if locator else None
+    fields: dict[str, Any] = {"github_event_type": kind}
+    if repo is not None:
+        fields["repository"] = repo
+    if number is not None:
+        fields["number"] = number
+    # Ambiguous targets cannot suppress a later notice.
+    if repo is None or number is None or (locator and locator != (repo.lower(), number)):
+        return fields, None
+
+    version, head = item.get("source_version"), item.get("head_sha")
+    if any(value is not None and not (isinstance(value, str) and 0 < len(value) <= 128)
+           for value in (version, head)):
+        return fields, None
+    feedback_id = None
+    if prefix := _GITHUB_FEEDBACK_FRAGMENTS.get(kind):
+        fragment = url.rpartition("#")[2] if locator else ""
+        match = re.fullmatch(rf"{prefix}([1-9][0-9]{{0,19}})", fragment)
+        feedback_id = match[1] if match else None
+        if version is None and feedback_id is None:
+            return fields, None
+    elif version is None and head is None:
+        return fields, None
+    identity = (repo.lower(), number, kind, version, feedback_id, head)
+    return fields, hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _claim_pr_refusal_notice(persist_dir: Path, source: str, lifetime: int) -> bool:
+    """Remember one notice without creating a producer receipt or delivery record."""
+    path = persist_dir / _PR_REFUSAL_NOTICES_FILE
+    max_bytes = _PR_REFUSAL_NOTICES_LIMIT * 96
+    # Serialize overlapping fires in the daemon. All file I/O runs off-loop.
+    with _PR_REFUSAL_NOTICES_LOCK:
+        now = time.time()
+        records = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as state:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    data = state.read(max_bytes + 1)
+                    if len(data) <= max_bytes:
+                        records = json.loads(data)
+        except (OSError, ValueError, RecursionError):
+            pass  # Missing or unreadable notice state is a cache miss.
+        live = {
+            key: seen for key, seen in records.items()
+            if re.fullmatch(r"[0-9a-f]{64}", key) and type(seen) in (int, float)
+            and now - lifetime < seen <= now
+        } if isinstance(records, dict) and len(records) <= _PR_REFUSAL_NOTICES_LIMIT else {}
+        if source in live:
+            return False
+        if len(live) == _PR_REFUSAL_NOTICES_LIMIT:
+            del live[min(live, key=live.__getitem__)]
+        live[source] = now
+        try:
+            atomic_write_json(path, live, indent=None)
+        except OSError:
+            pass  # A failed write may repeat the notice; it must not affect delivery.
+        return True
+
 
 GITHUB_AUTHOR_FAILURE_CLASSES = frozenset({
     "budget", "timeout", "transport", "malformed_payload", "unexpected_status",
@@ -4107,62 +4188,12 @@ async def run_poller(
             batch = _drop_superseded_github_framework_items(batch)
             if not batch:
                 continue
-        content = _render_batch(poller.name, batch, batch_idx, len(batches))
-        cuts = []
-        if context_omitted := batch[0]["context_omitted"]:
-            cuts.append(f"shared batch context: {context_omitted:,} characters omitted")
-        trimmed_items = [item["prompt_omitted"] for item in batch if item["prompt_omitted"]]
-        if trimmed_items:
-            cuts.append(
-                f"item bodies: {sum(trimmed_items):,} characters omitted across {len(trimmed_items):,} "
-                f"of {len(batch):,} items"
-            )
-        # Apply the prompt cap once more on the assembled batch — even
-        # with per-item caps, ``batch_size × cap`` could exceed the
-        # prompt-build budget on a worst-case fire.
-        if len(content) > poller.prompt_chars:
-            original_chars = len(content)
-            await log_event(
-                "poller_prompt_truncated",
-                poller=poller.name,
-                original_chars=original_chars,
-                batch_index=batch_idx,
-                scope="batch",
-            )
-            # Re-render after cutting *items*, not the assembled string: a
-            # head-first cut can erase every later item's decisive last line.
-            batch_cuts = []
-            content = _fit_batch(
-                poller.name, batch, batch_idx, len(batches), poller.prompt_chars,
-                cuts_out=batch_cuts,
-            )
-            cuts.append(
-                f"rendered batch: shortened from {original_chars:,} to {len(content):,} characters"
-                f" ({'; '.join(batch_cuts)})"
-            )
-
-        # Per-batch extra. ``items`` carries per-item metadata so the
-        # agent can react to specific items without re-parsing the
-        # rendered prompt. ``batch_index`` / ``batch_count`` let
-        # multi-batch fires identify "this is part 2 of 3" without
-        # the agent having to read the prompt header.
-        extra: dict[str, Any] = {
-            "poller_name": poller.name,
-            "batch_index": batch_idx,
-            "batch_count": len(batches),
-            "items": [item["extras"] for item in batch],
-            "prompt_chars": poller.prompt_chars,
-        }
-        if cuts:
-            extra["prompt_truncation"] = "; ".join(cuts)
-        if poller.deliver:  # chainlink #508 — raw value; resolved at turn time
-            extra["deliver"] = poller.deliver
         channel_id = poller.channel_id()
         item_labels = InformationFlowLabels()
         attestation_deferred = False
         review_bindings: list[GithubPRReviewBinding] = []
         review_presentations: list[str] = []
-        review_refused = False
+        deliverable_items: list[dict[str, Any]] = []
         remediation_batch = False
         protected_delivery = False
         duplicate_delivery = False
@@ -4258,21 +4289,23 @@ async def run_poller(
                             )
                         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
-                    # Keep transport receipts, but do not forward subprocess
-                    # prose, context, or presentation fields for this route.
-                    safe_item = {key: item_extras[key] for key in (
-                        "repo", "number", "event_type", "actor", "author_is_trusted", "delivery_key", "triage_hint_key",
-                    ) if key in item_extras}
-                    locator = github_feedback_locator(item_extras)
-                    if locator is not None:
-                        safe_item["url"] = f"https://github.com/{locator[0]}/pull/{locator[1]}"
-                    item_extras.clear()
-                    item_extras.update(safe_item, pr_remediation_review=True)
                     if verified is not None:
+                        # Keep transport receipts, but do not forward subprocess
+                        # prose, context, or presentation fields for this route.
+                        safe_item = {key: item_extras[key] for key in (
+                            "repo", "number", "event_type", "actor", "author_is_trusted", "delivery_key", "triage_hint_key",
+                        ) if key in item_extras}
+                        locator = github_feedback_locator(item_extras)
+                        if locator is not None:
+                            safe_item["url"] = f"https://github.com/{locator[0]}/pull/{locator[1]}"
+                        item_extras.clear()
+                        item_extras.update(safe_item, pr_remediation_review=True)
                         binding, presentation = verified
                         complete_discovery = len(batch) == 1 and binding.discovery_complete
                         duplicate_delivery = len(batch) == 1 and binding.source_stale
                         reservation = None
+                        # Filtering a refusal must not promote a mixed batch to
+                        # a single-item dispatch candidate.
                         if len(batch) == 1 and binding.candidate_id is not None:
                             try:
                                 reservation = await asyncio.to_thread(
@@ -4307,20 +4340,23 @@ async def run_poller(
                             base_ref=binding.base_ref,
                         )
                         if binding.feedback_id is not None:
-                            fragment = {
-                                "issue_comment": "issuecomment-",
-                                "pr_review_comment": "discussion_r",
-                                "pr_review": "pullrequestreview-",
-                            }[binding.event_type]
+                            fragment = _GITHUB_FEEDBACK_FRAGMENTS[binding.event_type]
                             item_extras["url"] += f"#{fragment}{binding.feedback_id}"
                         if binding.feedback_state is not None:
                             item_extras["state"] = binding.feedback_state
                     else:
-                        review_refused = True
-                        await log_event(
-                            "pr_remediation_fresh_handoff_required", poller=poller.name,
-                            operator_visible=True,
-                        )
+                        notice, refused_source = _github_pr_refusal_notice(item_extras)
+                        if refused_source is None or await asyncio.to_thread(
+                            _claim_pr_refusal_notice, persist_dir, refused_source,
+                            pr_review_backend._HANDOFF_LIFETIME,
+                        ):
+                            await log_event(
+                                "pr_remediation_fresh_handoff_required", poller=poller.name,
+                                operator_visible=True, action="Ask a collaborator for a fresh handoff.",
+                                **_redact_poller_payload(notice, env, explicit_env_redact_keys),
+                            )
+                        continue
+            deliverable_items.append(item)
             item_labels = item_labels.with_source(SourceLabel(
                 principal=service_principal,
                 domain="channel",
@@ -4343,6 +4379,13 @@ async def run_poller(
             except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
             continue
+        if not deliverable_items:
+            continue
+        if len(deliverable_items) != len(batch):
+            # A retained item may share context with a refused item. None of
+            # that context should reach the model.
+            deliverable_items[0].update(batch_context=None, context_omitted=0)
+        batch = deliverable_items
 
         async def acknowledge_producer() -> None:
             for item in batch:
@@ -4359,30 +4402,65 @@ async def run_poller(
         if duplicate_delivery:
             await acknowledge_producer()
             continue
+        content = _render_batch(poller.name, batch, batch_idx, len(batches))
+        cuts = []
+        if context_omitted := batch[0]["context_omitted"]:
+            cuts.append(f"shared batch context: {context_omitted:,} characters omitted")
+        trimmed_items = [item["prompt_omitted"] for item in batch if item["prompt_omitted"]]
+        if trimmed_items:
+            cuts.append(
+                f"item bodies: {sum(trimmed_items):,} characters omitted across {len(trimmed_items):,} "
+                f"of {len(batch):,} items"
+            )
+        # Apply the prompt cap once more on the assembled batch — even
+        # with per-item caps, ``batch_size × cap`` could exceed the
+        # prompt-build budget on a worst-case fire.
+        if len(content) > poller.prompt_chars:
+            original_chars = len(content)
+            await log_event(
+                "poller_prompt_truncated",
+                poller=poller.name,
+                original_chars=original_chars,
+                batch_index=batch_idx,
+                scope="batch",
+            )
+            # Re-render after cutting *items*, not the assembled string: a
+            # head-first cut can erase every later item's decisive last line.
+            batch_cuts = []
+            content = _fit_batch(
+                poller.name, batch, batch_idx, len(batches), poller.prompt_chars,
+                cuts_out=batch_cuts,
+            )
+            cuts.append(
+                f"rendered batch: shortened from {original_chars:,} to {len(content):,} characters"
+                f" ({'; '.join(batch_cuts)})"
+            )
+
+        # Keep metadata for delivered items only, with original fire coordinates.
+        extra: dict[str, Any] = {
+            "poller_name": poller.name,
+            "batch_index": batch_idx,
+            "batch_count": len(batches),
+            "items": [item["extras"] for item in batch],
+            "prompt_chars": poller.prompt_chars,
+        }
+        if cuts:
+            extra["prompt_truncation"] = "; ".join(cuts)
+        if poller.deliver:  # chainlink #508 — raw value; resolved at turn time
+            extra["deliver"] = poller.deliver
         event = AgentEvent(
             trigger="poller",
             channel_id=channel_id,
             service_principal=authority.canonical,
             service_authority=authority,
             content=(
-                "PR triage deferred: current feedback and the exact pull request head "
-                "could not be bound. Ask a collaborator for a fresh handoff."
-                if review_refused else
                 _redact_poller_env_values("\n\n".join(review_presentations), env, explicit_env_redact_keys)[
                     :poller.prompt_chars
                 ] if review_presentations else content
             ),
             source="poller",
             source_id=f"{POLLER_CHANNEL_PREFIX}{poller.name}:{fire_ts_ms}:batch:{batch_idx}",
-            extra=_redact_poller_payload(
-                {**extra, "items": [
-                    {key: value for key, value in item["extras"].items() if key in {
-                        "repo", "number", "event_type", "pr_remediation_review", "actor",
-                        "author_is_trusted", "delivery_key", "url",
-                    }} for item in batch
-                ]} if review_refused else extra,
-                env, explicit_env_redact_keys,
-            ),
+            extra=_redact_poller_payload(extra, env, explicit_env_redact_keys),
             # Stamp provenance before recovery stashes the event. Retries now
             # round-trip the exact service label instead of rebuilding it from
             # ambient state after a failed turn.
@@ -4401,11 +4479,11 @@ async def run_poller(
         # replays cannot consume the carrier even on a different enqueue path.
         delivery_event = dataclasses.replace(
             event, repo_pr_action_scope=tuple(review_bindings),
-        ) if review_bindings and not review_refused else event
+        ) if review_bindings else event
         try:
             accepted = await enqueue_for_delivery(delivery_event)
         except Exception as exc:  # noqa: BLE001
-            if not remediation_batch:
+            if not review_bindings:
                 await poller_recovery.stash_enqueued_event(
                     persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
                 )
@@ -4418,7 +4496,7 @@ async def run_poller(
             continue
         if accepted:
             event_count += 1
-            if not remediation_batch:
+            if not review_bindings:
                 await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
             if remediation_receipt is not None:
                 try:
@@ -4429,7 +4507,7 @@ async def run_poller(
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                     await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
                     continue
-            if not remediation_batch or protected_delivery or complete_discovery:
+            if not review_bindings or protected_delivery or complete_discovery:
                 await acknowledge_producer()
         else:
             rejected_count += 1
@@ -4441,7 +4519,7 @@ async def run_poller(
                     )
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                     await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
-            if not remediation_batch:
+            if not review_bindings:
                 await poller_recovery.stash_enqueued_event(
                     persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
                 )

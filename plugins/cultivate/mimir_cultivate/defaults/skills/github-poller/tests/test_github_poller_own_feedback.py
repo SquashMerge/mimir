@@ -464,27 +464,25 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
             pass_env=("MIMIR_GITHUB_SELF_LOGIN",),
             trust_source="github", authority=authority,
         )
-        assert await framework.run_poller(cfg, enqueue=enqueue, home=home) == 1
+        assert await framework.run_poller(cfg, enqueue=enqueue, home=home) == int(trusted)
+        if not trusted:
+            assert not captured
+            return None
         event = captured.pop()
         [attested] = event.extra["items"]
-        if trusted:
-            assert attested["actor"] == "collaborator"
-            assert attested["author_is_trusted"] is True
-        else:
-            assert attested["author_is_trusted"] is False
-        assert all(source.integrity == ("trusted" if trusted else "untrusted")
-                   for source in event.ifc_labels.sources)
+        assert attested["actor"] == "collaborator"
+        assert attested["author_is_trusted"] is True
+        assert {source.integrity for source in event.ifc_labels.sources} == {"trusted"}
         auth = access_control.create_auth_context(
             event, enforce=True, policy=selected, ifc_labels=event.ifc_labels,
         )
         scope = auth.repo_pr_action_scope
-        if trusted:
-            assert scope is not None, (event.repo_pr_action_scope, api_calls)
-            assert scope.provenance == RepoPRScopeProvenance.POLLER_PAYLOAD
-            assert scope.pinned_review and scope.checkout_ref == "refs/pull/372/head"
-            assert not ({action.value for action in (
-                RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH,
-            )} & scope.allowed_operations)
+        assert scope is not None, (event.repo_pr_action_scope, api_calls)
+        assert scope.provenance == RepoPRScopeProvenance.POLLER_PAYLOAD
+        assert scope.pinned_review and scope.checkout_ref == "refs/pull/372/head"
+        assert not ({action.value for action in (
+            RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH,
+        )} & scope.allowed_operations)
         return auth
 
     with policy_scope(selected):
@@ -618,8 +616,8 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
     assert f"repos/{REPO}/pulls?state=open&sort=created&direction=desc&per_page=100" in api_calls
     assert f"repos/{REPO}/collaborators/collaborator" in api_calls
     if kind == "issue_comment":
-        # Both an outsider verdict and an unavailable attestation keep the
-        # poller event's active-ingest source untrusted at the forge boundary.
+        # Neither an outsider verdict nor an unavailable attestation can
+        # deliver feedback or confer scope to a turn.
         for verdict in (404, 503):
             def untrusted_http(endpoint, token, **kwargs):
                 if endpoint == content_endpoint:
@@ -633,13 +631,7 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
                 return verdict, None
 
             monkeypatch.setattr(framework, "_github_api_attestation", untrusted_http)
-            tainted = await fire(payload, tmp_path / f"untrusted-{verdict}", trusted=False)
-            decision = access_control.SinkGate.check_sink_flow(
-                "repo_checkout", f"{REPO}#pull/372@{scope.observed_head_sha}:{scope.scope_id}",
-                tainted.ifc_labels, tainted, enforce=True, repo_pr_action_scope=scope,
-                sink_category=access_control.SinkCategory.FORGE,
-            )
-            assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+            assert await fire(payload, tmp_path / f"untrusted-{verdict}", trusted=False) is None
 
 
 @pytest.fixture
@@ -913,12 +905,12 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     return api
 
 
-async def _cold_pr_controller(api, item, candidate, *, admitted):
+async def _cold_pr_controller(api, item, *, admitted):
     """Replay only fake provider responses into a new interpreter and turn."""
     data = dict(
         home=str(api.home), source=str(api.source), bare=str(api.bare), head=api.head, base=api.alternate,
         pr=api.pr, records=api.records, timeline=api.timeline, collaborators=sorted(api.collaborators),
-        now=api.now, item=item, candidate=candidate, admitted=admitted,
+        now=api.now, item=item, admitted=admitted,
     )
     program = """
 import asyncio
@@ -949,25 +941,21 @@ async def _assert_cold_pr_ingress(directory, data):
     with pytest.MonkeyPatch.context() as patch:
         api = _fork_review_controller(patch, directory, cold=data)
         patch.setenv("WORKLINK_REPO", str(api.source))
-        _, auth = await api.fire(data["item"])
+        event, auth = await api.fire(data["item"], expected=int(data["admitted"]))
         if not data["admitted"]:
-            assert auth.repo_pr_action_scope is None
-        checkout, _ = await _review_tool(api, auth, "repo_checkout", {"repository": REPO, "pull_request": 372})
-        result, _ = await _dispatch_tool(
-            api, auth, "code_change", candidate=None if data["admitted"] else data["candidate"],
-            requested_changes="Update file.txt",
-        )
-        ledger = read_pr_ledger(api.home)
-        if data["admitted"]:
-            assert checkout.status == result.status == "success", (checkout.content, result.content)
-            assert json.loads(checkout.content)["head_sha"] == api.head
-            [delivery] = ledger["deliveries"].values()
-            assert delivery["status"] == "queued" and delivery["order"]["head_oid"] == api.head
-            with policy_scope(api.policy):
-                repository.cleanup_deferred_pr_checkouts(auth)
-        else:
-            assert checkout.status == result.status == "error"
+            assert event is auth is None
+            ledger = read_pr_ledger(api.home)
             assert not ledger["prs"] and all(row["status"] == "unsettled" for row in ledger["deliveries"].values())
+            return
+        checkout, _ = await _review_tool(api, auth, "repo_checkout", {"repository": REPO, "pull_request": 372})
+        result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+        ledger = read_pr_ledger(api.home)
+        assert checkout.status == result.status == "success", (checkout.content, result.content)
+        assert json.loads(checkout.content)["head_sha"] == api.head
+        [delivery] = ledger["deliveries"].values()
+        assert delivery["status"] == "queued" and delivery["order"]["head_oid"] == api.head
+        with policy_scope(api.policy):
+            repository.cleanup_deferred_pr_checkouts(auth)
 
 
 @pytest.mark.asyncio
@@ -1067,13 +1055,8 @@ async def test_pr_remediation_review_fork_exact_return(fork_review, monkeypatch,
 
     api.pr["head"]["sha"] = api.alternate
     api.now += 10
-    moved_event, moved_auth = await api.fire(api.feedback(event_id=102)[0])
-    assert moved_auth.repo_pr_action_scope is None
-    assert "fresh handoff" in moved_event.content and "Fix README" not in moved_event.content
-    refused, _ = await _dispatch_tool(api, moved_auth, "code_change",
-                                      candidate=auth.repo_review_state.dispatch_binding.candidate_id,
-                                      requested_changes="Update file.txt")
-    assert refused.status == "error" and not read_pr_ledger(api.home)["deliveries"]
+    assert await api.fire(api.feedback(event_id=102)[0], expected=0) == (None, None)
+    assert not read_pr_ledger(api.home)["deliveries"]
     assert retained.read_bytes() == original
     for _ in range(17):
         api.now += 10
@@ -1083,7 +1066,7 @@ async def test_pr_remediation_review_fork_exact_return(fork_review, monkeypatch,
     samples.unlink()
     api.pr["head"]["sha"] = api.head
     api.now += 10
-    await _cold_pr_controller(api, api.feedback("pr_review", event_id=103)[0], None, admitted=True)
+    await _cold_pr_controller(api, api.feedback("pr_review", event_id=103)[0], admitted=True)
     _, returned = await api.fire(api.feedback("pr_review", event_id=106)[0])
     assert returned.repo_pr_action_scope.pr_handoff == proof
     assert retained.read_bytes() == original
@@ -1144,26 +1127,17 @@ async def test_pr_remediation_review_uses_provider_route_and_text(fork_review, k
     else:
         api.unavailable.add("collaborator")
     api.records[endpoint]["body"] = "The current provider version"
-    event, auth = await api.fire(item)
+    event, auth = await api.fire(item, expected=int(hints == "missing"))
+    if hints != "missing":
+        assert event is auth is None
+        return
     assert "not the provider feedback" not in event.content
     assert "unverified display" not in event.content
-    assert {label.integrity for label in event.ifc_labels.sources} == {
-        "untrusted" if hints == "unavailable" else "trusted"
-    }
+    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}
     scope = auth.repo_pr_action_scope
-    if hints == "missing":
-        assert "The current provider version" in event.content
-        assert scope and scope.pinned_review and scope.observed_head_sha == api.head
-        assert RepoPRAction.WRITE not in scope.allowed_operations
-    else:
-        assert "fresh handoff" in event.content and "The current provider version" not in event.content
-        assert scope is None
-        with policy_scope(api.policy):
-            decision = access_control.ToolRegistry().authorize_tool(
-                "repo_checkout", auth, arguments={"repository": REPO, "pull_request": 372},
-                enforce=True, policy=api.policy,
-            )
-        assert not decision.allowed
+    assert "The current provider version" in event.content
+    assert scope and scope.pinned_review and scope.observed_head_sha == api.head
+    assert RepoPRAction.WRITE not in scope.allowed_operations
 
 
 @pytest.mark.asyncio
@@ -1171,9 +1145,6 @@ async def test_pr_remediation_review_uses_provider_route_and_text(fork_review, k
     "pr_ci_failure", "pr_changes_requested_stale", "pr_mergeability_rebase", "pr_mergeability_conflicting",
 ])
 async def test_pr_remediation_review_refuses_incomplete_framework_attestation(fork_review, kind):
-    from mimir_cultivate import repository
-    from mimir.tools.refusals import ToolPolicyRefusal
-
     api = fork_review
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
@@ -1183,12 +1154,8 @@ async def test_pr_remediation_review_refuses_incomplete_framework_attestation(fo
         "head_repo": REPO, "head_sha": api.head, "head_remote": "origin",
         "base_sha": api.alternate, "base_ref": "main",
     }
-    event, auth = await api.fire(item)  # No exact provider-matching head ref.
-    assert "fresh handoff" in event.content and "Unverified framework details" not in event.content
-    assert {label.integrity for label in event.ifc_labels.sources} == {"untrusted"}
-    assert auth.repo_pr_action_scope is None
-    with policy_scope(api.policy), pytest.raises(ToolPolicyRefusal, match="fresh feedback"):
-        repository.checkout_scoped_pr(REPO, 372, Runtime(context=auth))
+    # No exact provider-matching head ref.
+    assert await api.fire(item, expected=0) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -1604,13 +1571,13 @@ async def test_pr_remediation_review_preserves_ordinary_author_trust(fork_review
         api.collaborators.add("outside-author")
     # First fire samples after this direct request. Ordinary author trust
     # should not depend on there being a qualifying handoff bracket.
-    event, auth = await api.fire(api.feedback(tag=True)[0])
-    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}
+    event, auth = await api.fire(api.feedback(tag=True)[0], expected=int(trusted))
     assert not (api.control / "verified-handoffs-v1.json").exists()
-    scope = auth.repo_pr_action_scope
     if not trusted:
-        assert scope is None and "fresh handoff" in event.content
+        assert event is auth is None
         return
+    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}
+    scope = auth.repo_pr_action_scope
     assert scope and scope.pinned_review and scope.pr_handoff is None
     assert RepoPRAction.WRITE not in scope.allowed_operations
     with policy_scope(api.policy):
@@ -2120,11 +2087,14 @@ async def test_pr_remediation_dispatch_keeps_actors_separate_and_rejects_mixed_t
     assert first_event.extra["items"][0]["url"] != second_event.extra["items"][0]["url"]
     outsider, _ = api.feedback(event_id=103, actor="outside")
     event, mixed = await api.fire([two, outsider], expected=1, settings=replace(api.config, batch_size=2))
-    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted", "untrusted"}
-    result, effects = await _dispatch_tool(api, mixed, "code_change",
-                                          candidate=second.repo_review_state.dispatch_binding.candidate_id,
-                                          requested_changes="Update file.txt")
-    assert not effects and result.status == "error"
+    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}
+    [metadata] = event.extra["items"]
+    assert metadata["url"] == two["url"]
+    assert mixed.repo_review_state.dispatch_binding.candidate_id is None
+    result, _ = await _dispatch_tool(api, mixed, "code_change",
+                                    candidate=second.repo_review_state.dispatch_binding.candidate_id,
+                                    requested_changes="Update file.txt")
+    assert result.status == "error", result.content
     assert not read_pr_ledger(api.home)["deliveries"]
 
 
@@ -2893,7 +2863,7 @@ async def test_pr_remediation_dispatch_exact_return_still_requires_live_policy(f
     api.pr["head"]["sha"] = api.head
     api.now += 10
     (api.control / "head-samples-v1.json").unlink()
-    await _cold_pr_controller(api, api.feedback("pr_review", event_id=105)[0], binding.candidate_id, admitted=False)
+    await _cold_pr_controller(api, api.feedback("pr_review", event_id=105)[0], admitted=False)
     ledger = read_pr_ledger(api.home)
     assert not ledger["prs"]
     assert {row["status"] for row in ledger["deliveries"].values()} == (
@@ -4144,9 +4114,6 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
     "ambiguous_assignment", "untrusted_assigner", "untrusted_feedback", "wrong_commit",
 ])
 async def test_pr_remediation_review_rejects_unproved_bracket(fork_review, problem):
-    from mimir.tools.refusals import ToolPolicyRefusal
-    from mimir_cultivate import forge
-
     api = fork_review
     if problem == "changed":
         api.pr["head"]["sha"] = api.alternate
@@ -4182,14 +4149,8 @@ async def test_pr_remediation_review_rejects_unproved_bracket(fork_review, probl
         "pr_heads": {REPO: {"372": api.head}},
         "pr_remediation_handoffs": {REPO: {"372": {"id": 101, "at": api.stamp(api.start - 5), "login": BOT}}},
     }))
-    event, auth = await api.fire(item)
-    assert auth.repo_pr_action_scope is None
-    assert {source.integrity for source in event.ifc_labels.sources} == {
-        "untrusted" if problem == "untrusted_feedback" else "trusted"
-    }
+    assert await api.fire(item, expected=0) == (None, None)
     assert not (api.control / "verified-handoffs-v1.json").exists()
-    with policy_scope(api.policy), pytest.raises(ToolPolicyRefusal, match="fresh feedback"):
-        forge.resolve_review_state_for_context(auth, REPO, 372)
 
 
 @pytest.mark.asyncio
@@ -4250,13 +4211,13 @@ async def test_pr_remediation_review_revalidates_retained_proof(fork_review, cha
     api.pr["assignees"] = [{"login": BOT}]
     api.timeline[:] = api.timeline[:1]
     api.now += 10
-    _, next_auth = await api.fire(original_item if change not in {"expired", "inconclusive"}
-                                  else api.feedback(event_id=105)[0])
+    item = original_item if change not in {"expired", "inconclusive"} else api.feedback(event_id=105)[0]
+    event, next_auth = await api.fire(item, expected=int(change == "inconclusive"))
     if change == "inconclusive":
         assert next_auth.repo_pr_action_scope.pr_handoff == proof
         assert store.read_bytes() == original
     else:
-        assert next_auth.repo_pr_action_scope is None
+        assert event is next_auth is None
 
 
 @pytest.mark.asyncio

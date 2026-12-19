@@ -58,7 +58,7 @@ class _CapturingEnqueue:
         return True
 
 
-async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
+def _scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     from mimir import event_logger, pollers
     from mimir.plugins.skills import PluginSkill, install_skill
     from mimir.scheduler import Scheduler
@@ -79,8 +79,9 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
         "GITHUB_TOKEN": token, "GITHUB_REPOS": repo, "MIMIR_GITHUB_SELF_LOGIN": bot,
     }.items():
         monkeypatch.setenv(key, value)
+    events_path = home / "logs" / "events.jsonl"
     monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
-        home / "logs" / "events.jsonl", "scheduler-pr-remediation",
+        events_path, "scheduler-pr-remediation",
     ))
 
     inventory = home / "repositories.yaml"
@@ -143,10 +144,25 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     item = dict(prompt=review["body"], repo=repo, number=7, event_type="pr_review",
                 url=review["html_url"], state=review["state"], head_sha=head)
     emitter = tmp_path / "emit-review.py"
-    emitter.write_text(f"print({json.dumps(item)!r})\n", encoding="utf-8")
-    scheduler._pollers[config.name] = replace(
-        config, command=f"{shlex.quote(sys.executable)} {shlex.quote(str(emitter))}",
-    )
+
+    async def fire(*items, batch_size=config.batch_size):
+        emitter.write_text("".join(f"print({json.dumps(row)!r})\n" for row in items), encoding="utf-8")
+        scheduler._pollers[config.name] = replace(
+            config, command=f"{shlex.quote(sys.executable)} {shlex.quote(str(emitter))}",
+            batch_size=batch_size,
+        )
+        captured.clear()
+        assert selected_policy_registry() is core_policy_registry()
+        await scheduler._fire_poller(poller_name=config.name)
+        assert selected_policy_registry() is core_policy_registry()
+        assert all(enqueue_policy is core_policy_registry() for _, enqueue_policy in captured)
+        return [event for event, _ in captured]
+
+    def notices():
+        return [
+            record for record in map(json.loads, events_path.read_text(encoding="utf-8").splitlines())
+            if record["type"] == "pr_remediation_fresh_handoff_required"
+        ]
 
     # The inventory can change while an already-registered poller is running.
     if case == "unconfigured":
@@ -175,13 +191,11 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
 
         monkeypatch.setattr(forge, "bind_remediation_review", bind_before_target_changes)
 
-    assert selected_policy_registry() is core_policy_registry()
-    await scheduler._fire_poller(poller_name=config.name)
-    assert selected_policy_registry() is core_policy_registry()
-
-    [(event, enqueue_policy)] = captured
-    assert enqueue_policy is core_policy_registry()
-    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"])
+    return SimpleNamespace(
+        fire=fire, item=item, notices=notices, home=home, persist=config.resolved_persist_dir(),
+        policy=selected, head=head, review_id=review["id"], endpoints=endpoints,
+        deliveries=home / ".mimir" / "cultivate" / "pr-control" / "triage-deliveries-v1.json",
+    )
 
 
 @pytest.mark.asyncio
@@ -191,28 +205,163 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     "untrusted_author", "own_feedback", "stale_head",
 ])
 async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case):
-    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch, case)
-    event = fire.event
+    poll = _scheduler_pr_review(tmp_path, monkeypatch, case)
+    events = await poll.fire(poll.item)
+    if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory", "untrusted_author", "own_feedback"}:
+        assert events == []
+        assert not poll.deliveries.exists()
+        return
+
+    [event] = events
     bindings = event.repo_pr_action_scope or ()
-    deliveries = fire.home / ".mimir" / "cultivate" / "pr-control" / "triage-deliveries-v1.json"
     if case != "configured":
         assert all(binding.candidate_id is None for binding in bindings)
         assert "PR triage candidate ID" not in event.content
-        assert not deliveries.exists()
+        assert not poll.deliveries.exists()
         if case == "wrong_target":
             [binding] = bindings
             # Only a definitive target mismatch completes discovery on this actionable review.
             assert binding.discovery_complete
-        if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory"}:
-            assert event.content.startswith("PR triage deferred:")
         return
 
     [binding] = bindings
     assert binding.candidate_id is not None
     assert f"PR triage candidate ID: {binding.candidate_id}" in event.content
-    [delivery] = json.loads(deliveries.read_text(encoding="utf-8"))["records"].values()
+    [delivery] = json.loads(poll.deliveries.read_text(encoding="utf-8"))["records"].values()
     assert delivery["delivery"] == binding.delivery_id
-    assert delivery["attempts"] == 1 and delivery["item"]["head_sha"] == fire.head
+    assert delivery["attempts"] == 1 and delivery["item"]["head_sha"] == poll.head
+
+
+@pytest.mark.asyncio
+async def test_scheduler_deduplicates_refusals_by_feedback_version_and_head(tmp_path, monkeypatch):
+    poll = _scheduler_pr_review(tmp_path, monkeypatch, "untrusted_author")
+    item = dict(poll.item, prompt="untrusted refusal body", delivery_key="refused-transport")
+
+    assert await poll.fire(item) == []
+    [notice] = poll.notices()
+    assert notice["operator_visible"] is True
+    assert (notice["repository"], notice["number"], notice["github_event_type"]) == ("owner/repo", 7, "pr_review")
+    assert "fresh handoff" in notice["action"]
+    assert item["prompt"] not in json.dumps(notice)
+    assert not (poll.persist / ".delivery-receipts").exists()
+    assert json.loads((poll.persist / ".recovery.json").read_text(encoding="utf-8"))["inflight"] == {}
+    assert not poll.deliveries.exists()
+
+    assert await poll.fire(dict(item, prompt="different transport prose", delivery_key="new-transport")) == []
+    assert poll.notices() == [notice]
+
+    updated = dict(item, url=item["url"].replace("101", "102"))
+    _, review = poll.endpoints["repos/owner/repo/pulls/7/reviews/101"]
+    poll.endpoints["repos/owner/repo/pulls/7/reviews/102"] = (200, dict(review, id=102, html_url=updated["url"]))
+    for count, new_source in enumerate((
+        updated,
+        dict(updated, source_version="a" * 64),
+        dict(updated, source_version="b" * 64),
+        dict(updated, source_version="b" * 64, head_sha="c" * 40),
+    ), start=2):
+        assert await poll.fire(new_source) == []
+        assert len(poll.notices()) == count
+    assert await poll.fire(item) == []
+    assert len(poll.notices()) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["missing", "unreadable", "expired"])
+async def test_scheduler_refusal_cache_miss_renotifies(tmp_path, monkeypatch, state):
+    from mimir.pollers import _PR_REFUSAL_NOTICES_FILE
+    from mimir_cultivate.forge import _HANDOFF_LIFETIME
+
+    poll = _scheduler_pr_review(tmp_path, monkeypatch, "untrusted_author")
+    assert await poll.fire(poll.item) == []
+    cache = poll.persist / _PR_REFUSAL_NOTICES_FILE
+    if state == "missing":
+        cache.unlink()
+    elif state == "unreadable":
+        cache.write_bytes(b"invalid JSON")
+    else:
+        records = json.loads(cache.read_text(encoding="utf-8"))
+        cache.write_text(json.dumps({source: seen - _HANDOFF_LIFETIME for source, seen in records.items()}))
+    assert await poll.fire(poll.item) == []
+    assert len(poll.notices()) == 2
+
+
+@pytest.mark.asyncio
+async def test_refusal_notice_cache_is_bounded_and_serializes_claims(tmp_path, monkeypatch):
+    from mimir import pollers
+    from mimir_cultivate.forge import _HANDOFF_LIFETIME
+
+    monkeypatch.setattr(pollers, "_PR_REFUSAL_NOTICES_LIMIT", 2)
+    outcomes = await asyncio.gather(*(
+        asyncio.to_thread(pollers._claim_pr_refusal_notice, tmp_path, "a" * 64, _HANDOFF_LIFETIME)
+        for _ in range(2)
+    ))
+    assert sorted(outcomes) == [False, True]
+
+    for source in ("b" * 64, "c" * 64):
+        assert pollers._claim_pr_refusal_notice(tmp_path, source, _HANDOFF_LIFETIME)
+    records = json.loads((tmp_path / pollers._PR_REFUSAL_NOTICES_FILE).read_text(encoding="utf-8"))
+    assert len(records) == 2 and "c" * 64 in records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_scheduler_delivers_verified_item_alongside_refusal(tmp_path, monkeypatch, batch_size):
+    poll = _scheduler_pr_review(tmp_path, monkeypatch)
+    item = dict(poll.item, batch_context="withheld batch context")
+    refused = dict(item, head_sha="c" * 40, prompt="untrusted refusal body", delivery_key="refused-transport")
+
+    [event] = await poll.fire(refused, item, batch_size=batch_size)
+    [binding] = event.repo_pr_action_scope
+    assert binding.head.head_sha == poll.head
+    assert (binding.candidate_id is not None) == (batch_size == 1)
+    assert "Review-only triage for owner/repo#7" in event.content
+    assert item["prompt"] in event.content
+    assert refused["prompt"] not in event.content and item["batch_context"] not in event.content
+    [metadata] = event.extra["items"]
+    assert metadata["head_sha"] == poll.head and metadata.get("delivery_key") != refused["delivery_key"]
+    assert len(poll.notices()) == 1
+    assert poll.deliveries.exists() == (batch_size == 1)
+    assert json.loads((poll.persist / ".recovery.json").read_text(encoding="utf-8"))["inflight"] == {}
+
+
+@pytest.mark.asyncio
+async def test_scheduler_withholds_shared_context_when_a_remediation_item_is_refused(tmp_path, monkeypatch):
+    from mimir.pollers import _delivery_receipt_path
+
+    poll = _scheduler_pr_review(tmp_path, monkeypatch)
+    refused = dict(poll.item, head_sha="c" * 40, prompt="untrusted refusal body",
+                   batch_context="withheld batch context", delivery_key="refused-transport")
+    ordinary = dict(refused, event_type="pr_opened", url="https://github.com/owner/repo/pull/7",
+                    prompt="A pull request was opened", delivery_key="ordinary-transport")
+    poll.endpoints["repos/owner/repo/issues/7"] = (200, {"user": {"login": "collaborator"}})
+
+    [event] = await poll.fire(refused, ordinary, batch_size=2)
+    assert event.content == ordinary["prompt"]
+    assert event.repo_pr_action_scope is None
+    assert [item["event_type"] for item in event.extra["items"]] == ["pr_opened"]
+    assert _delivery_receipt_path(poll.persist, ordinary["delivery_key"]).exists()
+    assert not _delivery_receipt_path(poll.persist, refused["delivery_key"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_holds_verified_item_when_batch_attestation_is_deferred(tmp_path, monkeypatch):
+    poll = _scheduler_pr_review(tmp_path, monkeypatch)
+    url = "https://github.com/owner/repo/pull/8"
+    deferred = dict(poll.item, number=8, url=url, event_type="pr_mergeability_rebase",
+                    delivery_key="deferred-transport")
+    poll.endpoints["repos/owner/repo/pulls/8"] = (503, None)
+    verified = dict(poll.item, delivery_key="verified-transport")
+
+    assert await poll.fire(deferred, verified, batch_size=2) == []
+    assert not poll.deliveries.exists()
+    assert not (poll.persist / ".delivery-receipts").exists()
+    assert json.loads((poll.persist / ".recovery.json").read_text(encoding="utf-8"))["inflight"] == {}
+
+    [event] = await poll.fire(verified)
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is not None
+    [delivery] = json.loads(poll.deliveries.read_text(encoding="utf-8"))["records"].values()
+    assert delivery["attempts"] == 1
 
 
 @pytest.mark.asyncio
@@ -222,15 +371,16 @@ async def test_scheduler_review_admits_pr_remediation_order(tmp_path, monkeypatc
     from mimir_cultivate.registration import worklink_run
     from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
-    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
-    [binding] = fire.event.repo_pr_action_scope
+    poll = _scheduler_pr_review(tmp_path, monkeypatch)
+    [event] = await poll.fire(poll.item)
+    [binding] = event.repo_pr_action_scope
     assert binding.candidate_id is not None
 
     # The turn installs its own policy after the scheduler has delivered the candidate.
-    with policy_scope(fire.policy):
+    with policy_scope(poll.policy):
         auth = _create_turn_auth_context(
-            fire.event, None, policy_version=None, enforce=True,
-            ifc_labels=_initialize_ifc_labels(fire.event, policy=fire.policy), policy=fire.policy,
+            event, None, policy_version=None, enforce=True,
+            ifc_labels=_initialize_ifc_labels(event, policy=poll.policy), policy=poll.policy,
         )
         runtime = ToolRuntime(
             state={}, context=auth, config={}, stream_writer=lambda _: None,
@@ -244,10 +394,10 @@ async def test_scheduler_review_admits_pr_remediation_order(tmp_path, monkeypatc
             }},
         })
     assert result.status == "success", result.content
-    order = read_pr_ledger(fire.home)["deliveries"][binding.delivery_id]
+    order = read_pr_ledger(poll.home)["deliveries"][binding.delivery_id]
     assert order["status"] == "queued"
-    assert order["order"]["head_oid"] == fire.head
-    assert order["order"]["reviews"][0]["provider_id"] == fire.review_id
+    assert order["order"]["head_oid"] == poll.head
+    assert order["order"]["reviews"][0]["provider_id"] == poll.review_id
 
 
 class _ScriptedModel(GenericFakeChatModel):
