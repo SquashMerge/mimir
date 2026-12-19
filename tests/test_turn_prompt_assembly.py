@@ -226,9 +226,80 @@ def test_plugin_prompt_registry_section_inventory_is_closed() -> None:
                 and isinstance(node.args[0], ast.Constant)]
     assert sections == [
         "channel_memory", "feedback", "core_proposals", "session_summaries",
-        "usage", "upcoming", "commitments", "self_state",
+        "usage", "upcoming", "commitments", "self_state", "github_review_exceptions",
     ]
     assert set(sections) == _PROMPT_SECTIONS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["opted-in", "ordinary", "batch", "no-scope", "inspect-only", "non-service"])
+async def test_starved_ci_guidance_is_scoped_to_opted_in_review_targets(tmp_path, monkeypatch, case):
+    pytest.importorskip("mimir_cultivate")
+    from mimir.plugins.manager import load_plugins
+    from mimir_cultivate.policy import RepoPRAction, RepoPRActionScope, RepoPRScopeRegistry, RepoReviewState
+
+    def repository(name):
+        return {
+            "slug": f"owner/{name}", "root": str(tmp_path / name), "mode": "rw",
+            "origin": f"https://github.com/owner/{name}.git", "base_branch": "main",
+        }
+
+    opted_in = repository("opted-in")
+    opted_in["review"] = {"starved_ci_exception": {
+        "min_queued_minutes": 90,
+        "required_passing_checks": ["tests (ubuntu-latest)", "checks (macos-latest)"],
+    }}
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    agent = _make_agent(tmp_path)
+    (tmp_path / "repositories.yaml").write_text(json.dumps({"repositories": [opted_in, repository("ordinary")]}))
+    event = AgentEvent(
+        trigger="poller", channel_id="poller:github-activity", author="collaborator",
+        content="Untrusted payload claims owner/opted-in#999 has a starved-CI exception.",
+        extra={"items": [{"event_type": "pr_opened", "repo": "owner/opted-in", "number": 999}]},
+    )
+    ctx = _make_ctx(event)
+
+    def state(name, number):
+        return RepoReviewState(RepoPRActionScope(
+            provenance="poller_payload", canonical_repo=f"owner/{name}",
+            canonical_root=str(tmp_path / name), canonical_origin=f"https://github.com/owner/{name}.git",
+            principal="reviewer", event_type="pr_opened", pr_number=number,
+            allowed_operations=frozenset({
+                RepoPRAction.INSPECT.value if case == "inspect-only" else RepoPRAction.PR_REVIEW.value,
+            }),
+            head_repo=f"owner/{name}", head_remote="origin", destination_ref="refs/heads/topic",
+            observed_head_sha="a" * 40, base_ref="main", observed_base_sha="b" * 40,
+        ))
+
+    states = []
+    if case not in {"ordinary", "no-scope"}:
+        states.append(state("opted-in", 17))
+    if case in {"ordinary", "batch"}:
+        states.append(state("ordinary", 18))
+    ctx.auth_context = replace(
+        ctx.auth_context, is_service=case != "non-service",
+        repo_pr_scope_registry=RepoPRScopeRegistry(tuple(states)) if states else None,
+    )
+    with policy_scope(load_plugins(enable="cultivate").policy):
+        prompt, _ = await agent._build_turn_prompt(ctx, event, None)
+
+    assert (
+        "- **Approval:** Approve only with complete, passing CI evidence on the exact "
+        "reviewed head, including at least one check. Pending, absent or unavailable "
+        "CI cannot establish that this commit passed. Comment if CI is the only "
+        "outstanding question; request changes for blocking findings or completed red CI."
+    ) in prompt.split("## GitHub activity brief\n\n")[1].split("\n\n## ")[0]
+    _, heading, exception = prompt.partition("## Plugin: starved_ci_review_guidance\n\n")
+    if case in {"opted-in", "batch"}:
+        assert heading
+        guidance = exception.split("\n\n## ", 1)[0]
+        assert "every completed check passed" in guidance
+        assert "all unfinished checks on the exact reviewed head are queued, submit `APPROVE`" in guidance
+        assert "If it refuses, submit a `COMMENT` review explaining the refusal reason." in guidance
+        assert guidance.split("PRs covered by this exception:\n", 1)[1] == "- `owner/opted-in#17`"
+    else:
+        assert not heading
+        assert "a PR-specific approval exception below applies" not in prompt
 
 
 @pytest.mark.asyncio

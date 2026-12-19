@@ -34,15 +34,21 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
            ci_failure=False, item=None, kind=None, reply_root=None,
            reply_items=None, root_calls=None, now=FIRST_POLL,
            check_state="completed", run_state=None, status_state=None,
-           check_head=None, status_head=None, timeline=(), reviews=()):
+           check_head=None, status_head=None, timeline=(), reviews=(), starved_min=None):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     inventory_path = home / "repositories.yaml"
-    inventory_path.write_text(yaml.safe_dump({"repositories": [{
+    config = {
         "slug": REPO, "root": str(tmp_path / "checkout"), "mode": "rw",
         "origin": f"https://github.com/{REPO}.git", "base_branch": "main",
         **({"auto_review": mode} if mode is not None else {}),
-    }]}))
+    }
+    if starved_min is not None:
+        config["review"] = {"starved_ci_exception": {
+            "min_queued_minutes": starved_min,
+            "required_passing_checks": ["tests (ubuntu-latest)", "checks (macos-latest)"],
+        }}
+    inventory_path.write_text(yaml.safe_dump({"repositories": [config]}))
     assert RepositoryInventory.load(inventory_path).repository(REPO).auto_review == (mode or "all")
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("GITHUB_REPOS", REPO)
@@ -138,6 +144,14 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
                 "head_sha": check_head or pr["head"]["sha"],
                 "html_url": f"https://github.com/{REPO}/runs/99",
             }]
+            if starved_min is not None and checks:
+                checks[0]["name"] = "tests (macos-latest)"
+                if check_state == "completed":
+                    checks[0]["conclusion"] = "success"
+                checks.extend(
+                    {**checks[0], "id": check_id, "name": name, "status": "completed", "conclusion": "success"}
+                    for check_id, name in enumerate(config["review"]["starved_ci_exception"]["required_passing_checks"], 100)
+                )
             return {"check_runs": checks, "total_count": len(checks)}
         if endpoint.endswith(("/status?per_page=100", "/status")):
             return {"statuses": [{"context": "legacy", "state": status_state}] if status_state else [],
@@ -248,6 +262,43 @@ def _request(at, login="operator", actor_type="User", reviewer=BOT):
         "event": "review_requested", "created_at": at, "requested_reviewer": {"login": reviewer},
         "actor": {"login": login, "type": actor_type},
     }
+
+
+@pytest.mark.parametrize("origin", ["pr_opened", "pr_synchronize", "pr_review_requested"])
+@pytest.mark.parametrize("ci_finishes", [False, True], ids=["starved", "ci-completes"])
+def test_starved_ci_wait_from_inventory_applies_to_each_review_origin(
+    monkeypatch, tmp_path, capsys, origin, ci_finishes,
+):
+    rerequested = origin == "pr_review_requested"
+    pr = _pr(requested=rerequested)
+    if origin != "pr_opened":
+        pr["created_at"] = "2026-10-20T18:00:00Z"
+    heads = {"42": "old" if origin == "pr_synchronize" else "new"}
+    reviews = [_submitted(at="2026-10-27T18:22:00Z")] if rerequested else []
+    timeline = [_request("2026-10-27T18:26:00Z")] if rerequested else []
+
+    def tick(minutes=0, check_state="queued"):
+        now = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=minutes)).isoformat()
+        return _drive(
+            monkeypatch, tmp_path, capsys, mode="requested-only" if rerequested else "all",
+            pr=pr, heads=heads, now=now, reviews=reviews, timeline=timeline,
+            check_state=check_state, run_state="in_progress" if check_state == "queued" else "completed",
+            starved_min=105,
+        )[0]
+
+    assert tick() == []
+    if ci_finishes:
+        offered, = tick(20, "completed")
+        assert "CI has completed on this head." in offered["prompt"]
+    else:
+        assert tick(60) == []
+        assert tick(109) == []
+        offered, = tick(110)
+        assert "after waiting 110 minutes" in offered["prompt"]
+        assert "follow the scoped starved-CI approval guidance" in offered["prompt"]
+    assert offered["event_type"] == origin
+    assert offered["head_sha"] == "new"
+    assert ("review_request_at" in offered) == rerequested
 
 
 def test_duplicate_requests_do_not_spend_another_turn(monkeypatch, tmp_path, capsys):
@@ -640,6 +691,93 @@ def test_only_ci_deferred_current_head_review_gets_lightweight_followup(monkeypa
     if marked:
         assert "approve without a full re-review" in completed[0]["prompt"]
     assert tick(90, check_state=None, status_state="success", reviews=[review]) == []
+
+
+def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, ci_failure=True)
+    assert tick(check_state="queued", starved_min=90) == []
+    first, = tick(95, check_state="queued", starved_min=90)
+    assert first["event_type"] == "pr_review_requested"
+    assert first["attempt"] == 1
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in first["prompt"]
+
+    # The late-queued job was still too young at the first offer. A submitted
+    # COMMENT clears requested_reviewers, but must not settle this head's CI.
+    pr["requested_reviewers"] = []
+    reason = "CI job has not been queued for the required time"
+    at = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=96)).isoformat()
+    review = _submitted(at=at, body=f"{reason}\n{marker}")
+    assert tick(190, check_state="queued", starved_min=90, reviews=[review]) == []
+    followup, = tick(191, check_state="queued", starved_min=90, reviews=[review])
+    assert followup["event_type"] == "pr_ci_starved_retry"
+    assert followup["reason"] == "queued_job_too_young"
+    assert followup["head_sha"] == first["head_sha"]
+    assert followup["recovery_key"] != first["recovery_key"]
+    assert "attempt" not in followup
+    assert "earlier approval was refused because a queued job was too young" in followup["prompt"]
+    assert marker in followup["prompt"]
+
+    _write_recovery(tmp_path, entries=[_recovery_entry(followup, at=at)])
+    charged, pending, found, *_ = poller._review_recovery_state(REPO, "42", head_sha="new")
+    assert not (charged or pending or found)
+    assert tick(285, check_state="queued", starved_min=90, reviews=[review]) == []
+
+    # A later ordinary CI completion is still eligible after the extra offer.
+    completed, = tick(300, check_state="completed", starved_min=90, reviews=[review])
+    assert completed["event_type"] == "pr_checks_completed"
+
+
+@pytest.mark.parametrize("case", [
+    "not-opted-in", "wrong-head", "wrong-reviewer", "wrong-verdict", "no-ci-marker",
+    "no-queue-age-refusal", "job-started", "check-on-other-head", "inflight", "new-request",
+    "untrusted-author-with-assignment",
+])
+def test_starved_ci_reoffer_requires_exact_head_bot_refusal(monkeypatch, tmp_path, capsys, case):
+    pr = _pr(requested=case == "new-request")
+    timeline = []
+    if case == "new-request":
+        timeline.append(_request("2026-10-27T18:35:00Z"))
+    elif case == "untrusted-author-with-assignment":
+        pr["user"]["login"] = "outsider"
+        pr["assignees"] = [{"login": BOT}]
+
+        def attest(endpoint, token):
+            assert (endpoint, token) == (f"repos/{REPO}/collaborators/operator", "token")
+            return 204, None
+
+        monkeypatch.setattr(poller, "_github_api_attestation", attest)
+        timeline.append({
+            "event": "assigned", "id": 1, "assignee": {"login": BOT},
+            "actor": {"login": "operator"}, "created_at": FIRST_POLL,
+        })
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, ci_failure=True)
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    reason = "CI job has not been queued for the required time"
+    review = _submitted(at=FIRST_POLL, body=f"{reason}\n{marker}")
+    changes = {
+        "wrong-head": {"commit_id": "old"},
+        "wrong-reviewer": {"user": {"login": "alice"}},
+        "wrong-verdict": {"state": "CHANGES_REQUESTED"},
+        "no-ci-marker": {"body": reason},
+        "no-queue-age-refusal": {"body": f"CI exception requires a passing local verify attestation\n{marker}"},
+    }
+    review.update(changes.get(case, {}))
+    if case == "inflight":
+        _write_recovery(tmp_path, entries=[_recovery_entry({
+            "event_type": "pr_review_requested", "repo": REPO, "number": 42, "head_sha": "new",
+        })])
+    events = tick(
+        120, check_state="in_progress" if case == "job-started" else "queued",
+        check_head="old" if case == "check-on-other-head" else None,
+        starved_min=None if case == "not-opted-in" else 90, reviews=[review], timeline=timeline,
+    )
+    if case == "untrusted-author-with-assignment":
+        assert [event.get("signal") for event in events] == ["pr_auto_review_skipped_untrusted_author"]
+    else:
+        assert events == []
+
 
 def test_overlapping_tick_cannot_enter_cursor_transaction(monkeypatch, tmp_path):
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)

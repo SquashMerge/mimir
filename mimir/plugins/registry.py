@@ -153,7 +153,7 @@ _OPERATIONS = frozenset({"open", "resource_scoped", "admin_required"})
 _SCOPES = frozenset({"channel", "repo_pr", "worklink", "ci_run", "ci_branch", "tracker_issue"})
 _PROMPT_SECTIONS = frozenset({
     "channel_memory", "feedback", "core_proposals", "session_summaries",
-    "usage", "upcoming", "commitments", "self_state",
+    "usage", "upcoming", "commitments", "self_state", "github_review_exceptions",
 })
 # The executable profiles in access_control.parse_service_shell_argv_with_diagnostics.
 # Keep this inert: importing access_control here would cycle through core policy.
