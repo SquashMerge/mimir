@@ -9,7 +9,7 @@ Run `mimir run` directly on a Linux host under systemd to get automatic restarts
 | Capability | Mechanism |
 |---|---|
 | Restart on crash | `Restart=on-failure`, `RestartSec=5`, and `StartLimitIntervalSec`/`StartLimitBurst` crash-loop limits |
-| Immediate failure alert | `OnFailure=mimir-alert@%n.service` runs `mimir notify-restart`, sending an alert via ntfy or webhook even if the service never comes back |
+| Failure-state alert | `OnFailure=mimir-alert@%n.service` runs `mimir notify-restart`, sending an alert via ntfy or webhook when the unit enters `failed` (typically after hitting the start limit), even if the service never comes back |
 | Unclean-restart notice | On next boot, Mimir checks its clean-shutdown marker and reports if the previous run died uncleanly (see [Liveness watchdog](watchdog.md)) |
 
 To detect whole-host outages, pair systemd with an external uptime check polling `GET /health`.
@@ -60,15 +60,27 @@ If neither variable is set, `mimir notify-restart` exits cleanly without sending
 
 ## Verify restart and alerting
 
+Check automatic restart and `OnFailure=` alerting separately. With
+`Restart=on-failure`, a single crash restarts Mimir without entering systemd's
+`failed` state, so `OnFailure=` does **not** fire — it triggers only when the
+unit enters `failed`, typically after hitting `StartLimitBurst`.
+
 ```sh
 systemctl status mimir
 journalctl -u mimir -f
 
-# Hard-kill test: confirm systemd restarts Mimir and sends a failure alert.
+# 1. Confirm automatic restart after a single crash (does not trigger OnFailure=):
 sudo systemctl kill -s KILL mimir
+
+# 2. Verify the notifier directly (or test OnFailure= with a disposable unit that hits its start limit):
+sudo systemctl start mimir-alert@mimir.service
 ```
 
-Expected results: systemd restarts the service (`Restart=on-failure`), `OnFailure=` sends a service-failed notification via `mimir-alert@mimir.service`, and on reboot Mimir emits an unclean-restart notice.
+Expected results: step 1 confirms systemd restarts Mimir (`Restart=on-failure`)
+and Mimir logs an unclean-restart notice on next boot; step 2 confirms
+`mimir-alert@mimir.service` delivers a notification to your configured ntfy or
+webhook sink (use `systemctl --user start mimir-alert@mimir.service` for user
+units).
 
 ## Comparison with Docker deployment
 

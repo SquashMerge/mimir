@@ -93,7 +93,7 @@ The setup command runs without `MIMIR_PLUGINS` set and configures the generated 
 
 `mimir setup` activates five recurring LLM ticks in `scheduler.yaml` (`heartbeat`, `reflect`, `memory-hygiene`, `issues-audit`, and `commitments-review`), plus about a dozen built-in maintenance jobs — including nightly SAGA consolidation (default `0 4 * * *`) and weekly introspection reports (see [Configuration reference](./docs/configuration.md)). The homeostat suppresses LLM ticks when your plan window saturates or cost limits trip.
 
-On a brand-new home, `mimir setup` seeds an `init` block (`memory/core/01-init.md`) pointing the agent at its **onboarding** skill. Message the agent on any enabled bridge to run conversational onboarding; it writes its own persona, communication, and schedule blocks and deletes the `init` block once finished so onboarding never re-triggers.
+On a brand-new home, `mimir setup` seeds an `init` block (`memory/core/01-init.md`) pointing the agent at its **onboarding** skill. Message the agent on any enabled bridge to run conversational onboarding; because `memory/core/` is read-only mid-turn, the agent does not delete the `init` block directly — it proposes its persona, communication, and schedule blocks alongside removing `memory/core/01-init.md` in a single proposal PR. Review and merge that proposal to apply the new blocks and stop onboarding from re-triggering.
 
 ### Where to go next
 
