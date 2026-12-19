@@ -62,10 +62,10 @@ Use this index to find the right guide for deploying, operating, securing, exten
 
 | Document | Summary |
 |---|---|
-| [Web UI authentication](web-ui-auth.md) | Browser auth bootstrap, session cookies, API keys, bind posture, and SSE stream auth. |
-| [Admin config UI](admin-config-ui.md) | Read-only `/app/admin` config inspection and secret-redaction contract. |
-| [React dashboard UI](react-dashboard-ui.md) | UI kit primitives, skin tokens, cross-dashboard drilldown parameters, and accessibility guidelines. |
-| [React dashboard extensions](react-dashboard-extensions.md) | First-party dashboard tab manifests, plugin bundle host, and backend namespace hooks. |
+| [Web UI authentication](web-ui-auth.md) | Browser `mimir_session` cookies, per-user web keys, admin RBAC boundaries, and CSRF/Host defenses. |
+| [Admin UI](admin-config-ui.md) | `/app/admin` tabs: read-only Config inspection and redaction, Users/keys/pairing, and MCP Servers. |
+| [React dashboard UI](react-dashboard-ui.md) | UI kit primitives, built-in and custom skins, cross-dashboard drilldown parameters, and accessibility rules. |
+| [React dashboard extensions](react-dashboard-extensions.md) | Core dashboard manifests, `window.mimirPluginHost` plugin bundles, and backend route hooks. |
 
 ### Memory, diagnostics & proposals
 
