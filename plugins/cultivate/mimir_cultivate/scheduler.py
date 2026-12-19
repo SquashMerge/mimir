@@ -17,13 +17,25 @@ _REAP_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worklink-reap
 
 
 def add_codex_reconcile_job(scheduler: Any, cron_expr: str = "*/15 * * * *") -> bool:
-    from .opencode import CodexReconcileError, reconcile_codex_auth
+    from .opencode import CODEX_ACCOUNT_MISMATCH, CodexAccountMismatch, CodexReconcileError, reconcile_codex_auth
+
+    mismatch_notified = False
 
     async def fire() -> None:
+        nonlocal mismatch_notified
         # Agent login maintenance is independent of daemon activation/readiness.
         # Reconciliation itself records every result and skips unavailable APIs.
         try:
-            await asyncio.to_thread(reconcile_codex_auth, dict(os.environ))
+            outcome = await asyncio.to_thread(reconcile_codex_auth, dict(os.environ))
+        except CodexAccountMismatch as exc:
+            from mimir.tools.operator_alert import send_operator_notice
+
+            await log_event("worklink_codex_reconcile_failed", reason=CODEX_ACCOUNT_MISMATCH)
+            if not mismatch_notified:
+                try:
+                    mismatch_notified = await send_operator_notice(str(exc))
+                except Exception:
+                    await log_event("codex_auth_operator_alert_unavailable")
         except CodexReconcileError as exc:
             if hasattr(exc, "error_code"):
                 from mimir.codex_auth_alerts import notify_codex_auth_failure
@@ -33,6 +45,9 @@ def add_codex_reconcile_job(scheduler: Any, cron_expr: str = "*/15 * * * *") -> 
                 except Exception:
                     await log_event("codex_auth_operator_alert_unavailable")
             await log_event("worklink_codex_reconcile_failed", reason="agent_codex_login_unavailable")
+        else:
+            if outcome != "skipped_daemon_unavailable":
+                mismatch_notified = False
 
     return scheduler.register_callable(
         name="worklink-codex-reconcile", fn=fire, default_cron=cron_expr,
