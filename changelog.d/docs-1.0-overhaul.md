@@ -1,1 +1,1 @@
-- Documentation overhaul for 1.0: update `README.md`, add `docs/index.md` and `docs/docker.md`, fix deployment/runtime ops guides, and align `docs/configuration.md` with current core, SAGA, heavy-run, and Cultivate/Worklink settings.
+- Documentation overhaul for 1.0: update `README.md`, add `docs/index.md` and `docs/docker.md`, rewrite deployment/ops guides, align `docs/configuration.md`, and rewrite `docs/credentials.md`, `docs/proposals.md`, and `docs/proposal-pollers.md` to match current rotation, probe, and poller-proposal behavior.
