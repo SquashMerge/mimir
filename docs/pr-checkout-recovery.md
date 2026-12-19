@@ -1,66 +1,87 @@
 # Retained PR checkout recovery
 
-A freshly authorized PR event receives its own checkout grant. The host consumes that grant
-before acquiring the checkout; after successful attestation, `repo_checkout`
-can return only the exact checkout recorded by the host for that turn.
+> **Prerequisite:** PR checkout leases, recovery bundles, and PR-write
+> retirement are supplied by the optional **Cultivate** plugin
+> (`mimir cultivate pr-lease` / `mimir cultivate pr-retirement`). See
+> [Plugins](plugins.md#reclaimed-pr-checkout-recovery).
+
+Each authorized PR event receives a server-issued checkout grant consumed when
+acquiring the lease; after attestation, `repo_checkout` can return only that
+turn's recorded checkout.
 
 ## Resume or reclaim
 
-* **Unchanged scoped base:** ordinary resume remains subject to fresh remote-head
-  verification, checkout identity, author attestation and `_lease_has_clean_lineage`.
-  Operator commits and unattested producing-turn commits are not silently adopted.
-* **Changed scoped base, with unpublished ancestral commits:** reclaim immediately
-  instead of re-pinning the retained history's verified base. This applies even
-  when the new base is a descendant: an earlier merge of the old base cannot be
-  treated as a merge of the new base. Preserve history in a verified recovery
-  bundle, its original lease/lineage manifest, and a checkout archive (including
-  Git metadata, staged, dirty, untracked and ignored files). Only then retire
-  the old checkout and acquire a fresh checkout against the new scope.
-* **Divergent PR history:** keep the existing divergent-history reconciliation
-  path, including its preservation and redundant-patch checks.
-* **Unsafe or uncertain recovery:** refuse rather than extend authority. Active
-  turns/jobs, mismatched identity, remote-head races and failed preservation do
-  not authorize retirement. Refusals identify the retained PR, local HEAD,
-  expiry and checkout, and direct the operator to stop its owner, preserve the
-  checkout, and inspect `mimir cultivate pr-lease recovery list`.
+- **Unchanged scoped base:** ordinary resume requires fresh remote-head
+  verification, matching checkout identity, author attestation, and clean lease
+  lineage (unattested or operator commits are never silently adopted).
+- **Changed scoped base with unpublished ancestral commits:** Worklink reclaims
+  immediately rather than re-pinning retained history onto the new base (even if
+  the new base is a descendant). Unpublished history is preserved in a verified
+  recovery bundle, a home-bound lease/lineage manifest, and a checkout archive
+  (including Git metadata, staged, dirty, untracked, and ignored files) before
+  retiring the old checkout and acquiring a fresh lease.
+- **Divergent PR history:** follows the divergent-history reconciliation path
+  with preservation and redundant-patch checks.
+- **Unsafe or uncertain state:** refuses rather than extending authority. Active
+  turns/jobs, mismatched identity, remote-head races, or failed preservation
+  block retirement and direct the operator to stop the owner and inspect
+  `mimir cultivate pr-lease recovery list`.
 
-Reclamation is not attestation. An incompatible old bundle is surfaced in
-`preserved_prior_work`, not automatically adopted into the fresh checkout.
-Review it with `mimir cultivate pr-lease recovery list`; restore reviewed work
-explicitly or rebuild the repair on the live base. Unverified exports remain
-root-operator-only. The live-base binding is not relaxed.
+Reclamation never grants attestation. Incompatible bundles appear under
+`preserved_prior_work` for explicit review rather than automatic adoption.
 
-## Retirement (`MIMIR_PR_WRITE_RETIREMENT`)
+### Operator recovery commands
 
-When PR writes are retired, this machinery is no longer used. No new write lease, recovery bundle, draft archive or wake is created, and pending wakes are not sent.
+Run with the agent's `MIMIR_HOME` and `MIMIR_PR_CHECKOUT_LEASE_ROOT`:
 
-Before starting retired, run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer holds the lease root. It then moves each lease, bundle (with its manifest and pending wake) and draft archive under `<lease root>/.retired/<epoch>/`:
-- leases become a verified bundle plus a tar archive;
-- one operator notice is logged per PR.
+```bash
+mimir cultivate pr-lease recovery list
+mimir cultivate pr-lease recovery restore <bundle-id>
+mimir cultivate pr-lease recovery discard <bundle-id|lease>
+# Root operator only, outside an agent turn (exports untrusted checkout, never an agent lease):
+mimir cultivate pr-lease recovery restore --unverified <bundle-id>
+```
 
-Clean but unpublished candidates are preserved, not adopted into Worklink orders. Rebuild that work from fresh feedback. `mimir cultivate pr-retirement list` shows the inventory without changing it.
+- `list` prints JSON describing each bundle's ID, repository, PR, branch, head,
+  and verification/availability status.
+- `restore <bundle-id>` fast-forward restores one verified bundle into a
+  matching idle live lease.
+- `restore --unverified <bundle-id>` (real and effective root UID outside an
+  agent turn) exports to `.recovery/operator-<bundle-id>` with an audit PR
+  comment and durable `.recovery/operator-events.jsonl` record.
+- `discard <bundle-id|lease>` (as the lease-root owner) marks work superseded
+  while keeping the bundle available for manual inspection/restore. Stop any
+  owning turn or job before discarding a lease.
 
-`mimir cultivate pr-retirement rollback`, run with the flag unset, restores this path in a fresh epoch. Artifacts and leases from earlier epochs are never revived.
+## Legacy PR-write retirement (`MIMIR_PR_WRITE_RETIREMENT`)
 
-The retirement marker binds the lease root and `<home>/state/pr-lease-drafts` by path and by a private identity token stored in each root (`.pr-write-retirement-identity-token`). The token is 32 random bytes as hex, created no-follow and exclusively with mode 0600, and is never replaced. Startup compares tokens, not inode numbers, so a host-mount inode renumbering (virtiofs after a VM restart or container recreate) does not refuse startup. Startup refuses before any producer when:
-- a root's token is missing or different (`root_recreated`);
-- the token file is a symlink, not a regular file, not owned by the controller, or not mode 0600 (`root_untrusted`).
+When `MIMIR_PR_WRITE_RETIREMENT` is enabled, legacy PR write leases, recovery
+bundles, draft archives, and reclamation wakes are retired:
 
-Startup never creates a token; only `migrate` does. Every recorded root carries a token: a root record without one fails closed as `marker_invalid` in startup, `rollback` and `migrate`, and is never adopted. PR write retirement never shipped without identity tokens, so there is no earlier marker format to accept.
+```bash
+mimir cultivate pr-retirement list       # read-only JSON inventory and marker status
+mimir cultivate pr-retirement migrate    # with flag set: archive leases/bundles under <lease-root>/.retired/<epoch>/
+mimir cultivate pr-retirement rollback   # with flag unset: restore legacy PR writes in a fresh epoch
+```
 
-A root already recorded by token keeps its record. When `migrate` binds a root for a new marker, it reuses a controller-private token already there, such as one left by an interrupted run, and mints one only where none exists.
+`migrate` refuses while a legacy writer holds the lease root, converts each
+lease into a verified bundle plus tar archive, and logs one operator notice per
+PR. Clean unpublished work is preserved rather than auto-imported into Worklink.
+
+The retirement marker binds both the lease root and
+`<home>/state/pr-lease-drafts` by path and by a mode-0600 32-byte hex identity
+token (`.pr-write-retirement-identity-token`) created exclusively by `migrate`
+(never by startup). Comparing tokens rather than inodes avoids false failures
+when virtiofs renumbers inodes across VM restarts; missing/mismatched tokens
+(`root_recreated`), symlink/wrong-mode/wrong-owner tokens (`root_untrusted`), or
+missing root records (`marker_invalid`) fail closed at startup.
 
 ## Wake after reclamation
 
-Expiry and immediate base-change reclamation record a pending wake in the
-home-bound recovery manifest **before** deleting the checkout. The lease reaper
-drains this outbox on every sweep, including after restart when no new leases
-expired. It only processes verified bundles whose source checkout is gone.
-
-The manifest supplies a repository/PR hint, never executable content, old grants
-or local-head authority. A fresh live snapshot, configured repository, own-PR
-identity and live base must authorize a new scope. The scheduler queues a
-PR-specific heartbeat-authority maintenance event. Failed lookup or rejected
-enqueue leaves the wake pending for the next sweep; successful enqueue
-acknowledges it. Delivery is at least once if the process dies between enqueue
-and acknowledgement. Ordinary checkout and publication checks still apply.
+Expiry and base-change reclamation write a pending wake into the home-bound
+recovery manifest **before** deleting the checkout. The lease reaper drains
+pending wakes on every sweep (including after restart) for verified bundles
+whose source checkout is gone, queueing a PR-specific heartbeat-authority
+maintenance event. The manifest supplies only a repository/PR hint — never old
+grants or local-head authority; normal live-snapshot and own-PR scope checks
+still apply.

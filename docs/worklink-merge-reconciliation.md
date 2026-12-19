@@ -1,78 +1,76 @@
 # Worklink merge reconciliation
 
-Worklink's scheduled reaper sweep both recovers stale claims and reconciles
-completed leaf pull requests. On a Cultivate home with `worklink.yaml`, it runs
-every 30 minutes by default, including on existing setups that omit
-`MIMIR_WORKLINK_REAPER_CRON`. Set that variable to another cron schedule to
-override the default, or explicitly set it to empty to disable the job. Homes
-without `worklink.yaml` do not register it. Merge closure does not depend on
-GitHub webhook delivery: every sweep reads current Chainlink and GitHub state,
-including durable work left by an earlier interrupted sweep.
+> **Prerequisite:** Merge reconciliation is part of the optional **Cultivate**
+> plugin (`MIMIR_PLUGINS=cultivate`). See
+> [Code-building pipeline](code-building-pipeline.md).
+
+Worklink's scheduled reaper sweep recovers stale leaf claims, cleans terminal
+build outputs, and closes Chainlink leaves whose pull requests have merged. On a
+Cultivate home with `worklink.yaml`, it runs every **30 minutes by default**
+(`MIMIR_WORKLINK_REAPER_CRON`, default `*/30 * * * *`; set to another cron
+expression to override, or empty to disable). Homes without `worklink.yaml` do
+not register it. Reconciliation does not depend on webhooks: every sweep reads
+live Chainlink and GitHub state plus any unfinished durable intent.
 
 ## Qualification
 
-Automatic closure is intentionally narrower than GitHub's closing syntax. The
-first nonblank PR-body line must be exactly `Closes chainlink #N.` for the
-Chainlink being considered, and `chainlink` may occur only once in the body.
-Negation, partial-work, follow-up, stack/epic language, another GitHub closing
-clause, controls, quoted declarations, and malformed or conflicting
-associations are refused. Titles, branch names, PR numbers, ordinary comments,
-and evidence status can discover a candidate but never authorize closure.
+Association and merge qualification are grounded in **controller publication
+evidence** under `<MIMIR_HOME>/state/worklink/evidence/<issue>-<attempt>.json`
+— the PR body is display-only and never vetoes or establishes a merge
+association on its own:
 
-The home must declare `repositories.yaml`, select that repository from
-`worklink.yaml`, grant it `rw` mode, and set `WORKLINK_REPO` (or its supported
-alias) to the exact configured Git root. The local Git top-level and origin,
-the PR URL and API identity, and the PR base repository must all match that
-inventory. A qualifying merged PR into any branch of the declared repository
-completes its leaf. No branch allowlist or comparison with the inventory's
-`base_branch`, the leaf's stated target, or the evidence's base is required.
-Open PRs raise no base notices, regardless of their current base;
-closed-unmerged PRs retain their existing handling.
-
-Only an open `worklink:review` ordinary leaf qualifies. `worklink:epic` and
-competing lifecycle labels do not. A parent ID alone does not make an issue an
-epic. Closed-unmerged PR evidence retains the existing archive behavior only
-when the association is unique and its bytes are unchanged.
+- **Repository identity:** the home must declare `repositories.yaml`, select
+  that repository in `worklink.yaml` with `mode: rw`, and point `WORKLINK_REPO`
+  (or `worklink_base`) at the exact configured Git root. Local Git top-level,
+  origin, PR URL/number, and PR base repository must all match. A qualifying
+  merged PR into any branch of the declared repository completes its leaf.
+- **Ordinary leaves (`worklink:review`):** an open non-epic leaf carrying
+  `worklink:review` (and no competing lifecycle labels) qualifies when its
+  latest active evidence records `status: "completed"`, a canonical `pr_url`,
+  and `review_ready` not `false`, and GitHub reports the PR `merged: true` with
+  a valid `merged_at` timestamp and `merge_commit_sha`.
+- **CI-gated handoffs (`gate_mode: "ci"`):** an open non-epic leaf carrying
+  `worklink:blocked` or `worklink:in-progress` (and not `worklink:ready`) can
+  also qualify when the merged PR matches the recorded CI handoff PR URL and
+  exact published `head_sha` (or any valid head SHA after a terminal CI yield
+  released the PR for remediation).
+- **Epics (`worklink:epic`):** epics do not auto-close as leaves, but when an
+  epic has completed merged-PR evidence, an `External:` tracker reference in its
+  description, and `tracker.close_on_merge` enabled in `worklink.yaml`,
+  reconciliation queues an external tracker closure request (`_request_epic_closure`).
+- **Closed-unmerged PRs:** active completed evidence is archived to
+  `.json.closed-unmerged` only when the association is unique and the file's
+  SHA-256 digest is unchanged.
 
 ## Durable action and recovery
 
-The sweep serializes local closers with
-`state/worklink/merge-closure.lock`. Its intent and refusal ledger is the
-`merge_reconciliations` namespace in
+Local closers serialize on `state/worklink/merge-closure.lock` and record intent
+and refusals under the `merge_reconciliations` namespace of
 `state/pollers/worklink-ready-queue/dispatch_failures.json`. Every external
-mutation has a durable start record first.
+mutation writes a durable start record first:
 
-For a qualifying merge, Worklink posts one deterministic audit marker, reads a
-fresh strict issue snapshot that contains that exact marker, then starts and
-submits the close. It verifies the issue is closed before removing
-`worklink:review`, and verifies label absence before finalizing. The audit names
-the PR URL, merge timestamp, merge commit, actual completion base, and
-stable intent key. A finalized tombstone makes repeated sweeps harmless and
-prevents an operator-reopened issue from being closed again.
+1. Post one deterministic audit comment naming the PR URL, merge timestamp,
+   merge commit, completion base, and intent key.
+2. Read a fresh issue snapshot confirming that exact marker is present, then
+   submit the Chainlink close.
+3. Verify the issue is closed before removing `worklink:review`, and verify
+   label removal before recording a finalized tombstone (preventing repeated
+   sweeps from re-closing an operator-reopened issue).
 
-An absent marker after audit submission is uncertain, not proof that posting
-failed, so Worklink never reposts automatically. Likewise, an open or
-unreadable issue after close submission is never automatically closed again;
-the issue may have been reopened by an operator. Positive closed state plus the
-audit marker can complete recovery. Cleanup retries only while the issue is
-still closed. `--dry-run` takes no lock and writes no tracker, ledger, receipt,
-or archive state.
-
-The lock covers cooperating local closers, not GitHub, Chainlink, or an
-independent evidence writer. The archive path rechecks the evidence digest and
-fsyncs the directory, but it is not an external compare-and-swap guarantee.
+Uncertain states never retry blindly: an absent audit marker after submission is
+not reposted automatically, and an open or unreadable issue after close
+submission is not re-closed automatically. In Python API usage,
+`reconcile_merged_prs(..., dry_run=True)` inspects without taking locks or
+writing tracker, ledger, receipt, or archive state (`dry_run` is a Python API
+parameter, not a `mimir worklink` CLI flag).
 
 ## Human reconciliation
 
-Every refusal and uncertain outcome has a deterministic durable notice. When
-the optional `chainlink-orchestrator` poller is installed and enabled, it
-delivers these notices before reading Worklink configuration or tracker queues,
-so a tracker outage does not hide the refusal. Delivery explicitly asks for
-human inspection and forbids automatic close, audit repost, or intent reset.
-Receipts are retained until the ledger durably acknowledges delivery, including
-for a notice resolved before delivery. Notice and intent tombstones remain for
-deduplication after receipts are pruned.
-
-Without that poller, operators can inspect the ledger directly. A malformed or
-unflushable ledger stops mutation and receipt pruning; repair durable storage
-rather than deleting uncertain intent.
+Every refusal and uncertain outcome writes a durable notice. The default
+Cultivate `chainlink-orchestrator` poller (`worklink-ready-queue`) delivers
+these notices before reading Worklink queues so a tracker outage does not hide
+refusals; notices explicitly request human inspection and prohibit automatic
+close, audit repost, or intent reset. Receipts stay on disk until the ledger
+durably records delivery, and tombstones deduplicate future sweeps. Without the
+poller, inspect `dispatch_failures.json` directly; a malformed or unflushable
+ledger halts mutation and receipt pruning until repaired.
