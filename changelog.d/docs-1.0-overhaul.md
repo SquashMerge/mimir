@@ -1,1 +1,1 @@
-- Documentation overhaul for 1.0: update `README.md`, add `docs/index.md` and `docs/docker.md`, and fix deployment/runtime ops accuracy across `docs/mimir-nondocker-guide.md`, `docs/systemd.md`, `docs/graceful-restart.md`, and `docs/watchdog.md`.
+- Documentation overhaul for 1.0: update `README.md`, add `docs/index.md` and `docs/docker.md`, fix deployment/runtime ops guides, and align `docs/configuration.md` with current core, SAGA, heavy-run, and Cultivate/Worklink settings.
