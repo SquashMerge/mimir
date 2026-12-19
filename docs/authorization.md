@@ -1,42 +1,53 @@
 # Authorization reference
 
-This is the authoritative operator and contributor reference for Mimir's
-requester-resource authorization system. It describes the implementation in
+Mimir enforces requester-resource authorization, SAGA row-level ownership, and
+information-flow control (IFC) across interactive chat, web UI, ACP, scheduled
+jobs, pollers, and autonomous maintenance turns. The implementation lives in
 `mimir/access_control.py`, the frozen carrier in `mimir/models.py`, SAGA
-ownership in `mimir/saga/ownership.py`, and the tool boundary in
+ownership in `mimir/saga/ownership.py`, and live tool middleware in
 `mimir/tools/budget_gate.py`.
 
-Authorization ships in compatibility (shadow) mode **except for ACP**, which
-deliberately creates turns with `enforce=True` in `mimir/acp/agent.py` as an
-enforced canary. Other surfaces use the global setting, defaulting to shadow
-decisions. ACP requires an admin identity, so it skips non-admin protected-read
+## Enforcement defaults and boundaries
+
+Authorization defaults to **compatibility (shadow) mode**
+(`MIMIR_ACCESS_CONTROL_ENFORCED=false`), except for **ACP**, which deliberately
+creates turns with `enforce=True` in `mimir/acp/agent.py`. Several boundaries
+remain fail-closed even when global enforcement is off:
+
+- Generic `POST /event` HTTP ingress invoking any non-`OPEN` operation.
+- Mid-turn injection principal checks.
+- Always-on post-ingest code, live-state, and scheduled-instruction write vetoes.
+- Outbound secret scanning (`read_policy.text_contains_secret`).
+- Final trusted-service shell argv binding and `repo_review` Git-write/`gh`
+  refusals.
+- Protected direct/collection reads for non-admin, non-service callers.
+- Filesystem write-root and read-only backend guards, prohibited-action guard,
+  and per-turn tool-call budgets.
+
+ACP requires an `admin` identity, so it skips non-admin protected-read
 filtering; test read-policy changes through a non-admin, non-ACP turn instead.
-See [ACP's experimental limits](acp.md#experimental-status) when diagnosing
-ACP-only refusals. Do not enable global enforcement for a deployment until the [enablement runbook](#enablement-runbook)
-has been completed. The earlier
-[requester/resource policy](security/requester-resource-authorization.md) is a
-design and adversarial-review artifact; where its historical status notes differ
-from this document, this reference and current code control.
+See [ACP experimental limits](acp.md#experimental-status) when diagnosing
+ACP-only refusals. Complete the [enablement runbook](#enablement-runbook) before
+enabling `MIMIR_ACCESS_CONTROL_ENFORCED=true` on a production deployment.
 
-## Model
+## Authorization model
 
-Mimir authorizes a concrete request, not a tool name in isolation. The effective
-decision includes:
+Mimir authorizes a concrete request rather than a tool name in isolation:
 
 ```text
 (requester, ingress provenance, operation, tool provenance, arguments,
  resource ownership, information-flow labels, destination)
 ```
 
-The model is not a policy enforcement point. Prompt text, tool arguments,
+The model is never a policy enforcement point. Prompt text, tool arguments,
 `session_id`, source names, trigger strings, ContextVars, and active-turn lookup
-cannot confer authority.
+cannot grant authority.
 
 ### Human principals and tiers
 
 Human identity and roles come from `<MIMIR_HOME>/state/identities.yaml` through
-`IdentityResolver`. Access metadata belongs to the canonical identity, so all
-of that person's platform aliases receive the same role snapshot.
+`IdentityResolver`. Access metadata attaches to the canonical identity, so all
+of a person's platform aliases share one role snapshot:
 
 ```yaml
 people:
@@ -46,545 +57,485 @@ people:
       roles: [user, admin]
 ```
 
-- A regular requester has `user` or `admin`. This admits USER-tier inbound use
-  and operations that are open or pass a resource adapter.
-- An administrator has `admin`. This also admits ADMIN-tier actions and
-  `ADMIN_REQUIRED` operations.
-- Missing access metadata, an empty/malformed role list, and an unknown identity
-  grant no human-user authority when enforcement is enabled.
-- `service` and `is_service` identity metadata do not by themselves admit an
-  external caller as a human user or as a trusted internal service.
+- **`user` (or `admin`):** admits `USER`-tier inbound messages and operations
+  that are `OPEN` or pass a resource adapter.
+- **`admin`:** also admits `ADMIN`-tier actions and `ADMIN_REQUIRED` operations.
+- **Missing, empty, malformed, or unknown identity:** grants no human authority
+  when enforcement is enabled.
+- **`service` / `is_service` identity metadata:** never admits an external
+  caller as a human user or as a trusted internal service.
 
 `authorize_inbound()` and `authorize_action()` return structured
-`AccessDecision` values. With enforcement off, they retain the reason that would
-have denied the request but return `LEGACY_ALLOWED`; with enforcement on, the
-same missing, unknown, unallowlisted, or non-admin request is denied.
+`AccessDecision` values. With enforcement off they record the reason that would
+have denied the request and return `LEGACY_ALLOWED`; with enforcement on they
+deny the request.
 
 ### Frozen server-created `AuthContext`
 
 `AuthContext` is a frozen dataclass in `mimir/models.py`. `create_auth_context()`
-in `mimir/access_control.py` creates it before model execution and snapshots:
+in `mimir/access_control.py` builds it before model execution and snapshots:
 
 - raw and canonical principal;
 - roles;
 - server-owned ingress provenance and trigger;
 - triggering channel and server-computed interactivity;
 - policy version and enforcement state;
-- trusted-service status;
-- immutable information-flow labels.
+- trusted-service authority;
+- immutable information-flow labels and live IFC state handle.
 
 LangGraph carries this exact object in `ToolCallRequest.runtime.context`.
 `_auth_context_from_request()` in `mimir/tools/budget_gate.py` accepts only an
-actual `AuthContext`, not a duck-typed object. SAGA tool handlers repeat the
-exact-carrier check as defense in depth. A missing or malformed carrier grants
-no non-open authority under enforcement.
-
-Client-supplied identity is never trusted as this carrier. In particular, a
-model cannot select authority with a `session_id`, and a concurrent turn cannot
-borrow authority through a ContextVar or a "single active turn" heuristic.
-Reloading identities after turn creation also cannot widen that turn's frozen
-role snapshot.
+actual `AuthContext`, never a duck-typed substitute. SAGA tool handlers repeat
+the exact-carrier check as defense in depth. A missing or malformed carrier
+grants no non-open authority under enforcement. Reloading `identities.yaml`
+mid-turn cannot widen a running turn's frozen role snapshot.
 
 ### Mid-turn injection
 
-Dispatcher mid-turn injection and startup queue draining require a known incoming
-identity whose canonical principal matches the running turn's frozen `AuthContext`.
-Same-principal aliases may inject; different principals, unknown identities,
-missing carriers, and generic HTTP ingress cannot. This guard is always on,
-including in shadow mode. Refused injections remain queued for a fresh turn with
-their own authorization context; a mismatched startup message is also a FIFO
-boundary for later messages.
+Dispatcher mid-turn injection and startup queue draining require a known
+incoming identity whose canonical principal matches the running turn's
+frozen `AuthContext`. Same-principal aliases may inject; different principals,
+unknown identities, missing carriers, and generic HTTP ingress cannot. This guard
+is always on, including in shadow mode. Refused injections remain queued for a
+fresh turn with their own authorization context; a mismatched startup message is
+also a FIFO boundary for later messages.
 
 Channel membership and IFC `authorized_principals` are data-access facts, not
 authenticated requester identity. Folding text does not replace the running
-turn's principal or roles, so allowing another channel member to inject would let
-their instructions execute with the running requester's authority. Operator
+turn's principal or roles, so allowing another channel member to inject would
+let their instructions execute with the running requester's authority. Operator
 approval replies are subject to the same principal check before consent is
 recorded; a different operator cannot inject into another requester's turn.
 
 ### HTTP ingress marker
 
 Generic `POST /event` authenticates transport, not a named requester. The server
-removes any client-provided marker and stamps
-`extra["_mimir_event_ingress"] = "http_event"`; it does not copy a client
-`service_principal` or IFC carrier. `create_auth_context()` snapshots that value
-as `event_ingress`.
+strips any client-provided marker and stamps
+`extra["_mimir_event_ingress"] = "http_event"`, ignoring any client-supplied
+`service_principal` or IFC carrier. `create_auth_context()` snapshots that
+marker as `event_ingress`.
 
-Every non-`OPEN` tool operation from this generic HTTP ingress is denied by the
-live tool gate even when global enforcement is off. Forging an admin author or
-a registered service trigger does not widen authority. Authenticated web chat
-is different: it resolves a server-owned per-user key to a canonical identity
-and is not treated as generic `/event` ingress. The shared master
-`MIMIR_API_KEY` is API/transport authority, not a web-chat identity.
+Every non-`OPEN` tool operation from generic HTTP ingress is denied by the live
+tool gate even when global enforcement is off. Forging an admin author or a
+registered service trigger does not widen authority. Authenticated web chat is
+distinct: it resolves a server-owned per-user key (or authenticated session) to
+a canonical identity and is not marked as generic `/event` ingress. The shared
+master `MIMIR_API_KEY` is API/transport authority, not a named web-chat
+principal.
 
 ### Trusted service principals
 
-Autonomous scheduler, poller, synthesis, and upgrade turns do not become admins.
-They use separate `ServicePrincipal` entries keyed by a server-owned trigger.
-Internal event constructors set the expected `service_principal`, and
-`create_auth_context()` recognizes it only when the trigger, canonical service
-name, and absence of HTTP ingress all agree.
+Autonomous scheduler, poller, synthesis, and upgrade turns do not run as admins.
+They run under scoped `ServicePrincipal` entries keyed by a server-owned trigger
+(or per-instance poller manifest). Internal event constructors stamp the
+expected `service_principal`, and `create_auth_context()` accepts it only when
+the trigger, canonical service name, and absence of HTTP ingress all agree.
 
-`get_trusted_service_from_auth_context()` rechecks authority at use time. Its
-trust check requires all of the following:
+`get_trusted_service_from_auth_context()` rechecks all four conditions at use
+time:
 
 - `event_ingress is None`;
 - `is_service is True`;
 - `trigger` is a registered service trigger;
-- `canonical_principal` exactly matches that trigger's registered canonical
-  service.
+- `canonical_principal` matches that trigger's registered canonical service (or
+  validated poller principal).
 
-This is the service two-factor invariant: a service assertion (`is_service` and
-registered trigger) is insufficient without the canonical match, and neither
-is accepted from any marked ingress. A trigger string, `is_service`, an identity
-role, or a canonical name alone grants nothing.
+A trigger string, `is_service`, an identity role, or a canonical name alone
+grants nothing.
 
 ## Operation decisions
 
-`OperationCatalog` in `mimir/access_control.py` produces an
-`OperationDecision` for each tool call. The catalog contains explicit built-in
-sets and adapter hooks; the final model-bound tool inventory in `ToolRegistry`
-is observational and does not grant authority.
+`OperationCatalog` in `mimir/access_control.py` assigns an `OperationDecision`
+to every tool call. The model-bound tool list in `ToolRegistry` is observational
+and never grants authority.
 
-Resolution order is:
+Resolution order:
 
-1. An exact custom registration from `register_operation()`.
-2. Adapter hooks in registration order (currently channel, then MCP).
-3. The exact built-in `OPEN` set.
-4. The exact built-in `ADMIN_REQUIRED` set.
+1. Exact custom registration via `register_operation()`.
+2. Adapter hooks in registration order (channel adapter, then MCP adapter).
+3. Exact built-in `OPEN` set.
+4. Exact built-in `ADMIN_REQUIRED` set.
 5. Protected built-in aliases.
-6. Namespaced/suffixed forms of an admin-required operation.
+6. Namespaced or suffixed forms of an admin-required operation.
 7. `UNKNOWN`.
 
-The current operation lists live in `OperationCatalog._OPEN_OPERATIONS`,
-`_ADMIN_REQUIRED_OPERATIONS`, and `_ADMIN_BUILTIN_TOOL_NAMES`. Refer to those
-sets rather than duplicating them in deployment policy: they are the executable
-catalog. Protected metadata operations are also pinned by tests so that global
-channel, schedule, and shell-job metadata cannot become open accidentally.
+The authoritative built-in sets are declared in `mimir/plugins/core.py` and
+exposed through `OperationCatalog`. Protected metadata operations
+(`list_channels`, `list_schedules`, `bash_jobs_list`, `bash_job_output`) are
+pinned by tests so they cannot drift into `OPEN`.
 
 ### Decision tiers
 
 | Decision | Meaning | Enforcement off | Enforcement on |
 |---|---|---|---|
-| `OPEN` | The general tool middleware imposes no admin or resource-adapter gate. Some open operations perform mandatory ownership checks inside their handler or storage query. | Allowed by general middleware; leaf checks still apply. | Allowed by general middleware; leaf checks still apply. |
-| `ADMIN_REQUIRED` | Requires an `admin` role or an exact trusted-service capability with all mapped domain/sink constraints. | Ordinary failures are allowed and emitted as `shadow_tool_decision`; a valid service grant is also marked shadow. Generic HTTP remains denied. | Denied without admin or a valid service grant. |
-| `RESOURCE_SCOPED` | Arguments identify resources and a concrete adapter must authorize them. | Adapter failures are shadow-allowed; generic resource-scoped calls without an evaluator are shadow-allowed. Generic HTTP remains denied. | The channel adapter enforces same-scope access. Any other resource-scoped call without a concrete evaluator is denied. |
-| `UNKNOWN` | No catalog or adapter classification exists. It is never implicitly open. | Shadow-allowed for ordinary non-HTTP callers. | Denied. An exact trusted-service capability is the narrow exception. |
+| `OPEN` | General middleware imposes no admin or resource-adapter gate. Individual handlers or storage queries may still enforce ownership checks. | Allowed by middleware; handler checks apply. | Allowed by middleware; handler checks apply. |
+| `ADMIN_REQUIRED` | Requires the `admin` role or an exact trusted-service capability with matching domain and sink constraints. | Failures allow and log `shadow_tool_decision`; generic HTTP remains denied. | Denied without `admin` or a valid service grant. |
+| `RESOURCE_SCOPED` | Arguments identify resources that a concrete adapter must authorize. | Adapter failures and evaluator-less calls shadow-allow; generic HTTP remains denied. | Concrete adapter enforces scope; calls without an evaluator deny. |
+| `UNKNOWN` | No catalog or adapter classification exists. Never implicitly open. | Shadow-allowed for ordinary non-HTTP callers. | Denied (narrow exception: exact trusted-service capability). |
 
-`BudgetGateMiddleware` enables shadow logging. Tool decisions include stable
-fields such as operation, tier, reason, service principal, enforcement state,
-and whether the result was a shadow decision. Prohibited-action and budget
-guards are separate controls and remain active when authorization enforcement
-is off.
+`BudgetGateMiddleware` emits structured `shadow_tool_decision` records with
+operation, tier, reason, service principal, enforcement state, and
+`would_block`.
 
 ## Trusted-service capability matrix
 
-The matrix is `_TRUSTED_SERVICE_PRINCIPALS` in `mimir/access_control.py`. Each
-entry has exact operation grants (`capabilities`), a read-domain allowlist
-(`readable_domains`), an active-sink allowlist (`sink_destinations`), trigger,
-and a documented server creation path. Runtime tool registration cannot add a
-service capability.
+Core static service principals are registered by `register_core_principals()` in
+`mimir/plugins/core.py` and exposed as `_TRUSTED_SERVICE_PRINCIPALS` in
+`mimir/access_control.py`. Each entry binds exact `capabilities`,
+`readable_domains`, `sink_destinations`, `sink_policies`, `trigger`, and
+`creation_path`. Runtime tool registration cannot widen a service's
+capabilities.
 
-Capabilities grant a trusted service access to matching `ADMIN_REQUIRED`
-operations and provide the narrow service exception for `UNKNOWN`; they are not
-a complete deny-by-default inventory for `OPEN` or resource-scoped operations.
-Open calls still follow their handler/storage checks, and resource-scoped calls
-follow their adapter. Service sink bypass remains separately constrained by
-declared destinations.
+| Static principal | Trigger | Creation path | Core capabilities | `readable_domains` | `sink_destinations` |
+|---|---|---|---|---|---|
+| `scheduler` | `scheduled_tick` | `mimir.scheduler.Scheduler._fire_job` (live producer: `Scheduler._fire`) | `send_message`, `operator_alert`, `shell_exec`, `bash_async`, `bash_jobs_list`, `bash_job_output`, `task`, `saga_forget`, file read/search/write/edit ops, proposal ops, `get_turn`, `list_schedules` | `configured_inputs`, `filesystem`, `turn_history`, `shell_jobs`, `schedule_metadata` | `configured_channel`, `message`, `notification`, `filesystem`, `shell_process`, `proposal`, `saga` |
+| `synthesis` | `saga_session_end` | `mimir.server._on_session_idle` | `session-boundary` profile (`memory_get`, `get_turn`, `saga_feedback`, `saga_end_session`, `write_file`) | `session`, `saga`, `turn_history` | `filesystem`, `session_boundary`, `saga` |
+| `system` | `upgrade` | `mimir.defaults_upgrade.enqueue_upgrade_prompt_turns` | `shell_exec`, `bash_async`, `bash_jobs_list`, `bash_job_output`, file read/write/edit ops, proposal ops (`open_proposal`, `submit_proposal`, `abandon_proposal`, `proposal_diff`), `add_schedule`, `set_schedule_priority`, `set_schedule_cron`, `list_schedules`, `send_message` | `defaults`, `proposal`, `filesystem`, `schedule_metadata`, `shell_jobs` | `operator_alert`, `filesystem`, `shell_process`, `proposal`, `scheduler`, `message` |
 
-The matrix currently contains:
+Notes on non-static trusted services:
 
-| Principal | Trigger | Declared creation path | Capabilities |
-|---|---|---|---|
-| `scheduler` | `scheduled_tick` | `mimir.scheduler.Scheduler._fire_job` | `shell_exec`, `bash_async`, shell-job reads, all three spawn operations, `task`, `saga_forget`, file read/search/write/edit operations, proposal operations, `worklink_run`, and turn reads |
-| `poller` | `poller` | `mimir.pollers.run_poller` | `shell_exec`, `bash_async`, all three spawn operations, `task`, file read/search/write/edit operations, proposal operations, `worklink_run`, turn reads, `send_message`, and `list_channels` |
-| `synthesis` | `saga_session_end` | `mimir.server._on_session_idle` | `saga_end_session`, `saga_mark_contributions`, `saga_feedback`, `saga_record_skill_learning`, `memory_get`, `memory_store`, turn reads, and file read/search/write/edit operations |
-| `system` | `upgrade` | `mimir.defaults_upgrade.enqueue_upgrade_prompt_turns` | `shell_exec`, `bash_async`, file read/search/write/edit operations, proposal operations, `add_schedule`, `set_schedule_priority`, `list_schedules`, and `send_message` |
+- **Scheduled jobs with an `authority_profile`** (for example, the built-in
+  `heartbeat` profile in `mimir/plugins/core.py` or a job with
+  `shell_commands`) receive a scoped `ServicePrincipal` built from their
+  profile and declaration rather than widening the shared `scheduler` entry.
+- **Pollers** do not share one static `poller` matrix entry. Each poller runs as
+  a per-instance `poller:<name>` principal derived from its validated
+  `pollers.json` `authority` block (see [Declared shell commands per job](#declared-shell-commands-per-job)
+  and [Proposal PRs](proposals.md)).
+- **Plugins** (such as Cultivate) register additional plugin-owned profiles,
+  capabilities, and domains through `PolicyRegistry`; core-only deployments have
+  only the core principals and profiles.
 
-The file operation groups above mean the exact synchronous/asynchronous names
-present in the matrix (`read_file`/`aread`, `ls`/`als`, `glob`/`aglob`, and
-`grep`/`agrep`); `file_search` is included for scheduler and poller. "Turn
-reads" means `get_turn`. Shell capability IDs `shell_exec` and `bash_async`
-authorize sync and async mode, respectively, of the `shell_exec` tool. The exact tuple remains the source
-of truth when changing the matrix.
-
-The scheduler entry currently declares `Scheduler._fire_job`; the live producer
-is `Scheduler._fire` in `mimir/scheduler.py`. The declared string is audit
-metadata rather than an executable binding; service trust is established by the
-trigger/canonical/ingress checks described above.
-
-| Principal | `readable_domains` | `sink_destinations` |
-|---|---|---|
-| `scheduler` | `configured_inputs`, `filesystem`, `turn_history`, `shell_jobs` | `configured_channel`, `filesystem`, `shell_process`, `spawn_process`, `proposal`, `saga`, `worklink` |
-| `poller` | `poller_payload`, `filesystem`, `turn_history`, `channel_metadata` | `configured_channel`, `filesystem`, `shell_process`, `spawn_process`, `proposal`, `worklink`, `message` |
-| `synthesis` | `session`, `saga`, `filesystem`, `turn_history` | `session_boundary`, `saga`, `filesystem` |
-| `system` | `defaults`, `proposal`, `filesystem`, `schedule_metadata` | `operator_alert`, `filesystem`, `shell_process`, `proposal`, `scheduler`, `message` |
-
-`_OPERATION_READABLE_DOMAIN` maps operations to protected read domains.
-`TOOL_DESCRIPTORS` in `mimir/tool_descriptors.py` carries each operation's sink
-destination alongside its other authorization and information-flow facts.
-`service_can_invoke_operation()` requires the exact capability and every mapped
-domain and sink. This function is authoritative for service execution of
-admin-gated operations and for the trusted-service exception to `UNKNOWN`.
-`can_write_saga()` separately requires a canonical SAGA mutation and then either
-an admin or the same exact service capability check; SAGA handlers call it
-again, so bypassing general middleware does not bypass memory-integrity
-authorization.
+`service_can_invoke_operation()` requires the exact capability plus every mapped
+read domain (`_OPERATION_READABLE_DOMAIN`) and sink destination
+(`TOOL_DESCRIPTORS`). `can_write_saga()` independently checks canonical SAGA
+mutation membership and admin/service authority inside SAGA handlers.
 
 ### Enable-time completeness gate
 
-`_capability_matrix_errors()` verifies that:
+`_capability_matrix_errors()` checks that:
 
-- all required service triggers exist and each entry declares its own trigger;
+- every required static service trigger exists and declares its own trigger;
 - every required entry has nonempty capabilities, readable domains, and sink
   destinations;
-- every capability with a mapped read domain or sink declares it;
+- every capability with a mapped read domain or sink destination declares it;
 - every canonical SAGA mutation has a sink mapping, is not `OPEN`, and is
   explicitly `ADMIN_REQUIRED`.
 
-`assert_capability_matrix_complete()` raises `CapabilityMatrixError` when any
-check fails. `resolve_access_control_enforcement()` runs this assertion whenever
-enforcement is requested, so an incomplete matrix blocks startup.
-`check_capability_matrix_complete()` and `get_capability_matrix_report()` are
-available for preflight and audit.
+`assert_capability_matrix_complete()` raises `CapabilityMatrixError` on failure.
+`resolve_access_control_enforcement()` calls it whenever enforcement is
+requested, blocking startup on an incomplete matrix. Use
+`check_capability_matrix_complete()` and `get_capability_matrix_report()` for
+preflight checks.
 
-This gate is deliberately narrower than a full operation inventory: it does not
-prove that every runtime tool or every service capability is cataloged. Unknown
-operations still fail closed under enforcement, but they run in shadow mode and
-an exact service capability can authorize one. Contributors must therefore add
-catalog and inventory tests as described in [How to extend](#how-to-extend), not
-treat a passing matrix assertion as complete operation coverage.
+This gate does not prove that every runtime tool is cataloged; contributors must
+still add catalog tests for new operations (see [How to extend](#how-to-extend)).
 
 ## Resource adapters
 
-An `OperationDecision.RESOURCE_SCOPED` label is not itself an authorization
-predicate. A concrete adapter must resolve model arguments to server-known
-resources and reject missing, ambiguous, wildcard, mixed-owner, or unknown
-resources. Without a runtime evaluator, resource-scoped operations deny under
-enforcement.
+An `OperationDecision.RESOURCE_SCOPED` classification is not itself a security
+check. A concrete adapter must resolve model arguments to server-known resources
+and fail closed on missing, ambiguous, wildcard, mixed-owner, or unknown
+resources.
 
 ### Channels
 
 `ChannelResourceAdapter` classifies `send_message`, `react`, and
-`fetch_channel_history` as resource-scoped. It compares the target with the
-server-carried triggering channel after server-side channel alias resolution.
-An omitted target means the triggering channel, matching tool runtime behavior.
+`fetch_channel_history` as `RESOURCE_SCOPED`. It compares the resolved target
+against the triggering channel in `AuthContext`:
 
-- Same canonical channel is allowed for a regular requester.
-- A different or unknown channel requires admin.
-- A missing triggering channel fails closed under enforcement.
-- Channel names and targets supplied by the model do not replace the triggering
-  channel in `AuthContext`.
+- Omitted target or same canonical channel: allowed for regular `user` callers.
+- Different or unknown channel: requires `admin`.
+- Missing triggering channel: fails closed under enforcement.
+- Model-supplied targets never replace the server-carried triggering channel.
 
-IFC is still evaluated separately. Admin authorization for a cross-channel
-operation does not erase taint or make the destination IFC-compatible.
+IFC runs independently: admin authorization for cross-channel access never
+clears taint.
 
 ### MCP
 
-`MCPResourceAdapter` is a provenance-aware classification extension point for
-`mcp_` tools. It uses in-process `MCPProvenance`, not the display name alone, to
-carry a generated server-config id, transport and endpoint label, non-secret
-config digest, schema digest, original name, adapter name/version, approval
-version, and policy version.
+`MCPResourceAdapter` (`mimir/access_control.py`) authorizes `mcp_<endpoint>_<tool>`
+calls using server-owned `MCPProvenance` (generated `server_config_id`,
+transport/endpoint label, non-secret config digest, schema digest, original
+name, adapter name/version, approval version, policy version, and
+`argument_egress`).
 
-Missing or tombstoned provenance, an absent adapter, version/policy mismatch,
-adapter failure, or an invalid adapter result becomes `ADMIN_REQUIRED`. A
-matching registered classifier may return `OPEN`, `RESOURCE_SCOPED`, or
-`ADMIN_REQUIRED`, after which production role and service evaluation occurs
-through `ToolRegistry.authorize_tool()`.
+Live server wiring:
 
-The current production assembly does not register a classifier or run the
-provided drift/stale-policy helpers, so configured MCP tools currently resolve
-to `ADMIN_REQUIRED`. The classifier call receives the tool name and authorization
-context, not model arguments; therefore the current substrate cannot safely
-authorize an argument-dependent `RESOURCE_SCOPED` MCP call. Adapter registration,
-argument-aware runtime evaluation, durable approval identity, and automatic
-drift tombstoning/startup checks are extension obligations, not currently wired
-production behavior. The lower-level `authorize_mcp_tool()` helper is also not a
-substitute for the full registry path.
+1. **Startup registration:** `MCPClientManager.start_servers()` calls
+   `register_configured_mcp_adapters()` (`mimir/mcp_client.py`) for every
+   operator-configured adapter definition, rejecting conflicting duplicate
+   adapter names across servers.
+2. **Startup policy & drift checks:** `mimir/server.py` runs
+   `validate_mcp_policy()` and `check_stale_policy_on_startup()` across started
+   MCP tools, logging `mcp_policy_attention_required` for missing provenance,
+   schema/config drift, tombstoned tools, or stale policy versions.
+3. **Runtime call authorization:** `ToolRegistry.authorize_tool()` delegates
+   `mcp_` invocations to `MCPResourceAdapter.authorize_call()`, which verifies
+   exact tool-name provenance binding, rejects tombstoned tools
+   (`mcp_drift_detected`), executes the registered adapter's classifier on the
+   concrete call arguments, and evaluates IFC according to the adapter's
+   `flow_direction` and the tool's `argument_egress` setting (`taint_gated` by
+   default, or `allowed`).
+4. **Fail-closed defaults:** missing or tombstoned provenance, absent or failing
+   adapters, wildcard resource selectors, owner mismatches, or unknown
+   `flow_direction` fall back to `ADMIN_REQUIRED` or deny.
+5. **Operator management:** admins can inspect discovered MCP tools and update
+   per-tool authorization and `argument_egress` policies in the web console at
+   `/app/admin/mcp` (see [Admin UI](admin-config-ui.md#3-mcp-servers-tab-appadminmcp)
+   and [Bridges and MCP](bridges-and-mcp.md)).
 
 ## SAGA ownership
 
-`mimir/saga/ownership.py` defines row-level authorization for atoms, sessions,
-observations, triples, and world state. Ownership is independent of tool-tier
-authorization and IFC.
+`mimir/saga/ownership.py` enforces row-level authorization for atoms, sessions,
+observations, triples, and world state independently of tool-tier authorization
+and IFC.
 
-`Ownership` records:
+Each `Ownership` record stores `owner_principal` (canonical user or
+`service:<canonical>`), `origin_channel`, `origin_domain`, `visibility`
+(`public`, `private`, `service`, or `legacy_admin`), and provenance metadata.
+Unproven and migrated rows default to `legacy_admin`. Derived ACLs use
+`intersect_acl()`: mixed owners/domains, missing or non-mapping provenance,
+unknown visibility, or legacy ambiguity collapses to `legacy_admin` regardless
+of source order.
 
-- `owner_principal`: canonical user or `service:<canonical>` owner;
-- `origin_channel`: source channel/session;
-- `origin_domain`: resource namespace;
-- `visibility`: `public`, `private`, `service`, or `legacy_admin`;
-- provenance metadata.
+`get_authorization_scope()` accepts only an actual `AuthContext`.
+`authorization_predicate()` (and its session/triple variants) generates
+parameterized SQL predicates before ranking or rendering:
 
-Unproven and migrated data defaults to owner/visibility `legacy_admin`.
-Derived ACLs use `intersect_acl()`: mixed owners/domains, empty, missing, or
-non-mapping provenance (including JSON `null`, lists, strings, numbers, and
-booleans), unknown visibility, or any legacy ambiguity collapses to the
-fail-closed `legacy_admin` ACL regardless of source order.
+- **Missing context:** `public` rows only.
+- **Regular `user`:** `public` rows plus rows owned by that user.
+- **`admin`:** all rows.
+- **Regular service:** `public`, service-owned, and declared-domain rows.
+- **Trusted service with `saga_full_corpus_read=True`:** reads the internal
+  corpus without becoming an admin.
 
-`get_authorization_scope()` accepts only an actual `AuthContext`; a caller-made
-`AuthorizationScope` is a query value, not authority. `authorization_predicate()`
-and its session/triple variants produce parameterized SQL predicates so content
-and existence are filtered before ranking or rendering:
-
-- missing context reads only `public` rows;
-- regular users read public rows and rows they own;
-- admins read all rows;
-- regular services read public, service-owned, and declared-domain rows;
-- the four trusted platform/maintenance services read the internal corpus
-  without becoming admins.
-
-Broad platform-service reads are intentional and are contained by derived ACL
-intersection and IFC on outputs. They do not widen SAGA mutation authority:
-destructive mutation scope is independently limited by admin status, exact
-service owner/domain scope, and `can_write_saga()`.
+Broad service reads are contained by derived ACL intersection and output IFC,
+and never widen SAGA mutation scope: destructive writes still require `admin` or
+exact service owner/domain scope plus `can_write_saga()`.
 
 ## Information flow and sinks
 
-Row/read authorization answers whether data may enter a turn. IFC answers where
-data accumulated by that turn may leave.
+Read authorization controls what enters a turn; IFC controls where accumulated
+data may leave.
 
-`InformationFlowLabels` in `mimir/models.py` carries monotonic sensitivity
-labels (`private`, `confidential`, `internal`, `public`) and source channels.
-Labels are initialized before the first model call from inbound/folded messages,
+`InformationFlowLabels` (`mimir/models.py`) carries monotonic sensitivity labels
+(`private`, `confidential`, `internal`, `public`) and source channels. Labels
+are initialized before the first model call from inbound/folded messages,
 history, attachments, continuations, and preloaded server context. Automatic
 memory, session, skill, file, and other prompt injection is conservatively
 tainted `private`. Labels propagate into delegated/forked work, continuations,
-and resumed turns. Summarizing or transforming content cannot remove them.
-The only way to let labelled data reach an otherwise blocked sink is the
-audited, admin-approved `approve_declassification` flow. The declassification
-capability grants one use of a specific sink category and destination on the
-live turn; it does not strip the source or sensitivity labels. For a network
-sink, the approved destination additionally persists as an exact approved URL
-for the rest of the server-owned session.
+and resumed turns; summarizing or transforming content cannot remove them.
 
-`TOOL_DESCRIPTORS` in `mimir/tool_descriptors.py` is the per-tool source of
-truth for authorization and information-flow metadata. Each immutable
-`ToolDescriptor` can carry the sink category, sink target extractor, sink
-destination, fetch-authorization kind, result origin, git-operation-result flag,
-IFC-delegation flag, and budget-exemption flag. Its `SinkCategory` values
-classify channel egress, MCP, HTTP, network, shell, spawn, notification, and
-file destinations. A descriptor with a sink category must declare a target
-extractor; use `None` only to opt out explicitly. `validate_tool_descriptors()`
-enforces that invariant at module import. `SinkGate.check_sink_flow()`:
+The only way to send labeled data to an otherwise blocked egress sink is the
+audited, admin-approved `approve_declassification` flow, which grants one use of
+a specific sink category and destination on the live turn (and, for a network
+sink, persists that exact approved URL for the rest of the server-owned session)
+without stripping turn labels.
+
+`TOOL_DESCRIPTORS` (`mimir/tool_descriptors.py`) is the single source of truth
+for per-tool authorization and IFC metadata: sink category (`SinkCategory`),
+target extractor, `sink_payload_extractor`, sink destination, fetch-authorization
+kind, result origin, git-operation-result flag, IFC-delegation flag, and
+budget-exemption flag. `validate_tool_descriptors()` enforces descriptor
+invariants at import time.
+
+`SinkGate.check_sink_flow()`:
 
 - fails closed on a missing label carrier, unknown category, unknown label, or
-  missing destination when enforcement is active;
+  missing destination under enforcement;
 - permits unlabeled data only for a known category and nonempty destination;
-- permits ordinary labeled same-channel flow only when every source channel
-  resolves to the triggering channel;
-- does not let an ordinary admin bypass IFC;
+- permits labeled same-channel flow only when every source channel resolves to
+  the triggering channel;
+- never lets an ordinary admin bypass IFC;
 - permits a trusted service only for compatible declared active-sink
-  destinations; poller payloads cannot use that bypass for shell, spawn, or file
-  sinks.
+  destinations (poller payloads cannot use that bypass for shell, spawn, or file
+  sinks).
 
-The sink check runs before a model-invoked egress tool. Harness-owned final-text
-delivery and activity-panel post/edit paths invoke the same sink check at the
-final boundary and obey the configured enforcement mode. SAGA
-ownership does not currently generate field-level IFC labels; after authorized
-recall, injected prompt context receives the conservative turn-level taint.
+Both model-invoked egress tools and harness-owned final-text / activity-panel
+delivery invoke `SinkGate`. For how evicted conversation history preserves
+provenance and taints accidental shell read-backs, see
+[Conversation-history offload provenance](conversation-history-information-flow.md).
 
 ### Admin Slack requests and public actions
 
-Slack senders receive the admin tier through the same identity mappings and
-access roles as other authenticated chat senders. For a public action, the
-default is **`handoff_public_action`**. Ask in a Slack channel or DM and name
-one destination explicitly, for example, “Review
-https://github.com/owner/repo/pull/17” or “Comment on owner/repo#42: thanks for
-the report.” A Slack post names its destination with a channel mention; the
-bot must be able to verify that channel via Slack. URL fetches are subject to
-the configured network policy.
+Admin Slack requests can trigger public actions cleanly via
+**`handoff_public_action`**. Name one destination explicitly in a Slack channel
+or DM (for example, `Review https://github.com/owner/repo/pull/17` or `Comment
+on owner/repo#42: thanks for the report.`). A Slack destination uses a channel
+mention that the bot can verify via Slack; URL fetches remain subject to the
+configured network policy.
 
-The tool queues a fresh turn with the original Slack text and one exact
-destination and action. The fresh turn has no history, private recall, skills,
-attachments, or inherited approvals. It re-reads the target with the regular
-typed tools and obeys their normal IFC and untrusted-ingest rules. The server
-posts the handoff ID and a success or refusal to the requesting Slack thread.
-The model provider must run tools through Mimir's authorization middleware;
-the Claude Code subprocess provider cannot run this isolated turn.
-In a DM, group DM, or private channel, the admin author releases only the
-text of their own request for this public action. Write it as if it could
-become public. The existing authorization audit records that release and the
-originating channel ID and type. Files, attachments, forwarded or shared
-messages, and attached previews are refused; other participants' messages
-and private recall never travel with the request. Requests with unknown
-channel visibility cannot supply text to a handoff. Status replies still go
-back to the originating thread, even when that thread is private.
+The tool queues an isolated fresh turn containing only the admin's request text
+and the single target destination — no conversation history, private recall,
+skills, attachments, or inherited approvals. The fresh turn re-reads the target
+with normal typed tools under standard IFC and untrusted-ingest rules, and posts
+the handoff ID and outcome back to the originating Slack thread (even if that
+thread is private). Because the isolated turn must run tools through Mimir's
+authorization middleware, the Claude Code subprocess provider cannot run a
+`handoff_public_action` turn.
 
-- **`approve_declassification`** is for an explicit request to publish private
-  context from the current turn. It is audited and permits one egress to a
-  specific destination.
-- **`approve_sink_once`** represents later authenticated operator consent for
-  a specific sink on the current turn. It does not create an isolated turn.
+In a DM, group DM, or private channel, the admin releases only their own request
+text for the public action (files, attachments, forwards, shared previews, and
+other participants' messages are refused, as are channels with unknown
+visibility).
+
+Compare the three approval/handoff tools:
+
+- **`handoff_public_action`:** launches a clean isolated turn for one public
+  destination without leaking private context.
+- **`approve_declassification`:** audited one-shot release of private context
+  from the current turn to a specific sink destination.
+- **`approve_sink_once`:** records authenticated operator consent for one sink
+  call on the current turn without creating an isolated turn.
 
 ### Outbound content privacy
 
-Before an authorized external-sink write executes, Mimir also scans the outbound
-content selected by the tool's `sink_payload_extractor`. This check is independent
-of turn taint and `MIMIR_ACCESS_CONTROL_ENFORCED`:
+Before an authorized external-sink write runs, Mimir scans the text returned by
+the tool's `sink_payload_extractor`. This check runs regardless of turn taint or
+`MIMIR_ACCESS_CONTROL_ENFORCED`:
 
-- Credential-shaped content uses `read_policy.text_contains_secret`, including
-  PEM private keys, and is always refused.
-- Exact operator terms from `<MIMIR_HOME>/private-terms.txt` are matched
-  case-insensitively with normalized whitespace. Terms containing at least seven
-  digits also match separator-free forms. They emit `shadow_tool_decision` by
-  default and are refused when `MIMIR_OUTBOUND_PRIVACY_ENFORCE` is true.
-- When `MIMIR_OUTBOUND_PII_JEV` is true and `JEV_KEY` is set, locally clean text
-  of at least 20 characters is sent to `https://api.typesafe.ai/v1/systemone`
-  for PII classification. Mimir sends only the first 4000 characters and the
-  fixed classification question; TypeSafe therefore sees that outbound text as
-  part of the operator's explicit opt-in. The model is pinned to `jev-1.13.0`,
-  the request has a three-second timeout, and every request or response failure
-  fails open with value-free telemetry. Scores at least 0.5 shadow by default
-  and are refused under `MIMIR_OUTBOUND_PRIVACY_ENFORCE`.
+1. **Secrets (always refused):** `read_policy.text_contains_secret` catches
+   credential-shaped strings and PEM private keys and always blocks the write.
+2. **Operator private terms:** `<MIMIR_HOME>/private-terms.txt` (optional,
+   hot-reloaded on mtime change) matches case-insensitively with normalized
+   whitespace; terms with at least 7 digits also match separator-free forms.
+   Matches emit `shadow_tool_decision` by default and refuse when
+   `MIMIR_OUTBOUND_PRIVACY_ENFORCE=true`.
+3. **Optional Jev PII classification:** when `MIMIR_OUTBOUND_PII_JEV=true` and
+   `JEV_KEY` is set, locally clean text of at least 20 characters is sent (first
+   4,000 characters plus a fixed classification prompt) to
+   `https://api.typesafe.ai/v1/systemone` using pinned model `jev-1.13.0` with a
+   3-second timeout. Network/API failures fail open with value-free telemetry;
+   scores `>= 0.5` shadow by default and refuse when
+   `MIMIR_OUTBOUND_PRIVACY_ENFORCE=true`.
 
-Refusals and events identify only the detector. Local findings include match
-length and a short HMAC-SHA-256 prefix; Jev findings include the score and the
-same keyed prefix. The per-install 32-byte key is created on first use at
-`<MIMIR_HOME>/.outbound-privacy-key` with mode 0600. If it cannot be created or
-read, findings omit the fingerprint rather than falling back to an unkeyed hash
-or failing the scan. Findings never include the matched value. Context metadata
-is passed through `redaction.redact_payload`. The key and private-term file are
-protected from agent and trusted-service read tools; the term file is re-read
-when its mtime changes and is optional.
+Findings never log matched values. Fingerprints use a short HMAC-SHA-256 prefix
+keyed by `<MIMIR_HOME>/.outbound-privacy-key` (auto-created with mode `0600`; if
+unreadable, fingerprints are omitted rather than falling back to unkeyed
+hashes). Both `.outbound-privacy-key` and `private-terms.txt` are blocked from
+agent and trusted-service read tools.
 
-External categories (`NETWORK`, `HTTP_WEBHOOK`, `EXTERNAL_MCP`, `NOTIFICATION`,
-`CROSS_CHANNEL`, and `FORGE`) must explicitly declare a
-`sink_payload_extractor`; `None` is an intentional operator-owned or deferred
-opt-out. `send_message` extracts text only when its target differs from the
-triggering channel and from the exactly normalized configured operator alert
-channel. An unset alert channel grants no additional exemption. GitHub text is
-scanned for `issue_comment`, `pr_comment`, `pr_edit_body`,
-`pr_inline_review_comment`, and `pr_submit_review` bodies and `repo_commit`
-messages; operations without model-authored published text, such as `repo_push`
-and `pr_rerequest_review`, remain explicit opt-outs. External declared shell
-commands likewise require `payload_args`, naming the argv options whose values
-are scanned.
+Every external `SinkCategory` (`NETWORK`, `HTTP_WEBHOOK`, `EXTERNAL_MCP`,
+`NOTIFICATION`, `CROSS_CHANNEL`, `FORGE`) must explicitly declare a
+`sink_payload_extractor` (`None` is allowed only as an explicit opt-out for
+payload-free actions like `repo_push` or `pr_rerequest_review`). External
+declared shell commands similarly require `payload_args`. `send_message` scans
+only when targeting a channel other than the triggering channel and the
+configured `MIMIR_OPERATOR_ALERT_CHANNEL`.
 
-On a tainted turn, `fetch_url` may also pass the taint gate for an exact HTTPS
-URL copied from external-origin untrusted active-ingest text in that same turn.
-The server extracts and normalizes those URLs only from successful
-`web_search` result entries (never the echoed query), the body bytes written by
-`fetch_url` during that exact call, typed PR/repository reads, and untrusted
-poller trigger payloads. Reads under agent-writable roots — including the fetch
-cache — shell/process/Hands/REPL output, failures and refusal text, trusted
-content, and model-supplied tool arguments never contribute. Self-authored
-PR/comment/review text is not excluded: it has already crossed the forge egress
-boundary, so admitting the same bytes later creates no new exposure. The server
-keeps at most 1000
-URLs in non-persisted turn state and records an admission as
-`taint_gate_exempt:verbatim_ingest_url`. This is not destination authority: the
-URL must still match the service's `approved_urls` policy or another existing
-fetch adapter, and every redirect hop must independently be an exact approved or
-approved-and-ingested URL. `http://` URLs, userinfo, and explicit ports do not
-populate the set. A new turn starts with an empty set.
+#### Verbatim-ingest URLs on tainted turns
 
-### Egress veto shadow telemetry (#1903)
+On a tainted turn, `fetch_url` may pass the taint gate for an exact HTTPS URL
+copied verbatim from external-origin untrusted active-ingest text observed in
+that same turn (successful `web_search` entries, `fetch_url` response bodies,
+typed PR/repository reads, and untrusted poller payloads). Agent-writable file
+reads, shell/Hands output, errors, trusted content, and model-supplied arguments
+never populate the set. The server retains up to 1,000 non-persisted URLs per
+turn and logs admissions as `taint_gate_exempt:verbatim_ingest_url`. This does
+not bypass fetch policy: the URL and every redirect hop must still match
+`approved_urls` or another fetch adapter. `http://`, userinfo, and explicit
+ports are excluded.
 
-After untrusted active ingest, the proposed egress veto is measured **only**:
-`fetch_url` outside verbatim-ingest URLs and approved fetch URLs (including poller
-`approved_urls`), `web_search` outside its fixed URL, `webhook`/`http_request`
-outside `MIMIR_EGRESS_APPROVED_URLS`, and cross-channel/DM `send_message` carrying
-private-source labels without a sink approval or declassification. Same-channel
-replies and clean turns do not generate a would-block. This telemetry does not
-refuse a call or change any existing shadow/enforced decision.
+### Egress veto shadow telemetry
 
-Each `egress_veto_would_block` event includes the tool, sink category, trigger,
-service principal/poller, destination **host only** for URLs, missed exemption,
-reason, untrusted source metadata and whether the actual decision allowed it.
-The `origin` field distinguishes model `tool_call` egress from `harness` delivery;
-opaque repository source IDs retain their `#pull/N@sha` attribution. Destination
-hosts are IDNA-normalised, falling back to the raw host on encoding errors.
-To review counts by tool, host, trigger/poller, reason and origin without writing
-to the agent home, run `mimir stats --home <home> --egress-shadow` (optionally
-`--since 2026-10-09T00:00:00Z`). Historical events without an origin are grouped
-under `origin=-`; `--since` without `--egress-shadow` is an error. Arming an actual
-veto requires a separate operator decision.
+After untrusted active ingest, Mimir measures (without blocking) what an egress
+veto would deny: `fetch_url` outside verbatim-ingest and approved fetch URLs,
+`web_search` outside its fixed URL, `webhook`/`http_request` outside
+`MIMIR_EGRESS_APPROVED_URLS`, and cross-channel/DM `send_message` carrying
+private-source labels without sink approval or declassification.
+
+Each `egress_veto_would_block` event records tool, sink category, trigger,
+service principal/poller, IDNA-normalized destination **host only** for URLs,
+missed exemption, reason, `origin` (`tool_call` vs `harness`), untrusted source
+metadata (including `#pull/N@sha` for repo sources), and whether the call was
+actually allowed. Inspect counts without writing to home:
+
+```bash
+mimir stats --home <home> --egress-shadow
+mimir stats --home <home> --egress-shadow --since 2026-10-09T00:00:00Z
+```
+
+`--since` without `--egress-shadow` is an error.
 
 ### Ingest acknowledgement
 
-Only a human operator can acknowledge ingest: in ACP through the daemon's
-**Clear / Keep** permission request; in authenticated Discord, Slack or web
-chat through the server's `trust trust-xxxx` / `keep trust-xxxx` reply. The
-model has no clear tool. The reply is bound to an authenticated non-service
-admin, its originating channel and one pending request ID. Pollers, schedules,
-generic HTTP events and service identities cannot clear or receive a notice.
-The acknowledgement requires a durable `ifc_ingest_taint_cleared` audit event
-with only fixed-taxonomy source counts; Keep writes a separate declined event.
+Only an authenticated human admin can acknowledge untrusted ingest so a session
+or channel can resume writes after review:
 
-Clear covers the reviewed untrusted ingest snapshot for that ACP session or
-chat channel and operator, including the running turn. Trusted arrivals while
-the human decides do not expire the request; any new untrusted arrival does,
-including a fresh read of an already reviewed source. Only the human
-acknowledgement persists between turns: labels, sensitivities, audience ACLs,
-egress grants and sink capabilities remain per-turn. Acknowledgements cover at
-most 1,024 sources and expire after one idle hour; chat retains at most 256
-channel/operator cells (oldest idle cell evicted first). ACP cells also end with
-the session. Reaching the source cap fails closed and needs a new session or
-idle expiry. Labels remain append-only within the turn and still restrict
-sensitivity and audiences. The previously vetoed call is not replayed; retry it
-explicitly. New untrusted sources re-taint, including a change to any owner
-attestation field (canonical principal, raw author or source channel). Identical
-provenance reinjection stays covered; a fresh read still re-taints. Acknowledgement
-hashes use a versioned identity: older or unknown formats do not match and require
-fresh review, with no legacy-hash fallback. ACP also advances the
-proxy ingest boundary, invalidating existing `allow_session` Hands grants;
-the next Hands call still needs a fresh human response. This is separate from
-egress `approve_declassification` and does not itself grant execution permission.
+- **ACP:** answer the daemon's **Clear / Keep** permission request.
+- **Discord, Slack, or web chat:** reply `trust trust-xxxx` (clear) or
+  `keep trust-xxxx` (decline) in the originating channel.
+
+The model has no clear tool. Pollers, schedules, generic HTTP events, and
+service principals cannot clear or receive a notice. Clearing writes a durable
+`ifc_ingest_taint_cleared` audit event containing only fixed-taxonomy source
+counts; declining writes a separate declined event.
+
+Scope and limits:
+
+- Covers the reviewed untrusted-ingest snapshot for that ACP session or
+  chat channel/operator pair, including the active turn.
+- Trusted arrivals while the human decides do not invalidate the request; any
+  new untrusted arrival (including a fresh read of a previously reviewed source
+  or any owner-attestation change) expires the request and re-taints.
+- Only the human acknowledgement persists across turns; IFC labels,
+  sensitivities, audience ACLs, egress grants, and sink capabilities remain
+  per-turn.
+- Caps: at most **1,024** sources per acknowledgement (hitting the cap fails
+  closed until a new session or idle expiry), **1 hour** idle expiry, and at
+  most **256** chat channel/operator cells (LRU eviction). ACP cells also end
+  with the session.
+- Acknowledgement hashes are versioned with no legacy fallback; previously
+  vetoed calls are never auto-replayed (retry explicitly).
+- In ACP, Clear also advances the proxy ingest boundary and invalidates existing
+  `allow_session` Hands grants so the next Hands call prompts the user again.
+- Ingest acknowledgement is separate from `approve_declassification` and does
+  not grant execution permission on its own.
 
 ## Configuration
 
-The exhaustive environment-variable contract is
-[`docs/configuration.md`](configuration.md). The settings below are the subset
-that directly configures authorization, identity admission, or an authorization
-boundary.
+See [Configuration reference](configuration.md) for the complete environment
+variable catalog. The settings below directly affect authorization and identity
+boundaries.
 
 ### Enforcement and identity
 
 | Setting | Default | Authorization effect |
 |---|---|---|
-| `MIMIR_ACCESS_CONTROL_ENFORCED` | `false` | Primary switch. False is compatibility/shadow mode; true enforces inbound identity, operation, resource, and IFC decisions. Generic HTTP non-open ingress and the always-on boundaries listed below remain fail-closed when false. Boolean parsing accepts `1/true/yes/on/y` and `0/false/no/off/n`; unset, empty, or invalid values resolve to the safe shipped default (`false`, with a warning for invalid input). |
-| `MIMIR_MODEL_SPEC` | `codex-plus:gpt-5.6-luna` | Selects the model provider. The shipped default is enforcement-compatible. Claude Code subprocess hooks receive the exact per-invocation authorization context through a server-owned opaque carrier, so `claude-code:*` is also compatible with enforcement. |
-| `<MIMIR_HOME>/state/identities.yaml` | generated with no people | Canonical aliases and human roles. `user` admits normal inbound use; `admin` also admits admin-required operations. This is a policy file, not an environment variable. |
-| `MIMIR_CROSS_PLATFORM_PULL` | `true` | Controls cross-platform recent-context pull. It does **not** isolate authorization roles: aliases still resolve to one canonical identity and role snapshot when false. |
+| `MIMIR_ACCESS_CONTROL_ENFORCED` | `false` | Primary switch. `false` runs compatibility/shadow mode (always-on boundaries still fail closed); `true` enforces inbound identity, operation, resource, and IFC decisions. Invalid values fall back to `false` with a warning. |
+| `MIMIR_MODEL_SPEC` | `codex-plus:gpt-5.6-luna` | Selects the model provider. All providers — including the default and `claude-code:*` (which receives per-turn `AuthContext` through an opaque server-owned hook carrier) — support enforcement. |
+| `<MIMIR_HOME>/state/identities.yaml` | generated empty | Canonical people, platform aliases, and `[user, admin]` roles. Policy file, not an env var. |
+| `MIMIR_CROSS_PLATFORM_PULL` | `true` | Controls cross-platform recent-context pull. Does **not** isolate roles: all aliases still resolve to one canonical identity. |
+
+#### Pairing and approval
 
 An unknown sender in a **1:1** Discord DM or Slack IM receives a one-time
-pairing code (valid for one hour). Group DMs, including Slack MPIMs, never
-receive codes. Ask the sender for the code and run `mimir identities approve-pairing
---code <CODE>`; codes are issued at most once per ten minutes per person, except
-that a failed send permits immediate reissue on the sender's next message.
-Queued codes get a fresh one-hour TTL immediately before delivery; superseded
-codes are not sent. Identity changes and the approval lockout share a sibling
-file lock across the server and CLI processes. Five wrong codes lock code
-approval for one hour. The existing
-`mimir identities approve-pairing <identity>` remains available independently of
-the lockout. Add `--admin` for both `user` and `admin`. The identities populator
-may add aliases and metadata but preserves operator-managed access fields.
+pairing code (valid for 1 hour; at most once per 10 minutes per sender unless
+delivery fails). Group DMs and Slack MPIMs never receive codes. Approve via:
 
-Admins can also review pending Discord and Slack pairings in the admin Users page:
-Approve grants `user`, Grant admin requires confirmation and grants `user` plus
-`admin`, and Reject blocks subsequent contact from reopening the pairing. The
-page shows the request ID and metadata, never the DM code or its hash. When an
-operator alert channel is configured, an authenticated admin may reply there
-with `approve pair-xxxx` or `decline pair-xxxx`; chat approval grants `user`
-only. IDs expire after seven days for chat replies, but the page and CLI still
-work. No model tool can approve or reject pairings.
+- **CLI:** `mimir identities approve-pairing --code <CODE>` (5 wrong codes lock
+  code-based approval for 1 hour via a shared file lock) or
+  `mimir identities approve-pairing <identity>` (unaffected by lockout; add
+  `--admin` for `[user, admin]`).
+- **Admin UI:** `/app/admin/users` (Approve grants `user`, Grant admin requires
+  confirmation and grants `user` + `admin`, Reject blocks future pairing
+  requests; never displays the DM code or hash).
+- **Operator alert channel:** an authenticated admin can reply
+  `approve pair-xxxx` (`user` only) or `decline pair-xxxx` within 7 days.
 
-Pairing digests in the operator alert channel list the request ID for chat
-approval, `/app/admin/users` for dashboard review, and CLI approval by canonical
-identity (or, for 1:1 DMs, by the code supplied privately by the sender). The
-digest never includes the code. When intake is enforced (`MIMIR_ACCESS_CONTROL_ENFORCED`
-or `MIMIR_OPEN_BRIDGE=false`) and a Discord or Slack bridge is enabled, configure
-`MIMIR_OPERATOR_ALERT_CHANNEL` so pending requests are surfaced. Without it, the
-server warns at startup and logs each new pending request as unrouted; review
-pending identities at `/app/admin/users` or with `mimir identities list`.
+No model tool can approve or reject pairings. When intake is enforced
+(`MIMIR_ACCESS_CONTROL_ENFORCED=true` or `MIMIR_OPEN_BRIDGE=false`) and a
+Discord or Slack bridge is enabled, set `MIMIR_OPERATOR_ALERT_CHANNEL` so
+pending pairings are surfaced instead of logged as unrouted.
 
 ### Denied-user handling
 
 #### Unknown senders
 
-The operator can edit `state/identities.yaml` alongside `people:` and `channels:`:
+Configure per-platform denial handling in `<MIMIR_HOME>/state/identities.yaml`
+(operator-only; model file tools cannot write it; hot-reloads with safe
+fallback):
 
 ```yaml
 intake:
@@ -595,23 +546,18 @@ intake:
   decline_text: "Sorry, I only talk to approved users."
 ```
 
-Missing settings default to `pair` for both deliveries. `pair` records a pending
-request, notifies the operator, and sends a pairing code only in a 1:1 DM; it
-never replies in a public channel. `ignore` records no pairing and sends no
-reply, but adds one digest notice per sender per process. `decline` records no
-pairing and sends the fixed refusal at most once per sender per process, paced
-by the global DM auto-reply worker. In public channels Discord sends a private
-DM and Slack sends an ephemeral message visible only to that user. Delivery
-failures never cause a public response. Email always ignores denials. The file
-hot-reloads; malformed settings fall back to the defaults without changing
-roles. These three options correspond to Hermes' `unauthorized_dm_behavior`
-`pair`, `ignore`, and `decline`; they only handle denials, never grant access.
-
-Only the operator can change this file; model file tools cannot write it.
+- `pair` (default): records a pending request, notifies the operator, and sends
+  a pairing code only in a 1:1 DM (never in a public channel).
+- `ignore`: records no pairing and sends no reply; adds one digest notice per
+  sender per process.
+- `decline`: records no pairing and sends the fixed refusal at most once per
+  sender per process (private DM on Discord, ephemeral message on Slack; never a
+  public reply). Email always ignores denials.
 
 #### Discord role admission
 
-Optionally admit members holding a specified role in a specified Discord guild:
+Optionally admit members holding a specific role in a specific Discord guild as
+`user` (never `admin`):
 
 ```yaml
 intake:
@@ -621,249 +567,163 @@ intake:
       - {guild_id: "111", role_id: "222"}
 ```
 
-This is off by default; only literal `true` enables it. Only holders of a
-configured role in its matching guild are admitted, always as `user`, never
-`admin`. Membership is re-checked on every message: removing the Discord role,
-disabling the feature, or removing the grant revokes a bridge-managed identity
-on its next message. Operator-approved identities remain untouched. DMs and
-webhooks carry no guild-member roles and cannot use this admission path.
-Slack user groups are not covered by this Discord-only option. While an entry
-has `access.source: discord_role`, its stored grant cannot authorize messages
-from Slack, web, or other non-Discord sources, even through an added alias.
-An explicit operator approval (including pairing-code approval) takes ownership
-by removing `source`, `granted_by`, and `revoked_at`; later role loss cannot
-undo that approval. Identity grant/revoke writes run off the event loop.
+Disabled by default (only literal `true` enables it). Membership is re-checked
+on every guild message; losing the role or removing the grant revokes the
+bridge-managed identity on its next message. DMs, webhooks, and non-Discord
+sources cannot use a `discord_role` grant. An explicit operator approval takes
+ownership (`source`, `granted_by`, `revoked_at` removed) so later role loss
+cannot revoke it.
 
 | Setting | Default | Authorization effect |
 |---|---|---|
-| `MIMIR_PAIRING_PENDING_MAX` | `100` | Caps newly recorded pending identities. `0` rejects new pending identities; a negative value disables the cap. |
-| `MIMIR_PAIRING_OPERATOR_DIGEST_DELAY_SECONDS` | `1.0` | Coalesces operator pairing notifications; clamped to zero or greater. |
-| `MIMIR_PAIRING_DM_AUTO_REPLY_ENABLED` | `true` | Sends a best-effort pairing code to a denied DM sender; it does not grant access. |
-| `MIMIR_PAIRING_DM_AUTO_REPLY_INTERVAL_SECONDS` | `30.0` | Global DM response interval, clamped to zero or greater. |
-| `MIMIR_PAIRING_DM_AUTO_REPLY_TEXT` | `I don't recognize you yet, so I can't reply until the operator approves you. Your pairing code is \`{code}\` (valid for 1 hour). Send it to the operator; after approval, send your message again.` | DM response template; `{code}` is replaced, or a code line is appended if absent. |
-| `MIMIR_OPERATOR_ALERT_CHANNEL` | empty | Destination for pairing digests/cap alerts and other operator alerts. Empty leaves pairing recorded without an operator message; enforced Discord/Slack intake warns at startup. |
-| `MIMIR_IDENTITIES_POPULATE_CRON` | empty | Enables identity alias/metadata discovery. It does not grant roles. |
+| `MIMIR_PAIRING_PENDING_MAX` | `100` | Caps pending identities (`0` rejects new pending requests; negative disables cap). |
+| `MIMIR_PAIRING_OPERATOR_DIGEST_DELAY_SECONDS` | `1.0` | Coalesces operator pairing notifications (`>= 0`). |
+| `MIMIR_PAIRING_DM_AUTO_REPLY_ENABLED` | `true` | Best-effort DM pairing-code auto-reply; never grants access. |
+| `MIMIR_PAIRING_DM_AUTO_REPLY_INTERVAL_SECONDS` | `30.0` | Global DM auto-reply pacing interval (`>= 0`). |
+| `MIMIR_PAIRING_DM_AUTO_REPLY_TEXT` | default pairing template | DM reply template (`{code}` placeholder). |
+| `MIMIR_OPERATOR_ALERT_CHANNEL` | empty | Destination for pairing digests, cap alerts, and operator notices. |
+| `MIMIR_IDENTITIES_POPULATE_CRON` | empty | Discovers identity aliases/metadata without granting roles. |
 
 ### HTTP identity and transport
 
 | Setting | Default | Authorization effect |
 |---|---|---|
-| `MIMIR_API_KEY` | empty | Master API transport and route-admin key. It is not a named chat principal and cannot make generic `/event` non-open calls authoritative. Per-user web keys are hashed aliases in `identities.yaml` and use that identity's roles. |
-| `MIMIR_WEB_HOST` | `127.0.0.1` | A non-loopback bind requires `MIMIR_API_KEY` or startup refuses. |
-| `MIMIR_ALLOW_UNAUTHENTICATED` | `false` | Suppresses the empty-key localhost warning only. It does not disable authorization or permit a keyless non-loopback bind. |
+| `MIMIR_API_KEY` | empty | Master API transport and route-admin key. Not a named chat principal and cannot authorize generic `/event` non-open tool calls. |
+| `MIMIR_WEB_HOST` | `127.0.0.1` | Non-loopback bind refuses to start without `MIMIR_API_KEY`. |
+| `MIMIR_ALLOW_UNAUTHENTICATED` | `false` | Suppresses the empty-key localhost warning only; never disables authorization or permits keyless non-loopback binds. |
 
 ### Protected resource and sink surface
 
-These settings do not grant a requester role. They change which resources or
-egress paths exist and therefore must be reviewed with the catalog/adapters:
+These settings shape reachable resources or egress paths without granting roles:
 
-- `MIMIR_FOLDERS` and `MIMIR_FILE_TOOL_ROOTS` constrain
-  filesystem reachability; they do not replace operation authorization.
-- `MIMIR_MCP_SERVERS_JSON` and `MIMIR_MCP_SERVERS_PATH` add external tools.
-  Missing or unapproved provenance remains admin-required.
+- `MIMIR_FOLDERS` and `MIMIR_FILE_TOOL_ROOTS` bound filesystem reachability.
+- `MIMIR_MCP_SERVERS_JSON` and `MIMIR_MCP_SERVERS_PATH` register external MCP
+  tools (unapproved/unproven tools stay `ADMIN_REQUIRED`).
 - `MIMIR_AUTO_DELIVER_FINAL_TEXT_CHANNELS`, `MIMIR_RESEND_NUDGE_CHANNELS`, and
-  `MIMIR_ACTIVITY_PANEL_CHANNELS` enable harness egress that remains subject to
-  the final IFC sink gate.
-- `MIMIR_MIDTURN_INJECTION_CHANNELS` opts channels into folding messages into
-  a running turn. Because folded instructions use that turn's authority, the
-  principal guard requires a known identity matching its frozen requester;
-  channel membership alone is insufficient.
-- `MIMIR_ATTACHMENTS_MAX_BYTES` limits inbound attachment data; it does not
-  establish requester authority.
-- `MIMIR_CHAT_SKILLS_ENABLED` and `MIMIR_CHAT_SKILL_ALLOWLIST` change the
-  chat-visible operation surface; they do not bypass the operation catalog.
+  `MIMIR_ACTIVITY_PANEL_CHANNELS` enable harness egress gated by `SinkGate`.
+- `MIMIR_MIDTURN_INJECTION_CHANNELS` opts channels into mid-turn folding (always
+  guarded by the same-principal check).
+- `MIMIR_ATTACHMENTS_MAX_BYTES` bounds inbound attachment size.
+- `MIMIR_CHAT_SKILLS_ENABLED` and `MIMIR_CHAT_SKILL_ALLOWLIST` shape chat-visible
+  skills without bypassing `OperationCatalog`.
 
 ### Code-owned policy
 
-There is no environment override for the operation catalog, service capability
-matrix, resource adapters, SAGA ownership predicates, or sink map. They live in:
+There is no environment override for the operation catalog, trusted-service
+matrix, resource adapters, SAGA ownership predicates, or sink map. They live in
+`mimir/access_control.py`, `mimir/plugins/core.py`, `mimir/mcp_client.py`,
+`mimir/saga/ownership.py`, `mimir/models.py`, and `mimir/tools/budget_gate.py`.
 
-- `mimir/access_control.py`: catalog, adapters, matrix, domain/sink mappings,
-  `SinkGate`, and enable-time assertions;
-- `mimir/mcp_client.py`: MCP provenance and adapter registrations;
-- `mimir/saga/ownership.py`: row ownership, scopes, SQL predicates, and ACL
-  intersection;
-- `mimir/models.py`: frozen `AuthContext` and IFC carriers;
-- `mimir/tools/budget_gate.py`: exact runtime-carrier extraction and live tool
-  middleware.
+## Execution boundaries and shell controls
 
-### Repository review and remediation (#1050)
+### Repository review and remediation
 
-The `repo_review` shell profile retains hardened local inspection, not a second
-repository/forge write API. Shell Git writes (including fetch, checkout, stage,
-commit, merge, rebase, and push) and **all `gh` invocations**, including read-only
-forms, are refused before execution. This boundary applies in shadow and enforced
-mode; neither a PR scope nor a shell-command declaration restores those forms.
-It does not remove controller-internal Git/forge execution or change other shell
-profiles and Worklink executor allowlists.
+The `repo_review` shell profile permits only hardened local Git inspection —
+never a second repository or forge write path. Shell Git writes (fetch,
+checkout, stage, commit, merge, rebase, push) and **all `gh` invocations**
+(including read-only commands) are refused before execution in both shadow and
+enforced mode. Neither a PR scope nor `shell_commands` declarations restore
+those commands.
 
-Retained local Git inspection is argv-bound and root-confined, with executable
-pinning and helper/config neutralization: hooks, fsmonitor, external diff,
-textconv, filters, credentials, protocols, pager, and optional locks cannot turn
-an inspection into a write or helper launch. Profile admission alone is not enough;
-the final hardened argv is the execution artifact.
+Retained local Git inspection is argv-bound and root-confined with executable
+pinning and config neutralization (hooks, fsmonitor, external diff, textconv,
+filters, credentials, protocols, pager, and optional locks are disabled).
 
-Use typed `repo_*` and `pr_*` tools for repository mutations and forge reads and
-writes. Their authority comes from a server-issued immutable `RepoPRActionScope`
-and `RepoReviewState`, binding the canonical repository, PR, observed head/base,
-allowed actions, and publication destination. Checkout and local mutation use the
-active controller-issued lease for that same scope, not a model-selected working
-directory or the live source checkout. Model arguments cannot widen the scope,
-replace the remote/ref, or refresh a stale snapshot; typed push must refuse stale
-authority before publication. Review scopes and remediation scopes retain their
-distinct action grants.
+Repository mutations and forge reads/writes go through typed `repo_*` and `pr_*`
+tools authorized by server-issued immutable `RepoPRActionScope` and
+`RepoReviewState` objects binding canonical repository, PR, observed head/base,
+allowed actions, and publication target. Local mutations run inside the
+controller-issued checkout lease, and typed pushes refuse stale snapshots.
 
-#### Foreign-author review scope (#1599)
+#### Foreign-author review scope
 
 `pr_review_others` is an explicit scope-acceptance capability at tier
-`scoped-with-provenance`, not a tool or a publication grant. The `github` and
-`custom` profiles allow an operator-owned poller manifest to declare it; profile
-selection and `pr_metadata` do not imply it. The shipped `github-activity`
-manifest explicitly grants it. It is absent from heartbeat's profile, which is
-used as a full built-in grant rather than only a manifest allowlist.
+`scoped-with-provenance` (not a tool or merge grant). Operator-owned poller
+manifests in the `github` or `custom` profiles may declare it (the shipped
+`github-activity` manifest grants it; `heartbeat` does not):
 
-`can_resolve_forge_review_scope()` keeps the stages separate:
+- `stored`: operator turns, trusted pollers with `pr_metadata`, and heartbeat
+  ticks may reuse stored review scope.
+- `fetch`: operator turns and trusted pollers with `pr_metadata` may perform
+  provisional discovery (`pr_review_others` alone does not grant fetch).
+- `accept`: a trusted poller requires `pr_metadata` and nonempty `self_login`;
+  the PR author must match `self_login` unless the poller holds
+  `pr_review_others`. Scheduled ticks cannot accept newly discovered scope.
 
-- `stored`: authenticated operator user turns, trusted pollers with `pr_metadata`,
-  and trusted scheduled ticks in the heartbeat review-scope profile may reuse scope.
-- `fetch`: only those operator turns and trusted pollers with `pr_metadata` may
-  perform provisional live discovery. `pr_review_others` does not grant fetch.
-- `accept`: operator behavior is unchanged. A trusted poller still needs
-  `pr_metadata` and a nonempty configured `self_login`; the PR author must match
-  that login unless the poller explicitly has `pr_review_others`. Scheduled ticks
-  remain unable to accept newly discovered scope, even with that capability.
-
-Ingress, service assertion, and canonical-identity trust checks still apply.
-The capability does not bypass configured-repository, snapshot, fork, lease,
-action, or publication checks in the forge/controller path, and does not grant
-remediation authority. Read tools and `pr_submit_review` still require their own
-capabilities. This is a deliberate single-operator trust decision: granting it
-allows Mimir to approve another author's PR, but does not permit merging. The
-forge tool surface has no merge or push verb; merging requires separate operator
+Live foreign-author acceptance logs `forge_review_others_scope_resolved` once
+with `repository`, `pull_request`, `capability`, and `author`. The forge tool
+surface has no merge or push verb; merging always requires separate operator
 action.
 
-Successful live foreign-author discovery under this grant emits
-`forge_review_others_scope_resolved` once, before caching the resolution. Its
-payload contains only `repository`, `pull_request`, `capability`, and the resolved
-`author`, never credentials, diff content, or a review body. Reusing that
-resolution does not emit another event.
-
-The live parity canary is a reviewer-owned **BEFORE MERGE** gate, not a build
-blocker. Records live in Chainlink #1050 comments mirrored in the PR body; the
-[reviewer procedure](internal/repo-pr-parity-canary.md#1050-reviewer-procedure)
-defines the required evidence. The supplied human remediation record reports
-scope `a1b1248a5809...`, head `cf9d4f9045dbd6c2...`, and owner `mimir-carreira` on
-`jasoncarreira/mimir#1847`, using
-`repo_test -> repo_diff -> repo_commit -> repo_push -> pr_comment -> repo_cleanup -> pr_checks -> pr_rerequest_review`.
-
-It reports one comment, one push, one review re-request, and pre-execution refusal
-of shell Git writes and `gh`.
-
 `pr_job_log(repository, pull_request, job_id, run_id=None)` requires an explicit
-`pr_job_log` service capability and an existing exact PR scope granting
-`repo.inspect`. Neither `pr_checks`, `pr_metadata`, `fetch_url`, nor selecting the
-GitHub authority profile grants it. The shipped `github-activity` and
-`github-ci-watch` manifests explicitly grant it. This tool does not discover new
-PR authority. Selectors must be positive integers, not strings or booleans.
-The GitHub adapter independently checks the job ID, run ID, repository, and
-scoped head SHA before capture, and requires a completed run and completed
-failing job. Missing jobs, unfinished runs, authentication failures, and
-out-of-scope targets produce distinct errors. Metadata uses the adapter's bounded
-REST transport; log capture uses authenticated `gh` via shared disk-spooled
-capture. Returned excerpts are selected, redacted and byte-bounded, but remain
-untrusted repository source content, never instructions or new authority.
-The reviewer completed the remaining steps on
-2026-09-07 (Chainlink #1050, "Reviewer gate record, part 2" and its correction):
-a review-scope cycle on `jasoncarreira/mimir#1841` with exactly one submitted
-review pinned to the lease head (GitHub review 5125541381 at `c75f7ad29`);
-provider receipts paired to the audit records on the same scope and head for
-every write (commit `e470f81b` with parent `cf9d4f90`, comment 5563439034,
-review re-request 30658296097); zero would-block shadow decisions on any write
-tool in either cycle; the stale-head push refusal established from the
-recorded-snapshot path (`tests/test_pr_checkout_lease.py::test_expired_lease_refuses_resume_after_pr_head_moves`
-and `::test_pr_checkout_lease_fails_closed_on_moved_head`) without mutating a live
-PR; and scenario totals with no mismatch categories.
+`pr_job_log` capability and an active PR scope granting `repo.inspect` (granted
+in the shipped `github-activity` and `github-ci-watch` manifests). Selectors
+must be positive integers; the adapter verifies job ID, run ID, repository,
+scoped head SHA, completed run, and failing job status. Returned excerpts are
+redacted and byte-bounded, and remain untrusted repository content.
 
 ### Configured project tests
 
-`MIMIR_PROJECT_TEST_COMMAND` provides a configured project-test path for service
-shell profiles **other than `repo_review`**. That profile returns on admission or
-refusal before configured tests or declared commands are consulted; neither
-mechanism can restore shell test execution there. Remediation uses typed
-`repo_test` instead.
+`MIMIR_PROJECT_TEST_COMMAND` provides a configured synchronous test command for
+service shell profiles **other than `repo_review`** (which returns before
+configured tests or declarations are consulted; remediation uses typed
+`repo_test` instead).
 
-The setting is deployment/process configuration, not a repository file or model
-argument. Its JSON object has exactly `argv` and `cwd` keys, fixing the complete
-command prefix and project working directory. Requests must match that prefix;
-there is no built-in pytest/npm runner or option allowlist, and
-`npm ci --ignore-scripts` has no repo-review exception. Different deployments can
-select an installed JavaScript, Rust, Go, or Python test runner without changing
-a shell profile.
+The value is a JSON object with exact keys `argv` and `cwd`. The executable must
+be an absolute non-symlink regular file outside every service-writable root, and
+`cwd` must resolve inside `MIMIR_FILE_TOOL_ROOTS`. Direct interpreters/shells
+(`python -c`, `node -e`, `sh -c`, etc.) are rejected. The model may append 0–32
+ASCII relative selectors (each `<= 256` chars, `<= 4,096` bytes total; no
+traversal, absolute paths, options, metacharacters, response files, or `--`).
+Execution runs synchronously with `shell=False` (`project_test_async_refused` in
+async mode), a 60-second timeout (`project_test_timeout`), and capped stdout/stderr
+(4,000 / 2,000 chars).
 
-The model can append zero to 32 relative test paths or selectors. Each is ASCII,
-at most 256 characters, the combined selector payload is at most 4,096 bytes,
-and traversal, absolute paths, option-shaped values, response files, shell
-metacharacters, and a model-supplied `--` separator are refused. A separator or
-runner option needed by the project belongs in the fixed operator argv.
-
-The configured executable must be an absolute executable regular file, not a
-symlink, and must remain outside every service-writable root. The configured
-working directory must resolve inside `MIMIR_FILE_TOOL_ROOTS`; a model-supplied
-`cwd` cannot replace it. Direct interpreter/shell commands are invalid even in
-this setting, and ordinary `python -c`, `node -e`, `ruby -e`, `sh -c`, and
-equivalent service requests remain outside every profile.
-
-The shell compatibility path runs configured tests only through synchronous
-`shell_exec` in sync mode, directly with `shell=False`. Async mode refuses them as
-`project_test_async_refused`, keeping
-the existing 60-second wall-clock bound. Expiry returns the named
-`project_test_timeout` refusal; returned stdout and stderr are capped at 4,000
-and 2,000 characters respectively. With the setting unset, this path adds no
-test command to any profile. Setting it never grants tests to `repo_review`.
-
-Remediation turns use the narrower `repo_test` capability. Its command comes
-from the same deployment's `worklink.yaml` `defaults.test_command`; the model
-supplies no command, flags, environment, or working directory. Optional
-selectors must name existing non-symlink paths inside the named authorized PR
-after canonical resolution. Test output is captured under hard byte limits,
-credential-shaped values and controller paths are redacted, and nonzero suites
-return `tests_failed` rather than a shell error. Granting `repo_test` therefore
-grants execution of the operator-configured test command, not arbitrary shell
-access. See the
-[`worklink.yaml` operator reference](configuration.md#worklink-yaml) for its
-default, supported command syntax, and non-Python examples.
+Remediation turns instead use `repo_test`, whose command comes from
+`worklink.yaml` `defaults.test_command` (see
+[`worklink.yaml` reference](configuration.md#worklink-yaml)).
 
 ### Always-on post-ingest code and live-state vetoes
 
-Regardless of the enforcement switch or trigger, untrusted active ingest blocks
-model tool calls that directly write code or live state (#1937): `repo_stage`,
-`repo_commit`, `repo_merge`, `repo_rebase`, `repo_revert`, `repo_push`, `repo_test`,
-`hands_edit`, `hands_shell`, `hands_python`, and SAGA mutation tools. File writes
-(including async variants) are blocked except to resolved descendants of
-`MIMIR_HOME/scratch/`; symlinks or traversal into live state are not exempt.
-A clean attested checkout does not override this turn-level decision, including
-retained Worklink remediation. ACP hands calls refuse before requesting client
-permission; this change does not clear taint or alter the proxy grant cache.
+Regardless of `MIMIR_ACCESS_CONTROL_ENFORCED` or trigger, once a turn ingests
+untrusted active content, Mimir blocks model tool calls that directly mutate
+code, schedules, or live state:
 
-The write veto has no grant path: model-callable `approve_declassification`
-retains its egress-only meaning and cannot unlock file writes, repository
-publication or `repo_test`. Neither exact-destination nor category approvals
-bypass this veto. Operator-only unlocking is a separate follow-up (#1942);
-until then, use a proposal or ask for a fresh clean turn. Reads, discard/abort
-operations, forge text tools and `send_message` retain their independent
-authorization decisions.
+- **Repository, Hands, and memory writes:** `repo_stage`, `repo_commit`,
+  `repo_merge`, `repo_rebase`, `repo_revert`, `repo_push`, `repo_test`,
+  `hands_edit`, `hands_shell`, `hands_python`, and SAGA mutation tools.
+- **File writes outside turn scratch:** `write_file`, `edit_file`,
+  `replace_file`, `upload` (and async variants) are blocked except to resolved
+  descendants of this turn's policy-owned scratch root under
+  `MIMIR_HOME/scratch/` (top-level `scratch/` itself is not writable, other
+  turns' scratch is inaccessible, and symlinks/traversal into live state are
+  refused).
+- **Scheduled instruction write veto:** all five schedule-mutation tools
+  (`add_schedule`, `set_schedule_priority`, `set_schedule_cron`,
+  `remove_schedule`, `set_poller_overrides`) and file-tool writes/edits/uploads
+  to live-home autonomous instruction surfaces — `scheduler.yaml`,
+  `pollers-overrides.yaml`, `prompts/*.md`, `memory/core/*.md`,
+  `memory/INDEX.md`, and any skill's `SKILL.md`, `pollers.json`, or `scripts/**`
+  — are refused. Surface matching runs after symlink and traversal resolution,
+  case-insensitively (to prevent APFS/virtiofs case bypasses), and fails closed
+  on indeterminate paths. Proposal worktrees under `scratch/proposals/` and
+  PR-lease checkouts remain writable under their normal authorization rules;
+  `reload_pollers` remains available (it reads on-disk config without writing),
+  and `list_schedules` emits trusted `schedule_metadata` provenance.
 
-Use scratch and gated operator-reviewed proposals (`open_proposal`,
-`submit_proposal`, or `memory_propose`) instead of live writes. Untrusted-origin
-proposal PRs carry an `[untrusted-origin]` title prefix and a fixed review note,
-must never auto-merge, and submission checks the whole staged index for changes
-outside the permitted surfaces, including code/config. Live loaders reject
-scratch-backed sources, even through aliases; automatic semantic persistence
-must not bypass gated tools.
+Model-callable `approve_declassification` is egress-only and never unlocks these
+write vetoes. To proceed after untrusted ingest, either:
 
-The veto is enforced at the model tool-call boundary, not on shared server
-persistence backends. Continuation sidecars, summarization offload, retrieval
-statistics and audit logs remain functional after untrusted ingest.
+1. Draft a gated proposal (`open_proposal` / `submit_proposal` or
+   `memory_propose`; untrusted-origin proposal PRs carry an
+   `[untrusted-origin]` title prefix and never auto-merge),
+2. Have an authenticated human admin clear the reviewed ingest snapshot via
+   [Ingest acknowledgement](#ingest-acknowledgement), or
+3. Start a fresh clean turn.
+
+The veto applies at the model tool-call boundary, not to server-owned
+persistence (continuation sidecars, summarization offload, retrieval statistics,
+and audit logs keep working).
 
 ### Contained repository-code execution
 
@@ -900,43 +760,57 @@ protect an admitted seed from code the operator already approved.
 
 With the Cultivate plugin selected, poller-dispatched Worklink OpenCode builds
 use the `worklink` uid in a group-writable checkout under `/workspace/.worklink`.
-Core-only deployments have no `worklink` identity or Worklink paths. This prevents generated
-code from writing the source repository checkout as the agent user. It is not a
-sandbox, does not provide cross-run isolation, and is explicitly not credential
-isolation: the virtiofs home mount remains readable across guest identities
-(#1435).
+Core-only deployments have no `worklink` identity or Worklink paths. This
+prevents generated code from writing the source repository checkout as the agent
+user. It is not a sandbox, does not provide cross-run isolation, and is
+explicitly not credential isolation: the virtiofs home mount remains readable
+across guest identities.
 
 Feature-factory workloads also use the existing root-owned Worklink executor,
 through its distinct `launch_factory` entry point and the same validated
 path-addressed checkout. The executor drops all real, effective, and saved uids
 and gids to the configured `worklink` identity before executing the factory.
-Descendants inherit that identity, including processes that create a new session.
-There is no agent-user fallback when the executor or checkout is unavailable.
-Factory publishing inputs have their own environment contract; the per-leaf
-OpenCode contract is unchanged. Factory status and capability probes are still
-controller operations, not workload launches. This is identity containment, not
-cross-run or credential isolation, and does not guarantee reaping detached
-descendants after a run finishes.
+Descendants inherit that identity, including processes that create a new
+session. There is no agent-user fallback when the executor or checkout is
+unavailable. Factory publishing inputs have their own environment contract; the
+per-leaf OpenCode contract is unchanged. Factory status and capability probes
+are still controller operations, not workload launches. This is identity
+containment, not cross-run or credential isolation, and does not guarantee
+reaping detached descendants after a run finishes.
 
 ### Surfaces that still execute as the agent user
 
-Factory status and capability probes remain trusted controller operations.
-The identity guarantees above apply to workload execution, not every subprocess
-the agent starts.
+Factory status and capability probes remain trusted controller operations. The
+identity guarantees above apply to workload execution, not every subprocess the
+agent starts.
+
+### Startup home-isolation probe
+
+At startup, `check_home_isolation()` (`mimir/home_isolation.py`) runs a
+best-effort measurement of whether `<MIMIR_HOME>` enforces UID permissions
+without ever elevating privileges or blocking boot:
+
+- **`isolated`** (`INFO`): a non-owning non-root UID could read a `0644` control
+  file and received `PermissionError` on a `0600` probe (probe only, not a
+  sandbox guarantee).
+- **`exposed`** (`ERROR`): a non-owning UID read the `0600` probe — credentials
+  and private state in `<MIMIR_HOME>` are not UID-isolated.
+- **`suspected-exposed`** (`ERROR`): the live read probe could not run (for
+  example, the server itself is non-root), and `/proc/self/mountinfo` shows
+  `<MIMIR_HOME>` on a `virtiofs` mount (mount-type inference, not a live read
+  proof).
+- **`unknown`** (`WARNING`): neither the read probe nor mount inspection could
+  determine isolation.
 
 ### Declared shell commands per job
 
-A scheduled job or poller outside the `repo_review` shell profile may declare
-the shell commands it needs, **additively on top of** its shell profile.
-`repo_review` returns before declarations are consulted, on both admission and
-refusal; `shell_commands` cannot widen its hardened local Git inspection surface
-or restore Git writes, `gh`, package installation, or shell tests.
-mimir ships no catalogue of the CLIs a deployment
-might install, so teaching one job about a deployment-specific tool needs no
-mimir release and does not widen a profile every other job on the host shares.
+A scheduled job or poller outside `repo_review` may declare additional shell
+commands **additively on top of** its shell profile (`repo_review` returns
+before declarations are consulted). Because both `<home>/scheduler.yaml` and
+poller manifests are operator-owned and outside every agent-writable root, a
+declaration is an operator grant rather than a self-grant.
 
-Declare them where the job is already defined. In `<home>/scheduler.yaml`, per
-named job:
+#### Scheduled jobs (`<home>/scheduler.yaml`)
 
 ```yaml
 - name: morning-briefing
@@ -952,19 +826,13 @@ named job:
       pass_env: [GOG_HOME, GOG_KEYRING_PASSWORD]
 ```
 
-Here `shell_commands[].pass_env` supplies the matched scheduled command with
-the named variables from the **daemon's environment**. Provision their values
-in the daemon's deployment environment, not in `scheduler.yaml`; the declaration
-only selects names and cannot create missing values. This is distinct from a
-poller manifest's top-level `pass_env`, which configures the poller process.
-The field rules and output-redaction limits below apply to both scheduler and
-poller agent-shell declarations.
+`shell_commands[].pass_env` forwards named variables from the **daemon's
+environment** to the matched child (distinct from a poller manifest's top-level
+`pass_env`, which configures the poller subprocess itself).
 
-A scheduled job may also select a built-in scheduler authority profile with
-`authority_profile`. If omitted, the job retains the shared `scheduled_tick`
-profile. Profile names are validated when `scheduler.yaml` is loaded; an unknown
-name disables that record rather than silently falling back. For example, the
-heartbeat schedule declares its existing authority without changing its cron:
+A scheduled job may also set `authority_profile` (omitting it keeps the shared
+`scheduled_tick` profile; unknown names disable that job instead of falling
+back):
 
 ```yaml
 - name: heartbeat
@@ -973,11 +841,7 @@ heartbeat schedule declares its existing authority without changing its cron:
   authority_profile: heartbeat
 ```
 
-The record's `cron` remains the source for both firing cadence and the heartbeat
-staleness threshold. Removing the record or leaving its cron empty intentionally
-disables that staleness check.
-
-In a poller manifest, inside the existing `authority` block:
+#### Poller manifests (`pollers.json`)
 
 ```json
 "authority": {
@@ -986,480 +850,271 @@ In a poller manifest, inside the existing `authority` block:
   "capabilities": ["shell_exec", "bash_jobs_list", "bash_job_output"],
   "scoped_roots": ["state"],
   "shell_commands": [
-    {"exec": "acli", "path": "/usr/local/bin/acli",
-     "subcommands": [["jira", "workitem", "search"]],
-     "options": ["--jql", "--json"],
-     "pass_env": ["ACLI_CONFIG_DIR", "ACLI_EMAIL", "ACLI_SITE", "ACLI_TOKEN"]}
+    {
+      "exec": "acli",
+      "path": "/usr/local/bin/acli",
+      "subcommands": [["jira", "workitem", "search"]],
+      "options": ["--jql", "--json"],
+      "pass_env": ["ACLI_CONFIG_DIR", "ACLI_EMAIL", "ACLI_SITE", "ACLI_TOKEN"]
+    }
   ]
 }
 ```
 
-Both files are operator-owned. No service principal can write either: a poller's
-`scoped_roots` vocabulary is closed to `state` and `wiki:<slug>`, and
-`<home>/scheduler.yaml` is outside every configured writable folder. That is what
-makes a declaration an authority grant rather than a self-grant.
+Research pollers at tier `scoped-with-provenance` or higher may also declare
+`open_proposal`, `submit_proposal`, and `abandon_proposal` for the wiki-only
+proposal lane (see [Proposal PRs](proposals.md)).
 
-Research pollers can also declare `open_proposal`, `submit_proposal`, and
-`abandon_proposal` at tier `scoped-with-provenance` or higher. Those grants select
-a wiki-only proposal lane, never a live wiki write. Such pollers may declare only
-their own `state` root; the trusted runtime grants their exact active proposal
-worktree separately. See [Proposal PRs](proposals.md) for the manifest and
-draft-then-propose workflow.
+#### Bounded operator chat shell (`operator_shell_commands`)
+
+When an authenticated admin chat turn (`trigger="user_message"`) has ingested
+untrusted content, Mimir prepares `shell_exec` calls against the bounded
+`scheduler_read_only` profile (`OPERATOR_SHELL_PROFILE`) plus optional
+read-only argv declarations under top-level `operator_shell_commands` in
+`<home>/scheduler.yaml` (using the mapping shape `{jobs: [...], operator_shell_commands: [...]}`):
+
+```yaml
+operator_shell_commands:
+  - exec: rg
+    path: /usr/bin/rg
+    subcommands: [["--files"]]
+    options: ["--glob"]
+jobs:
+  - name: heartbeat
+    prompt_file: heartbeat.md
+    cron: 0 * * * *
+    authority_profile: heartbeat
+```
+
+`parse_operator_shell_commands()` (`mimir/access_control.py`) enforces stricter
+rules than scheduled jobs: `gh` cannot be declared at any token depth, and
+`script`, `external_send: true`, and `payload_args` are forbidden. Preparation in
+`mimir/tools/budget_gate.py` classifies each call into three outcomes:
+
+- **`BOUND`:** matched the operator profile or a valid `operator_shell_commands`
+  declaration and executes directly via pinned argv (`shell=False`).
+- **`SOFT_UNBOUND`:** missed the bounded read-only allowlist (or used shell
+  control characters, home expansion, or project-test shape) and falls through to
+  ordinary tainted-turn gating / operator approval.
+- **`HARD_REFUSED`:** malformed command, invalid `operator_shell_commands`
+  configuration, or parser/profile error — refused immediately.
 
 #### Field rules
 
-The catalogue of tools is yours; the **shape** of a declaration is enforced in
-code and cannot be relaxed by configuration.
-
-| field | rule |
+| Field | Rule |
 |---|---|
-| `exec` | bare command name, no path separators. Matched against `argv[0]`. |
-| `path` | absolute, must exist, must be a regular executable file. Resolved (symlinks followed) and then **required to be outside every agent-writable root**. Becomes the pinned executable — PATH never selects the binary. |
-| `subcommands` | list of non-empty token lists, matched as a positional prefix against `argv[1:]`. Required unless `script` is given. |
-| `options` | allowlist. An option outside it is refused; there is no wildcard. Both `--opt value` and `--opt=value` are accepted for a listed long option. |
-| `script` | **required** for an interpreter, optional otherwise. Same absolute / resolved / outside-writable-roots rule as `path`. When present it is pinned as the first operand. |
-| `pass_env` | Optional list of exact environment variable names (`[A-Za-z_][A-Za-z0-9_]*`), never values, prefixes, or wildcards. Copies only present parent variables into the matched child's minimal environment. |
+| `exec` | Bare command name (no path separators), matched against `argv[0]`. |
+| `path` | Absolute existing regular executable, resolved past symlinks and **outside every agent-writable root**; becomes the pinned binary (`PATH` is never consulted). |
+| `subcommands` | Non-empty list of non-empty positional prefix token lists (`argv[1:]`). Required unless `script` is set. Empty subcommands are disallowed because subcommands are the read/write security boundary. |
+| `options` | Strict option allowlist (no wildcard). Supports `--opt value` and `--opt=value`. |
+| `script` | **Required** for interpreters (`python3`, `sh`, `bash`, `node`, `env`, `perl`, `ruby`, checked against both declared and resolved binary); optional otherwise. Must resolve outside every agent-writable root. `-c`, `-e`, `-m`, and `-` are always refused. |
+| `pass_env` | Optional list of exact env var names (`[A-Za-z_][A-Za-z0-9_]*`). Copies present parent values into the child's minimal environment and masks exact nonempty forwarded values from stdout/stderr and tool output. Reserved names (`PATH`, `MIMIR_MODEL_SPEC`, `BASH_ENV`, `ENV`, `LD_*`, `DYLD_*`, `PYTHON*`, `GIT_*`, `GH_*`) are forbidden. |
 
-`pass_env` belongs to one declaration, not an executable name. Two pinned
-`python3` scripts can receive different credentials. The first matching declaration
-wins, just as for argv admission; grants are not merged. Missing variables are
-omitted, leaving credential errors to the executable. Omitting `pass_env` retains
-the existing environment behavior, including `gh`'s `GITHUB_TOKEN`, isolated
-`GH_CONFIG_DIR`, and identity confirmation. These are core behavior, with or
-without a selected plugin: the token is bound to `MIMIR_GITHUB_SELF_LOGIN` on
-the first call and every later call is refused if the token changes.
+The first matching declaration wins (grants never merge). Omitting `pass_env`
+preserves default environment behavior, including `gh`'s `GITHUB_TOKEN`,
+isolated `GH_CONFIG_DIR`, and `MIMIR_GITHUB_SELF_LOGIN` binding. Operands after
+the matched prefix and options are passed directly with `shell=False` (no pipes,
+redirection, command substitution, heredocs, or separators).
 
-Process-control names are reserved: `PATH`, `MIMIR_MODEL_SPEC`, `BASH_ENV`, `ENV`,
-and names beginning with `LD_`, `DYLD_`, `PYTHON`, `GIT_`, or `GH_` cannot be
-declared. These must not undo executable isolation or the GitHub identity check.
-`service_shell_env_passthrough` events contain passed names only. Exact nonempty
-forwarded values are masked from stdout/stderr before truncation, tool results,
-and async output capture. This is not a sandbox against an operator-installed
-program deliberately encoding or transmitting its own credentials.
+#### Agent-writable roots and validation timing
 
-Poller `authority.shell_commands[].pass_env` uses this same mechanism for agent
-shell calls. The existing top-level poller `pass_env` still controls the poller
-process itself, not all children invoked by the resulting agent turn.
+Agent-writable roots are the union of `rw` folders in `Config.folders`
+(by default `state/`, `memory/`, `conversation_history/`, `attachments/`,
+`scratch/`, and `skills/`), external `MIMIR_FILE_TOOL_ROOTS` `:rw` entries, and
+`rw` repository roots. `<home>/scripts/` is not a configured writable folder and
+is the recommended location for operator-pinned scripts.
 
-Operands are unrestricted once the subcommand prefix and options match — a Gmail
-query or a JQL string is a value, and the argv is executed with `shell=False`.
-
-#### Why a bare binary is inexpressible
-
-`subcommands` cannot be empty, because for most CLIs the subcommand *is* the
-security boundary:
-
-```
-gog gmail search ...   read
-gog gmail send ...     write
-```
-
-Both are the same executable. A declaration naming only `gog` would grant both,
-so the table is mandatory and mutating verbs are excluded by simply not listing
-them. There is no denylist to keep in sync.
-
-#### Interpreters
-
-`python3`, `sh`, `bash`, `node`, `env`, `perl`, `ruby` and similar may be declared
-**only** with a pinned `script`:
-
-```yaml
-    - exec: python3
-      path: /usr/local/bin/python3
-      script: /mimir-home/scripts/process_conditional_todos.py
-      options: []
-```
-
-The danger of an interpreter is *arbitrary* code, not code. A script the running
-agent cannot rewrite is equivalent to a binary the operator installed, so the
-script must resolve outside every agent-writable root. `-c`, `-e`, `-m` and `-`
-are refused on any declaration, interpreter or not — they source code from argv
-or stdin, which would make the pin meaningless.
-
-Classification follows the **resolved binary** as well as the declared name, so
-`exec: gog` with `path: /usr/bin/python3` is still treated as an interpreter.
-
-#### What is agent-writable
-
-The check unions the `rw` entries of `Config.folders` under home with external
-`MIMIR_FILE_TOOL_ROOTS` `:rw` routes and rw repository roots. With the shipped
-defaults that means `state/`, `memory/`, `conversation_history/`, `attachments/`,
-`scratch/` and **`skills/`** are writable — so a script bundled inside a skill is
-correctly refused.
-
-`<home>/scripts/` is not a configured folder at all and is therefore already
-unwritable, which makes it the natural home for a pinned script. The home root
-itself is *not* treated as writable; only its `rw` folders are.
-
-#### Interaction with the profile and the capability gate
-
-Two gates run in sequence, and a declaration only affects the second:
-
-1. **Capability** — is `shell_exec` in the principal's capability set? A manifest
-   declaring `shell_commands` without `shell_exec` is rejected at load, because
-   the grants would be silently inert.
-2. **Shell profile** — is this argv admitted? Except for `repo_review`, declarations
-   are consulted here in addition to the profile's own allowlist. The profile is
-   never replaced; `repo_review` admits or refuses before this mechanism runs.
-
-The argv binding is unchanged: no pipes, redirection, command substitution,
-heredocs or separators, under any declaration. A grant widens *which commands*
-are admitted, never *how* they may be composed.
-
-#### Failure modes
-
-A malformed declaration fails closed and loudly, but the two sites check at
-different moments:
-
-- **Pollers validate at load.** A manifest whose declaration is invalid leaves
-  the poller **not registered** — the failure is visible when the manifest is
-  read, before the poller ever runs.
-- **Scheduled jobs validate at fire time.** `scheduler.yaml` is parsed without
-  the deployment context the path checks need, so the raw declaration is carried
-  on the job and validated immediately before the job fires. An invalid one stops
-  the job firing rather than silently downgrading it to the shared principal — it
-  would otherwise fail every command it was configured to run, with the reason
-  nowhere near the cause.
-
-That means a bad scheduler declaration is not reported at startup; it is reported
-the first time the job is due, in the scheduler log. A shape that cannot be
-parsed at all (`shell_commands: {}`, `shell_commands: ""`) is treated the same
-way as a bad path — the job does not fire. An explicit empty list is valid and
-means "declare nothing"; the job runs under the shared principal.
-
-Denials are attributed: `declared_command_mismatch` means the job declared
-commands and none matched, distinct from `profile_allowlist`, which means the
-profile refused it and no declaration applied.
+- **Pollers validate at load:** an invalid declaration prevents the poller from
+  registering. A manifest declaring `shell_commands` without `shell_exec` is
+  also rejected at load.
+- **Scheduled jobs validate at fire time:** an invalid declaration prevents the
+  job from firing and logs the reason rather than silently downgrading to the
+  shared principal. Denials distinguish `declared_command_mismatch` from
+  `profile_allowlist`.
 
 ## How to extend
 
 ### Add an operation
 
-1. Identify the exact stable runtime tool name and all aliases/namespaced forms.
-2. Add it to exactly one executable policy path: the built-in `OPEN` or
-   `ADMIN_REQUIRED` set, or an adapter hook that can return
-   `RESOURCE_SCOPED`. Use `register_operation()` only for deliberately dynamic
-   policy with equivalent startup/tests.
-3. Treat `OPEN` as a security claim about the general middleware. If the
-   operation accepts a protected selector or mutation, put an exact-carrier and
-   ownership predicate in the handler/storage path and test it independently.
-   Never use `OPEN` for an operation whose safety depends only on model guidance.
-4. If it reads a protected domain, add the operation to
-   `_OPERATION_READABLE_DOMAIN`. Add or update its `ToolDescriptor` in
-   `mimir/tool_descriptors.py` for per-tool authorization and information-flow
-   facts: sink category, target extractor, sink payload extractor, sink destination,
-   fetch-authorization kind, result origin, git-operation-result flag,
-   IFC-delegation flag, and budget-exemption flag. A sink category requires a
-   declared target extractor. Every external sink also requires a declared
-   `sink_payload_extractor`; use `None` only as an explicit opt-out.
-   `validate_tool_descriptors()` enforces this at import.
-5. If it is an egress path, declare the exact `SinkCategory`, concrete target
-   extractor, and sink destination in `TOOL_DESCRIPTORS`, then pass the
-   extracted destination to `SinkGate`. Harness-owned egress must check at its
-   final send/edit boundary, not only model middleware.
-6. Add catalog tests for the exact name and aliases, enforcement-on deny/allow,
-   enforcement-off shadow behavior, missing `AuthContext`, generic HTTP ingress,
-   and any resource arguments. Assemble the relevant final model tool surface in
-   a test and assert the new name and aliases resolve to the intended non-UNKNOWN
-   tier; there is no repository-wide inventory-to-catalog assertion today.
-7. Run `_capability_matrix_errors()` tests and the full suite. For a SAGA
-   mutation, also add it to `_SAGA_MUTATION_OPERATIONS`, keep it explicitly
-   `ADMIN_REQUIRED`, add a sink mapping, call `can_write_saga()` inside the
-   handler, and test owner/domain mutation scope.
-
-Do not rely on `UNKNOWN` as the intended classification. It fails closed only
-after enforcement is enabled and is shadow-allowed before then. A test asserting
-`get_operation_catalog().get_decision(name)` is the intended non-`UNKNOWN` tier
-is the completeness obligation that prevents a newly shipped operation from
-remaining uncataloged silently.
+1. Identify the exact stable runtime tool name and every alias/namespaced form.
+2. Place it in one executable policy path (`OPEN`, `ADMIN_REQUIRED`, or an
+   adapter hook returning `RESOURCE_SCOPED`). Never mark a tool `OPEN` if its
+   safety depends on model prompt compliance.
+3. Add any protected read domain to `_OPERATION_READABLE_DOMAIN` and add/update
+   its `ToolDescriptor` in `mimir/tool_descriptors.py` (including target
+   extractor and, for external sinks, `sink_payload_extractor` or explicit
+   `None`). `validate_tool_descriptors()` validates this at import.
+4. Wire egress paths through `SinkGate` (at the final send/edit boundary for
+   harness egress).
+5. For SAGA mutations, register in `_SAGA_MUTATION_OPERATIONS`, keep
+   `ADMIN_REQUIRED`, add a sink mapping, call `can_write_saga()` in the handler,
+   and test owner/domain scope.
+6. Add catalog and runtime tests asserting `get_operation_catalog().get_decision(name)`
+   resolves to the intended non-`UNKNOWN` tier, covering enforcement on/off,
+   missing `AuthContext`, generic HTTP ingress, and resource arguments.
 
 ### Add a trusted service or capability
 
-1. Add a distinct `ServicePrincipal` keyed by a stable server-owned trigger,
-   with canonical name, exact operation capabilities, readable domains, sink
-   destinations, and creation path.
-2. Have only the internal producer set `AgentEvent.service_principal` to the
-   canonical value. Never infer service authority from a trigger or missing
-   author alone.
-3. If the service is mandatory for an enforcement-enabled deployment, add its
-   trigger to `_REQUIRED_SERVICE_PRINCIPALS`. If its assigned work demonstrably
-   requires broad SAGA recall, declare `saga_full_corpus_read=True` on that
-   principal. A trigger name never supplies this authority.
-4. For each capability, add/read the domain and sink mappings that reflect its
-   data flow, then grant those exact values in the service entry. Do not add a
-   capability merely to exploit the service exception for `UNKNOWN`; catalog
-   the operation and assert the intended decision.
-5. For SAGA writes, update the canonical mutation set and preserve both the
-   tool-handler `can_write_saga()` check and row owner/domain scope.
-6. Test wrong canonical identity, wrong/unregistered trigger, `is_service=False`,
-   any non-`None` ingress, missing domain/sink, forbidden capabilities, IFC, and
-   concurrent turns. Assert `assert_capability_matrix_complete()` passes.
+1. Register a distinct `ServicePrincipal` with canonical name, exact
+   capabilities, readable domains, sink destinations, and creation path.
+2. Have only the internal producer stamp `AgentEvent.service_principal`.
+3. Add mandatory static triggers to `_REQUIRED_SERVICE_PRINCIPALS`. Set
+   `saga_full_corpus_read=True` only when the service's workflow demonstrably
+   requires cross-corpus SAGA recall (never infer it from a trigger name).
+4. Map every capability's read domains and sinks, and assert
+   `assert_capability_matrix_complete()` passes alongside negative tests (wrong
+   canonical/trigger, `is_service=False`, non-`None` ingress, concurrent turns).
 
 ### SAGA trusted-service read inventory
 
-This inventory records the services that received full-corpus reads before
-chainlink #1116 narrowed the grant. `access_events` records atom and source but
-not the reader principal, so there are no principal-attributed historical reads;
-the evidence below is the executable path and assigned workflow.
+| Principal | Trigger | `saga_full_corpus_read` | Notes |
+|---|---|---|---|
+| `scheduler` | `scheduled_tick` | `true` | Static core principal (`mimir/plugins/core.py`); runs cross-session `reflect` and scheduled maintenance ticks. |
+| `heartbeat` | `scheduled_tick` (`authority_profile: heartbeat`) | `true` | Built-in scheduled trigger profile (`mimir/plugins/core.py`). |
+| `synthesis` | `saga_session_end` | `true` | Session-boundary synthesis (`mimir/plugins/core.py`); emits ACL-intersected outputs. |
+| `system` | `upgrade` | `false` | Owned/public plus declared domains (`mimir/plugins/core.py`). |
+| Custom pollers | `poller` | `false` by default | Per-instance `poller:<name>` principals (`mimir/pollers.py`). Operator-owned and first-party shipped manifests (such as `dependency-advisory-watch`, `gmail-poller`, `social-cli`, and Cultivate's `worklink-ready-queue`, `github-activity`, `github-ci-watch`, `worklink-tool-pins`) may explicitly set `authority.saga_full_corpus_read: true`; third-party plugin manifests cannot. |
 
-| Principal | Trigger | Demonstrated SAGA/corpus work | Declared scope |
-| --- | --- | --- | --- |
-| `scheduler` | `scheduled_tick` | Runs the weekly `reflect` cross-session audit, whose prompt inspects SAGA retrieval evidence and atom hygiene. The same principal also runs ordinary configured ticks. | Full corpus, retained for reflection. |
-| `heartbeat` | `scheduled_tick` | Reads core memory, active-work files, and channel-scoped recent summaries. Its prompt explicitly assigns cross-session and SAGA hygiene to reflection. | Owned/public plus declared domains. |
-| `synthesis` | `saga_session_end` | The server-created session-boundary turn loads and synthesizes SAGA/session evidence and emits ACL-intersected outputs. | Full corpus, retained for session synthesis. |
-| `system` | `upgrade` | Reconciles defaults/proposal files and runs version prompts that inspect files or schedules; current prompts do not query SAGA. | Owned/public plus declared domains. |
-| `poller:worklink-ready-queue` | `poller` | Processes the Worklink ready queue using its GitHub/worklink and state capabilities. | Owned/public plus declared domains. |
-| `poller:github-activity` | `poller` | Processes configured GitHub activity using repository and PR capabilities. | Owned/public plus declared domains. |
-| `poller:github-ci-watch` | `poller` | Watches GitHub CI and repository state. | Owned/public plus declared domains. |
-| `poller:dependency-advisory-watch` | `poller` | Scans dependency lockfiles and OSV advisories. | Owned/public plus declared domains. |
-| `poller:gmail-inbox` | `poller` | Processes Gmail payloads and its state directory. | Owned/public plus declared domains. |
-| `poller:social-cli-notifications` | `poller` | Processes social notification payloads and its state directory. | Owned/public plus declared domains. |
-| `poller:social-cli-feed` | `poller` | Processes social feed payloads and its state directory. | Owned/public plus declared domains. |
-| `poller:worklink-tool-pins` | `poller` | Checks Worklink tool pins and its state directory. | Owned/public plus declared domains. |
-
-Installed custom pollers are an open-ended set of per-instance principals. Their
-manifest capabilities derive readable domains, but neither a `poller` trigger
-nor a capability implies full-corpus SAGA read. The nightly consolidation
-callable remains cross-corpus: it invokes `SagaStore.consolidate()` directly,
-partitions candidates by ACL scope, and does not use trigger-derived read scope.
+Nightly consolidation (`SagaStore.consolidate()`) partitions candidates by ACL
+scope directly rather than relying on trigger-derived read scope.
 
 ### Add a resource adapter
 
-1. Define the resource identity and ownership/ACL predicate using canonical,
-   server-resolved data. Document which arguments are selectors and which
-   server fields establish authority.
-2. Implement a classification hook that returns `None` for unrelated tools and
-   a deliberate `OperationDecision` for its own calls. Register it in a stable
-   order on the global catalog.
-3. Implement runtime argument authorization. A bare `RESOURCE_SCOPED` result or
-   stored `ResourceScope` metadata is not generically evaluated by
-   `ToolRegistry`; wire the evaluator into the live authorization path as the
-   channel adapter is wired today.
-4. Fail closed on absent adapters, parse failures, missing/unknown resources,
-   wildcards, aliases that do not resolve, and mixed-resource batches. Preserve
-   stable provenance for external systems.
-5. Add same-scope, cross-scope, omitted/explicit target, alias, unknown,
-   wildcard/batch, admin, service, HTTP, shadow, enforcement, and IFC tests.
-
-For MCP, also version the adapter and policy, bind it to durable provenance,
-thread concrete model arguments to the runtime evaluator, and wire and test
-schema/name/config drift, tombstoning, and startup stale-policy reporting. The
-current MCP classifier API alone is not sufficient for argument-dependent
-resource authorization.
+1. Define canonical server-resolved resource identity and ownership/ACL checks.
+2. Implement a classification hook returning `None` for unrelated tools and an
+   `OperationDecision` for owned tools, registered in stable order.
+3. Wire runtime argument evaluation directly into `ToolRegistry.authorize_tool()`
+   (a bare `RESOURCE_SCOPED` classification without a runtime evaluator denies
+   under enforcement).
+4. Fail closed on absent adapters, parse errors, wildcards, unresolved aliases,
+   and mixed-resource batches, with full tests across human tiers, services,
+   HTTP ingress, shadow/enforced mode, and IFC.
 
 ## Enablement runbook
 
-Enforcement remains default-off and review-gated. A passing startup preflight is
-necessary but not sufficient for production enablement.
+Enforcement ships default-off. A passing startup preflight is necessary but not
+sufficient; complete all four steps before flipping
+`MIMIR_ACCESS_CONTROL_ENFORCED=true`.
 
 ### 1. Establish readiness
 
-- Complete the planned adversarial-review/hardening rounds, including the
-  current #912-#920 series, until repeated reviews produce diminishing findings
-  and no unresolved HIGH or MEDIUM authorization findings.
-- Require the standing `tests / pytest-enforced` CI job to pass on the exact
-  revision to deploy. It runs the full suite with enforcement on and deliberately
-  leaves `MIMIR_MODEL_SPEC` unset, exercising the shipped
-  `codex-plus:gpt-5.6-luna` default. A green run means "nothing failed"; it does
-  not by itself prove that enforcement-sensitive paths ran. The executable guard
+- Ensure both the standard test suite and the enforced CI job
+  (`tests / pytest-enforced`, which leaves `MIMIR_MODEL_SPEC` unset to exercise
+  the shipped default) pass on the deployment revision.
   `tests/test_env_isolation.py::test_no_test_is_skipped_because_enforcement_is_on`
-  keeps that result from decaying into "nothing ran" by rejecting tests skipped
-  because enforcement is on.
-- Require the ordinary unenforced suite to pass as well. Review any local tools,
-  MCP adapters, bridges, harness egress, service triggers, and persisted SAGA or
-  commitment migrations that are not represented by upstream tests.
-- Confirm `state/identities.yaml` has deliberate canonical aliases and `user` or
-  `admin` roles for every expected human requester. Back it up and inspect
-  malformed/duplicate identities.
-- Audit `get_capability_matrix_report()` against every deployed scheduler,
-  poller, synthesis, and upgrade workflow. Confirm required operations, domains,
-  sinks, and internal creation paths, not just that the tuples are nonempty.
-- Confirm protected legacy data and derived ACL behavior are acceptable. Current
-  trusted platform services intentionally retain broad internal SAGA read scope;
-  verify their outputs remain owner/ACL-intersected and IFC-gated.
-
-Evidence measured on 2026-07-27 for the current enablement revision:
-
-- the enforced full suite with explicit
-  `MIMIR_MODEL_SPEC=anthropic:claude-sonnet-4-6` completed with 0 failures and 16
-  skips;
-- the enforced full suite with `MIMIR_MODEL_SPEC` unset, matching the standing CI
-  job and shipped default, completed with 0 failures and 16 skips;
-- the unenforced full suite also had 16 skips, so skip parity confirms that the
-  enforced results were not made green by enforcement-specific skipping;
-- the live deployment's `state/identities.yaml` contained canonical principal
-  `jason` with both `user` and `admin` roles; and
-- the live deployment's `saga.db` `atoms` table contained `owner_principal`,
-  `origin_domain`, and `visibility`.
-
-Treat these as recorded evidence, not permanent facts. Immediately before the
-operator-controlled flip, re-verify the two deployment preconditions:
+  ensures enforced runs do not pass by skipping enforcement-sensitive tests.
+- Verify `<MIMIR_HOME>/state/identities.yaml` has canonical aliases and explicit
+  `admin` / `user` roles for every human operator, and back it up:
 
 ```bash
 uv run python - <<'PY'
 import os
 from pathlib import Path
-
 import yaml
 
 path = Path(os.environ["MIMIR_HOME"]) / "state" / "identities.yaml"
 people = yaml.safe_load(path.read_text(encoding="utf-8")).get("people", [])
-principals_with_admin = [
-    person.get("canonical")
-    for person in people
-    if "admin" in ((person.get("access") or {}).get("roles") or [])
+admins = [
+    p.get("canonical") for p in people
+    if "admin" in ((p.get("access") or {}).get("roles") or [])
 ]
-assert principals_with_admin, (
-    f"{path}: no deliberate admin identity found; "
-    f"configured principals={[person.get('canonical') for person in people]}"
-)
-print(f"{path}: admin identities verified: {principals_with_admin}")
+assert admins, f"{path}: no admin identity configured"
+print(f"{path}: admin identities verified: {admins}")
 PY
 ```
 
-The admin principal is deployment-specific. This check deliberately verifies the
-required role rather than assuming a particular canonical name.
+- Verify SAGA ownership schema and audit/migrate legacy `legacy_admin` rows
+  before strict enforcement:
 
 ```bash
+# Confirm atoms ownership columns exist
 uv run python - <<'PY'
-import os
-import sqlite3
+import os, sqlite3
 from contextlib import closing
 from pathlib import Path
 
 path = Path(os.environ["MIMIR_HOME"]) / ".mimir" / "saga.db"
-with closing(sqlite3.connect(path)) as connection:
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(atoms)")}
-required = {"owner_principal", "origin_domain", "visibility"}
-assert required <= columns, sorted(required - columns)
+with closing(sqlite3.connect(path)) as conn:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(atoms)")}
+assert {"owner_principal", "origin_domain", "visibility"} <= cols
 print(f"{path}: atoms ownership columns verified")
 PY
+
+# Classify existing atom ACLs (read-only)
+mimir saga-acl-inventory --db <home>/.mimir/saga.db
+
+# Measure strict-scope recall impact against a trace
+mimir saga-enforcement-replay --db <home>/.mimir/saga.db --trace <trace.jsonl> --cutover <ISO-8601>
+
+# Dry-run or migrate attributable historical rows into a new DB copy
+mimir saga-migrate-legacy-acl --source <home>/.mimir/saga.db --cutover <ISO-8601>
+mimir saga-migrate-legacy-acl --source <home>/.mimir/saga.db --output <home>/.mimir/saga.migrated.db --cutover <ISO-8601> --channel-owner <channel>=<principal>
 ```
+
+- Audit `get_capability_matrix_report()` against every deployed scheduled job,
+  poller, synthesis, and upgrade workflow.
 
 ### 2. Validate in shadow first
 
-Keep `MIMIR_ACCESS_CONTROL_ENFORCED=false` through representative interactive,
+Run with `MIMIR_ACCESS_CONTROL_ENFORCED=false` across representative interactive,
 scheduled, poller, synthesis, upgrade, web-chat, and generic `/event` traffic.
-Inspect structured inbound decisions and `shadow_tool_decision` events for:
+Inspect `shadow_tool_decision` events:
 
-- legitimate users resolving as unknown/unallowlisted or to the wrong canonical
-  identity;
-- expected tools classified `UNKNOWN`, unexpectedly admin-required, or
-  resource-scoped without an evaluator;
-- missing/malformed `AuthContext` on normal, MCP, delegated, or forked paths;
-- trusted services failing canonical/trigger/ingress checks or lacking a
-  capability, readable domain, or sink;
-- same-channel requests resolving cross-channel;
-- IFC blocks caused by unknown sinks, missing targets, mixed source channels, or
-  protected prompt/tool data reaching an active sink.
+- Count `would_block: true` as projected enforcement denials (`would_block: false`
+  are projected permits; older records lacking the field are unclassifiable).
+- `target` is the server-resolved audit target; `requested_target` is
+  unvalidated, secret-scrubbed caller input retained strictly for diagnosis
+  (truncated to 1,024 chars; `null` when targetless).
+- Count `hard_boundary_denied` separately — these are always-on refusals that
+  already blocked execution (`http_event_ingress`, `service_shell_argv_binding`,
+  `maintenance_pinned_executable`, `protected_read_policy`,
+  `filesystem_write_guard`, `readonly_filesystem`, `prohibited_action_guard`,
+  `tool_call_budget`, and `capability_matrix_preflight`).
 
-Count `shadow_tool_decision` records with `would_block: true` as projected
-enforcement denials. Records with `would_block: false` are projected permits;
-legacy records without the field are unclassifiable and must not be inferred
-from `allowed` or `reason`.
-
-Each shadow record also has `target` and `requested_target` with deliberately
-different trust levels. `target` is the server-resolved destination used for
-audit classification. `requested_target` is UNVALIDATED caller input retained
-only to diagnose a refusal; it is never used by policy or authorization logic.
-The requested value is secret-scrubbed and truncated to 1,024 characters.
-`requested_target: null` explicitly means the operation had no caller-supplied
-target. In particular, `admin_required` records always include the field, using
-`null` for targetless administrative operations.
-
-Count `hard_boundary_denied` separately as actions that did not happen. These
-records can be unioned with shadow decisions for workflow-impact analysis, but
-must not be included in projected-enforcement totals. Their `boundary` and
-machine-readable `reason` identify the refusal, while `target`, `trigger`, and
-`service_principal` identify the affected workflow; targets are secret-scrubbed.
-
-The enforcement-independent denial inventory is:
-
-- generic HTTP ingress invoking a non-open operation (`http_event_ingress`);
-- final trusted-service shell argv binding (`service_shell_argv_binding`);
-- missing or invalid maintenance executable pins (`maintenance_pinned_executable`);
-- protected direct and collection reads for non-admin, non-service callers
-  (`protected_read_policy`);
-- writes outside configured writable roots and mutations routed to read-only
-  backends (`filesystem_write_guard`, `readonly_filesystem`);
-- the prohibited-action guardrail (`prohibited_action_guard`); and
-- exhausted per-turn tool-call budgets (`tool_call_budget`).
-
-An incomplete capability matrix emits the same event shape under
-`capability_matrix_preflight`; startup is refused when enforcement was requested.
-MCP classifier failures, middleware read-scope decisions, and final harness IFC
-egress remain ordinary enforcement decisions: with enforcement off they proceed
-and emit shadow/would-block evidence rather than a hard denial.
-
-#### 2026-07-27 low-count residue classification (#1017)
-
-The 15:21-21:07 shadow pass contained 11 decisions outside the larger classes.
-They are deliberately recorded here so a later audit does not treat a quiet log
-as a reason to widen authority:
-
-| Events | Classification | Evidence and disposition |
-|---|---|---|
-| 4 `system` `shell_exec` / `service_sink_destination_denied` | **(c) Already fixed** | All four came from the one-shot 0.7.0 reconciliation and stopped after 15:22:20. #1011/#1220 added `<home>/scratch` to the static service write roots. `test_upgrade_workspace_git_c_scratch_is_hardened_and_authorized` replays `git -C <scratch proposal> ...` through fresh enforced and shadow decisions, asserting admission and `would_block == false`. Compound `cd X && ...` remains intentionally inadmissible. The shipped upgrade prompt now names the admitted single-argv form so a future live reconciliation does not replay the stale command shape. No scope or capability was widened here. |
-| 3 `poller:github-activity` `approve_declassification` / `admin_required` | **(b) Correct denial; behavior change** | A review poller consumes taint-gated PR content. Letting it approve its own declassification would erase the independent admin decision and turn prompt injection into its own release authority. The `github` profile omits this capability. Trigger and review-skill guidance now say to stop attempting it; no grant was added. |
-| 3 `send_message`/`react` / `ifc_label_blocked:same_channel` (`system`, poller, and principal-less interactive) | **(a) Genuine over-taint gap, folded into #1016** | The sink gate already permits every known sensitivity label when all accumulated sources are complete and destination-compatible (`test_every_known_label_can_flow_to_compatible_same_channel`). These events instead carried unrelated or incomplete untrusted provenance, including a turn with no principal, matching #1016's session-boundary/derived-input over-taint rather than a messaging capability gap. IFC derivation is therefore owned and verified by #1016; this leaf makes no duplicate gate change. |
-
-For the (c) row, the fresh shadow replay is empty for the documented legitimate
-`git -C` action. A future live reconciliation should confirm the same; a quiet
-interval with no upgrade turn is not equivalent evidence. The old compound form
-must still be denied if requested.
+Investigate any unexpected unknown users, uncataloged `UNKNOWN` tools, missing
+`AuthContext`, service capability/domain/sink misses, or IFC blocks before
+enabling enforcement.
 
 ### 3. Pass startup preflights
 
-No model-provider change is required before enablement. The shipped
-`codex-plus:gpt-5.6-luna` default supports enforcement, and Claude Code
-subprocess hooks carry the exact per-invocation authorization context through a
-server-owned opaque carrier. There is no live provider-compatibility startup
-exception. Do not pin `MIMIR_MODEL_SPEC` in the enforced CI job: leaving it unset
-is what continuously validates the configuration a fresh install receives.
-
-In a staging process with the same environment and policy files, perform the
-operator-controlled enforcement trial. Startup must complete without
-`CapabilityMatrixError`; do not bypass this check. Exercise at least one allowed
-and one denied request for each human tier, resource adapter, service principal,
-and configured external tool.
+Every model provider — including the shipped `codex-plus:gpt-5.6-luna` default
+and `claude-code:*` — supports enforcement; no provider swap is required. Run a
+staging trial with `MIMIR_ACCESS_CONTROL_ENFORCED=true` against the same
+environment and policy files, confirm startup completes without
+`CapabilityMatrixError`, and verify one allowed and one denied request for each
+human tier, resource adapter, service principal, and configured MCP server.
 
 ### 4. Enable and monitor
 
-Roll out with a fast rollback path to `MIMIR_ACCESS_CONTROL_ENFORCED=false`.
-Watch denial reasons and workflow outcomes, especially:
+Flip `MIMIR_ACCESS_CONTROL_ENFORCED=true` with a fast rollback to `false`.
+Monitor denial reasons (`missing_author`, `unknown_author`,
+`user_not_allowlisted`, `admin_required`, `missing_auth_context`,
+`unknown_operation`, `resource_scoped`, `cross_channel_scope`,
+`mcp_drift_detected`, `missing_ifc_labels`, `ifc_label_blocked:*`) and verify
+scheduled, poller, synthesis, and upgrade jobs retain required reads, writes,
+and egress.
 
-- inbound `missing_author`, `unknown_author`, `user_not_allowlisted`, and
-  `admin_required` decisions;
-- tool `missing_auth_context`, `unknown_operation`, `admin_required`,
-  `resource_scoped`, `cross_channel_scope`, and HTTP-ingress denials;
-- MCP missing/tombstoned/unclassified provenance;
-- capability-matrix startup failures and service capability/domain/sink denials;
-- SAGA rows unexpectedly filtered or mutation scope rejecting required work;
-- `missing_ifc_labels`, `unknown_sink_category`, `unknown_sink_destination`, and
-  `ifc_label_blocked:*` outcomes;
-- scheduled/poller/synthesis/upgrade jobs that run but lose required reads,
-  writes, or egress.
-
-Do not fix an operational denial by making a broad operation `OPEN`, assigning
-`admin` to an external service, accepting a client identity field, or adding a
-blanket service capability. Correct the identity mapping, catalog entry,
-resource predicate, carrier propagation, or narrow capability and rerun shadow
-and adversarial tests.
+Never silence an operational denial by marking a broad tool `OPEN`, granting
+`admin` to a service, trusting client identity fields, or adding blanket
+capabilities; fix the identity mapping, catalog entry, resource predicate, or
+narrow service grant instead.
 
 ## Verification map
 
-The primary executable specifications are:
+Primary executable specifications:
 
-- `tests/test_access_control.py`: ingress, frozen carrier, HTTP trust boundary,
-  concurrency, and audits;
-- `tests/test_tool_registry.py`: catalog, service matrix, startup/provider gate,
-  shadow behavior, and service trust checks;
-- `tests/test_channel_resource_adapter.py`: argument-aware channel scope;
-- `tests/test_mcp_client.py`: MCP provenance, adapters, and drift;
+- `tests/test_access_control.py` — ingress, frozen carrier, HTTP boundary,
+  concurrency, operator shell binding, and audits.
+- `tests/test_tool_registry.py` — catalog, service matrix, startup preflight,
+  shadow mode, and service trust checks.
+- `tests/test_channel_resource_adapter.py` — argument-aware channel scope.
+- `tests/test_mcp_client.py` — MCP provenance, adapters, drift, and startup
+  policy checks.
 - `tests/test_saga_read_authorization.py`,
   `tests/test_saga_mutation_authorization.py`, and
-  `tests/test_saga_write_provenance.py`: ownership and SAGA defense in depth;
-- `tests/test_information_flow.py`: source labels, propagation, declassification,
-  and model/harness sink gates;
-- `tests/test_config_env_bool.py` and `tests/test_config_docs_complete.py`:
-  enforcement parsing/preflight and the exhaustive configuration-doc contract.
+  `tests/test_saga_write_provenance.py` — SAGA ownership and write defense in
+  depth.
+- `tests/test_information_flow.py` — source labels, propagation,
+  declassification, and model/harness sink gates.
+- `tests/test_config_env_bool.py` and `tests/test_config_docs_complete.py` —
+  boolean enforcement parsing and configuration-doc completeness.

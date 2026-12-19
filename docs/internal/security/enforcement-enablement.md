@@ -22,7 +22,7 @@ design questions from rev 3 are resolved (§6).
 reviewers, findings verified with runtime repros). It proposes the model that
 lets `MIMIR_ACCESS_CONTROL_ENFORCED` be turned on **without making the agent
 useless**. It complements the authoritative reference in
-[`../authorization.md`](../authorization.md) and the earlier design artifact in
+[`../../authorization.md`](../../authorization.md) and the earlier design artifact in
 [`requester-resource-authorization.md`](requester-resource-authorization.md).
 
 ---
@@ -386,7 +386,7 @@ most 256 characters each and 4,096 bytes combined. Traversal, absolute paths,
 option-shaped values, response files, shell metacharacters, and a caller-added
 `--` are refused; required runner options/separators belong in the fixed operator
 prefix. Execution is synchronous `shell_exec` with `shell=False`, not
-async shell mode. See [configured project tests](../authorization.md#configured-project-tests)
+async shell mode. See [configured project tests](../../authorization.md#configured-project-tests)
 for the complete contract.
 
 **No profile admits `--jq`.** `gh` evaluates the filter in-process, and jq's
@@ -410,11 +410,11 @@ template function set is fixed and exposes no environment accessor.
 The #1050 live parity canary is a reviewer-owned **BEFORE MERGE** gate, not a
 build blocker. Records live in Chainlink #1050 comments mirrored in the PR body.
 The human remediation record summarized in the
-[authorization reference](../authorization.md#repository-review-and-remediation-1050)
+[authorization reference](../../authorization.md#repository-review-and-remediation)
 is partial evidence only. The review-scope cycle, per-write receipt/audit pairing
 on the same scope/head, zero observed shadow effects, stale-snapshot push refusal,
 and scenario totals/mismatch categories remain to be verified under the unchanged
-[reviewer procedure](../internal/repo-pr-parity-canary.md#1050-reviewer-procedure).
+[reviewer procedure](../repo-pr-parity-canary.md#1050-reviewer-procedure).
 
 **Scheduled-maintenance execution profile.** Static `scheduled_tick` services and
 the built-in heartbeat authority use `shell_profile=maintenance`; GitHub pollers
@@ -1163,5 +1163,5 @@ The remaining chainlinks are also **closed**:
    only, never a boundary.
 7. **Enable-time verification**: #922 and #923 are closed. Require the standing
    enforced CI job and the ordinary suite to remain green, then follow the
-   operator enablement runbook in [`../authorization.md`](../authorization.md).
+   operator enablement runbook in [`../../authorization.md`](../../authorization.md).
    (The other §7 review items — #1140–1144 — are also merged.)

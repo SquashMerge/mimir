@@ -2,7 +2,7 @@
 
 Status: historical decision and adversarial-review artifact for Chainlink
 #854/#856. The code-accurate operator and contributor reference is
-[`docs/authorization.md`](../authorization.md). This artifact does not enable
+[`docs/authorization.md`](../../authorization.md). This artifact does not enable
 multi-user ingress or change the single-operator default; where historical
 implementation/status notes below differ from the reference and current code,
 the reference and code control.
@@ -308,7 +308,7 @@ This specific blocker was superseded by #897: the current
 internal read scope without granting admin or mutation authority, while derived
 ACLs and IFC constrain outputs. Enforcement remains default-off and gated on the
 remaining adversarial-review rounds; follow the current
-[enablement runbook](../authorization.md#enablement-runbook), not this historical
+[enablement runbook](../../authorization.md#enablement-runbook), not this historical
 status section.
 
 ## Out of scope for #856
