@@ -83,9 +83,11 @@ uv run mimir run --home ~/mimir-home
 
 ### Optional Cultivate coding plugin
 
-Cultivate (`mimir-cultivate`) publishes to PyPI at matching versions alongside `mimir-agent`. Install `mimir-cultivate` and run `mimir cultivate setup` — or, from a source checkout, run `uv sync --all-packages` followed by `uv run --all-packages mimir cultivate setup`.
+Cultivate (`mimir-cultivate`) publishes to PyPI at matching versions alongside `mimir-agent`. **Cultivate (Worklink) bots must run in Docker** — run `mimir cultivate setup` (or `uv sync --all-packages` followed by `uv run --all-packages mimir cultivate setup` from a source checkout) on your workstation to generate the container deployment.
 
-The setup command runs on your workstation without `MIMIR_PLUGINS` set and configures the generated deployment to pass `MIMIR_PLUGINS=cultivate` in the container or process environment (`MIMIR_PLUGINS` is ignored in `<home>/.env`). See [Set up a Cultivate agent](./docs/plugins.md#set-up-a-cultivate-agent).
+Worklink enforces Linux privilege separation between separate `mimir` and `worklink` accounts via a root-run `worklink-execd` service, Linux capability dropping, and `/proc/self/status` checks. Running Cultivate outside Docker is unsupported (and not possible on macOS); any bare-Linux setup requires provisioning the accounts, directory ownership, root executor service, and UID/GID/capability drop yourself.
+
+The setup command runs without `MIMIR_PLUGINS` set and configures the generated container to pass `MIMIR_PLUGINS=cultivate` in its process environment (`MIMIR_PLUGINS` is ignored in `<home>/.env`). See [Set up a Cultivate agent](./docs/plugins.md#set-up-a-cultivate-agent).
 
 ### Default schedules and first-run onboarding
 

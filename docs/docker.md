@@ -5,7 +5,7 @@ Run Mimir in Docker as a single-image, single-process deployment (SAGA runs in-p
 ## Choose a deployment path
 
 1. **Core Mimir (recommended):** generate a per-home `Dockerfile`, `compose.yml`, `compose.env`, and `start.sh` with `mimir scaffold-docker`.
-2. **Cultivate coding deployments (PyPI):** use `mimir cultivate setup`, not `mimir scaffold-docker --mode pypi`. Generic `mimir scaffold-docker --mode pypi` refuses Cultivate with an error directing you to `mimir cultivate setup` for pinned, hash-verified `mimir-agent` and `mimir-cultivate` wheels. See [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent).
+2. **Cultivate coding bots (Docker required):** run `mimir cultivate setup` rather than `mimir scaffold-docker --mode pypi`. Generic `mimir scaffold-docker --mode pypi` refuses Cultivate and directs you to `mimir cultivate setup` for pinned, hash-verified `mimir-agent` and `mimir-cultivate` wheels. Cultivate (Worklink) bots require Docker for supported deployments because the image provisions the `mimir` (UID 1001) and `worklink` (UID 1002) accounts, `/var/lib/mimir-worklink` directory ownership, and the root-run `worklink-execd` service that drops privileges and clears Linux capabilities before launching workers; running Cultivate outside Docker is Linux-only and unsupported. See [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent).
 3. **Root repository `Dockerfile`:** build directly from the repository when you need explicit source-SHA provenance (`MIMIR_INSTALL_MODE=source`) or custom CI image builds.
 
 ---

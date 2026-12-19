@@ -24,11 +24,18 @@ mimir run --home ~/mimir-home
 
 Without `--model`, `mimir setup` writes `MIMIR_MODEL_SPEC=codex-plus:gpt-5.6-luna`, which requires the `[codex-plus]` extra. See the [README Quickstart](../README.md#quickstart) for the full extras table, Claude Max setup, and Anthropic-compatible providers. From a source checkout, run `uv sync --extra dev`.
 
-### Enable the optional Cultivate coding plugin
+### Coding (the Cultivate plugin)
 
-Repository coding tools live in the optional Cultivate plugin (`mimir-cultivate`), published on PyPI at matching versions alongside `mimir-agent`. In a source checkout, install it with `uv sync --all-packages --extra <extras>` (a plain `uv sync` removes it).
+**Cultivate (Worklink) bots must run in Docker** — use `mimir cultivate setup` to generate the container deployment (see [Docker deployment guide](docker.md) and [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent)). Manual non-Docker Cultivate deployment is unsupported, and native macOS hosts cannot run Worklink because its privilege checks use Linux-only `/proc/self/status`, `prctl` capability dropping, and `setresuid`/`getresuid`.
 
-Export `MIMIR_PLUGINS=cultivate` in your shell or service unit — never in `<home>/.env`, where `MIMIR_PLUGINS` is ignored. For guided Docker deployments, run `mimir cultivate setup` (see [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent)). If migrating from the retired `MIMIR_CODING_ENABLED` flag, see [Upgrading a coding deployment](plugins.md#upgrading-a-coding-deployment).
+If you build a custom bare-Linux deployment outside Docker, you must provision everything the Cultivate image provides yourself:
+
+- **OS accounts and groups:** a `mimir` user/group (UID/GID `1001` in the image, with supplementary group `worklink`) and a distinct non-root `worklink` user/group (UID/GID `1002`, shell `/usr/sbin/nologin`, no home directory); `get_identities()` raises if `mimir`, `worklink`, or group `worklink` is missing.
+- **Root-run executor service:** `worklink-execd` (`mimir_cultivate.worklink.worker_exec`) listening on `/run/mimir-worklink/socket/worklink-execd.sock`, plus root privilege preparation for the OpenCode daemon supervisor (`daemon_service.exec_worklink()` refuses to run unless UID and EUID are `0`).
+- **Privilege drop with zero capabilities:** before executing any worker, the executor must clear supplementary groups, drop real/effective/saved UID and GID to `worklink`, and drop all Linux capability sets (`CapInh`, `CapPrm`, `CapEff`, `CapAmb`, `CapBnd`); `assert_worklink_identity()` verifies this from `/proc/self/status`.
+- **Directory ownership:** `/home/mimir` (`0700`), `/var/lib/mimir-worklink` (`root:root 0711`), `/var/lib/mimir-worklink/{checkouts,repo-test-checkouts,opencode-checkouts}` (`root:mimir 0771`), and `/var/lib/mimir-worklink/homes` (`root:worklink 0710`).
+
+To install `mimir-cultivate` locally in a source checkout (for running `mimir cultivate setup` or tests), run `uv sync --all-packages` (a plain `uv sync` removes it). `MIMIR_PLUGINS=cultivate` must be set in the process or container environment, never in `<home>/.env`. If migrating from the retired `MIMIR_CODING_ENABLED` flag, see [Upgrading a coding deployment](plugins.md#upgrading-a-coding-deployment).
 
 ### Install host CLI tools
 
@@ -41,7 +48,7 @@ Mimir shells out to several host tools. Missing tools cause autonomous command-n
 | `jq` | Recommended | JSON/JSONL parsing in pollers and shell workflows. |
 | `poppler-utils` | Optional | PDF text extraction during document ingest. |
 | `tesseract-ocr` + `tesseract-ocr-eng` | Optional | OCR for scanned PDFs. |
-| Node.js 22+ (or 20.19+) + `npm` | Source installs only | Building the React web console (`npm run build`, Vite 8). PyPI and Docker installs ship the bundle prebuilt. |
+| Node.js 22+ + `npm` | Source installs only | Building the React web console (`npm run build`). PyPI and Docker installs ship the bundle prebuilt. |
 | `@opencode/cli`, `@anthropic-ai/claude-code` | Optional | `@opencode/cli` powers Cultivate's `spawn_open_code` and OpenCode Worklink host. `@anthropic-ai/claude-code` powers the `claude-code:*` model provider (with `mimir-agent[claude-code]`) and Cultivate's `claude_code` host. `codex-plus:*` reads `~/.codex/auth.json` directly and does not need the Codex CLI at runtime. |
 
 ```bash
