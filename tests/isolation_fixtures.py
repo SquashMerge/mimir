@@ -184,25 +184,23 @@ def _coding_cli_path(original: str):
         for index, directory in enumerate(original.split(os.pathsep)):
             source = Path(directory or os.curdir)
             try:
-                contains_cli = any(
-                    (source / name).is_file() and os.access(source / name, os.X_OK)
-                    for name in _HOST_CODING_CLIS
-                )
-                entries = tuple(source.iterdir()) if contains_cli else ()
+                entries = list(source.iterdir())
             except OSError:
                 # Inherited PATH may name another uid's private directory.
                 # Preserve entries we cannot inspect rather than failing setup.
                 sanitized.append(directory)
                 continue
-            if not contains_cli:
+            # Filter directory entries without following symlinks: a private
+            # target for one CLI must not expose neighboring CLIs.
+            allowed = [entry for entry in entries if entry.name.casefold() not in _HOST_CODING_CLIS]
+            if len(allowed) == len(entries):
                 sanitized.append(directory)
                 continue
             mirror = hidden / str(index)
             mirror.mkdir()
             mirror.chmod(0o755)
-            for entry in entries:
-                if entry.name not in _HOST_CODING_CLIS:
-                    (mirror / entry.name).symlink_to(entry.absolute())
+            for entry in allowed:
+                (mirror / entry.name).symlink_to(entry.absolute())
             sanitized.append(str(mirror))
         yield os.pathsep.join(sanitized)
 
@@ -214,7 +212,7 @@ def _hide_host_coding_clis():
     with _coding_cli_path(original) as sanitized:
         os.environ["PATH"] = sanitized
         try:
-            yield original
+            yield original, sanitized
         finally:
             os.environ["PATH"] = original
 
@@ -226,10 +224,11 @@ def real_coding_cli(request, _hide_host_coding_clis):
     if marker is None or len(marker.args) != 1 or marker.args[0] not in _HOST_CODING_CLIS:
         pytest.fail("real_coding_cli fixture requires @pytest.mark.real_coding_cli(<name>)")
     name = marker.args[0]
-    executable = shutil.which(name, path=_hide_host_coding_clis)
+    original_path, _ = _hide_host_coding_clis
+    executable = shutil.which(name, path=original_path)
     if executable is None:
         pytest.skip(f"{name} CLI is not installed")
-    return executable
+    return os.path.abspath(executable)
 
 
 @pytest.fixture
@@ -578,7 +577,7 @@ def _clear_host_mimir_environment():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_process_env():
+def _isolate_process_env(_hide_host_coding_clis):
     """Snapshot and restore ``os.environ`` around every test.
 
     ``mimir.config._load_home_dotenv`` calls ``load_dotenv(..., override=False)``,
@@ -594,6 +593,12 @@ def _isolate_process_env():
     Enforcement amplifies the leak, so this fixture is a prerequisite for running
     the suite enforced in CI.
     """
+    # A wider-scoped fixture or a late finalizer can restore the inherited
+    # PATH after the last function fixture has finished. Reapply the session
+    # baseline before taking a snapshot so a leaked PATH cannot become the
+    # new baseline. Tests may still install their own tools after setup.
+    _, sanitized_path = _hide_host_coding_clis
+    os.environ["PATH"] = sanitized_path
     saved = os.environ.copy()
     try:
         yield

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import inspect
+import os
 import shutil
 import stat
 import subprocess
@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.isolation_fixtures import _coding_cli_path, _HOST_CODING_CLIS
+from tests.nested_pytest import pytest_command
 
 
 @pytest.mark.parametrize("name", (
@@ -21,6 +22,57 @@ from tests.isolation_fixtures import _coding_cli_path, _HOST_CODING_CLIS
 ))
 def test_host_coding_cli_is_not_on_path(name: str) -> None:
     assert shutil.which(name) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX command lookup")
+def test_later_tests_hide_host_cli_after_path_leak(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    cli = host_bin / "opencode"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    original = os.pathsep.join((str(host_bin), os.environ["PATH"]))
+
+    leaking_test = tmp_path / "test_path_leak.py"
+    leaking_test.write_text(
+        f"""\
+import os
+import shutil
+
+import pytest
+
+
+@pytest.fixture(scope="module", autouse=True)
+def late_path_restore():
+    yield
+    # A wider-scoped fixture can undo the function-scoped environment cleanup.
+    os.environ["PATH"] = {original!r}
+
+
+@pytest.mark.real_coding_cli("opencode")
+def test_leaks_path(real_coding_cli):
+    assert shutil.which("opencode") is None
+    assert real_coding_cli == {str(cli)!r}
+    os.environ["PATH"] = {original!r}
+    assert shutil.which("opencode") == real_coding_cli
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        pytest_command(
+            tmp_path, "--noconftest", "-p", "tests.conftest", "-o", "addopts=", "-q",
+            "-c", str(repo_root / "pyproject.toml"),
+            "--confcutdir", str(tmp_path), "--rootdir", str(tmp_path), "--pyargs",
+            f"{leaking_test}::test_leaks_path",
+            "tests.test_cli_path_isolation::test_host_coding_cli_is_not_on_path[opencode]",
+        ),
+        cwd=repo_root,
+        env={**os.environ, "PATH": original, "PYTEST_ADDOPTS": ""},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
 
 
 def test_real_opencode_admission_requires_explicit_executable() -> None:
@@ -37,7 +89,7 @@ def test_mirrored_tools_survive_private_pytest_and_tmpdir_paths(
 ) -> None:
     source = tmp_path / "bin"
     source.mkdir()
-    for name in (*_HOST_CODING_CLIS, "git"):
+    for name in (_HOST_CODING_CLIS - {"gh"}) | {"GH", "git"}:
         executable = source / name
         executable.write_text("#!/bin/sh\necho fixture-git\n", encoding="utf-8")
         executable.chmod(0o755)
@@ -54,6 +106,7 @@ def test_mirrored_tools_survive_private_pytest_and_tmpdir_paths(
                 assert stat.S_IMODE(directory.stat().st_mode) == 0o755
             for name in _HOST_CODING_CLIS:
                 assert shutil.which(name, path=sanitized) is None
+            assert not (mirror / "GH").exists()
             assert (mirror / "git").resolve() == source / "git"
             result = subprocess.run(
                 ["git"], env={"PATH": sanitized}, capture_output=True, text=True,
@@ -149,9 +202,35 @@ def test_unreadable_path_entry_does_not_break_fixture_or_tools(private_ambient_h
             private_home.chmod(0o700)
 
 
-@pytest.mark.parametrize("operation", ["is_file", "access", "iterdir"])
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks")
+def test_uninspectable_cli_target_does_not_expose_other_clis(tmp_path, monkeypatch):
+    source = tmp_path / "bin"
+    source.mkdir()
+    # Make the first probe in the old sanitizer fail before it sees the tools
+    # alongside this link, independent of the process's hash seed.
+    blocked = source / next(iter(_HOST_CODING_CLIS))
+    blocked.symlink_to(tmp_path / "private" / "tool")
+    for name in (_HOST_CODING_CLIS - {blocked.name}) | {"git"}:
+        executable = source / name
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+
+    original_stat = Path.stat
+
+    def stat_with_private_target(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError("cannot stat the symlink target")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_with_private_target)
+    with _coding_cli_path(str(source)) as sanitized:
+        for name in _HOST_CODING_CLIS:
+            assert shutil.which(name, path=sanitized) is None
+        assert shutil.which("git", path=sanitized) is not None
+
+
 @pytest.mark.parametrize("error", [PermissionError, OSError])
-def test_uninspectable_path_entry_is_preserved(tmp_path, monkeypatch, operation, error):
+def test_uninspectable_path_entry_is_preserved(tmp_path, monkeypatch, error):
     source = tmp_path / "bin"
     source.mkdir()
     cli = source / "gh"
@@ -161,9 +240,6 @@ def test_uninspectable_path_entry_is_preserved(tmp_path, monkeypatch, operation,
     def fail(*args, **kwargs):
         raise error("uninspectable PATH")
 
-    if operation == "access":
-        monkeypatch.setattr(os, operation, fail)
-    else:
-        monkeypatch.setattr(Path, operation, fail)
+    monkeypatch.setattr(Path, "iterdir", fail)
     with _coding_cli_path(str(source)) as sanitized:
         assert sanitized == str(source)
