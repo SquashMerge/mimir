@@ -39,11 +39,11 @@ class PRRemediationDecision(BaseModel):
         if self.decision == "code_change":
             text = self.requested_changes
             if (not text or not text.strip() or "\x00" in text
-                    or len(text.encode("utf-8")) > 8192 or "reason" in self.model_fields_set):
+                    or len(text.encode("utf-8")) > 8192 or self.reason is not None):
                 raise ValueError("code_change requires up to 8192 bytes of requested_changes and no reason")
-        elif ("requested_changes" in self.model_fields_set
+        elif (self.requested_changes is not None
                 or (self.decision == "no_job" and self.reason is None)
-                or (self.decision == "attach_only" and "reason" in self.model_fields_set)):
+                or (self.decision == "attach_only" and self.reason is not None)):
             raise ValueError("only no_job accepts a reason; neither disposition accepts requested_changes")
         return self
 
