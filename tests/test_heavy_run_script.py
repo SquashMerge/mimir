@@ -2136,7 +2136,7 @@ def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypat
     module = _helper()
     monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
-    monkeypatch.setattr(module, "_relay_run", lambda command: pytest.fail("relayed a small job"))
+    monkeypatch.setattr(module, "_relay_run", lambda *args: pytest.fail("relayed a small job"))
     with pytest.raises(ValueError, match="relay does not support the small lane"):
         module.run(["true"])
 
@@ -2522,6 +2522,309 @@ def _published_tier(directory: Path) -> str | None:
         return None
 
 
+def _class_ticket(tmp_path: Path, label: str) -> Path:
+    for ticket in _tickets(_slot(tmp_path, "queue")):
+        try:
+            if json.loads((ticket / "owner").read_text()).get("label") == label:
+                return ticket
+        except FileNotFoundError:
+            continue
+    raise AssertionError(f"no live ticket for {label}")
+
+
+def _class_wait_reported(tmp_path: Path, label: str) -> bool:
+    try:
+        return (_class_ticket(tmp_path, label) / "wait_reason").read_text().strip() == "exclusive_class:rust-lib"
+    except (AssertionError, FileNotFoundError):
+        return False
+
+
+def test_exclusive_class_waits_then_runs_and_reports_wait(tmp_path: Path, start) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    holder, holder_in, holder_go = _hold_job(start, tmp_path, "holder", **tagged, MIMIR_HEAVY_LABEL="holder")
+    _wait(holder_in.exists)
+    owner = json.loads((_lease(tmp_path) / "owner").read_text())
+    assert (owner["tier"], owner["label"], owner["exclusive_class"]) == ("medium", "holder", "rust-lib")
+    waiter, waiter_in, waiter_go = _hold_job(start, tmp_path, "waiter", **tagged, MIMIR_HEAVY_LABEL="waiter")
+    _wait(lambda: _class_wait_reported(tmp_path, "waiter"), seconds=5)
+    ticket = _class_ticket(tmp_path, "waiter")
+    owner = json.loads((ticket / "owner").read_text())
+    assert (owner["tier"], owner["label"], owner["exclusive_class"]) == ("medium", "waiter", "rust-lib")
+    heartbeat = ticket / "heartbeat"
+    seen = int(heartbeat.read_text())
+    _wait(lambda: int(heartbeat.read_text()) > seen)
+    assert not waiter_in.exists() and not _slot(tmp_path, "lease2").exists()
+
+    holder_go.touch()
+    _wait(waiter_in.exists)
+    waiter_go.touch()
+    for child in (holder, waiter):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    metrics = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
+    reasons = {record["label"]: record.get("wait_reason") for record in metrics}
+    assert reasons == {"holder": None, "waiter": "exclusive_class:rust-lib"}
+
+
+@pytest.mark.parametrize("later_class", ["", "rust-other"], ids=["untagged", "different-class"])
+def test_exclusive_class_bypass_preserves_eligible_fifo(tmp_path: Path, start, later_class: str) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", **tagged)
+    _wait(active_in.exists)
+    blocked, blocked_in, blocked_go = _hold_job(start, tmp_path, "blocked", **tagged, MIMIR_HEAVY_LABEL="blocked")
+    _wait(lambda: _class_wait_reported(tmp_path, "blocked"), seconds=5)
+    first_ticket = _class_ticket(tmp_path, "blocked")
+    same, same_in, same_go = _hold_job(start, tmp_path, "same", **tagged, MIMIR_HEAVY_LABEL="same")
+    _wait(lambda: _class_wait_reported(tmp_path, "same"), seconds=5)
+    bypass, bypass_in, bypass_go = _hold_job(
+        start, tmp_path, "bypass", MIMIR_HEAVY_EXCLUSIVE_CLASS=later_class,
+    )
+    _wait(bypass_in.exists, seconds=5)  # Runs beside the active class holder.
+    other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
+    if later_class:
+        assert other_owner["exclusive_class"] == later_class
+    else:
+        assert "exclusive_class" not in other_owner
+    assert not blocked_in.exists()
+    assert _class_ticket(tmp_path, "blocked") == first_ticket
+
+    queue = _slot(tmp_path, "queue")
+    later = _hold_job(start, tmp_path, "later")
+    _wait(lambda: len(_tickets(queue)) == 3)
+    last = _hold_job(start, tmp_path, "last")
+    _wait(lambda: len(_tickets(queue)) == 4)
+    assert _tickets(queue)[0] == first_ticket
+    active_go.touch()
+    _wait(blocked_in.exists, seconds=5)
+    assert not same_in.exists() and not later[1].exists() and not last[1].exists()
+    bypass_go.touch()
+    _wait(later[1].exists, seconds=5)
+    assert not last[1].exists()
+    later[2].touch()
+    _wait(last[1].exists, seconds=5)
+    blocked_go.touch()
+    _wait(same_in.exists, seconds=5)
+    same_go.touch()
+    last[2].touch()
+    for child in (active, blocked, same, bypass, later[0], last[0]):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_exclusive_class_does_not_let_a_medium_or_large_bypass_a_waiting_large(tmp_path: Path, start) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", **tagged)
+    _wait(active_in.exists)
+    blocked, blocked_in, blocked_go = _hold_job(start, tmp_path, "blocked", **tagged, MIMIR_HEAVY_LABEL="blocked")
+    _wait(lambda: _class_wait_reported(tmp_path, "blocked"), seconds=5)
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large", **tagged)
+    queue = _slot(tmp_path, "queue")
+    _wait(lambda: len(_tickets(queue)) == 2)
+    large_ticket = _tickets(queue)[1]
+    # Published owner is the authority. Even an old or stray class field on
+    # a large ticket cannot make that reservation bypassable.
+    large_owner = large_ticket / "owner"
+    _wait(large_owner.exists)
+    owner = json.loads(large_owner.read_text())
+    assert "exclusive_class" not in owner
+    misleading = large_ticket / "test-owner"
+    misleading.write_text(json.dumps({**owner, "exclusive_class": "rust-lib"}))
+    misleading.replace(large_owner)
+    late = tmp_path / "late"
+    follower = start("touch", str(late))
+    _wait(lambda: len(_tickets(queue)) == 3)
+    follower_heartbeat = _tickets(queue)[2] / "heartbeat"
+    seen = int((large_ticket / "heartbeat").read_text())
+    _wait(lambda: int((large_ticket / "heartbeat").read_text()) > seen
+          and (late.exists() or (follower_heartbeat.exists() and int(follower_heartbeat.read_text()) > 0)),
+          seconds=5)
+    assert not _slot(tmp_path, "lease2").exists() and not late.exists()
+
+    active_go.touch()
+    _wait(blocked_in.exists, seconds=5)
+    _wait(lambda: _published_tier(_slot(tmp_path, "lease2")) == "large")
+    assert not large_in.exists() and not late.exists()
+    blocked_go.touch()
+    _wait(large_in.exists, seconds=5)
+    assert "exclusive_class" not in json.loads((_lease(tmp_path) / "owner").read_text())
+    assert not late.exists()
+    large_go.touch()
+    for child in (active, blocked, large, follower):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert late.exists()
+
+
+@pytest.mark.parametrize("slot", ["lease", "lease3"])
+def test_exclusive_class_recovers_stale_holder(tmp_path: Path, slot: str) -> None:
+    stale = _slot(tmp_path, slot)
+    stale.mkdir()
+    (stale / "heartbeat").write_text("1\n")
+    (stale / "owner").write_text(json.dumps({"tier": "medium", "exclusive_class": "rust-lib"}))
+    result = _run(tmp_path, "true", MIMIR_HEAVY_EXCLUSIVE_CLASS="rust-lib",
+                  MIMIR_HEAVY_STALE_SECONDS="0.3", MIMIR_HEAVY_LOCK_TIMEOUT="4")
+    assert result.returncode == 0, result
+    assert f"retired stale lease {stale}" in result.stderr
+    assert not stale.exists()
+    metric = json.loads(_slot(tmp_path, "metrics").read_text())
+    assert metric["wait_reason"] == "exclusive_class:rust-lib"
+
+
+def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    leases = [module.Lease(_slot(tmp_path, slot), 600) for slot in ("lease", "lease2")]
+    fds = [lease.try_take() for lease in leases]
+    module._hold(fds[0], "medium", "slot1", exclusive_class="rust-lib")
+    module._hold(fds[1], "medium", "slot2")
+    queue = _slot(tmp_path, "queue")
+    observed = []
+
+    def sleep(_):
+        ticket, = _tickets(queue)
+        observed.append((ticket, json.loads((ticket / "owner").read_text())["token"]))
+        assert observed[-1] == observed[0]
+        marker = ticket / "wait_reason"
+        if len(observed) <= 2:
+            assert marker.read_text().strip() == "exclusive_class:rust-lib"
+            if len(observed) == 1:
+                return  # Keep the class blocked for another poll of this ticket.
+            # Simulate a legacy participant taking the holder's slot as it frees.
+            module._release(leases[0].path, fds[0])
+            os.close(fds[0])
+            fds[0] = leases[0].try_take()
+            module._hold(fds[0], "medium", "slot1")
+        else:
+            assert len(observed) == 3 and not marker.exists()
+            module._release(leases[0].path, fds[0])
+            os.close(fds[0])
+            fds[0] = None
+
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert len(observed) == 3
+        assert held.wait_reason == "exclusive_class:rust-lib"
+    finally:
+        remaining = list(held.held.items())
+        remaining.extend((lease.path, fd) for lease, fd in zip(leases, fds) if fd is not None)
+        for path, fd in remaining:
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["initializing", "same-class"])
+def test_exclusive_class_rechecks_other_slots_after_reserving(tmp_path: Path, monkeypatch, published: bool) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    try_take = module.Lease.try_take
+    injected = False
+
+    def take(lease):
+        nonlocal injected
+        fd = try_take(lease)
+        if lease.path == slot1 and not injected:
+            injected = True
+            # The other job won a slot after the first class probe. Its
+            # reservation is already visible when this job goes to publish.
+            other = try_take(module.Lease(slot2, 600))
+            if published:
+                module._hold(other, "medium", "slot2", exclusive_class="rust-lib")
+            os.close(other)
+        return fd
+
+    def sleep(_):
+        assert not slot1.exists()
+        shutil.rmtree(slot2)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert list(held.held) == [slot1]
+        assert not slot2.exists()
+        assert held.wait_reason == ("exclusive_class:rust-lib" if published else None)
+    finally:
+        for path, fd in held.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+def test_exclusive_class_bypass_rechecks_priority_after_reserving(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    queue = module.Queue(base, 600)
+    earlier, earlier_fd = queue.enqueue()
+    module._hold(earlier_fd, "medium", "ticket", exclusive_class="rust-lib")
+    slot1 = _lease(tmp_path)
+    holder_fd = module.Lease(slot1, 600).try_take()
+    module._hold(holder_fd, "medium", "slot1", exclusive_class="rust-lib")
+    try_take = module.Lease.try_take
+
+    def take(lease):
+        nonlocal holder_fd
+        if lease.path == slot1 and holder_fd is not None:
+            # The class clears between the bypass check and taking the same slot.
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+            holder_fd = None
+        return try_take(lease)
+
+    def sleep(_):
+        assert not slot1.exists() and not _slot(tmp_path, "lease2").exists()
+        module._release(earlier, earlier_fd)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held)
+        assert not earlier.exists() and holder_fd is None
+    finally:
+        os.close(earlier_fd)
+        if holder_fd is not None:
+            os.close(holder_fd)
+        for path, fd in held.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+def test_small_lane_ignores_exclusive_class(tmp_path: Path, start) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", **tagged)
+    _wait(medium_in.exists)
+    small = [_hold_job(start, tmp_path, f"small-{i}", MIMIR_HEAVY_TIER="small", **tagged) for i in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in small), seconds=5)
+    for slot in ("small.lease", "small.lease2"):
+        assert "exclusive_class" not in json.loads((_slot(tmp_path, slot) / "owner").read_text())
+    for child, _, release in [(medium, medium_in, medium_go), *small]:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+@pytest.mark.parametrize("value", ["Rust-lib", "-rust", "rust_lib", "rust\n", "x" * 33])
+def test_exclusive_class_validation_fails_closed(tmp_path: Path, value: str) -> None:
+    marker = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(marker), MIMIR_HEAVY_EXCLUSIVE_CLASS=value)
+    assert result.returncode != 0
+    assert "cannot use configured lease: MIMIR_HEAVY_EXCLUSIVE_CLASS" in result.stderr
+    assert not marker.exists() and not _slot(tmp_path, "queue").exists()
+
+
+@pytest.mark.parametrize("value, extra", [
+    ("x" * 32, {}),
+    ("not valid", {"MIMIR_HEAVY_LOCK_FILE": ""}),
+    ("not valid", {"MIMIR_HEAVY_LOCK_FILE": "", "MIMIR_HEAVY_TIER": "small"}),
+])
+def test_exclusive_class_validation_limits(tmp_path: Path, value: str, extra: dict) -> None:
+    assert _run(tmp_path, "true", MIMIR_HEAVY_EXCLUSIVE_CLASS=value, **extra).returncode == 0
+
+
+def test_exclusive_class_ignores_malformed_owner_metadata() -> None:
+    module = _helper()
+    assert module._medium_class({"tier": "medium", "exclusive_class": 1}) is None
+
+
 def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
     jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
             for i in range(4)]
@@ -2609,8 +2912,12 @@ def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
                                           MIMIR_HEAVY_MAIN_SLOTS="3")
     _wait(lambda: _published_tier(_slot(tmp_path, "lease3")) == "large")
-    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
+    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3",
+                 MIMIR_HEAVY_EXCLUSIVE_CLASS="rust-lib")
     _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
+    ticket = _tickets(_slot(tmp_path, "queue"))[1] / "owner"
+    _wait(ticket.exists)
+    assert "exclusive_class" not in json.loads(ticket.read_text())
     for child, _, release in mediums:
         release.touch()
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0

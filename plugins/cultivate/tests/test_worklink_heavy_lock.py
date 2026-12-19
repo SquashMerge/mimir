@@ -46,13 +46,15 @@ INVALID = (
         ({}, None),
         ({"MIMIR_HEAVY_LOCK_FILE": LOCK}, None),
         ({"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_LOCK_TIMEOUT": TIMEOUT,
-          "MIMIR_HEAVY_TIER": "medium"}, None),
+          "MIMIR_HEAVY_TIER": "medium", "MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}, None),
         ({"MIMIR_HEAVY_LOCK_FILE": "relative.lock"}, "MIMIR_HEAVY_LOCK_FILE"),
         ({"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_LOCK_TIMEOUT": "0"},
          "MIMIR_HEAVY_LOCK_TIMEOUT"),
         ({"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_TIER": "small"}, "MIMIR_HEAVY_TIER"),
+        ({"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_EXCLUSIVE_CLASS": "Rust/lib"},
+         "MIMIR_HEAVY_EXCLUSIVE_CLASS"),
     ],
-    ids=["unset", "lock-only", "full-lease", "bad-path", "bad-timeout", "bad-tier"],
+    ids=["unset", "lock-only", "full-lease", "bad-path", "bad-timeout", "bad-tier", "bad-class"],
 )
 async def test_ready_queue_dispatch_carries_lease_to_gate_and_builder(
     tmp_path, monkeypatch, lease, invalid,
@@ -244,17 +246,36 @@ def test_tier_without_lock_file_is_not_forwarded():
     assert heavy_lock_environment({"MIMIR_HEAVY_LOCK_FILE": "", "MIMIR_HEAVY_TIER": "bogus"}) == {}
 
 
+@pytest.mark.parametrize("value", ["", "rust-lib"])
+def test_heavy_lock_environment_forwards_exclusive_class_only_with_lease(value):
+    settings = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": value}
+    assert heavy_lock_environment(settings) == {}
+    assert heavy_lock_environment({**settings, "MIMIR_HEAVY_LOCK_FILE": LOCK}) == {
+        **settings, "MIMIR_HEAVY_LOCK_FILE": LOCK,
+    }
+
+
+def test_heavy_lock_environment_rejects_invalid_exclusive_class():
+    settings = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "Rust/lib"}
+    assert heavy_lock_environment(settings) == {}
+    with pytest.raises(ValueError, match="MIMIR_HEAVY_EXCLUSIVE_CLASS"):
+        heavy_lock_environment({**settings, "MIMIR_HEAVY_LOCK_FILE": LOCK})
+
+
 def test_factory_and_local_children_carry_the_lease(monkeypatch):
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", LOCK)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", TIMEOUT)
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "medium")
+    monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
     assert compute._local_child_env()["MIMIR_HEAVY_LOCK_FILE"] == LOCK
     assert compute._local_child_env()["MIMIR_HEAVY_LOCK_TIMEOUT"] == TIMEOUT
     assert compute._local_child_env()["MIMIR_HEAVY_TIER"] == "medium"
+    assert compute._local_child_env()["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
     assert "MIMIR_HEAVY_LOCK_FILE" not in compute._local_child_env()
     assert "MIMIR_HEAVY_LOCK_TIMEOUT" not in compute._local_child_env()
     assert "MIMIR_HEAVY_TIER" not in compute._local_child_env()
+    assert "MIMIR_HEAVY_EXCLUSIVE_CLASS" not in compute._local_child_env()
 
 
 def test_local_child_refuses_a_malformed_lease_as_a_launch_error(monkeypatch):
@@ -316,14 +337,17 @@ def unreadable_deployment_home(tmp_path, monkeypatch):
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="daemon directory preparation is Linux-only")
 def test_daemon_environment_carries_the_lease_to_builder_shells(tmp_path, monkeypatch):
     _, env = _prepare(tmp_path, monkeypatch, {"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_TIER": "medium",
+                                           "MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib",
                                            "MIMIR_HEAVY_LOCK_TIMEOUT": TIMEOUT, "MIMIR_API_KEY": "secret"})
     assert env["MIMIR_HEAVY_LOCK_FILE"] == LOCK
     assert env["MIMIR_HEAVY_LOCK_TIMEOUT"] == TIMEOUT
     assert env["MIMIR_HEAVY_TIER"] == "medium"
+    assert env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
     assert "MIMIR_API_KEY" not in env
     _, env = _prepare(tmp_path / "unset", monkeypatch, {})
     assert "MIMIR_HEAVY_LOCK_FILE" not in env
     assert "MIMIR_HEAVY_LOCK_TIMEOUT" not in env
+    assert "MIMIR_HEAVY_EXCLUSIVE_CLASS" not in env
 
 
 def test_daemon_refuses_a_malformed_lease_before_writing_state(tmp_path, monkeypatch):
@@ -386,10 +410,12 @@ def test_daemon_session_environment_carries_the_lease(monkeypatch, tmp_path):
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", LOCK)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", TIMEOUT)
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "medium")
+    monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
     env = session_environment({}, home=tmp_path, git_settings=(), credentials={})
     assert env["MIMIR_HEAVY_LOCK_FILE"] == LOCK
     assert env["MIMIR_HEAVY_LOCK_TIMEOUT"] == TIMEOUT
     assert env["MIMIR_HEAVY_TIER"] == "medium"
+    assert env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
     # pass_env can neither supply nor override it.
     with pytest.raises(compute.ComputeLaunchError, match="MIMIR_HEAVY_LOCK_FILE.*denied"):
         session_environment({"MIMIR_HEAVY_LOCK_FILE": "/elsewhere/heavy.lock"}, home=tmp_path,
@@ -399,6 +425,9 @@ def test_daemon_session_environment_carries_the_lease(monkeypatch, tmp_path):
                             git_settings=(), credentials={})
     with pytest.raises(compute.ComputeLaunchError, match="MIMIR_HEAVY_TIER.*denied"):
         session_environment({"MIMIR_HEAVY_TIER": "large"}, home=tmp_path,
+                            git_settings=(), credentials={})
+    with pytest.raises(compute.ComputeLaunchError, match="MIMIR_HEAVY_EXCLUSIVE_CLASS.*denied"):
+        session_environment({"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-other"}, home=tmp_path,
                             git_settings=(), credentials={})
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
     assert "MIMIR_HEAVY_LOCK_FILE" not in session_environment({}, home=tmp_path, git_settings=(), credentials={})
