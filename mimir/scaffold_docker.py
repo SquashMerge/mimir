@@ -692,7 +692,7 @@ _COMPOSE_YML_TEMPLATE = """\
 #
 # Usage (secrets go in compose.env; build toggles go in .env or the shell):
 #   edit compose.env
-#   printf 'MIMIR_ENABLE_CLAUDE_CODE=1\n' > .env  # optional build toggle
+#   printf 'MIMIR_ENABLE_CLAUDE_CODE=1\\n' > .env  # optional build toggle
 #   docker compose up -d --build
 #   docker compose logs -f
 #
@@ -765,7 +765,7 @@ _COMPOSE_YML_TEMPLATE_PYPI = """\
 #
 # Usage (secrets go in compose.env; build toggles go in .env or the shell):
 #   edit compose.env
-#   printf 'MIMIR_ENABLE_CLAUDE_CODE=1\n' > .env  # optional build toggle
+#   printf 'MIMIR_ENABLE_CLAUDE_CODE=1\\n' > .env  # optional build toggle
 #   docker compose up -d --build
 #   docker compose logs -f
 
