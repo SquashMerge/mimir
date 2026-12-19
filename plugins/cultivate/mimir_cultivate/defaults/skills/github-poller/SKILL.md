@@ -111,8 +111,7 @@ For each triage turn:
    authority to publish.
 
 When the event supplies a **PR triage candidate ID**, use `worklink_run` with
-`pr_remediation`. Omit `issue_id`, `backend`, and any unused decision fields,
-or pass them as `null`. The candidate is valid in this turn and for this exact
+only `pr_remediation`. The candidate is valid in this turn and for this exact
 reviewed head; never reconstruct it from history or a cursor.
 
 - For a code change, pass `decision: "code_change"` with concise
@@ -125,8 +124,8 @@ reviewed head; never reconstruct it from history or a cursor.
   literal-path override must apply. Report insufficient evidence rather than
   guessing from part of a traceback or an unverified override.
 - To add feedback to a Worklink job already owning the PR, use
-  `decision: "attach_only"`. This cannot start a job. Do not wait on the owning
-  job or try a second launch.
+  `decision: "attach_only"` and no other decision fields. This cannot start
+  a job. Do not wait on the owning job or try a second launch.
 - For a feedback reply or clarification, use the usual forge route and settle
   with `decision: "no_job"` and `reason` of `no_change` or `clarification`.
   A CI-only delivery can settle without a job only as `unrelated_ci` after a
