@@ -104,15 +104,14 @@ prevents **both** chat bridges from starting; the failure emits
 only scope source; otherwise process env applies, then defaults. Scope keys in
 `<MIMIR_HOME>/.env` are ignored with a key-name-only warning: the running agent
 can write that file. Scope is loaded once at bridge startup, never from chat or
-tools. On mimirbot, bake the file into the image as `root:root 0644` under
-`/etc/mimir/`, or bind-mount it read-only from the host; for simple setups use
-host-side `compose.env` process environment values.
+tools. In production containers, bake the file into the image as `root:root 0644`
+under `/etc/mimir/`, or bind-mount it read-only from the host; for simple setups,
+use host-side `compose.env` process environment values.
 
 ## Feature flags that ship off by default
 
 These gate real, already-built capabilities that are **disabled unless you set
-the flag**. If you're about to propose or build one of these, it likely already
-exists — turn it on here first:
+the flag**:
 
 | Flag | What it turns on |
 |---|---|
@@ -121,14 +120,14 @@ exists — turn it on here first:
 | `MIMIR_ACTIVITY_PANEL_CHANNELS` | A passive, live-updating "working…" panel posted to the channel that accumulates the turn's steps and edits itself in place (Slack `chat.update` / Discord message edit). |
 | `MIMIR_MIDTURN_INJECTION_CHANNELS` | Fold an inbound user message into the currently-running turn instead of queuing it for the next one. |
 | `MIMIR_CHAT_SKILLS_ENABLED` | Chat slash-skill discovery + invocation from a channel. |
-| `MIMIR_FACTORY_EPICS_ENABLED` | Factory epic dispatch defaults on in Cultivate; only explicit `0`/`false`/`no`/`off` disables it (setup `--no-factory-epics`). |
 
-Coding is an optional installed provider, not a feature flag: install the
-in-repo `plugins/cultivate` workspace member (`uv sync --all-packages`, or an
-image built with `--build-arg MIMIR_PLUGIN_SELECTION=cultivate` and
-`--build-arg CHAINLINK_ARTIFACT_STAGE=chainlink-build`) and select `cultivate` in
-`MIMIR_PLUGINS`. The retired `MIMIR_CODING_ENABLED` flag has no effect and logs a
-warning at boot. See [coding prerequisites](#coding-prerequisites) and
+Coding is provided by the optional Cultivate plugin (`mimir-cultivate`), not a
+feature flag: install `mimir-cultivate` from PyPI (via `mimir cultivate setup`)
+or from the source workspace (`uv sync --all-packages`, or an image built with
+`--build-arg MIMIR_PLUGIN_SELECTION=cultivate` and
+`--build-arg CHAINLINK_ARTIFACT_STAGE=chainlink-build`), then select `cultivate`
+in `MIMIR_PLUGINS`. The retired `MIMIR_CODING_ENABLED` flag has no effect and
+logs a warning at boot. See [coding prerequisites](#coding-prerequisites) and
 [upgrading a coding deployment](plugins.md#upgrading-a-coding-deployment).
 
 Installed Python plugins use an operator-owned process-environment enable
@@ -179,6 +178,8 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_OTEL_SERVICE_NAME` | str | `mimir` | Service name reported to the collector. |
 | `MIMIR_TRACING_CAPTURE_CONTENT` | bool | `false` | Include redacted prompt/response/tool content in spans; sensitive even after redaction. |
 
+### Model selection and retries
+
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `MIMIR_MODEL_SPEC` | str | `codex-plus:gpt-5.6-luna` | Active model selector, `provider:model`. `codex-plus:*` = Codex subscription OAuth; `claude-code:*` = Max-OAuth subprocess; `anthropic:*` / `openai:*` = langchain `init_chat_model`. Anthropic-compat gateways (Minimax/Kimi) use `anthropic:` + `ANTHROPIC_BASE_URL`. Each provider needs its extra installed (`pip install 'mimir-agent[codex-plus]'` for the default). |
@@ -212,7 +213,7 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_RESEND_NUDGE_CHANNELS` | csv-list | `""` (off) | One in-band re-prompt to `send_message` when a turn produced text but delivered nothing. |
 | `MIMIR_ACTIVITY_PANEL_CHANNELS` | csv-list | `""` (off) | Enable the live activity panel on matching channels. |
 | `MIMIR_MIDTURN_INJECTION_CHANNELS` | csv-list | `""` (off) | Fold inbound `user_message` events into the running turn. Pollers / scheduled ticks excluded. |
-| `MIMIR_CHAT_SKILLS_ENABLED` | bool | `false` | Chat slash-skill discovery/invocation (chainlink #783). |
+| `MIMIR_CHAT_SKILLS_ENABLED` | bool | `false` | Chat slash-skill discovery and invocation. |
 | `MIMIR_CHAT_SKILL_ALLOWLIST` | csv-list | `""` | Skill slugs allowed as chat slash-skills (companion to the flag above). |
 
 ## Concurrency, queue & timeouts
@@ -268,15 +269,14 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_SAGA_SQL_ENABLED` | bool (`1`) | off | Enable the `/api/saga/sql` read-only SQL console (`=1` only). |
 | `MIMIR_SAGA_SQL_TIMEOUT_S` | float | `5.0` | Wall-clock budget per SQL-console statement. |
 | `MIMIR_SAGA_SQL_MAX_VALUE_BYTES` | int | `10000000` | Caps any single string/blob via `SQLITE_LIMIT_LENGTH`. |
-| `SAGA_ENDPOINT` | str | unset | Only if running SAGA as a separate HTTP server (default is in-process). |
-| `SAGA_API_KEY` | str | unset | Key for the SAGA HTTP server. |
 | `SAGA_CONFIG` | path | unset | Explicit path to `saga.toml` (highest-priority in the config search order). Set automatically to `<MIMIR_HOME>/saga.toml` when present. |
 | `SAGA_DATA_DIR` | path | unset | Data directory searched for `saga.toml` (`$SAGA_DATA_DIR/saga.toml`). |
-| `SAGA_QUIET_CONFIG` | bool (`1`) | off | Suppress the "no `saga.toml` found, using defaults" startup log. |
+| `SAGA_QUIET_CONFIG` | non-empty string | unset | Any non-empty value suppresses the "no `saga.toml` found, using defaults" startup log. |
 | `SAGA_PERSISTENT_CLAUDE_POOL_SIZE` | int (≥1) | SAGA default | Size of SAGA's persistent Claude-Code client pool (only relevant when SAGA's LLM `provider = "claude_code"`). |
 | `SAGA_PERSISTENT_CLAUDE_RECYCLE` | int (≥1) | SAGA default | Recycle a pooled SAGA Claude-Code client after this many calls. |
-| `FASTEMBED_CACHE_PATH` | path | unset | Explicit directory for Saga's local ONNX/fastembed model cache. Takes precedence over `XDG_CACHE_HOME`; created on first model load. |
-| `XDG_CACHE_HOME` | path | unset | When no `FASTEMBED_CACHE_PATH` is set, Saga caches the local model under `$XDG_CACHE_HOME/fastembed` (otherwise `~/.cache/fastembed`). Unwritable cache directories fall back to the temporary fastembed cache with a warning. |
+| `VOYAGE_API_KEY` | str | unset | API key for Voyage AI embeddings (`provider = "voyage"` in `saga.toml`; default model `voyage-4-lite`). |
+| `FASTEMBED_CACHE_PATH` | path | unset | Explicit directory for SAGA's local ONNX/fastembed model cache. Takes precedence over `XDG_CACHE_HOME`; created on first model load. |
+| `XDG_CACHE_HOME` | path | unset | When no `FASTEMBED_CACHE_PATH` is set, SAGA caches the local model under `$XDG_CACHE_HOME/fastembed` (otherwise `~/.cache/fastembed`). Unwritable cache directories fall back to the temporary fastembed cache with a warning. |
 
 > SAGA's substantive dials (retrieval, consolidation, embeddings, LLM provider)
 > live in `<MIMIR_HOME>/saga.toml`. These variables locate that file, set the
@@ -387,7 +387,7 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
 | `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
-| `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
+| `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:owner/repo tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
@@ -401,6 +401,9 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_REPORT_FD` | internal fd | unset | Set by the Worklink lease relay for the helper it runs on a builder's behalf: a private controller pipe on which `heavy_run` reports `queued`/acquired transitions, so builder deadlines are credited only for real queue time. It is never read from worker stdout. Do not set manually; this is not an operator tuning knob. |
 | `WORKLINK_LEASE_SOCKET` | internal path | unset | Set by Worklink in a builder's environment when a heavy-run lease is configured: the controller-owned Unix socket through which `heavy_run.sh` asks the controller to acquire the shared lease for the builder's command. Without it, `heavy_run` acquires the lease directly as before. Do not set manually. |
 | `WORKLINK_LEASE_AUTH` | internal token | unset | Per-run secret Worklink generates and passes to its builder with `WORKLINK_LEASE_SOCKET`; the relay refuses requests without it. Never set, log or reuse it manually. |
+| `MIMIR_HEAVY_TIMEOUT_TOOL` | path/command | auto (`gtimeout` on macOS, `timeout` on Linux) | Override the GNU `timeout` binary used by `scripts/heavy_run.sh` when a lease is configured. |
+| `MIMIR_HEAVY_GTIMEOUT` | path/command | unset | Legacy fallback for `MIMIR_HEAVY_TIMEOUT_TOOL`, still honored when `MIMIR_HEAVY_TIMEOUT_TOOL` is unset. |
+| `MIMIR_HEAVY_PYTHON` | path/command | `python3` | Python 3 interpreter used by `scripts/heavy_run.sh` and `scripts/heavy-small.sh`. |
 
 ### Heavy-run lanes
 
@@ -576,7 +579,7 @@ authenticate transport only; they do not create a named requester.
 | `MIMIR_PAIRING_OPERATOR_DIGEST_DELAY_SECONDS` | float | `1.0` | Coalesce window for operator pairing-notification digests. |
 | `MIMIR_PAIRING_DM_AUTO_REPLY_ENABLED` | bool | `true` | Send a one-time pairing code to unpaired DM users. |
 | `MIMIR_PAIRING_DM_AUTO_REPLY_INTERVAL_SECONDS` | float | `30.0` | Global rate limit between DM auto-replies. |
-| `MIMIR_PAIRING_DM_AUTO_REPLY_TEXT` | str | `I don't recognize you yet, so I can't reply until the operator approves you. Your pairing code is {code} (valid for 1 hour). Send it to the operator; after approval, send your message again.` | DM reply template; `{code}` is replaced, or a code line is appended if absent. |
+| `MIMIR_PAIRING_DM_AUTO_REPLY_TEXT` | str | `` I don't recognize you yet, so I can't reply until the operator approves you. Your pairing code is `{code}` (valid for 1 hour). Send it to the operator; after approval, send your message again. `` | DM reply template; `{code}` is replaced, or a code line is appended if absent. |
 
 ## Spawn (subagent) controls
 
@@ -641,10 +644,14 @@ repository files and model-generated values never add permission entries.
 | `MIMIR_WORKLINK_GATE` | `1` | unset | Internal marker exported by the enabled Worklink leaf executor. It identifies commands running in the build-gate sandbox; operators and repository configuration must not set it. |
 | `PYTEST_ADDOPTS` | pytest arguments | unset | Existing pytest options are preserved by the Worklink gate alongside its fresh JUnit/cache reporting options. Failed-node reruns override selection and use `-n 0`, retaining execution settings such as warning policies. |
 | `MIMIR_WORKLINK_REAPER_CRON` | cron | `*/30 * * * *` on homes with `worklink.yaml` | Cultivate's scheduled stale-claim reaper also reconciles merged Worklink leaves. The runtime default applies to fresh setups and upgrades without changing `compose.env` or operator values; an explicitly empty value disables the job. Homes without `worklink.yaml` register no reaper job. |
+| `MIMIR_WORKLINK_CODEX_RECONCILE_CRON` | cron | `*/15 * * * *` | Cultivate's periodic Codex OAuth credential reconciliation schedule (`worklink-codex-reconcile`). Empty disables. |
+| `MIMIR_WORKLINK_GATE_TMPDIR` | path | unset | Optional temporary directory override for Worklink gate JUnit/evidence artifacts. |
+| `MIMIR_PR_WRITE_RETIREMENT` | str | unset | Cultivate process-env toggle for retiring or rolling back the legacy PR write path; managed with `mimir cultivate pr-retirement` (see [PR checkout recovery](pr-checkout-recovery.md)). |
+| `MIMIR_NPM_REGISTRY` | URL | `https://registry.npmjs.org` | Operator-owned npm registry URL used by Cultivate's package-comparison review tooling. |
 | `MIMIR_SCRATCH_JANITOR_CRON` | cron | `13 4 * * *` (on) | Daily scratch-retention sweep of the home's ephemeral roots; empty disables. |
 | `MIMIR_MALLOC_TRIM_CRON` | cron | `*/5 * * * *` (on) | `mimir run` trims freed glibc heap every five minutes on Linux; empty disables. No job is registered on other platforms or with jemalloc/tcmalloc in `LD_PRELOAD`. Changes require a restart; only RSS drops of at least 16 MB emit `malloc_trim`. |
 | `MIMIR_SCRATCH_TTL_DAYS` | int | `1` | Age (newest contained mtime, days) before a scratch entry is swept; the recency check keeps in-use checkouts. `<= 0` disables the janitor. |
-| `MIMIR_SCRATCH_JANITOR_ROOTS` | list | `scratch` | Comma-separated home-relative roots to sweep (nested paths allowed, e.g. `state/worklink/transcripts`); absolute or `..` entries are rejected. |
+| `MIMIR_SCRATCH_JANITOR_ROOTS` | list | `scratch,attachments/fetch-cache` | Comma-separated home-relative roots to sweep (nested paths allowed, e.g. `state/worklink/transcripts`); absolute or `..` entries are rejected. |
 | `MIMIR_CHAINLINK_AUTOINIT` | bool | `1` (on) | Auto-run `chainlink init` on boot if `.chainlink` absent and the CLI is present. |
 | `MIMIR_FACTORY_EPICS_ENABLED` | bool | on | Factory epic dispatch in the chainlink-orchestrator poller (`worklink:epic`). Only explicit `0`/`false`/`no`/`off` (case-insensitive) disables it; unset and other values enable it. |
 | `MIMIR_FACTORY_ENTRYPOINT` | absolute path | `/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` | Package-bound feature-factory 0.15.1 launcher. Worklink rejects relative, missing, unpinned, or adapter-version-mismatched entrypoints. |
@@ -703,7 +710,9 @@ above configures the Mimir process. Omitted keys use the defaults below.
 | `routes` | list[mapping] | `[]` | Selects tool/compute backends using first-match-wins rules. | `routes: [{label: worklink:epic, backend: feature_factory}]` |
 | `backends` | mapping | `{}` | Configures the shipping tool-backend adapters. | `backends: {opencode: {bin: opencode}}` |
 | `opencode` | mapping | `{}` | Operator-only private daemon settings; accepts `factory_profiles`. | `opencode: {factory_profiles: {builder: {variant: high}}}` |
-| `compute_backends` | mapping | `{}` | Configures compute substrates; the sole shipping substrate accepts an empty block only. | `compute_backends: {local_subprocess: {}}` |
+| `compute_backends` | mapping | `{}` | Configures compute substrates (`local_subprocess` and `opencode_daemon`, each accepting an empty block `{}` only). | `compute_backends: {local_subprocess: {}}` |
+| `publication` | mapping | `{}` | Optional commit trailers (`commit_trailers`) and PR footer (`pr_footer`, up to 200 printable chars) added by Worklink publication. | `publication: {commit_trailers: ["Signed-off-by: Bot <bot@example.com>"]}` |
+| `tracker` | mapping | unset | External issue-tracker integration (GitHub Issues, Linear, or Jira triage and optional `close_on_merge`). | `tracker: {kind: github-issues}` |
 | `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.5.1", smoke: "opencode --version"}]` |
 
 ### Cultivate operator overrides
@@ -1151,18 +1160,26 @@ bypass that gate; the default Python suite remains required.
 | `defaults.priority` | str | `normal` | Priority supplied to the autonomous arbiter. | `priority: low` |
 | `defaults.test_command` | command string | `uv run pytest -q` | Command Worklink uses for observed test evidence. Granting the typed `repo_test` capability lets a remediation turn run this same configured command, shell-free, in its authorized PR checkout lease. | `test_command: "/usr/bin/npm test"` |
 | `defaults.gate_rerun_max_failures` | nonnegative int | `10` | Maximum failed pytest node IDs eligible for one serial rerun per gate observation; `0` disables reruns. Above the bound, unsupported commands, collection errors, or incomplete rerun reports retain the failed gate. A complete rerun separates `flaky_tests` from persistent `failed_tests` and emits `worklink_gate_flaky_tests`. Both pre-commit and post-commit gate observations retain their evidence. | `gate_rerun_max_failures: 10` |
+| `defaults.max_ci_repair_rounds` | positive int | `3` | Maximum CI-gated repair rounds attempted per leaf before escalating. | `max_ci_repair_rounds: 3` |
+| `defaults.ci_wait_timeout_s` | positive int | `3600` | Maximum seconds Worklink waits for CI checks in CI-gated mode. | `ci_wait_timeout_s: 3600` |
+| `defaults.ci_requests_per_hour` | positive int | `1800` | Hourly GitHub API request budget shared by Worklink CI waits and recovery probes in this home. | `ci_requests_per_hour: 1800` |
+| `defaults.ci_starved_reruns` | nonnegative int | `2` | Maximum runner-starved CI reruns before labelling `worklink:ci-runner-starved`. | `ci_starved_reruns: 2` |
+| `defaults.max_new_untracked_files` | nonnegative int | `200` | Cap on newly created untracked files allowed in an attempt checkout. | `max_new_untracked_files: 200` |
 | `defaults.backend_by_category` | mapping | `{}` | Selects a backend by tool category after no route matches. | `backend_by_category: {coding-cli: opencode}` |
 | `defaults.category_defaults` | mapping | `{}` | Compatibility alias for `backend_by_category`; ignored when that key is non-empty. | `category_defaults: {coding-cli: opencode}` |
-| `defaults.compute_backend` | compute name | `local_subprocess` | Selects where the tool backend runs. The shipping value is unsandboxed. | `compute_backend: local_subprocess` |
+| `defaults.compute_backend` | compute name | `local_subprocess` | Selects where the tool backend runs (`local_subprocess` or `opencode_daemon`). | `compute_backend: local_subprocess` |
 | `defaults.compute` | compute name | `local_subprocess` | Compatibility alias for `compute_backend`; ignored when that key is present. | `compute: local-subprocess` |
 | `defaults.base_branch` | str | `main` | Branch attempt checkouts are based on and leaf PRs target. | `base_branch: release/0.7` |
 | `defaults.base_fetch` | bool | `true` | Refreshes `origin/<base_branch>` before creating an attempt checkout without moving the source checkout. | `base_fetch: false` |
 | `defaults.max_concurrent` | positive int | `2` | Caps claims across autonomous poller/tool dispatch; the operator CLI is uncapped. | `max_concurrent: 4` |
 | `defaults.reaper_ttl_s` | positive int | `86400` | Lost-heartbeat recovery grace in seconds. Minimum `2 * timeout_s` (3600 for a 1800-second leaf); lower values warn and are raised at load. Backend waiting and finalization, including gate reruns, heartbeat throughout; this is not a total-runtime bound or atomic publication fence. Factory claims are excluded from the leaf reaper. | `reaper_ttl_s: 86400` |
+| `defaults.workspace_min_free_gib` | nonnegative int | `0` | Minimum free GiB threshold for Worklink workspace disk-pressure alerts (`0` disables; see [Worklink build output retention](worklink-build-output-retention.md)). | `workspace_min_free_gib: 20` |
+| `defaults.factory_resumable_retention_s` | positive int | `86400` | Seconds to retain resumable factory run state (must be `>= reaper_ttl_s`). | `factory_resumable_retention_s: 86400` |
+| `defaults.preserved_attempts_keep` | nonnegative int | `3` | Number of unpublished attempt refs (`refs/worklink/<issue>/<attempt>`) retained per issue; pruned on close. | `preserved_attempts_keep: 3` |
 | `defaults.allow_autonomous_local_subprocess` | bool | `false` | Allows autonomous use of `local_subprocess`, which has shared filesystem access and no network isolation. This accepts that blast radius; the operator CLI is unaffected. | `allow_autonomous_local_subprocess: true` |
 | `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.15.1 runtime consumes it. | `epic_branch_prefix: "epic/"` |
 | `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_review_retries: 3` |
-| `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_claim_attempts: 5` |
+| `defaults.max_claim_attempts` | positive int | `3` | Maximum claim attempts per issue before autonomous dispatch stops retrying (overridable in `worklink.local.yaml` or per leaf via `mimir worklink grant-attempt`). | `max_claim_attempts: 5` |
 | `defaults.tiered_review` | mapping | framework defaults | Compatibility-only parsed review classifier; its child keys are described below. | `tiered_review: {multi_vote_reviewer_count: 5}` |
 
 `defaults.trusted_test_retries` is **retired**, not an operator setting in
@@ -1217,17 +1234,22 @@ routes:
 
 ### Backend blocks
 
-`backends` defaults to `{}`. Only `opencode` and `feature_factory` ship in
+`backends` defaults to `{}`. `opencode`, `claude_code`, and `feature_factory` ship in
 0.15.1. An unknown referenced backend fails configuration loading; stale settings
 for an unreferenced backend are warned and dropped.
 
 | Key | Type | Default | Effect | Example |
 |---|---|---|---|---|
 | `backends.opencode.bin` | str | `opencode` | Executable used for `opencode run`. | `bin: /usr/local/bin/opencode` |
-| `backends.opencode.args` | list[str] | `[]` | Adds arguments not owned by Worklink. `-m`/`--model`, `--dir`, and `--` are rejected because Worklink supplies them. | `args: ["--format", "json"]` |
-| `backends.opencode.test_env` | mapping[str, str] | `{}` | Exports test settings into the executor in both coding modes. Only `PYTEST_ADDOPTS` is allowed; values must be plain text with no newlines or control characters. | `test_env: {PYTEST_ADDOPTS: "-n 6"}` |
+| `backends.opencode.args` | list[str] | `[]` | Adds arguments not owned by Worklink. `-m`/`--model`, `--variant`, `--dir`, and `--` are rejected because Worklink supplies them. | `args: ["--format", "json"]` |
+| `backends.opencode.test_env` | mapping[str, str] | `{}` | Exports allowed test/toolchain settings into the executor: `PYTEST_ADDOPTS`, `RUSTUP_HOME`, `CARGO_HOME`, `UV_PYTHON_INSTALL_DIR`, `RUSTC_WRAPPER` (`/usr/local/bin/sccache`), `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`, `PLAYWRIGHT_BROWSERS_PATH`, plus installed `.mimir/tools.toml` `project_tool_env` exports. Values must be printable plain text without newlines or control characters; path keys must be absolute without `..`. | `test_env: {PYTEST_ADDOPTS: "-n 6"}` |
 | `backends.opencode.bash_allowlist` | list[str] | `["git *", "uv *"]` | Replaces the deny-first shell command grants sent through `OPENCODE_PERMISSION`. Empty denies all shell commands; catch-all `*` is rejected. This is not a process sandbox. | `bash_allowlist: ["git *", "npm test*"]` |
+| `backends.claude_code.model` | str | unset | Optional model override for the Claude Code Worklink backend. | `model: claude-sonnet-4-6` |
+| `backends.claude_code.bash_allowlist` | list[str] | derived from `test_command` | Shell command allowlist enforced for the Claude Code Worklink backend. | `bash_allowlist: ["git *", "uv *"]` |
+| `backends.claude_code.pass_env` | list[str] | `[]` | Exact environment variable names forwarded to the Claude Code Worklink backend. | `pass_env: ["RUST_LOG"]` |
 | `backends.feature_factory.entrypoint` | absolute path | `MIMIR_FACTORY_ENTRYPOINT` or the fixed image path | Exact `feature-factory/bin/factory.js` used by every `node` control command and retained recovery record. | `entrypoint: /opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` |
+| `backends.feature_factory.host` | `opencode` \| `claude_code` | `opencode` | Selects which coding host executes feature-factory runs. | `host: claude_code` |
+| `backends.feature_factory.model` | str | unset | Model override for feature-factory runs (valid only when `host: claude_code`). | `model: claude-sonnet-4-6` |
 
 The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.15.1` and `opencode2-feature-factory@0.15.1` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
 
@@ -1274,7 +1296,7 @@ generated config unchanged. Project OpenCode config remains disabled with
 `OPENCODE_DISABLE_PROJECT_CONFIG=1`; neither profiles nor other daemon options
 are loaded from a checkout.
 
-Example combine project allocation:
+Example multi-model project allocation:
 
 | Agents | Model | Effort |
 |---|---|---|
@@ -1283,7 +1305,7 @@ Example combine project allocation:
 | codebase-researcher, test-verifier | `openai/gpt-6.1-terra` | `high` |
 
 ```yaml
-# <MIMIR_HOME>/worklink.yaml (deployment configuration, not the combine checkout)
+# <MIMIR_HOME>/worklink.yaml (deployment configuration, not a repository file)
 opencode:
   factory_profiles:
     planning: {model: openai/gpt-6.2-sol, variant: xhigh}
@@ -1316,9 +1338,10 @@ names are not accepted. The selected `test_env` keys and values are recorded in
 run state, evidence JSON, and the `WORKLINK_EVIDENCE` comment, including recovered
 runs; do not put secrets in test options.
 
-`compute_backends` defaults to `{}`. The sole shipping block is
+`compute_backends` defaults to `{}`. Shipping compute blocks are
 `compute_backends.local_subprocess` (hyphenated `local-subprocess` is normalized
-to the same name), it defaults to `{}`, and it accepts no child settings.
+to the same name) and `compute_backends.opencode_daemon`; each defaults to `{}`
+and accepts no child settings.
 Example: `compute_backends: {local_subprocess: {}}`.
 
 ### Tool pins
@@ -1364,15 +1387,15 @@ by the core proposals helper that verifies social-outbox merge approval.
 GitHub activity turns use short event briefs. The Cultivate review skill is
 available on demand at `<home>/skills/cultivate-review/SKILL.md`.
 
-## Bridges (credentials)
+## Bridges & social skill credentials
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `DISCORD_TOKEN` | str | unset | Discord bot token (intents enabled in the developer portal). |
 | `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` | str | unset | Slack socket-mode app (both required). |
-| `BSKY_HANDLE` / `BSKY_APP_PASSWORD` | str | unset | Bluesky handle + app password (not the main password). |
+| `BSKY_HANDLE` / `BSKY_APP_PASSWORD` | str | unset | Bluesky handle + app password for the optional `social-cli` skill (not a bridge; do not use your main account password). |
 
-## Auth (LLM)
+## Auth (LLM & forge)
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
@@ -1383,10 +1406,10 @@ available on demand at `<home>/skills/cultivate-review/SKILL.md`.
 | `ANTHROPIC_CUSTOM_MODEL_OPTION` | str | unset | Extra model option passed through to the gateway. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | str | unset | OAuth token for the Claude Code subprocess path (alternative to a `claude login` credentials file). |
 | `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` | str | unset | Passed through to the Claude Code CLI to disable its experimental beta headers. |
-| `OPENAI_API_KEY` | str | unset | Used for SAGA embeddings + consolidation; without it SAGA falls back to local fastembed. |
-| `GH_TOKEN` / `GITHUB_TOKEN` | str | unset | GitHub credentials. `GITHUB_TOKEN` is the process credential: it supports home git push and GitHub-backed tools/pollers, is paired with `MIMIR_STATE_REPO`, and is the credential factory dispatch verifies against `.factory.json` `publishing_identity`. `GH_TOKEN` is a child-only alias for `gh` and is never preferred over it; both set to different values fails dispatch as an ambiguity, and a missing `GITHUB_TOKEN` fails naming that variable. Worklink sets both child aliases to the verified value. |
-| `MIMIR_FACTORY_PUBLISHING_IDENTITY` | str | unset | Overrides `.factory.json` `publishing_identity` for factory publication. If set, it must be nonblank; invalid values fail closed rather than falling back. The selected identity is still verified against the `GITHUB_TOKEN` owner before dispatch. |
-| `FACTORY_PUBLISHING_IDENTITY` | str | unset | Passed THROUGH to the factory child (feature-factory 0.8.0+), where it supplies the declared identity the driver compares against `gh api /user`. Set per deployment: `jasoncarreira` for a maintainer's local run, `mimir-carreira` inside mimirbot. An empty explicit value is treated as absent, so an inherited nonempty environment value remains effective. Must never be derived from `gh`, the token, or any command result: an expectation read from the credential being checked always matches. Allow-listed in `_control_environment()`; without that entry the deployment can export it and the driver never sees it. |
+| `OPENAI_API_KEY` | str | unset | Used for `openai:*` models and for SAGA embeddings + consolidation; without it SAGA falls back to local fastembed. |
+| `GH_TOKEN` / `GITHUB_TOKEN` | str | unset | GitHub credentials. `GITHUB_TOKEN` is the process credential: it supports home git push, GitHub-backed tools/pollers, `MIMIR_STATE_REPO`, and factory publication verification against `MIMIR_FACTORY_PUBLISHING_IDENTITY`. `GH_TOKEN` is a child-only alias for `gh` and is never preferred over `GITHUB_TOKEN`; setting them to different values fails dispatch as an ambiguity, and a missing `GITHUB_TOKEN` fails naming that variable. Worklink sets both child aliases to the verified value. |
+| `MIMIR_FACTORY_PUBLISHING_IDENTITY` | str | unset | Required canonical GitHub login for factory publication. Must be nonblank without control characters and match the `GITHUB_TOKEN` owner before dispatch. Any legacy `.factory.json` `publishing_identity` key refuses admission even when this variable is valid (remove it via a reviewed repository edit). |
+| `FACTORY_PUBLISHING_IDENTITY` | str | unset | Projected by the Worklink daemon from `MIMIR_FACTORY_PUBLISHING_IDENTITY` to the factory child (for example `maintainer-login` locally or `my-agent-bot` in a deployment), where the driver compares it against `gh api /user`. Operators configure `MIMIR_FACTORY_PUBLISHING_IDENTITY` rather than setting a second precedence source. Must never be derived from `gh`, the token, or any command result. |
 | `MINIMAX_API_KEY` | str | unset | Enables the Minimax usage poller (with `MIMIR_MINIMAX_USAGE_POLL_CRON`). |
 
 ## Tool & skill integration keys
@@ -1410,19 +1433,22 @@ These are consumed by the Docker scaffold / build (`start.sh`, Dockerfiles,
 |---|---|---|---|
 | `MIMIR_GIT_URL` | str | `https://github.com/SquashMerge/mimir.git` | `start.sh` clone URL for the runtime source (change for forks). |
 | `MIMIR_DEFAULT_BRANCH` | str | `main` | Branch `start.sh` clones. |
-| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: `1` installs the Claude Code model adapter; the CLI is operator-provided. |
+| `MIMIR_INSTALL_MODE` | `source` \| `pypi` | required (root `Dockerfile`) | Selects source-SHA or hash-verified PyPI wheel assembly in the root `Dockerfile` (omitting it fails the build). |
+| `MIMIR_WORKLINK_HOST` | `opencode` \| `claude_code` | `opencode` | Selects the Cultivate Worklink coding host baked into the image. Must agree with `MIMIR_ENABLE_OPENCODE` / `MIMIR_ENABLE_CLAUDE_CODE` (`MIMIR_WORKLINK_HOST=opencode` with `MIMIR_ENABLE_CLAUDE_CODE=1` fails the build). |
+| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: with `MIMIR_WORKLINK_HOST=claude_code` and `MIMIR_ENABLE_OPENCODE=0`, installs the managed `@anthropic-ai/claude-code` CLI and `claude-code-feature-factory@0.15.1` under `/opt/mimir-claude`; incompatible with `MIMIR_WORKLINK_HOST=opencode`. |
 | `MIMIR_ENABLE_OPENCODE` | bool (`0`/`1`) | `0` | Image build arg: `1` installs pinned OpenCode and writes the root-owned installed marker. Runtime activation also requires selected trusted Cultivate; environment variables cannot override the built bit. Private daemon config is generated at service startup, never seeded from agent auth. |
 | `MIMIR_EXTRAS` | csv-list | `anthropic,discord,slack,mcp` | pip extras build arg (`mimir-agent[...]`) in the PyPI-mode Dockerfile. |
 | `MIMIR_QUOTA_POLL_ENABLED` | bool (`0`/`1`) | unset | Setup-generated compatibility marker for subscription routes. Provider-side polling is not implemented for all routes, so do not treat this marker alone as evidence that quota polling is active. |
+| `MIMIR_CULTIVATE_*` | setup env vars | unset | Unattended `mimir cultivate setup` defaults (including `MIMIR_CULTIVATE_BRANCH`, `MIMIR_CULTIVATE_GITHUB_TOKEN`, and `MIMIR_CULTIVATE_OTLP_ENDPOINT` / `MIMIR_CULTIVATE_OTLP_HEADERS` / `MIMIR_CULTIVATE_OTEL_SERVICE_NAME` / `MIMIR_CULTIVATE_TRACING_CAPTURE_CONTENT`); see [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent). |
 
 ### Coding prerequisites
 
-Coding stays disabled by default. Install Cultivate from the in-repo
-`plugins/cultivate` workspace member at the same commit as core
-(`uv sync --all-packages`; it is not published to an index) and set
-`MIMIR_PLUGINS=cultivate` in the supervisor process environment; an unselected
-or absent provider supplies no coding tools. For image builds, select Cultivate
-at build time with `--build-arg MIMIR_PLUGIN_SELECTION=cultivate` and
+Coding stays disabled by default. Install Cultivate (`mimir-cultivate`) from
+PyPI via `mimir cultivate setup` or from the in-repo `plugins/cultivate`
+workspace member (`uv sync --all-packages`), then set `MIMIR_PLUGINS=cultivate`
+in the supervisor process environment; an unselected or absent provider supplies
+no coding tools. For root image builds, select Cultivate at build time with
+`--build-arg MIMIR_PLUGIN_SELECTION=cultivate` and
 `--build-arg CHAINLINK_ARTIFACT_STAGE=chainlink-build` as described in
 [plugins](plugins.md#docker-image-assembly-and-services).
 `MIMIR_ENABLE_OPENCODE` is a build argument for the pinned daemon installation, not
@@ -1477,7 +1503,7 @@ pinned Git, and lease-root configuration/writability. Satisfy the entire list
 before retrying. Provisioning a lease root grants no general agent write
 authority over it or the live source checkout.
 
-With coding enabled, trusted heartbeat turns can use the typed Git tools for
+With Cultivate selected, trusted heartbeat turns can use the typed Git tools for
 checkout, conflict resolution, merge/rebase, revert, commit, and push. Raw shell
 policy is unchanged. Authority comes from a fresh GitHub snapshot of an open PR
 in a configured repository, authored by `MIMIR_GITHUB_SELF_LOGIN`; model tool
@@ -1486,7 +1512,7 @@ The server pins those fields and refuses incompatible cached scopes or changed
 heads with named reasons. Rebased publication uses an exact-head force-with-lease,
 not unrestricted force, with the existing protected-ref restrictions intact.
 
-When coding is enabled, the validated lease root is also derived into file-tool
+With Cultivate selected, the validated lease root is also derived into file-tool
 read scope automatically. Do **not** duplicate it in `MIMIR_FILE_TOOL_ROOTS`.
 Existing active-lease authorization and protected-file checks still apply; this
 does not add a general writable root. The startup `filesystem_read_scope` event

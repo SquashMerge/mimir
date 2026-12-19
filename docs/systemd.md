@@ -1,90 +1,93 @@
-# Running mimir under systemd (non-Docker / local host)
+# Running Mimir Under systemd
 
-The supported production deployment is Docker (`restart: unless-stopped` for
-auto-restart; see [`docs/watchdog.md`](watchdog.md) for liveness). This page
-covers the **non-Docker** path: running `mimir run` directly on a Linux host
-under systemd — the host-service equivalent of the Docker restart policy, with
-an operator notification on failure and **no watchdog sidecar required**.
+Run `mimir run` directly on a Linux host under systemd to get automatic restarts on failure and out-of-band crash notifications without Docker or a separate watchdog sidecar. (For container deployments, see [Docker deployment guide](docker.md).)
 
-> **macOS note:** systemd is Linux-only. On macOS the equivalent supervisor is
-> **launchd** (a `.plist` with `<key>KeepAlive</key><true/>`). The unit files
-> here won't load on macOS; ask if you want a launchd plist template.
+> **macOS:** systemd is Linux-only. On macOS, use `launchd` with `<key>KeepAlive</key><true/>`.
 
-## What you get
+## Failure recovery and alerting
 
-| | Mechanism |
+| Capability | Mechanism |
 |---|---|
-| **Restart on crash** | `Restart=on-failure` + `RestartSec` + a `StartLimit*` crash-loop cap |
-| **Notify on failure** | `OnFailure=mimir-alert@%n.service` → a oneshot that runs `mimir notify-restart` → ntfy / webhook |
-| **Notify on *unclean restart*** | the agent itself, on its next boot (the clean-shutdown marker — works under systemd *and* Docker; see [`docs/watchdog.md`](watchdog.md)) |
+| Restart on crash | `Restart=on-failure`, `RestartSec=5`, and `StartLimitIntervalSec`/`StartLimitBurst` crash-loop limits |
+| Failure-state alert | `OnFailure=mimir-alert@%n.service` runs `mimir notify-restart`, sending an alert via ntfy or webhook when the unit enters `failed` (typically after hitting the start limit), even if the service never comes back |
+| Unclean-restart notice | On next boot, Mimir checks its clean-shutdown marker and reports if the previous run died uncleanly (see [Liveness watchdog](watchdog.md)) |
 
-The two notify paths are complementary:
+To detect whole-host outages, pair systemd with an external uptime check polling `GET /health`.
 
-- **`OnFailure=`** fires the moment systemd sees the unit *fail* — even if the
-  process never comes back. This is the sidecar-free "death notice."
-- **The clean-shutdown marker** fires when the agent *does* come back and
-  reports that its previous run died uncleanly.
+## Install the unit files
 
-Neither catches "the whole host is down" — for that you still want an external
-monitor polling `GET /health` off-box (e.g. a hosted uptime check). See
-[`docs/watchdog.md`](watchdog.md).
+Templates live in [`deploy/systemd/`](../deploy/systemd/): `mimir.service` and `mimir-alert@.service`.
 
-## Install
+> **Required template edit on modern systemd:** in `deploy/systemd/mimir.service`, move `StartLimitIntervalSec=60`, `StartLimitBurst=5`, and `OnFailure=mimir-alert@%n.service` from `[Service]` into `[Unit]` so systemd enforces the crash-loop cap and triggers failure notifications.
 
-Files live in [`deploy/systemd/`](../deploy/systemd/). Edit `User=`,
-`MIMIR_HOME`, the `ExecStart` path, and `EnvironmentFile=` to match your
-install before enabling.
+### System-wide service (root)
 
-**System-wide (root):**
+Edit `User=`, `MIMIR_HOME`, `ExecStart=`, and `EnvironmentFile=` in both copied units to match your host paths:
 
 ```sh
 sudo cp deploy/systemd/mimir.service        /etc/systemd/system/
 sudo cp deploy/systemd/mimir-alert@.service /etc/systemd/system/
+# Edit paths, User=, and move StartLimit*/OnFailure= to [Unit], then:
 sudo systemctl daemon-reload
 sudo systemctl enable --now mimir
 ```
 
-**User-level (no root — runs as your login user):**
+### User-level service (no root)
+
+For `--user` units, make three edits to the copied files before enabling:
+1. Remove `User=mimir` from **both** `mimir.service` and `mimir-alert@.service` (systemd rejects `User=` in user units).
+2. Change `WantedBy=multi-user.target` to `WantedBy=default.target` in `mimir.service`.
+3. Move `StartLimitIntervalSec=`, `StartLimitBurst=`, and `OnFailure=` to `[Unit]` in `mimir.service`.
 
 ```sh
 mkdir -p ~/.config/systemd/user
 cp deploy/systemd/*.service ~/.config/systemd/user/
+# Apply the edits above, then:
 systemctl --user daemon-reload
 systemctl --user enable --now mimir
-# survive logout:  sudo loginctl enable-linger "$USER"
+# Keep running after logout:
+sudo loginctl enable-linger "$USER"
 ```
 
-## Configuration
+## Configure alert sinks
 
-`EnvironmentFile=` carries the same variables you'd put in `compose.env`:
-the model credential (`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` + token),
-plus the alert sinks the notifier needs:
+Point `EnvironmentFile=` at the same `.env` file holding your model credentials, and set at least one notification sink for `mimir notify-restart`:
 
-- `NTFY_TOPIC` — ntfy.sh topic, and/or
-- `MIMIR_WATCHDOG_WEBHOOK_URL` — a generic `{"text": ...}` webhook (Slack
-  incoming-webhook / PagerDuty intake / custom).
+- `NTFY_TOPIC` — ntfy.sh topic name.
+- `MIMIR_WATCHDOG_WEBHOOK_URL` — generic `{"text": "..."}` webhook endpoint (Slack incoming webhook, PagerDuty, or custom).
 
-Without at least one sink, `mimir notify-restart` runs but has nowhere to send.
+If neither variable is set, `mimir notify-restart` exits cleanly without sending an alert.
 
-## Verify
+## Verify restart and alerting
+
+Check automatic restart and `OnFailure=` alerting separately. With
+`Restart=on-failure`, a single crash restarts Mimir without entering systemd's
+`failed` state, so `OnFailure=` does **not** fire — it triggers only when the
+unit enters `failed`, typically after hitting `StartLimitBurst`.
 
 ```sh
 systemctl status mimir
-journalctl -u mimir -f                 # follow logs
+journalctl -u mimir -f
 
-# Acceptance test — kill it hard and confirm: it restarts AND you get an alert.
+# 1. Confirm automatic restart after a single crash (does not trigger OnFailure=):
 sudo systemctl kill -s KILL mimir
-#   → systemd restarts the unit (Restart=on-failure)
-#   → OnFailure fires mimir-alert@ → ntfy/webhook "service failed"
-#   → on the next boot the agent posts "restarted after an unclean shutdown"
+
+# 2. Verify the notifier directly (or test OnFailure= with a disposable unit that hits its start limit):
+sudo systemctl start mimir-alert@mimir.service
 ```
 
-## How this maps to the Docker deployment
+Expected results: step 1 confirms systemd restarts Mimir (`Restart=on-failure`)
+and Mimir logs an unclean-restart notice on next boot; step 2 confirms
+`mimir-alert@mimir.service` delivers a notification to your configured ntfy or
+webhook sink (use `systemctl --user start mimir-alert@mimir.service` for user
+units).
 
-| Concern | systemd (this doc) | Docker |
+## Comparison with Docker deployment
+
+| Concern | systemd (host) | Docker |
 |---|---|---|
 | Restart on exit | `Restart=on-failure` | `restart: unless-stopped` |
-| PID 1 / zombie reaping | systemd | `tini` |
-| Notify on failure | `OnFailure=` oneshot | clean-shutdown marker on next boot (+ autoheal/host monitor) |
-| Detect a *wedge* | `mimir watchdog` (beat absence) or a host `/health` monitor | same |
-| Recover a *wedge* | n/a — systemd won't restart a live-but-hung process either | autoheal sidecar / external kill |
+| PID 1 / zombie reaping | systemd | `s6-overlay` |
+| Notify on failure | `OnFailure=` oneshot (`mimir notify-restart`) | Clean-shutdown marker on next boot + in-container `mimir watchdog` |
+| Detect a wedged loop | `mimir watchdog` (cron/service) or external `/health` monitor | In-container s6 `mimir watchdog` or external `/health` monitor |
+| Recover a wedged loop | `mimir watchdog --restart-on-stale` (or external kill) | In-container s6 `mimir watchdog --restart-on-stale` (restarts the agent in place) |

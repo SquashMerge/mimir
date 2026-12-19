@@ -160,7 +160,7 @@ def test_topology_daemon_contract() -> None:
 
 
 def test_timing_contract() -> None:
-    for text in ["bounded to 5 seconds", "bounded to 12 seconds", "no duration limit", "2, 1, and 1 seconds", "waits 1 second for SSH", "terminates and waits 2 seconds", "kills and waits 1 second"]:
+    for text in ["bounded to 5 seconds", "bounded to 30 seconds", "no duration limit", "2, 1, and 1 seconds", "waits 1 second for SSH", "terminates and waits 2 seconds", "kills and waits 30 seconds"]:
         assert text in DOCS
 
 
@@ -340,11 +340,11 @@ def test_hands_and_filesystem_contract() -> None:
         "Native Mimir tools operate on the daemon host",
         "Mimir Hands operates with the local client's user authority",
         "`hands_read` and `hands_edit` are confined",
-        "This is lexical path confinement only",
+        "checked lexically against the session `cwd`",
         "`fs` and `terminal` capabilities but never calls them",
         "`additionalDirectories`",
         "`hands_shell` and `hands_python` use OS-level filesystem confinement by default",
-        "a symlink inside the cwd pointing outside it is still followed",
+        "refuses any symlink target outside `cwd` unless approved via",
         "one lazy subprocess and in-memory namespace per canonical project directory",
         "str(Path(cwd).resolve())",
         "single session owner until release",

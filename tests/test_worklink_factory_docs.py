@@ -73,7 +73,6 @@ def test_current_factory_admission_claims_match_runtime_version() -> None:
     assert unused_defaults == {
         "defaults.epic_branch_prefix",
         "defaults.max_review_retries",
-        "defaults.max_claim_attempts",
     }
     assert "`defaults.reviewer_backend`" not in configuration
     assert (

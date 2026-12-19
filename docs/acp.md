@@ -2,7 +2,7 @@
 
 ## Experimental status
 
-**ACP and Hands are experimental in 0.9.x.** Do not depend on them for
+**ACP and Hands are experimental in 1.0.** Do not depend on them for
 multi-client access, filesystem sandboxing, or durable Python state. Current
 operator-visible limits are:
 
@@ -49,12 +49,13 @@ operator-visible limits are:
   protected-read filtering. Validate a read-policy change using a non-admin
   identity on a non-ACP surface, not through an ACP client.
 - **ACP enforces authorization.** `mimir/acp/agent.py` deliberately sets
-  `enforce=True` as an enforced canary. It is currently the only surface with
-  that unconditional override; other surfaces record shadow decisions under
-  the shipped default unless global enforcement is explicitly enabled. When
-  a refusal appears only in ACP, inspect the authorization decision rather
-  than assuming the client is broken. Admin status and client permission do
-  not bypass information-flow controls. See the [authorization reference](authorization.md).
+  `enforce=True` for every ACP turn (alongside isolated `handoff_public_action`
+  turns in `mimir/agent.py`); ordinary interactive chat, web UI, scheduled, and
+  poller turns record shadow decisions under the shipped default unless global
+  enforcement is explicitly enabled. When a refusal appears only in ACP, inspect
+  the authorization decision rather than assuming the client is broken. Admin
+  status and client permission do not bypass information-flow controls. See the
+  [authorization reference](authorization.md).
 
 ## Quick start: get a first response in JetBrains
 
@@ -112,6 +113,10 @@ printed by `command -v uvx` and replacing `PROFILE` with the profile name:
 {"default_mcp_settings":{"use_idea_mcp":false,"use_custom_mcp":false},"agent_servers":{"mimir":{"command":"/absolute/path/to/uvx","args":["mimir-agent==1.0.0rc35","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
 ```
 
+If `mimir-agent` is already installed locally (for example in a dedicated
+virtualenv), you can point `"command"` at that absolute `mimir` (or
+`mimir-agent`) binary with `"args": ["acp"]` instead of invoking `uvx`.
+
 Success means the editor lists Mimir, authentication completes, a session
 opens, Mimir answers a prompt, and any invoked tools render with semantic
 titles.
@@ -132,7 +137,7 @@ One already-running `mimir run` daemon owns the brain and its `AgentRuntimeBundl
 
 ACP is enabled only when `MIMIR_ACP_ENABLED` is explicitly truthy and is disabled when the variable is unset, blank, or false. Unrecognised values fail startup. The daemon listens at `$MIMIR_HOME/.mimir/acp/daemon.sock`. The `.mimir/acp` directory is owned by the daemon UID with mode `0700`; the socket is owner-only with mode `0600`.
 
-stdin and stdout carry UTF-8 JSONL ACP frames only. stdout is reserved before command imports and diagnostics go to stderr. Local socket and relay connection attempts are bounded to 5 seconds. SSH process creation and establishment are bounded to 12 seconds. Once established, a session has no duration limit. Cleanup uses writer drain, close, and abort bounds of 2, 1, and 1 seconds within a 5-second force-close bound, then waits 1 second for SSH, terminates and waits 2 seconds, and kills and waits 1 second.
+stdin and stdout carry UTF-8 JSONL ACP frames only. stdout is reserved before command imports and diagnostics go to stderr. Local socket and relay connection attempts are bounded to 5 seconds. SSH process creation is bounded to 30 seconds (with SSH `ConnectTimeout=10`). Once established, a session has no duration limit. Cleanup uses writer drain, close, and abort bounds of 2, 1, and 1 seconds within a 5-second force-close bound, then waits 1 second for SSH, terminates and waits 2 seconds, and kills and waits 30 seconds.
 
 ## Profiles and credentials
 
@@ -304,26 +309,26 @@ this is a deliberate scope decision, not a missing client selector.
 
 The reasons are grounded in the current implementation:
 
-- [The ACP agent](../mimir/acp/agent.py) creates and loads session records without
+- The ACP agent (`mimir/acp/agent.py`) creates and loads session records without
   model selections and sends prompts to `self._bundle.agent.run_turn`.
-  [The core Agent](../mimir/agent.py) caches its model in `_agent_model` and its
+  The core Agent (`mimir/agent.py`) caches its model in `_agent_model` and its
   compiled graph in `_agent`; `_build_agent_if_needed` can rebuild the graph
   while reusing the model. These are shared by sessions using the server
   runtime's core Agent, not strictly process-global variables or session-owned
   choices. `resolve_model_from_config` reads `MIMIR_MODEL_SPEC` or server config,
   not an ACP session selection.
-- [The provider registry](../mimir/providers.py) describes routing families,
+- The provider registry (`mimir/providers.py`) describes routing families,
   not an enumerable menu of supported model IDs. `provider_for_model_name`
   matches prefixes and falls back for unknown names; this does not guarantee
   those names are available. A finite client selector would need a separate,
   server-approved model catalogue.
-- [SessionStore._validate_payload](../mimir/acp/session_store.py) accepts exactly
+- `SessionStore._validate_payload` (`mimir/acp/session_store.py`) accepts exactly
   `schema_version`, `session_id`, `thread_id`, `owner_principal`, `lifecycle`, and
   `replayability`, with schema version `1`. There is no model or policy-posture
   field. Persisting a selection in this metadata would require a versioned
   schema migration, not simply adding a field.
 - Production `mimir/acp/` has no `configOptions` or `config_option` path to
-  preserve. [test_agent_exposes_no_out_of_scope_handlers](../tests/test_acp_agent.py)
+  preserve. `test_agent_exposes_no_out_of_scope_handlers` (`tests/test_acp_agent.py`)
   explicitly forbids `set_config_option`; the omission is already enforced.
 
 These constraints do not make safe options impossible, but adopting them would
@@ -349,13 +354,24 @@ from a cached `allow_session` grant. Clear advances the ingest boundary and
 revokes existing wrapper grants; the next Hands call needs a fresh human
 permission response. See [ingest acknowledgement](authorization.md#ingest-acknowledgement).
 
-**Behavior change in 0.9.0:** the previous `client-file:*` grant permitted
-Hands file access to any path on the operator's machine that the client user
-could access. The grant now comes from the session cwd. If an old workflow
-receives an outside-cwd refusal, open a session rooted at the intended project;
-do not rely on a symlink escape as isolation.
+Hands file access is scoped to the session `cwd` rather than the entire client
+filesystem. If a workflow receives an outside-cwd refusal, open a session rooted
+at the intended project or approve the target through `hands_request_scope`.
 
-Native Mimir tools operate on the daemon host. Mimir Hands operates with the local client's user authority. `hands_read` and `hands_edit` are confined to the session's bound `cwd`: relative paths are normalized against it, and absolute paths outside it (including sibling directories) are refused. This is lexical path confinement only. The daemon cannot resolve symlinks on the client's filesystem; a symlink inside the cwd pointing outside it is still followed. Admins should scope a directory whose content and symlinks they trust. Successful cwd reads retain their source and originating-channel labels but no longer add untrusted active ingest. They do not clear taint from URLs, forge results, messages, or other untrusted sources.
+Native Mimir tools operate on the daemon host.
+Mimir Hands operates with the local client's user authority.
+`hands_read` and `hands_edit` are confined by two layers: on the daemon side
+(`mimir/tools/client_provider.py`), paths are checked lexically against the session `cwd`
+(relative paths are normalized against it and out-of-cwd paths are refused
+because the daemon cannot inspect client symlinks); on the client proxy side
+(`mimir/acp/hosted.py`), the local hosted provider resolves canonical targets
+with no-follow directory descriptors and
+refuses any symlink target outside `cwd` unless approved via
+`hands_request_scope` (note that `hands_edit` currently requires a canonical
+absolute path for external targets on the proxy, which the daemon's lexical
+`cwd` check rejects). Successful `cwd` reads retain their source and
+originating-channel labels without adding untrusted active ingest, and never
+clear taint from URLs, forge results, messages, or other untrusted sources.
 
 `hands_shell` and `hands_python` use OS-level filesystem confinement by default. It is mandatory when the backend is available. Only an unavailable backend permits the separately approved fallback described below. Their confined child processes start in the session cwd and can access its descendants, operator-approved extra files or directories and their descendants, and narrowly required runtime paths. The tools take command/code strings rather than paths, so argument checks alone cannot enforce this boundary. Use `hands_request_scope` to request additional paths before execution. Their output remains untrusted active ingest, so a shell result can still cause the next granted shell call to prompt. Operator consent does not declassify that output. Mimir tolerates advertised ACP client `fs` and `terminal` capabilities but never calls them. `additionalDirectories` and arbitrary provider profiles are rejected.
 
@@ -462,11 +478,20 @@ contents. Scope outcomes use the existing `acp_permission_outcome` event name,
 written as bounded JSON records to the local proxy's stderr. These records do
 not use ACP stdout and are not persisted in the daemon journal. A rejected path is final for that session: do not request or retry it.
 
-Approval affects the next shell call. It restarts the persistent Python kernel,
-losing REPL variables and state; the approval prompt states that cost. Approved
-paths are session-local and disappear with the session. This does not widen
-`hands_read` or `hands_edit`, clear ingest labels, acknowledge taint, or grant
-trusted host execution. Those gates remain separate.
+Approval affects the next shell call and lets `hands_read` follow an in-cwd
+symlink to its approved external target. It restarts the persistent Python
+kernel, losing REPL variables and state; the approval prompt states that cost.
+Approved paths are session-local and disappear with the session. Approval does
+not bypass the daemon's lexical `cwd` check for `hands_edit`, clear ingest
+labels, acknowledge taint, or grant trusted host execution. Those gates remain
+separate.
+
+The resolved-target symlink refusal is enforced by Mimir's local hosted provider
+(`mimir/acp/hosted.py`), not by the daemon. Because the daemon admits any client
+provider whose tools match the `MIMIR_HANDS_V1` names and schemas rather than
+verifying provider identity (`mimir/acp/agent.py`), a non-default provider is
+bounded only by the daemon's lexical `cwd` check and may still follow a symlink
+inside `cwd` to an external target.
 
 Empty or surprising output may be genuine or caused by confinement. Programs can
 swallow permission errors; absence of output is not proof of denial. Diagnostics
