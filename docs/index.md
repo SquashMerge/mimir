@@ -9,14 +9,14 @@ Use this index to find the right guide for deploying, operating, securing, exten
 ### Deployer (first install)
 1. [README](../README.md) — install packages, initialize a home, and start your first run.
 2. [Docker deployment guide](docker.md) *or* [Non-Docker deployment guide](mimir-nondocker-guide.md) — container setup or host tools and services.
-3. [Configuration reference](configuration.md) — environment variables and YAML settings.
-4. [Credentials and rotation](credentials.md) — verify and rotate keys safely.
+3. [Chat bridges, MCP servers, and optional skills](bridges-and-mcp.md) — connect Discord, Slack, MCP servers, and opt-in skills.
+4. [Configuration reference](configuration.md) & [Credentials](credentials.md) — tune settings and verify or rotate keys.
 
 ### Operator (day-2 operations)
-1. [Web UI authentication](web-ui-auth.md) — sign in, manage keys, and lock down bindings.
-2. [Memory doctor](memory-doctor.md) & [SAGA recall health](saga.md) — check memory health and re-embed offline.
-3. [Graceful restarts](graceful-restart.md) & [Liveness watchdog](watchdog.md) — deploy without dropping turns and alert on stalls.
-4. [ACP editor integration](acp.md) — connect JetBrains, Zed, or VS Code to your daemon.
+1. [CLI reference](cli-reference.md) — every `mimir` subcommand and flag.
+2. [Web UI authentication](web-ui-auth.md) — sign in, manage keys, and lock down bindings.
+3. [Memory doctor](memory-doctor.md) & [SAGA recall health](saga.md) — check memory health and re-embed offline.
+4. [Graceful restarts](graceful-restart.md) & [Liveness watchdog](watchdog.md) — deploy without dropping turns and alert on stalls.
 
 ### Cultivate / Worklink operator
 1. [Plugins and Cultivate setup](plugins.md) — install, configure, and upgrade a Cultivate coding agent.
@@ -51,6 +51,8 @@ Use this index to find the right guide for deploying, operating, securing, exten
 | Document | Summary |
 |---|---|
 | [Docker deployment guide](docker.md) | Deploying Mimir in Docker with `mimir scaffold-docker`, root `Dockerfile` provenance builds, and Cultivate's `mimir cultivate setup`. |
+| [Chat bridges, MCP servers, and optional skills](bridges-and-mcp.md) | Setting up Discord, Slack Socket Mode, stdio MCP servers, and core optional skills (`gmail-poller`, `social-cli`, `dependency-advisory-watch`, `gepa`). |
+| [CLI reference](cli-reference.md) | Complete reference for core `mimir`, `mimir acp`, `mimir cultivate`, and `mimir worklink` commands and flags. |
 | [Configuration reference](configuration.md) | Environment variables, channel scoping, heavy-run lanes, `worklink.yaml`, `repositories.yaml`, and Docker build args. |
 | [Non-Docker deployment guide](mimir-nondocker-guide.md) | Host installation, required system tools, `MIMIR_HOME`, embeddings and reindexing, `MIMIR_FILE_TOOL_ROOTS`, and service wiring. |
 | [Credentials and rotation](credentials.md) | Credential inventory by rotation cost (Types A–D), verification probes (`mimir verify-cred[s]`), named web keys, and `mimir rotate`. |

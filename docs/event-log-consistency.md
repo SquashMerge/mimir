@@ -1,74 +1,35 @@
-# Event-log read consistency
+# Event-Log Read Consistency
 
-Audit for #1698 / PR #2023 (2026-09-13).
+This contributor reference documents the concurrency and read-consistency contract for `EventLogger` (`logs/events.jsonl`) and the shared pytest read barrier.
 
-## Contract
+## Write path contract
 
-`EventLogger.log_sync` is a synchronous *API*, not an on-loop durability
-barrier. On an event-loop thread it queues best-effort telemetry; off-loop it
-waits for the accepted write. Overflow can drop a record. `await log_event`
-waits for its own append, not all previous sync submissions. Durable/security
-records use `log_durable_event_sync`, with propagated failures and fsync.
+- **`EventLogger.log_sync`** is a synchronous API, **not** an on-loop durability barrier. Called on an event-loop thread, it queues best-effort telemetry onto a background worker (queue overflow can drop records); called off-loop, it waits for the accepted write.
+- **`await log_event`** waits for its own append, not for earlier queued `log_sync` calls.
+- **`log_durable_event_sync`** is required for security or durability-sensitive records (propagates failures and `fsync`s).
 
-A read-after-write dependency on queued telemetry must explicitly await
-`asyncio.to_thread(logger.flush_sync)` before reading. A synchronous consumer
-already running off-loop may call `logger.flush_sync()` directly. This drains
-accepted sync submissions in this process, not other processes or future
-submissions, and cannot resurrect dropped records. It does not invalidate a
-`JsonlSnapshot` cache. Do not add a global production flush to Path.open,
-_jsonl_tail, or JsonlSnapshot: a dashboard read must not stall the event loop
-behind a contended logger, and the writer itself uses these primitives.
+When code has a genuine read-after-write dependency on queued `log_sync` records, explicitly drain first via `await asyncio.to_thread(logger.flush_sync)` (or `logger.flush_sync()` when already off-loop). Flushing drains accepted in-process submissions only, cannot recover dropped records, and does not invalidate `JsonlSnapshot` caches. Never add a global production flush to `Path.open`, `_jsonl_tail`, or `JsonlSnapshot` — dashboard reads must not stall the event loop behind a contended logger.
 
-## Reader-first inventory and disposition
+Accepted `log_sync` records are FIFO with each other, not with independent `log_event` or `log_durable_event_sync` writers. Any cursor or state transition requiring exact visibility must use an awaited/durable path or its own authoritative state.
 
-Search both literal `events.jsonl` and aliases (`events_log`, `events_path`,
-`get_events_path`, `iter_window_records`, `tail_jsonl_records`). A literal match
-is not automatically a read: config declarations, comments and writers are
-also returned. Conversely tests use custom filenames and `logger._path`.
+## Reader consistency dispositions
 
-| Reader family | Consistency requirement / disposition |
-| --- | --- |
-| `web_ui`, `ops_dashboard`, `usage_history` | Observational snapshots. Queued sink-denial, model-callback and background-failure telemetry may appear on the next request. No security decision is reconstructed from these logs; harness egress returns its decision independently of logging. No blanket drain added. |
-| `agent`, `budget`, `usage_stats`, `poller_budget` | Windowed prompt/accounting reads; snapshots may lag. The agent's cost/off-pace emissions are deferred events, not the callback sync queue. Quota enforcement uses the rate-limit store, not quota-event visibility. Missing latest best-effort telemetry is not permission to spend or send. |
-| `feedback` including escalation and cross-turn loop scans | Reads windowed telemetry and may emit dedup records through log_event_sync. The agent invokes recent_prompt_block via asyncio.to_thread, so those emissions retain off-loop completion. Cross-turn input send_message_sent and turn outcomes use awaited logging. Cached snapshots and concurrent readers do not provide a transactional once-only guarantee; this PR does not claim one. |
-| `poller_recovery`, `pollers` | Recovery watermarks are correctness-sensitive. Agent terminal turn_completed/turn_failed records use awaited log_event, not queued log_event_sync. Recovery advances over handled outcome timestamps, not wall-clock now. Do not convert these outcome writes to queued telemetry. |
-| `ntfy` scheduler-health reader, `health_probe` | Scheduler tick/suppression and bind-mount stale records use the awaited path. health_probe awaits the stale record before fsync/restart. Their evidence is not a queued sync callback. |
-| `resend_nudge` / agent no-send count | Windowed historical count; agent explicitly adds its current not-yet-emitted occurrence. No dependency on an immediate sync append. |
-| `reflection/applied_audit`, `reflection/introspection_report`, `loops_cmd`, `viability_metrics`, `memory_doctor`, `feedback_cmd`, predictions CLI | Historical reports / CLI scans. These are not same-loop enqueue-then-assert consumers. CLI feedback emit runs off-loop and retains completion. Reports can lag live best-effort telemetry. |
-| `event_logger` retention/startup reads | Writer-internal reads; must never wait for the writer queue from inside that queue. Locks continue to serialize append/trim. |
-| `jsonl_snapshot`, `_jsonl_tail` | Shared reader mechanisms, not consistency authorities. Keep free of hidden writer waits. |
+| Reader family | Consistency requirement |
+|---|---|
+| `web_ui`, `ops_dashboard`, `usage_history` | Observational snapshots; queued telemetry may appear on the next request. Security decisions never read from these logs. |
+| `agent`, `budget`, `usage_stats`, `poller_budget` | Windowed prompt/accounting reads; snapshots may lag. Quota enforcement uses `RateLimitStore`, not `events.jsonl`. |
+| `feedback` (escalation and cross-turn loop scans) | `recent_prompt_block` runs via `asyncio.to_thread` (off-loop completion). `send_message_sent` and turn outcomes use awaited logging. |
+| `poller_recovery`, `pollers` | Correctness-sensitive watermarks. Terminal `turn_completed` / `turn_failed` writes use awaited `log_event`; never convert them to `log_sync`. |
+| `ntfy` scheduler health, `health_probe` | Tick/suppression and bind-mount stale records use awaited writes (`health_probe` awaits before `fsync`/restart). |
+| `resend_nudge` / no-send count | Windowed historical count plus the agent's current in-memory occurrence; no immediate append dependency. |
+| Reflection, `loops`, `viability-report`, `memory doctor`, `feedback`, `predictions` CLIs | Historical reports and off-loop CLI scans; may lag live best-effort telemetry. |
+| `event_logger` retention/startup reads | Writer-internal reads; locks serialize append/trim and must never wait on the writer queue from inside that queue. |
+| `jsonl_snapshot`, `_jsonl_tail` | Shared read primitives; keep free of hidden writer waits. |
 
-Accepted sync records are FIFO **with each other**, not with the independent
-awaited/durable writers. Occurrence timestamps need not match append order.
-Window readers already have chronological-tail assumptions (recovery has a
-scan grace interval); a long sync backlog can make observational counts late
-or incomplete. This is a best-effort telemetry limitation, not an exact audit
-ledger. Any new cursor or state transition relying on these queued records
-must instead use an awaited/durable path or its own authoritative state.
+## Test read barrier (`_event_log_read_barrier`)
 
-## Tests: enforce at observation, not at individual call sites
+`tests/isolation_fixtures.py::_event_log_read_barrier` (re-exported via `tests/conftest.py`) tracks every `EventLogger` constructed during a test and drains its FIFO before main-test-thread calls to `Path.open`, built-in `open`, and `Path.stat` on owned paths.
 
-`tests/conftest.py::_event_log_read_barrier` tracks every EventLogger constructed
-by the test, including non-singletons and custom filenames. It drains the FIFO
-before test-thread `Path.open` (therefore read_text/read_bytes), builtin `open`,
-and `Path.stat` (therefore exists and the JSONL tail reader's early-missing
-check). This fixes the class of immediate JSONL assertions rather than only
-files that happened to fail. A teardown-only fixture would run too late.
-
-This is intentionally a **test-only synchronous observation boundary**. It
-does not replace log_sync with a blocking implementation. Worker threads
-bypass interception to avoid writer self-deadlock. Reads delegated to worker
-threads, raw os.open/io.open calls, child processes, and already-open handles
-must use an explicit barrier when asserting a queued write. Literal-file scans
-alone cannot establish those dependencies.
-
-`test_event_logger.py` is exempt because queue/overflow tests deliberately
-inspect undrained state under held locks; those tests retain explicit off-loop
-barriers. The harness egress contention test still exercises real queued
-logging: its loop-progress assertions occur before any read barrier.
-
-The parameterized regression in `test_background_tasks.py` holds the append
-worker behind a threading event and verifies text, bytes, Path.open, builtin
-open, exists and tail observations on a custom filename. Without the shared
-barrier these observations run before the timer releases the writer. No
-production logger behavior is monkeypatched to synchronous completion.
+- Production `log_sync` remains asynchronous — never patch it back to inline I/O to fix a test.
+- Worker threads bypass interception to prevent writer self-deadlock. Reads from worker threads, raw `os.open`/`io.open`, child processes, or already-open descriptors require an explicit `flush_sync()` barrier.
+- `tests/test_event_logger.py` opts out so queue/overflow contract tests can inspect undrained state under held locks.
