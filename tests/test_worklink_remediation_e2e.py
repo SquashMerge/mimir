@@ -179,9 +179,11 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     await scheduler._fire_poller(poller_name=config.name)
     assert selected_policy_registry() is core_policy_registry()
 
-    [(event, enqueue_policy)] = captured
-    assert enqueue_policy is core_policy_registry()
-    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"])
+    event = None
+    if captured:
+        [(event, enqueue_policy)] = captured
+        assert enqueue_policy is core_policy_registry()
+    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"], repo=repo)
 
 
 @pytest.mark.asyncio
@@ -193,8 +195,21 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
 async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case):
     fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch, case)
     event = fire.event
-    bindings = event.repo_pr_action_scope or ()
     deliveries = fire.home / ".mimir" / "cultivate" / "pr-control" / "triage-deliveries-v1.json"
+    if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory", "untrusted_author", "own_feedback"}:
+        assert event is None
+        assert not deliveries.exists()
+        logs = fire.home / "logs" / "events.jsonl"
+        [notice] = [
+            record for record in map(json.loads, logs.read_text().splitlines())
+            if record["type"] == "pr_remediation_fresh_handoff_required"
+        ]
+        assert notice["operator_visible"] is True
+        assert (notice["repository"], notice["number"], notice["github_event_type"]) == (fire.repo, 7, "pr_review")
+        return
+
+    assert event is not None
+    bindings = event.repo_pr_action_scope or ()
     if case != "configured":
         assert all(binding.candidate_id is None for binding in bindings)
         assert "PR triage candidate ID" not in event.content
@@ -203,8 +218,6 @@ async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case)
             [binding] = bindings
             # Only a definitive target mismatch completes discovery on this actionable review.
             assert binding.discovery_complete
-        if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory"}:
-            assert event.content.startswith("PR triage deferred:")
         return
 
     [binding] = bindings
