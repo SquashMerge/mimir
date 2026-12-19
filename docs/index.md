@@ -8,7 +8,7 @@ Use this index to find the right guide for deploying, operating, securing, exten
 
 ### Deployer (first install)
 1. [README](../README.md) — install packages, initialize a home, and start your first run.
-2. [Non-Docker deployment guide](mimir-nondocker-guide.md) — host tools, embeddings, and file-tool roots.
+2. [Docker deployment guide](docker.md) *or* [Non-Docker deployment guide](mimir-nondocker-guide.md) — container setup or host tools and services.
 3. [Configuration reference](configuration.md) — environment variables and YAML settings.
 4. [Credentials and rotation](credentials.md) — verify and rotate keys safely.
 
@@ -50,6 +50,7 @@ Use this index to find the right guide for deploying, operating, securing, exten
 
 | Document | Summary |
 |---|---|
+| [Docker deployment guide](docker.md) | Deploying Mimir in Docker with `mimir scaffold-docker`, root `Dockerfile` provenance builds, and Cultivate's `mimir cultivate setup`. |
 | [Configuration reference](configuration.md) | Environment variables, channel scoping, heavy-run lanes, `worklink.yaml`, `repositories.yaml`, and Docker build args. |
 | [Non-Docker deployment guide](mimir-nondocker-guide.md) | Host installation, required system tools, `MIMIR_HOME`, embeddings and reindexing, `MIMIR_FILE_TOOL_ROOTS`, and service wiring. |
 | [Credentials and rotation](credentials.md) | Credential inventory by rotation cost (Types A–D), verification probes (`mimir verify-cred[s]`), named web keys, and `mimir rotate`. |

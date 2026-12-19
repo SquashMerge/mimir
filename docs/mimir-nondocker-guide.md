@@ -1,65 +1,48 @@
-# Running mimir outside Docker — setup & troubleshooting
+# Running Mimir Outside Docker
 
-mimir is normally run in a container, where the Python version, system tools,
-filesystem layout, and a fixed `MIMIR_HOME=/mimir-home` are all guaranteed.
-Running it directly on a host is fully supported, but a few things the container
-sets up for you have to be installed/configured by hand. This guide covers the
-install, the host packages mimir shells out to, the configuration that bites
-off-Docker, and how to run it as a long-lived service.
-
-Most of the confusing *symptoms* trace back to a handful of root causes: (1) the
-agent home not being explicit, (2) the embedding provider silently failing over
-to a local model, and (3) a host tool the agent expects (e.g. `ripgrep`) not
-being installed. Fix those and the rest mostly clears.
+You can run Mimir directly on Linux or macOS without Docker. Because containers pre-install host binaries and fix `MIMIR_HOME` (`/home/mimir/agent` in the root `Dockerfile`, or `/mimir-home` in `mimir scaffold-docker`; see [Docker deployment guide](docker.md)), a host deployment requires setting up Python, system tools, an explicit local home directory, and process supervision yourself.
 
 ---
 
-## 1. Install — the package, Python, and system tools
+## 1. Install Python, Mimir, and host tools
 
-### Python + the package
+### Install Mimir from PyPI
 
-mimir requires **Python 3.11+** (CI runs 3.11 and 3.12). Install from PyPI with
-the model-provider extra(s) you'll use:
+Mimir requires **Python 3.11+**. Install the model-provider extra that matches the model you plan to run:
 
 ```bash
-pip install "mimir-agent[anthropic]"        # or [openai], [codex-plus]; add [discord,slack,mcp] as needed
-mimir setup --home ~/mimir-home             # seed dirs, skills, scheduler.yaml, .env, API key
+# Default model (codex-plus:gpt-5.6-luna):
+pip install "mimir-agent[codex-plus]"       # add discord,slack,mcp as needed
+mimir setup --home ~/mimir-home
+mimir run --home ~/mimir-home
+
+# Anthropic API key path (pass --model to match the [anthropic] extra):
+pip install "mimir-agent[anthropic]"
+mimir setup --home ~/mimir-home --model claude-sonnet-4-6
 mimir run --home ~/mimir-home
 ```
 
-See the [README Quickstart](../README.md#quickstart) for the full extras table,
-the Claude Max (OAuth subprocess) path, and alternative providers
-(Minimax/Kimi). For a development checkout, `uv sync --extra dev`.
+Without `--model`, `mimir setup` writes `MIMIR_MODEL_SPEC=codex-plus:gpt-5.6-luna`, which requires the `[codex-plus]` extra. See the [README Quickstart](../README.md#quickstart) for the full extras table, Claude Max setup, and Anthropic-compatible providers. From a source checkout, run `uv sync --extra dev`.
 
-### Coding (the Cultivate plugin)
+### Enable the optional Cultivate coding plugin
 
-Coding is not in the PyPI package. Cultivate installs from the in-repo
-`plugins/cultivate` workspace member, at the same commit as core, so run from a
-source checkout: `uv sync --all-packages --extra <extras>` (a plain `uv sync`
-removes it), then export `MIMIR_PLUGINS=cultivate` in the shell or service
-unit that starts mimir — not in `<home>/.env`. **Upgrading a deployment that
-used `MIMIR_CODING_ENABLED`?** Follow
-[upgrading a coding deployment](plugins.md#upgrading-a-coding-deployment); without
-it the agent boots core-only and logs a `CODING IS DISABLED` warning.
+Repository coding tools live in the optional Cultivate plugin (`mimir-cultivate`), published on PyPI at matching versions alongside `mimir-agent`. In a source checkout, install it with `uv sync --all-packages --extra <extras>` (a plain `uv sync` removes it).
 
-### System tools mimir uses
+Export `MIMIR_PLUGINS=cultivate` in your shell or service unit — never in `<home>/.env`, where `MIMIR_PLUGINS` is ignored. For guided Docker deployments, run `mimir cultivate setup` (see [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent)). If migrating from the retired `MIMIR_CODING_ENABLED` flag, see [Upgrading a coding deployment](plugins.md#upgrading-a-coding-deployment).
 
-The container image installs these for you; off-Docker you install them with
-your OS package manager. The agent's tools and pollers **shell out** to some of
-them, so a missing tool shows up as an autonomous "command not found" error or
-(for `ripgrep`) a silent performance cliff.
+### Install host CLI tools
 
-| Tool | Needed? | What mimir uses it for |
+Mimir shells out to several host tools. Missing tools cause autonomous command-not-found errors or slow fallbacks:
+
+| Tool | Requirement | Purpose |
 |---|---|---|
-| **`ripgrep`** (`rg`) | **Strongly recommended** | Backs the agent's file-search / `grep` tool — fast, GIL-free, and `.gitignore`-aware. Without it the tool falls back to a pure-Python directory walk that, on a large tree, runs for *minutes* and can starve the event loop into an unhealthy restart. Effectively required if you set `MIMIR_FILE_TOOL_ROOTS` (§4) to a big repo. |
-| **`git`** | Recommended | Git-backed skills/pollers (chainlink, worklink, github) and the `memory/core/*` + `prompts/*` proposal-PR flow. |
-| **`jq`** | Recommended | JSON/JSONL parsing in pollers, skill bodies, and operational/debug shell workflows. |
-| **`poppler-utils`** | Optional | PDF text extraction in the reading-queue / ingest pipeline. |
-| **`tesseract-ocr`** + `tesseract-ocr-eng` | Optional | OCR for scanned/image PDFs in the same pipeline. |
-| **Node.js 20+** + `npm` | Optional (source installs only) | Building the React web console (`npm run build`). PyPI installs, the root Dockerfile image, and `scaffold-docker --mode pypi` ship the bundle **prebuilt**. The default workspace scaffold builds it on startup only when absent and preserves it across restarts — see §5. |
-| coding/model CLIs (`opencode-ai`, `@anthropic-ai/claude-code`) | Optional | OpenCode powers `spawn_open_code`. Claude Code is the runtime for the `claude-code:*` model provider; install `mimir-agent[claude-code]` for its Python adapter and provide the CLI separately. The `codex-plus:*` model adapter reads `~/.codex/auth.json` directly and does not require the Codex CLI. |
-
-Install the common set:
+| `ripgrep` (`rg`) | Strongly recommended | Backs file search (`grep`). Without `rg`, Mimir falls back to a pure-Python directory walk that can stall the event loop on large trees. |
+| `git` | Recommended | Proposal PR workflows (`memory/core/*`, `prompts/*`) and Git-backed skills. |
+| `jq` | Recommended | JSON/JSONL parsing in pollers and shell workflows. |
+| `poppler-utils` | Optional | PDF text extraction during document ingest. |
+| `tesseract-ocr` + `tesseract-ocr-eng` | Optional | OCR for scanned PDFs. |
+| Node.js 22+ (or 20.19+) + `npm` | Source installs only | Building the React web console (`npm run build`, Vite 8). PyPI and Docker installs ship the bundle prebuilt. |
+| `@opencode/cli`, `@anthropic-ai/claude-code` | Optional | `@opencode/cli` powers Cultivate's `spawn_open_code` and OpenCode Worklink host. `@anthropic-ai/claude-code` powers the `claude-code:*` model provider (with `mimir-agent[claude-code]`) and Cultivate's `claude_code` host. `codex-plus:*` reads `~/.codex/auth.json` directly and does not need the Codex CLI at runtime. |
 
 ```bash
 # Debian / Ubuntu
@@ -67,148 +50,70 @@ sudo apt-get update && sudo apt-get install -y ripgrep git jq poppler-utils tess
 
 # macOS (Homebrew)
 brew install ripgrep git jq poppler tesseract
-# add: brew install node   # only if you build the React app from source
 ```
-
-> `ca-certificates`, `curl`, `gnupg`, and `xz-utils` appear in the Dockerfile
-> only as **container bootstrap** deps (adding the NodeSource repo, fetching the
-> `uv` installer, unpacking the s6-overlay tarball). A normal host already has
-> them; they aren't mimir runtime dependencies off-Docker.
 
 ---
 
-## 2. Set `MIMIR_HOME` explicitly — to a LOCAL path
+## 2. Configure a local `MIMIR_HOME`
 
-Always start mimir with an explicit home:
+Always pass `--home` or set `MIMIR_HOME` explicitly:
 
 ```bash
-export MIMIR_HOME=/absolute/path/to/agent-home   # or: mimir run --home /abs/path
+export MIMIR_HOME=/absolute/path/to/mimir-home
 mimir run
 ```
 
-Why it matters:
-- Current builds **refuse to start without an explicit home** rather than
-  guessing the current working directory (which used to scatter `state/`,
-  `skills/`, `memory/`, and the saga DB wherever you launched from). Set it.
-- **The path must be on a LOCAL filesystem.** Do **not** put `MIMIR_HOME` under
-  iCloud Drive, Dropbox, OneDrive, or a network mount (NFS/SMB) — see §6.
+- **`mimir run` refuses to start without an explicit home** (`--home` or `MIMIR_HOME`).
+- **Keep `MIMIR_HOME` on a local disk.** SAGA uses SQLite WAL mode (`.db-wal`/`.db-shm`), which fails with `disk I/O error` on iCloud Drive, Dropbox, OneDrive, NFS, or SMB mounts.
+- **Non-loopback binds require `MIMIR_API_KEY`.** `mimir run` refuses to bind `0.0.0.0` or any non-loopback address unless `MIMIR_API_KEY` is set.
 
-### Configuration: `<home>/.env` is loaded as defaults
+### How `<home>/.env` is loaded
 
-`mimir setup` writes a `<home>/.env` scaffold. As of **0.6.5** the runtime loads
-it: `Config.from_env()` reads `<home>/.env` as **defaults**, and real
-**process-environment values still win** over it. So you can keep config in
-`<home>/.env` for a local/systemd run, or `export` vars (or use a systemd
-`EnvironmentFile=`) to override. An absent `.env` is a no-op. Copy
-[`.env.example`](../.env.example) for the full list of variables mimir reads.
+`Config.from_env()` loads `<home>/.env` as defaults; process environment variables always take precedence. Process-only keys (`MIMIR_PLUGINS`, `MIMIR_WEB_DEFAULT_SKIN`, and channel-scope variables) are ignored in `<home>/.env` and must be set in the shell or service environment. See [Configuration reference](configuration.md) for every setting.
 
-### First contact — the agent onboards itself
+### First-run onboarding
 
-On a **brand-new** home, `mimir setup` seeds an `init` block into core memory
-that points the agent at its **onboarding** skill. You don't hand-configure the
-agent — start talking to it on whatever bridge you've enabled and it runs
-onboarding: conversational setup that writes its own persona / communication /
-schedule blocks. It deletes the `init` block when done (and `setup` won't
-re-seed it), so onboarding doesn't re-trigger.
-
-If a fresh agent feels "blank," check that `memory/core/01-init.md` exists and
-that you've actually messaged it — onboarding is conversation-driven, not a
-background job. On a home created by a pre-onboarding build, just ask the agent
-to onboard.
+On a new home, `mimir setup` creates `memory/core/01-init.md` pointing the agent at its onboarding skill. Send a message on any enabled bridge to start conversational setup; the agent writes its persona, communication, and schedule blocks and deletes `01-init.md` when finished.
 
 ---
 
-## 3. Embeddings — the biggest source of weird errors
+## 3. Configure embeddings and re-index after changes
 
-Symptoms: `pack expected 1024 items for packing (got 384)`,
-`saga_record_skill_learning` failing, "voyage-4-lite not supported."
+If a configured embedding API call fails (missing key or unsupported model), SAGA falls back to the local 384-dimension ONNX model (`BAAI/bge-small-en-v1.5`). Mixing vectors from different models or dimensions causes retrieval errors such as `pack expected 1024 items for packing (got 384)`.
 
-**What's happening:** if your configured embedding provider's API call fails (no
-key, a key without access to the model, etc.), saga can fall back to a local
-ONNX model (BGE, 384-dim). A mismatch between the configured dimension and what
-the fallback produces is what surfaces as `pack expected 1024 got 384`. The
-dimension-mislabel bug itself is fixed in current releases, but a *broken*
-provider config still degrades quietly to the local model, so don't leave one
-half-configured.
+Mimir calls embedding REST APIs directly — no `voyageai` SDK is used. Choose one working setup:
 
-> There is **no `voyageai` SDK involved** — mimir/saga hit the embeddings REST
-> API directly. "Bump the voyageai SDK pin" is a red herring. The model name
-> goes straight to the API.
+- **Hosted embeddings:** set `OPENAI_API_KEY` (default) or `VOYAGE_API_KEY` and verify access with `mimir verify-cred`. Set `[embedding] model = "..."` in `<MIMIR_HOME>/saga.toml` if your account uses a different model.
+- **Fully local embeddings (no API key):** set `[embedding] provider = "onnx"` in `<MIMIR_HOME>/saga.toml`.
 
-Pick one:
+### Re-indexing after changing embedding providers or models
 
-**Option A — a hosted provider (best quality).** Set the provider's key (e.g.
-`VOYAGE_API_KEY`, or `OPENAI_API_KEY` for the OpenAI default), then verify the
-key actually has access to the configured model with a raw `curl` before
-trusting it. If the model is rejected, set one your account supports in
-`<MIMIR_HOME>/saga.toml` under `[embedding] model = "..."`.
-
-**Option B — fully local (no API, simplest).** In `<MIMIR_HOME>/saga.toml`:
-```toml
-[embedding]
-provider = "onnx"
-```
-A local fastembed/BGE model — no key, no network.
-
-### After switching providers — RE-INDEX (atoms *and* the file index)
-
-Required, not optional. When you change the embedding model/dimension, every
-vector already stored — in saga's atom DB **and** in mimir's `file_search` index
-— was computed by the *old* model at the *old* dimension and is incompatible
-with new queries, so recall on existing content silently degrades until you
-re-embed. New content embeds correctly on its own; only the backlog needs fixing.
+Stop `mimir run` first so nothing writes concurrently, then re-embed stored vectors:
 
 ```bash
-# Preview (dry-run by default — shows what would re-embed + a cost estimate):
-mimir reindex --home "$MIMIR_HOME" --target both
-# Apply for real:
-mimir reindex --home "$MIMIR_HOME" --target both --apply
+# Export provider credentials in your shell (mimir reindex does not load <home>/.env).
+mimir reindex --home "$MIMIR_HOME" --target both          # dry-run preview + cost estimate
+mimir reindex --home "$MIMIR_HOME" --target both --apply  # write new embeddings
 ```
 
-- `--target both` = saga atoms **and** the file_search index (`atoms`/`files` for one).
-- **Dry-run by default**; **resumable** (skips rows already at the new model/dim,
-  writes atomically per row — safe to interrupt and re-run).
-- Confirm the provider works first — otherwise `reindex` just re-embeds
-  everything under the fallback again.
+Know the difference between `mimir reindex` and `mimir saga-reembed`:
+
+- **`mimir reindex`** updates SAGA live atoms (`--target atoms`), the `file_search` index (`--target files`), or `--target both`. `--target files` skips rows already matching the active model/dimension and commits per row; `--target atoms` re-embeds **every** live (non-tombstoned) atom in batches without skipping already-current rows, and does not update `sessions` or `triples`. It does not load `<home>/.env`.
+- **`mimir saga-reembed`** (see [SAGA recall health and re-embedding](saga.md)) is an offline, resumable dimension repair tool for SAGA. It loads `<home>/.env`, skips rows already matching the target dimension, and repairs stale or `NULL` embeddings across atoms, sessions with summaries, and embedded triples (it does not touch `file_search`).
 
 ---
 
 ## 4. File-tool access outside the home (`MIMIR_FILE_TOOL_ROOTS`)
 
-By default the agent's file tools (`read_file` / `ls` / `glob` / `edit_file`)
-are confined to `<MIMIR_HOME>`. An absolute path **outside** the home used to be
-silently remapped under the home → a false "not found" (while `shell_exec` could
-see the real file). **`MIMIR_FILE_TOOL_ROOTS`** (added in #650) grants the file
-tools *real* access to directories outside the home — e.g. a source checkout the
-agent develops, or a work codebase on a PyPI-wheel deployment.
-
-**Format:** comma-separated entries, each `path` or `path:ro` / `path:rw`. A
-bare `path` defaults to **`rw`**. `:ro` makes a root read-only (writes/edits/
-uploads are blocked). The home stays the default backend; roots are added as
-routes.
+By default, Mimir's file tools (`read_file`, `ls`, `glob`, `edit_file`) are confined to `MIMIR_HOME` plus `/tmp` (`rw`). Set `MIMIR_FILE_TOOL_ROOTS` to a comma-separated list of `path[:ro|:rw]` entries (bare `path` defaults to `rw`) to grant access to external directories:
 
 ```bash
-# read/write a repo, read-only reference tree
-MIMIR_FILE_TOOL_ROOTS="/home/me/code/myrepo:rw,/srv/reference:ro"
+MIMIR_FILE_TOOL_ROOTS="/workspace/myrepo:rw,/srv/reference:ro"
 ```
 
-- **`/tmp` is always added `rw`** when it exists — even with the variable unset,
-  every deployment gets `/tmp` file-tool access by default.
-- **Validation** (invalid entries are logged and skipped — never fatal): must be
-  **absolute** and an **existing directory**; symlinks are resolved; rejected are
-  `~`, `..`, `/`, `/etc`, and any root that **is** the home or **overlaps** it in
-  either direction (which would shadow the home's write-guard).
-- An absolute path that names a real file in **no** configured root now returns
-  an actionable error — *"outside the file-tool root … use `shell_exec`, or add
-  its directory to `MIMIR_FILE_TOOL_ROOTS`"* — instead of a silent false
-  not-found.
-
-**Non-Docker:** the values are just host paths; set the variable in
-`<home>/.env`, your shell, or the systemd `EnvironmentFile`.
-
-**Docker:** the container only sees what you bind-mount, so you need **both**
-steps — mount the host path in, *and* point `MIMIR_FILE_TOOL_ROOTS` at the
-**in-container** path:
+- **Validation:** roots must be existing absolute directories (symlinks are resolved). Invalid entries (`~`, `..`, `/`, `/etc`, or anything overlapping `MIMIR_HOME`) are logged and skipped rather than crashing startup.
+- **Denied access:** accessing a path outside all configured roots returns `outside_file_tool_roots` (`"The path is not under any configured file-tool root. Check the path spelling or ask the operator to configure its root."`).
+- **Docker:** bind-mount each host directory into the container and point `MIMIR_FILE_TOOL_ROOTS` at the **in-container** path:
 
 ```yaml
 services:
@@ -216,167 +121,51 @@ services:
     environment:
       MIMIR_FILE_TOOL_ROOTS: "/workspace/myrepo:rw,/data/reference:ro"
     volumes:
-      - /home/me/code/myrepo:/workspace/myrepo          # rw bind
-      - /srv/reference:/data/reference:ro               # ro bind (defense-in-depth)
+      - /path/to/myrepo:/workspace/myrepo
+      - /path/to/reference:/data/reference:ro
 ```
 
-> Security: an `rw` root is fully writable by the agent's file tools. Prefer
-> `:ro` for anything the agent only needs to read, and for Docker make the bind
-> mount `:ro` too so the kernel enforces it independently of the app. (Note that
-> `shell_exec` can already reach anything the process can — file-tool roots scope
-> the *file tools*, not the shell.)
+Use `:ro` whenever write access is unnecessary (and pair it with a `:ro` Docker bind mount). `MIMIR_FILE_TOOL_ROOTS` scopes file tools only, not `shell_exec`.
 
 ---
 
-## 5. The React web console — build step for source installs
+## 5. Build the React web console (source installs)
 
-mimir serves an operator web UI at `/app` (default port `8080`). The React app
-lives under `frontend/` and builds into `mimir/react_app/dist`.
-
-- **PyPI / Docker installs ship the bundle prebuilt** (the wheel force-includes
-  `react_app/dist` as of 0.6.1), so `/app` works out of the box.
-- **Source / clone runs must build it once**, or `/app` reports "React app build
-  not found". Run these from the **repo root** (`package.json` and
-  `vite.config.ts` live there; Vite is configured with `root: "frontend"`):
-
-  ```bash
-  npm ci
-  npm run build      # writes mimir/react_app/dist; npm run dev for live frontend work
-  ```
-
-The bundle is served per request, so rebuilding it does **not** require an agent
-restart. Expose the port publicly only with `MIMIR_API_KEY` set; per-user web
-keys + RBAC are managed in **Admin → Users** (see
-[`docs/web-ui-auth.md`](./web-ui-auth.md)).
-
----
-
-## 6. SAGA "disk I/O error" on reads
-
-Symptom: `memory_get` / `memory_query` return `disk I/O error` while session
-writes succeed.
-
-This is **not** a missing database (writes succeeding means it's found). The saga
-DB (`<MIMIR_HOME>/.mimir/saga.db`) runs in **SQLite WAL mode**, which needs
-proper file locking + shared-memory sidecars (`.db-wal`, `.db-shm`). WAL is
-broken on **network/synced filesystems** — iCloud/Dropbox/OneDrive/NFS/SMB.
-
-Fix: keep `MIMIR_HOME` (and thus the saga DB) on a **local disk**.
-- Find the DB at `<MIMIR_HOME>/.mimir/saga.db`.
-- Confirm it's not under a synced/cloud/network path.
-- Sanity-check: `sqlite3 <path>/saga.db "PRAGMA integrity_check;"`
-
----
-
-## 7. Channel routing — "responds in the wrong channel / DMs / never responds"
-
-mimir channel IDs are **platform-prefixed**: `discord-<id>`, `slack-<id>`,
-`web-<id>`. If a poller (or any config) is given a **bare numeric** Discord
-channel ID (what Discord's "Copy ID" gives you) instead of `discord-<id>`, the
-router can't match it and the reply is dropped (`UnknownChannelError`).
-
-Make sure any configured target channel (e.g. `TARGET_CHANNEL_ID` in a poller's
-env) is `discord-<numeric>`, **not** the bare number.
-
----
-
-## 8. MCP servers (optional)
-
-The MCP SDK is an **optional extra** — not installed by default (the source of a
-"MCP loader / missing mcp module" warning):
+PyPI and Docker installs ship the React UI bundle (`mimir/react_app/dist`) prebuilt. From a git clone, build it once from the repository root (`package.json` and `vite.config.ts` live at the root):
 
 ```bash
-pip install 'mimir-agent[mcp]'
+npm ci
+npm run build
 ```
 
-Then point mimir at your servers via **one** of `MIMIR_MCP_SERVERS_JSON` (inline
-JSON) or `MIMIR_MCP_SERVERS_PATH` (file). Fully opt-in; ignore the warning if you
-don't need it.
+Rebuilding the bundle takes effect immediately without restarting `mimir run`. Expose the web port beyond localhost only with `MIMIR_API_KEY` set; manage per-user keys in **Admin → Users** (see [Web UI authentication](web-ui-auth.md)).
 
 ---
 
-## 9. Pollers & optional skills need their tools + config present
+## 6. Channel IDs, MCP, and optional skills
 
-The container ships the CLIs pollers shell out to (`chainlink`, coding-agent
-CLIs, etc.) and provides their config. Off-Docker, **each optional skill/poller
-you install must have its tools on `PATH` and its required env set**, or it fires
-on its trigger and errors ("file/command not found") autonomously.
-
-Rule of thumb: only install optional skills (worklink/chainlink/github/gmail/…)
-once you've installed their dependencies and set their env. A poller missing its
-deps is a steady source of autonomous-trigger errors. (For chainlink
-specifically, `build_app` auto-runs `chainlink init` when the CLI is present;
-disable with `MIMIR_CHAINLINK_AUTOINIT=0`.)
+- **Channel IDs are platform-prefixed:** use `discord-<id>`, `slack-<id>`, `web-<id>`, `acp-*`, or DM conversation IDs (`dm-discord-<id>`, `dm-slack-<id>`). Passing a bare numeric ID to a poller or `MIMIR_OPERATOR_ALERT_CHANNEL` drops replies with `UnknownChannelError`.
+- **MCP servers (optional):** install `pip install 'mimir-agent[mcp]'` and configure `MIMIR_MCP_SERVERS_JSON` or `MIMIR_MCP_SERVERS_PATH`. Ignore the missing-`mcp` startup warning if you do not use MCP.
+- **Optional skills and pollers:** only install core optional skills (`gmail-poller`, `social-cli`, `dependency-advisory-watch`, `gepa`) or Cultivate skills after their host CLIs and required environment variables are ready. (`chainlink` is a bundled core skill; Mimir auto-runs `chainlink init` when the `chainlink` binary is present unless `MIMIR_CHAINLINK_AUTOINIT=0`.)
 
 ---
 
-## 10. Running as a long-lived service (the container's job, by hand)
+## 7. Run as a long-lived host service
 
-Off-Docker you replace what the container's supervisor + healthcheck did. mimir
-ships the pieces:
+Without Docker's `s6-overlay` supervisor, wire these four pieces:
 
-- **systemd** — `mimir run` under a unit with `Restart=on-failure` and an
-  `OnFailure=` hook that runs `mimir notify-restart` (a self-contained
-  ntfy/webhook push needing no live agent). Templates in `deploy/systemd/`;
-  full runbook (incl. the macOS/launchd note) in
-  [`docs/systemd.md`](./systemd.md).
-- **Graceful drain on restart** — on `SIGTERM`/`SIGINT` the dispatcher stops
-  accepting new events and waits up to `MIMIR_DRAIN_TIMEOUT_SECONDS` (default
-  **30**) for in-flight turns to finish, so a deploy/restart doesn't kill a live
-  turn. Make sure your supervisor's stop timeout exceeds the drain (systemd's
-  `TimeoutStopSec` covers it by default). Runbook:
-  [`docs/graceful-restart.md`](./graceful-restart.md).
-- **Liveness watchdog** — the agent writes a beat to `.mimir/liveness.json`
-  every `MIMIR_LIVENESS_BEAT_SECONDS` (default **60**; an event-loop task, so it
-  also stops on a *wedge*). Run `mimir watchdog` as a host cron or a second
-  service to alert out-of-band when the beat goes stale, and it can
-  `--restart-on-stale` to recover a wedged process. Sinks: `NTFY_TOPIC` and/or
-  `MIMIR_WATCHDOG_WEBHOOK_URL`. The agent also writes a clean-shutdown marker and
-  emits a `liveness_unclean_restart` notice if the previous run was killed/OOM'd.
-  Runbook: [`docs/watchdog.md`](./watchdog.md).
-- **Runaway-turn ceiling** — `MIMIR_MAX_TURN_ITERATIONS` (default **200**, `0`
-  disables) hard-stops a turn that spins past the cap so a loop can't burn quota
-  unbounded.
+1. **Process supervision:** run `mimir run` under systemd with `Restart=on-failure` and `OnFailure=` alerting (see [systemd deployment](systemd.md)).
+2. **Graceful drain:** on `SIGTERM`/`SIGINT`, Mimir drains in-flight turns up to `MIMIR_DRAIN_TIMEOUT_SECONDS` (default `30`). Keep your supervisor stop timeout above that budget (see [Graceful restarts](graceful-restart.md)).
+3. **Liveness watchdog:** run `mimir watchdog` as a cron or separate service to monitor `.mimir/liveness.json` and alert via `NTFY_TOPIC` or `MIMIR_WATCHDOG_WEBHOOK_URL` (see [Liveness watchdog](watchdog.md)).
+4. **Runaway-turn cap:** `MIMIR_MAX_TURN_ITERATIONS` (default `200`; `0` disables) hard-stops runaway turns.
 
 ---
 
-## 11. Quick diagnostics
+## 8. Quick troubleshooting
 
-- **Logs:** `<MIMIR_HOME>/logs/events.jsonl` (structured events) and
-  `<MIMIR_HOME>/logs/turns.jsonl` (per-turn records).
-- **"Never responded" — classify it:** find the inbound message in
-  `events.jsonl`, then check for a matching turn record and a
-  `send_message_sent`. No turn → dropped before processing (queue/payload);
-  turn but no send → it ran but didn't reply or the send failed. (For web chat,
-  the resend-nudge re-prompts a tool-shy model once to actually call
-  `send_message`; `web-` channels get it by default, extend to others via
-  `MIMIR_RESEND_NUDGE_CHANNELS`.)
-- **Embedding provider in use:** check `<MIMIR_HOME>/saga.toml` `[embedding]`;
-  the startup logs note a fall-back to ONNX.
-- **File-tool "not found" on a real file:** confirm the path is under the home or
-  a `MIMIR_FILE_TOOL_ROOTS` root (§4); the error message names the fix.
-- **Poller errors:** grep `events.jsonl` (or stderr) for `poller_invalid_*` /
-  `*_misconfigured` events.
-
----
-
-### TL;DR
-1. **Python 3.11+**; `pip install "mimir-agent[anthropic]"`. Install the host
-   tools you'll use — at minimum **`ripgrep`** (file search), plus `git`/`jq`,
-   and `poppler-utils`/`tesseract-ocr` for PDFs.
-2. `export MIMIR_HOME=/local/abs/path` (not a synced/network folder). Config can
-   live in `<home>/.env` (loaded as defaults; real env wins).
-3. Use a working embedding provider **or** `[embedding] provider = "onnx"` in
-   `saga.toml` — don't leave one half-configured. **After any switch, re-index:**
-   `mimir reindex --home "$MIMIR_HOME" --target both --apply`.
-4. To let the file tools reach repos outside the home, set
-   `MIMIR_FILE_TOOL_ROOTS=/abs/path[:ro|:rw],…` (`/tmp` is always `rw`). In
-   Docker, also bind-mount the path and use its in-container path.
-5. Source/clone install? Build the web console once from the repo root:
-   `npm ci && npm run build` (PyPI/Docker ship it prebuilt).
-6. Keep the saga DB on a local disk; use `discord-<id>` (not bare numeric) for
-   channel targets; `pip install 'mimir-agent[mcp]'` only if you want MCP; only
-   install pollers/skills whose tools + env you've set up.
-7. For an always-on host: run under **systemd** (`deploy/systemd/`,
-   [`docs/systemd.md`](./systemd.md)) and add the **watchdog**
-   ([`docs/watchdog.md`](./watchdog.md)).
+| Symptom | Likely cause and fix |
+|---|---|
+| `disk I/O error` on `memory_get` / `memory_query` | `MIMIR_HOME` is on a cloud-synced or network filesystem. Move `MIMIR_HOME` to a local disk and verify with `sqlite3 <home>/.mimir/saga.db "PRAGMA integrity_check;"`. |
+| Agent received message but never replied | Check `<home>/logs/events.jsonl` and `logs/turns.jsonl`. No turn means the event was dropped before dispatch; a turn without `send_message_sent` means the model did not emit a send call (see `MIMIR_RESEND_NUDGE_CHANNELS` and `MIMIR_AUTO_DELIVER_FINAL_TEXT_CHANNELS` in [Configuration reference](configuration.md)). |
+| `outside_file_tool_roots` on a real file | The path is outside `MIMIR_HOME`, `/tmp`, and `MIMIR_FILE_TOOL_ROOTS`. Add its directory to `MIMIR_FILE_TOOL_ROOTS` (§4). |
+| Poller errors in logs | Search `logs/events.jsonl` for `poller_invalid_*` or `*_misconfigured` and verify required CLIs and environment variables. |
