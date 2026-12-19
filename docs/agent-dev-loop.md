@@ -218,16 +218,6 @@ image includes the chainlink CLI. The compose file binds the web port to
 127.0.0.1 and sets `MIMIR_WEB_HOST=0.0.0.0` inside the container. Set
 `MIMIR_API_KEY` if you expose the port any further.
 
-> **Known issue (mimir 0.8.5 to 0.9.6):** the generated `compose.yml` fails to parse (`yaml: line 28, column 29: mapping values are not allowed in this context`). A `\n` in a usage comment is emitted as a real newline. Until the fix ships, rejoin that comment line after each scaffold run:
->
-> ```bash
-> cd ~/agents/my-agent && python3 - <<'PY'
-> p = "compose.yml"; s = open(p).read()
-> open(p, "w").write(s.replace("printf 'MIMIR_ENABLE_CLAUDE_CODE=1\n'", "printf 'MIMIR_ENABLE_CLAUDE_CODE=1\\n'"))
-> PY
-> docker compose config --services     # must print your service name
-> ```
-
 **5. Clone your repo and create the PR checkout lease root, side by side in one directory.** Worklink never clones for you, and the checkout's `origin` must match the slug. Remediation needs `MIMIR_PR_CHECKOUT_LEASE_ROOT`: an existing, non-symlink directory, writable by the runtime user, on the **same filesystem as the repo** (leases use hardlinks). mimir checks it at startup and does not create it or fix its ownership.
 
 ```bash
