@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc38] — 2026-12-20
+
+- Fix PR remediation stalling on Worklink-authored PRs with no live job. An `attach_only` decision for a PR that no Worklink job owns now returns a distinct, attested refusal telling the agent to settle the same candidate with `code_change`, and the triage presentation and github-poller skill say so up front. Genuine binding conflicts keep the generic deferral.
+
+- Backfill free heavy-run lease slots: a runnable medium job can take a free main slot past class-blocked waiters, waiters that cannot use that slot, and large jobs that are not at the front. Tickets publish their main slot count, so mixed 2- and 3-slot participants are handled. A large job at the front captures slots as they free and starts once it holds all of them; large is for timing and benchmark runs that need a quiet machine.
+
+- Forward `MIMIR_HEAVY_MAIN_SLOTS` from the agent environment to Worklink builder sessions, the builder relay, controller-owned gates and leased `repo_test` legs, validated like the lease helper (2–8).
+
+- Run mimir's self-hosted macOS CI legs with three main heavy-run lease slots (`MIMIR_HEAVY_MAIN_SLOTS=3`) as part of the shared-host three-slot trial.
+
 ## [1.0.0rc37] — 2026-12-20
 
 - Let medium heavy-run jobs declare `MIMIR_HEAVY_EXCLUSIVE_CLASS` so memory-heavy builds in the same class cannot overlap. Eligible medium jobs can use a free slot while a same-class waiter keeps its place. Worklink carries the setting through builders, gates and leased `repo_test` legs. (#2447)
