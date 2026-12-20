@@ -60,7 +60,7 @@ Subprocess gets these env vars injected automatically:
 - ``POLLER_NAME`` — the poller's name from pollers.json.
 - ``MIMIR_HOME`` — the authoritative agent home path from ``Config.home``.
 - ``MIMIR_HEAVY_LOCK_FILE``, ``MIMIR_HEAVY_LOCK_TIMEOUT``, ``MIMIR_HEAVY_TIER``,
-  ``MIMIR_HEAVY_EXCLUSIVE_CLASS``
+  ``MIMIR_HEAVY_EXCLUSIVE_CLASS``, ``MIMIR_HEAVY_MAIN_SLOTS``
   — exact-name host passthrough for the shared heavy-run lease. Worklink validates
   these non-credential settings before constructing worker environments.
 - A scrubbed subset of the host process environment, explicit ``pass_env``
@@ -381,7 +381,7 @@ POLLER_CHANNEL_PREFIX = "poller:"
 # validates values before constructing worker/gate/session environments.
 _POLLER_HEAVY_LOCK_ENV_KEYS = frozenset({
     "MIMIR_HEAVY_LOCK_FILE", "MIMIR_HEAVY_LOCK_TIMEOUT", "MIMIR_HEAVY_TIER",
-    "MIMIR_HEAVY_EXCLUSIVE_CLASS",
+    "MIMIR_HEAVY_EXCLUSIVE_CLASS", "MIMIR_HEAVY_MAIN_SLOTS",
 })
 _BUILTIN_POLLER_ENV_ALLOWLIST = _POLLER_HEAVY_LOCK_ENV_KEYS | frozenset({
     # Shell + locale

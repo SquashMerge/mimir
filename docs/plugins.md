@@ -301,8 +301,8 @@ covers what to decide first. Setup mounts the directory into the agent at
 and `MIMIR_HEAVY_LOCK_TIMEOUT=14400`. Override the timeout with
 `--heavy-lock-timeout <seconds>` (ASCII digits, 60..86400). It covers queueing
 for the lease plus running the command, not just execution time. Worklink passes
-both settings to builder sessions, gates and `repo_test` legs,
-which otherwise receive no `MIMIR_*` settings. Commands join the lease through
+both settings to builder sessions, the builder relay, gates and leased `repo_test`
+legs. Commands join the lease through
 `scripts/heavy_run.sh` (an atomic-`mkdir` directory lease with heartbeats, which
 works across a VM bind mount where kernel `lockf` locks do not); the repository's
 test command must use it. The directory must already exist and be writable by
@@ -313,10 +313,10 @@ umask, so participants need no shared group. `none`
 for `--heavy-lock-dir` clears both settings; omitting the flags on a rerun
 preserves them. Without a shared directory, no timeout is written. Outside setup,
 an unset timeout is not forwarded, so `heavy_run`'s own default applies.
-The lease has two slots. A command run with `MIMIR_HEAVY_TIER=medium` holds one,
-so two medium commands can share the host, and medium is the default (an unset tier,
-including an agent environment that sets none, since 2026-12-15); `large` holds both
-and runs alone, after the small lane drains. Eligible commands start in
+The main pool has two slots by default. A command run with `MIMIR_HEAVY_TIER=medium`
+holds one, and medium is the default (an unset tier, including an agent environment
+that sets none, since 2026-12-15); `large` holds all main slots and runs alone,
+after the small lane drains. Eligible commands start in
 best-effort FIFO order, so later medium commands cannot starve a large one.
 A waiter that loses its place gives back any slot it reserved. Worklink forwards
 a `medium` or `large` tier set in the agent's environment the same way as the
@@ -424,10 +424,12 @@ lease chosen earlier, rerun setup with `--heavy-lock-dir none`.
 2. Pass `--heavy-lock-dir <dir>` (and optionally `--heavy-lock-timeout`) to
    `mimir cultivate setup` for each bot on the host. Setup mounts the directory
    at `/mimir-heavy-locks` and sets `MIMIR_HEAVY_LOCK_FILE` and
-   `MIMIR_HEAVY_LOCK_TIMEOUT`. Of the lease settings, Worklink forwards only
-   those two and `MIMIR_HEAVY_TIER` to builder sessions, gates and `repo_test`
-   legs (`repo_test` also passes on a timeout-tool override); the rest never
-   reach them.
+   `MIMIR_HEAVY_LOCK_TIMEOUT`. These two names plus `MIMIR_HEAVY_TIER`,
+   `MIMIR_HEAVY_EXCLUSIVE_CLASS` and `MIMIR_HEAVY_MAIN_SLOTS` are exact-name
+   implicit exceptions to the poller `MIMIR_` deny. With a configured lease,
+   Worklink forwards them from the agent environment to builder sessions, the
+   builder relay, controller-owned gates and leased `repo_test` legs
+   (`repo_test` also passes on a timeout-tool override).
 3. Route the repository's heavy commands through the wrapper. The lease sees
    only commands run as `sh scripts/heavy_run.sh …`; a repository other than
    mimir needs its own copy of `scripts/heavy_run.sh` and `scripts/heavy_run.py`.
@@ -447,7 +449,8 @@ lease chosen earlier, rerun setup with `--heavy-lock-dir none`.
    `timeout` that accepts `-k`: GNU coreutils (`gtimeout` on macOS), or the tool
    named by `MIMIR_HEAVY_TIMEOUT_TOOL`. Settings that shape the queue, such as
    `MIMIR_HEAVY_MAIN_SLOTS` and `MIMIR_HEAVY_SMALL_SLOTS`, should match on every
-   participant; Worklink doesn't forward them, so bots always use the defaults.
+   participant. Worklink forwards the main slot count if set; otherwise the
+   helper defaults to two. Worklink doesn't forward the small slot count.
    Each setting's row says what a mismatch does.
 5. Update every participant before relying on newer lease behavior. Mixed mimir
    versions can share a lease, but each caller follows only the rules its own
@@ -456,8 +459,8 @@ lease chosen earlier, rerun setup with `--heavy-lock-dir none`.
 
 Each command picks a tier with `MIMIR_HEAVY_TIER`:
 
-- `medium`, the default, holds one main slot, so two medium jobs can run side
-  by side.
+- `medium`, the default, holds one main slot, so medium jobs can run side by
+  side up to the configured main slot count.
 - `large` holds every main slot and waits for running small jobs, so it runs
   alone. Use it for anything whose timing or footprint is measured.
 - `small` (`scripts/heavy-small.sh`) is a separate lane with its own slots and

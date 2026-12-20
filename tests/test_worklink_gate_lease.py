@@ -96,8 +96,15 @@ def assert_released(lease):
 
 
 @pytest.mark.asyncio
-async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkeypatch, lease):
+@pytest.mark.parametrize("main_slots", [None, "3"], ids=["helper-default", "agent-setting"])
+async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkeypatch, main_slots):
     from mimir import heavy_run
+
+    lease = {"MIMIR_HEAVY_LOCK_FILE": str(tmp_path / "heavy"), "MIMIR_HEAVY_LOCK_TIMEOUT": "60"}
+    if main_slots is not None:
+        lease["MIMIR_HEAVY_MAIN_SLOTS"] = main_slots
+    for name, value in lease.items():
+        monkeypatch.setenv(name, value)
 
     installed = tmp_path / "venv/lib/python/site-packages/mimir/heavy_run"
     installed.mkdir(parents=True)
@@ -115,7 +122,7 @@ async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkey
     launched = []
 
     async def spawn(*args, **kwargs):
-        launched.append(args)
+        launched.append((args, kwargs["env"]))
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", spawn)
@@ -127,7 +134,9 @@ async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkey
     assert result.exit_code == 0
     assert result.stdout == "installed\n"
     assert anchors == ["mimir.heavy_run"]
-    assert launched[0][2] == str(helper)
+    helper_argv, helper_env = launched[0]
+    assert helper_argv[2] == str(helper)
+    assert {name: value for name, value in helper_env.items() if name.startswith("MIMIR_HEAVY_")} == lease
     assert_released(lease)
 
 
