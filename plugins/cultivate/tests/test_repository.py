@@ -4356,6 +4356,7 @@ def _repo_test_lease_fixture(
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_TIMEOUT", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIER", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", raising=False)
+    monkeypatch.delenv("MIMIR_HEAVY_MAIN_SLOTS", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIMEOUT_TOOL", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_GTIMEOUT", raising=False)
     return state
@@ -9446,19 +9447,21 @@ async def test_repo_test_retained_async_refuses_expired_effect_scope(tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapper,mode", [
-    ("checkout", "medium"),
-    ("deployment", "medium"),
-    ("deployment", "large"),
-    ("both", "medium"),
-    ("deployment", "no_lease"),
+@pytest.mark.parametrize("wrapper,mode,main_slots", [
+    ("checkout", "medium", "3"),
+    ("deployment", "medium", "3"),
+    ("deployment", "large", "3"),
+    ("both", "medium", None),
+    ("deployment", "no_lease", "3"),
 ])
 @pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
-async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, mode, selectors):
+async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, mode, main_slots, selectors):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=wrapper != "deployment")
     monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
+    if main_slots is not None:
+        monkeypatch.setenv("MIMIR_HEAVY_MAIN_SLOTS", main_slots)
     expected_wrapper = (
         "./scripts/heavy_run.sh" if wrapper == "checkout" else
         str(_copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT)))
@@ -9504,12 +9507,14 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, m
             assert argv[10:] == ("/usr/bin/true", *paths)
             assert env["MIMIR_HEAVY_TIER"] == mode
             assert env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
+            assert env.get("MIMIR_HEAVY_MAIN_SLOTS") == main_slots
             lease_timeout = 20000 if mode == "large" else 14400
             assert env["MIMIR_HEAVY_LOCK_TIMEOUT"] == str(lease_timeout)
             assert kwargs["timeout_s"] == float(argv[5][:-1]) + lease_timeout + 20
         else:
             assert argv == ("/usr/bin/true", *paths)
             assert "MIMIR_HEAVY_EXCLUSIVE_CLASS" not in env
+            assert "MIMIR_HEAVY_MAIN_SLOTS" not in env
             if selectors:
                 assert 0 < kwargs["timeout_s"] <= 1800
             else:

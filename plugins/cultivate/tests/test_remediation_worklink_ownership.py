@@ -329,15 +329,22 @@ def test_pr_remediation_ledger_atomic_abort_and_invalid_identity(tmp_path):
     assert decoy.read_bytes() == before
 
 
-def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path):
+@pytest.mark.parametrize("terminal", [False, True], ids=["missing-owner", "terminal-owner"])
+def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path, terminal):
     def settle(target=7, **kwargs):
         return ownership.admit_or_attach(
             tmp_path, "owner/repo", target, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
             delivery_id="provider-version", order={}, expires=int(time.time()) + 60, **kwargs,
         )
 
-    assert settle(mode="attach_only", submission="a") == "deferred"
-    assert ownership.read_pr_ledger(tmp_path)["deliveries"] == {}
+    if terminal:
+        pr_url = "https://github.com/owner/repo/pull/7"
+        ownership.begin_leaf_publication(tmp_path, "owner/repo", "worklink/7", 38, 1, head_repo="owner/repo")
+        ownership.bind_leaf_publication(tmp_path, 38, 1, pr_url)
+        ownership.finish_leaf_publication(tmp_path, 38, 1, pr_url)
+    before = ownership.read_pr_ledger(tmp_path)
+    assert settle(mode="attach_only", submission="a") == "no_live_owner"
+    assert ownership.read_pr_ledger(tmp_path) == before
     assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
     assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
     with pytest.raises(ownership.PRControlError, match="identity changed"):
@@ -345,7 +352,7 @@ def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(
     with pytest.raises(ownership.PRControlError, match="identity changed"):
         settle(mode="code_change", submission="c")
     ledger = ownership.read_pr_ledger(tmp_path)
-    assert not ledger["prs"]
+    assert ledger["prs"] == before["prs"]
     assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 7, "provider-version") == "no_job"
     assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 8, "provider-version") is None
 
@@ -354,7 +361,7 @@ def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(
         delivery_id="stale-version", order={}, expires=int(time.time()) + 60,
         submission="d", stale=True,
     ) == "refused_stale"
-    assert ownership.read_pr_ledger(tmp_path)["prs"] == {}
+    assert ownership.read_pr_ledger(tmp_path)["prs"] == before["prs"]
 
 
 def test_pr_remediation_concurrent_sidecar_initialization(tmp_path, monkeypatch):

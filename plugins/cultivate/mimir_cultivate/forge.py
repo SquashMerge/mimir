@@ -4199,7 +4199,7 @@ def bind_remediation_review(
     """Bind already-attested feedback to an independently observed open PR."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
     from .policy import pr_remediation_repo_target
-    from .worklink.pr_ownership import PRControlError
+    from .worklink.pr_ownership import PRControlError, pr_remediation_has_no_live_owner
 
     repo, kind = item.get("repo"), item["event_type"]
     recipient = _handoff_login(login)
@@ -4366,10 +4366,24 @@ def bind_remediation_review(
         " Current source evidence could not be verified; defer remediation and report that limitation."
         if not actionable and not complete else ""
     )
+    owner_guidance = ""
+    if binding.candidate_id is not None:
+        try:
+            no_owner = pr_remediation_has_no_live_owner(
+                home, repo, number, head_repo=head.head_repo, head_ref=f"refs/heads/{head.head_ref}",
+            )
+        except (OSError, ValueError, PRControlError):
+            pass  # This optional snapshot does not affect candidate authority.
+        else:
+            if no_owner:
+                owner_guidance = (
+                    ' No live Worklink job owns this PR; use decision "code_change" '
+                    "if settling a candidate that needs code changes."
+                )
     return binding, (
         f"Review-only triage for {repo}#{number} at {head.head_sha}. "
         f"Start with `repo_checkout` before scoped PR reads. {goal} "
-        f"Leave edits and publication to Worklink.{limitation}{feedback_text}"
+        f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{feedback_text}"
     )
 
 
