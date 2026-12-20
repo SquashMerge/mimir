@@ -2186,6 +2186,49 @@ async def test_pr_remediation_dispatch_retries_refunded_feedback_after_base_move
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("move", ["fast_forward", "inconclusive", "rewrite"])
+async def test_pr_remediation_retry_retires_feedback_only_for_verified_rewrite(fork_review, monkeypatch, move):
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    _, auth = await api.fire(api.feedback("pr_review")[0])
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id
+    source = forge._triage_source(binding)
+    pending = api.control / "triage-deliveries-v1.json"
+    before = pending.read_bytes()
+    offered = json.loads(before)["records"][source]
+    assert offered["delivery"] == binding.delivery_id
+    assert offered["item"]["base_sha"] == binding.base_sha == api.alternate
+
+    api.base_tip = "f" * 40 if move == "rewrite" else "e" * 40
+    # Let the PR projection catch up as well: base SHA inequality alone is
+    # not enough to retire feedback when the newer tip has not been compared.
+    api.pr["base"]["sha"] = api.base_tip
+    comparison = f"repos/{REPO}/compare/{binding.base_sha}...{api.base_tip}?per_page=1&page=2"
+    api.records[comparison] = {
+        "fast_forward": dict(status="ahead", behind_by=0, merge_base_commit={"sha": binding.base_sha}),
+        "inconclusive": None,
+        "rewrite": dict(status="diverged", behind_by=2, merge_base_commit={"sha": "d" * 40}),
+    }[move]
+
+    # Call retirement directly so a successful re-offer cannot skip it.
+    forge.settle_stale_remediation_retry(api.home, source, "offline-provider-token")
+
+    delivery = read_pr_ledger(api.home)["deliveries"].get(binding.delivery_id)
+    if move == "rewrite":
+        assert delivery is not None and delivery["status"] == "refused_stale"
+    else:
+        assert delivery is None
+        assert pending.read_bytes() == before
+    assert comparison in api.calls
+
+
+@pytest.mark.asyncio
 async def test_pr_remediation_dispatch_replays_attachment_after_base_advance(fork_review, monkeypatch):
     from mimir_cultivate.worklink import pr_ownership as ownership
 
