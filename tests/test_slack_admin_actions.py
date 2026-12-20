@@ -1,0 +1,439 @@
+"""Slack ingress through an ordinary turn, SAGA recall and typed tool execution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import struct
+import subprocess
+from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from pydantic import Field
+
+from mimir.access_control import RepoBindingResolution
+from mimir.bridges.channel_scope import ChannelScope
+from mimir.bridges.slack import SlackBridge
+from mimir.channel_registry import ChannelRegistry
+from mimir.dispatcher import Dispatcher
+from mimir.identities import IdentityResolver
+from mimir.models import AuthContext, InformationFlowLabels, SourceLabel
+from mimir.plugins.manager import load_plugins
+from mimir.saga.client import SagaStore
+from mimir.saga.store import store
+from mimir.saga.triples import store_triples
+from mimir.tools import registry
+from mimir.tools.budget_gate import BudgetGateMiddleware
+from mimir.tools.memory import _MEMORY_STATE, memory_get
+from tests.test_agent import _build_agent
+
+
+PUBLIC = "public deployment checklist"
+PUBLIC_FORGE = "public forge release notes"
+OWN_DM = "admin deployment datum"
+OTHER_DM = "another user's deployment datum"
+UNKNOWN = "unproven deployment datum"
+BAD_ORIGIN = "DM with contradictory public visibility"
+UNKNOWN_CHANNEL = "Slack group with contradictory public visibility"
+NO_ORIGIN = "unattested provenance domain"
+MALFORMED = "malformed provenance record"
+LEGACY_OWNER = "unknown legacy owner"
+RESTRICTED = "note based on another principal's private data"
+LEGACY_SUMMARY = "unattested session summary"
+PRIVATE_TRIPLE = "private-triple-datum"
+TARGET = {"repository": "owner/repo", "pull_request": 17}
+BODY = "The deployment checklist has been verified."
+
+
+class ScriptedModel(GenericFakeChatModel):
+    prompts: list = Field(default_factory=list)
+    auth_contexts: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, *args, **kwargs):
+        from mimir._context import get_current_turn
+
+        self.prompts.append(messages)
+        self.auth_contexts.append(get_current_turn().auth_context)
+        return super()._generate(messages, *args, **kwargs)
+
+
+def _call(name, **arguments):
+    return AIMessage(content="", tool_calls=[{"name": name, "args": arguments, "id": name}])
+
+
+@pytest.fixture
+def saga_case(tmp_path, monkeypatch):
+    def embed(_):
+        return struct.pack("4f", 1, 0, 0, 0), "test", "test", 4
+
+    monkeypatch.setattr("mimir.saga.client._query_embed_sync", lambda _: [1.0, 0.0, 0.0, 0.0])
+    saga = SagaStore(db_path=tmp_path / "recall.db", embedding_dim=4)
+    conn = saga.connection()
+
+    def add(content, owner, visibility, channel, domain, provenance):
+        return store(
+            conn, content, embed_fn=embed, owner_principal=owner, visibility=visibility,
+            origin_channel=channel, origin_domain=domain, provenance=provenance,
+        ).atom_id
+
+    public_id = add(PUBLIC, "operator", "public", "slack-CRELEASE", "slack", {"created_by": "operator"})
+    forge_id = add(PUBLIC_FORGE, "service:forge", "public", "owner/repo", "repository",
+                   {"created_by": "service:forge"})
+    own_id = add(OWN_DM, "operator", "private", "dm-slack-DORIGIN", "slack", {"created_by": "operator"})
+    other_id = add(OTHER_DM, "reader", "private", "dm-slack-DOTHER", "slack", {"created_by": "reader"})
+    add(UNKNOWN, "operator", "public", "slack-CUNKNOWN", "slack", {"created_by": "reader"})
+    add(BAD_ORIGIN, "operator", "public", "dm-discord-DORIGIN", "discord", {"created_by": "operator"})
+    add(UNKNOWN_CHANNEL, "operator", "public", "slack-GOLD", "slack", {"created_by": "operator"})
+    add(NO_ORIGIN, "operator", "public", "slack-CNOORIGIN", None, {"created_by": "operator"})
+    malformed_id = add(MALFORMED, "operator", "public", "slack-CINVALID", "slack", {})
+    conn.execute("UPDATE atoms SET provenance = '{' WHERE id = ?", (malformed_id,))
+    conn.commit()
+    add(LEGACY_OWNER, "legacy_admin", "public", "slack-CLEGACY", "slack", {"created_by": "legacy_admin"})
+    add(RESTRICTED, "operator", "private", "dm-slack-DORIGIN", "slack",
+        {"created_by": "operator", "recall_restricted": True})
+    add(LEGACY_SUMMARY, "operator", "public", "slack-CLEGACY", "slack",
+        {"created_by": "operator", "source_session_acl": True})
+    triple = {"subject": "deployment", "predicate": "has", "object": PRIVATE_TRIPLE}
+    # A triple can be narrower than the atom it points at after dedup.
+    store_triples(conn, [triple], source_atom_id=public_id, evidence_ids=[own_id], embed_fn=embed)
+    conn.commit()
+    monkeypatch.setitem(_MEMORY_STATE, "client", saga)
+    yield SimpleNamespace(saga=saga, public_id=public_id, forge_id=forge_id, own_id=own_id, other_id=other_id)
+    conn.close()
+
+
+@pytest.fixture
+def slack_case(tmp_path, monkeypatch, saga_case):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
+    monkeypatch.delenv("MIMIR_PLUGINS", raising=False)
+    channels = ChannelRegistry()
+    agent = _build_agent(tmp_path, fake_agent=None, fake_saga=saga_case.saga, channel_registry=channels)
+    identities = agent._config.home / "state" / "identities.yaml"
+    identities.parent.mkdir(exist_ok=True)
+    identities.write_text(
+        "people:\n"
+        "  - canonical: operator\n    aliases: [slack-UADMIN]\n    access: {roles: [admin]}\n"
+        "  - canonical: reader\n    aliases: [slack-UREADER]\n    access: {roles: [user]}\n",
+        encoding="utf-8",
+    )
+    resolver = IdentityResolver(agent._config.home)
+    resolver.reload()
+    agent._identity_resolver = agent._buffer.resolver = resolver
+    records = []
+
+    async def run(event):
+        records.append(await agent.run_turn(event))
+
+    dispatcher = Dispatcher(agent._config, run, resolver=resolver)
+    agent._dispatcher = dispatcher
+    bridge = SlackBridge("test-bot", "test-app", dispatcher.enqueue)
+    bridge.channel_scope = ChannelScope(allowed_bot_ids=frozenset({"slack-UADMIN"}))
+    client = SimpleNamespace(
+        users_info=AsyncMock(return_value={}),
+        chat_postMessage=AsyncMock(return_value={"ok": True, "ts": "1734650200.006600"}),
+    )
+    bridge._app = SimpleNamespace(client=client)
+    channels.register(bridge)
+    monkeypatch.setitem(registry._STATE, "channel_registry", channels)
+    return SimpleNamespace(
+        agent=agent, dispatcher=dispatcher, bridge=bridge, client=client, records=records,
+    )
+
+
+@pytest.fixture
+def forge_case(slack_case, tmp_path, monkeypatch):
+    forge = pytest.importorskip("mimir_cultivate.forge")
+    from mimir_cultivate import repository
+    from tests.test_forge_tools import FakeForge, _bind_local_origin
+    from tests.test_repo_tools import _fixture_git_env, _git, _repo_scope_and_state
+
+    selected = load_plugins(enable="cultivate")
+    slack_case.agent._config = replace(slack_case.agent._config, plugin_manager=selected)
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "reviewer")
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, pull_request_author="author")
+    _git(source, "push", str(origin), "HEAD:refs/pull/17/head")
+    _bind_local_origin(monkeypatch, scope)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    monkeypatch.setattr("mimir.access_control._canonical_repo_binding_resolution", lambda _repo: (
+        RepoBindingResolution((scope.canonical_root, scope.canonical_origin), (str(source),), 1)
+    ))
+    monkeypatch.setattr(
+        repository, "create_pr_checkout_lease",
+        partial(repository.create_pr_checkout_lease, runner=lambda argv: subprocess.run(
+            argv, capture_output=True, text=True, check=False, env=_fixture_git_env(),
+        )),
+    )
+    client = FakeForge()
+    client.snapshot_heads = [scope.observed_head_sha]
+    client.snapshot_author = "author"
+    client.author_is_trusted = lambda repo, author: author in {"author", "contributor"}
+    client.head_commit_identity = (True, "contributor")
+    client.identity_head_repo = "owner/repo"
+    get_snapshot = client.get_pull_request_snapshot
+    client.get_pull_request_snapshot = lambda repo, number: replace(
+        get_snapshot(repo, number), head_repo=repo, head_remote="origin", head_ref=scope.head_ref,
+        base_ref=scope.base_ref, base_sha=scope.observed_base_sha,
+    )
+    get_metadata = client.get_pull_request
+    client.get_pull_request = lambda target: replace(
+        get_metadata(target), head_sha=scope.observed_head_sha, head_ref=scope.head_ref,
+        base_ref=scope.base_ref,
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _repo: client)
+    monkeypatch.setattr(forge, "_client", lambda _scope: client)
+    slack_case.tools = [repository.repo_checkout, repository.repo_cleanup, repository.repo_push,
+                        forge.pr_comment, forge.pr_submit_review, forge.pr_diff, memory_get]
+    return slack_case, client
+
+
+async def _request(case, calls, *, channel_type="channel", user="UADMIN", **fields):
+    model = ScriptedModel(messages=iter([*calls, AIMessage(content="done")]), disable_streaming=True)
+    policy = case.agent._config.plugin_manager.policy
+    case.agent._agent = create_agent(
+        model=model, tools=case.tools, context_schema=AuthContext,
+        middleware=[BudgetGateMiddleware(policy)],
+    )
+    channel = {"im": "DORIGIN", "group": "CPRIVATE", "mpim": "GORIGIN"}.get(channel_type, "CORIGIN")
+    await case.bridge._on_message({
+        "user": user, "channel": channel, "channel_type": channel_type,
+        "ts": "1734650200.005000", "text": "Could you let the folks at owner/repo#17 know?",
+        **fields,
+    })
+    try:
+        async with asyncio.timeout(15):
+            await asyncio.gather(*(queue.join() for queue in case.dispatcher._queues.values()))
+    finally:
+        await case.dispatcher.drain(timeout=2)
+    [record] = case.records
+    assert record.trigger == "user_message"
+    assert not record.result_is_error, (record.error, record.events)
+    return model
+
+
+def _audits(case):
+    return [
+        event for line in (case.agent._config.home / "logs" / "events.jsonl").read_text().splitlines()
+        if (event := json.loads(line)).get("authorization_kind") == "slack_admin_sink"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channel_type", "action", "effect", "fields"), [
+    ("channel", "pr_comment", "comment", {"bot_id": "BOPERATOR"}),
+    ("im", "pr_comment", "comment", {}),
+    ("group", "pr_submit_review", "review", {}),
+])
+async def test_admin_publishes_from_the_requesting_turn(forge_case, channel_type, action, effect, fields):
+    case, forge = forge_case
+    arguments = {**TARGET, "body": BODY}
+    if action == "pr_submit_review":
+        arguments["verdict"] = "comment"
+    model = await _request(case, [
+        _call("repo_checkout", **TARGET), _call(action, **arguments), _call("repo_cleanup", **TARGET),
+    ], channel_type=channel_type, **fields)
+
+    first_prompt = str(model.prompts[0])
+    assert PUBLIC in first_prompt
+    assert (OWN_DM in first_prompt) == (channel_type == "im")
+    assert (PRIVATE_TRIPLE in first_prompt) == (channel_type == "im")
+    assert OTHER_DM not in first_prompt and UNKNOWN not in first_prompt
+    assert RESTRICTED not in first_prompt
+    tool_results = {
+        message.name: message.content for message in model.prompts[-1] if isinstance(message, ToolMessage)
+    }
+    writes = [entry for entry in forge.calls if entry[0] == effect]
+    assert len(writes) == 1, tool_results
+    [write] = writes
+    assert write[1].pr_number == 17 and write[-1] == BODY
+    if channel_type == "channel":
+        assert model.auth_contexts[0].ifc_labels.labels == frozenset({"public"})
+    assert any(event["type"] == "tool_result" and event["name"] == action and not event["is_error"]
+               for event in case.records[0].events)
+    [audit] = _audits(case)
+    assert audit["source_turn_id"] == case.records[0].turn_id
+    assert audit["authenticated_admin"]["canonical_principal"] == "operator"
+    assert audit["origin_channel_id"] == case.records[0].channel_id
+    assert audit["origin_channel_type"] == channel_type
+    assert audit["action"] == action and audit["author_released"] == (channel_type != "channel")
+
+
+@pytest.mark.asyncio
+async def test_public_turn_recall_excludes_dm_atoms_even_for_an_admin(slack_case):
+    slack_case.tools = [registry.send_message]
+    model = await _request(slack_case, [])
+    prompt = str(model.prompts[0])
+    assert PUBLIC in prompt
+    assert PUBLIC_FORGE in prompt
+    assert OWN_DM not in prompt
+    assert OTHER_DM not in prompt
+    assert PRIVATE_TRIPLE not in prompt
+    excluded = (UNKNOWN, BAD_ORIGIN, UNKNOWN_CHANNEL, NO_ORIGIN, MALFORMED, LEGACY_OWNER, LEGACY_SUMMARY)
+    assert [datum for datum in excluded if datum in prompt] == []
+
+
+@pytest.mark.asyncio
+async def test_automatic_recall_enforces_audience_in_shadow_without_changing_explicit_reads(saga_case):
+    auth = AuthContext(
+        principal="slack-UADMIN", canonical_principal="operator", roles=("admin",),
+        event_ingress=None, trigger="user_message", channel_id="slack-CORIGIN",
+        slack_channel_type="channel", interactivity=None, enforcement_enabled=False,
+    )
+    scoped = await saga_case.saga.query("deployment", auth_context=auth, audience_scoped=True)
+    explicit = await saga_case.saga.query("deployment", auth_context=auth)
+    assert {atom["id"] for atom in scoped["observations"] + scoped["raws"]} == {
+        saga_case.public_id, saga_case.forge_id,
+    }
+    assert scoped["triples"] == []
+    assert {atom["id"] for atom in explicit["observations"] + explicit["raws"]} >= {
+        saga_case.public_id, saga_case.own_id, saga_case.other_id,
+    }
+    assert {triple["object"] for triple in explicit["triples"]} == {PRIVATE_TRIPLE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["channel", "im"])
+async def test_explicit_read_of_another_principal_still_blocks_public_sink(forge_case, saga_case, channel_type):
+    case, forge = forge_case
+    model = await _request(case, [
+        _call("repo_checkout", **TARGET),
+        _call("memory_get", atom_ids=[saga_case.other_id]),
+        _call("pr_comment", **TARGET, body=BODY),
+        _call("repo_cleanup", **TARGET),
+    ], channel_type=channel_type)
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert OTHER_DM in results["memory_get"].content
+    assert results["pr_comment"].status == "error"
+    assert "ifc_label_blocked:forge" in results["pr_comment"].content
+    assert not any(call[0] == "comment" for call in forge.calls)
+    assert not _audits(case)
+
+
+@pytest.mark.asyncio
+async def test_slack_admin_can_post_to_multiple_channels_with_separate_audits(slack_case):
+    slack_case.tools = [registry.send_message]
+    first = _call("send_message", channel_id="slack-CFIRST", text="First update.")
+    second = _call("send_message", channel_id="slack-CSECOND", text="Second update.")
+    second.tool_calls[0]["id"] = "second-message"
+    await _request(slack_case, [first, second])
+
+    assert [call.kwargs["channel"] for call in slack_case.client.chat_postMessage.await_args_list] == [
+        "CFIRST", "CSECOND",
+    ]
+    assert [event["destination"] for event in _audits(slack_case)] == ["slack-CFIRST", "slack-CSECOND"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user", "channel_type", "target"), [
+    ("UREADER", "channel", "slack-CDEST"),
+    ("UADMIN", None, "slack-CDEST"),
+    ("UADMIN", None, "slack-CORIGIN"),
+])
+async def test_slack_post_requires_existing_authority_and_known_origin(slack_case, user, channel_type, target):
+    slack_case.tools = [registry.send_message]
+    model = await _request(slack_case, [
+        _call("send_message", channel_id=target, text="Public update."),
+    ], user=user, channel_type=channel_type)
+
+    [result] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.status == "error"
+    assert not any(call.kwargs["channel"] == target.removeprefix("slack-")
+                   for call in slack_case.client.chat_postMessage.await_args_list)
+    assert not _audits(slack_case)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("owner", "acl", "resource"), [
+    pytest.param("reader", {"operator"}, "atom:other", id="foreign-owner"),
+    pytest.param("operator", {"operator", "reader"}, "atom:shared", id="shared-acl"),
+    pytest.param("operator", {"operator"}, None, id="missing-provenance"),
+])
+async def test_dm_release_requires_own_complete_exclusive_source(slack_case, owner, acl, resource):
+    slack_case.tools = [registry.send_message]
+    enqueue = slack_case.bridge.enqueue
+
+    async def with_private_read(event):
+        event.ifc_labels = InformationFlowLabels(sources=(SourceLabel(
+            principal=owner, domain="saga", resource_id=resource, bridge_instance="saga",
+            sensitivity="private", authorized_principals=frozenset(acl),
+            source_kind="protected_tool", integrity="trusted",
+        ),))
+        return await enqueue(event)
+
+    slack_case.bridge.enqueue = with_private_read
+    model = await _request(slack_case, [
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="im")
+    [result] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.status == "error" and "ifc_label_blocked" in result.content
+    assert not any(call.kwargs["channel"] == "CDEST"
+                   for call in slack_case.client.chat_postMessage.await_args_list)
+    assert not _audits(slack_case)
+
+
+@pytest.mark.asyncio
+async def test_private_channel_history_from_another_member_blocks_public_post(slack_case):
+    slack_case.tools = [registry.send_message]
+    buffer = slack_case.agent._buffer
+    await buffer.append(buffer.make_message(
+        channel_id="slack-CPRIVATE", source="slack", kind="user_message",
+        content=OTHER_DM, author="slack-UREADER", integrity="trusted",
+    ))
+    model = await _request(slack_case, [
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="group")
+
+    assert OTHER_DM in str(model.prompts[0])
+    [result] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.status == "error" and "ifc_label_blocked" in result.content
+    assert not _audits(slack_case)
+
+
+@pytest.mark.asyncio
+async def test_public_post_is_refused_when_admin_audit_cannot_be_written(slack_case, monkeypatch):
+    from mimir import event_logger
+
+    slack_case.tools = [registry.send_message]
+    durable_log = event_logger.log_durable_event_sync
+
+    def fail_audit(*args, **kwargs):
+        if kwargs.get("authorization_kind") == "slack_admin_sink":
+            raise OSError("audit unavailable")
+        return durable_log(*args, **kwargs)
+
+    monkeypatch.setattr(event_logger, "log_durable_event_sync", fail_audit)
+    model = await _request(slack_case, [
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ])
+    [result] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.status == "error" and "audit failed" in result.content
+    assert not any(call.kwargs["channel"] == "CDEST"
+                   for call in slack_case.client.chat_postMessage.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_untrusted_forge_read_still_blocks_repo_push(forge_case, monkeypatch):
+    case, forge = forge_case
+    monkeypatch.setattr("mimir_cultivate.forge._publish_trusted_pr_label", lambda *args: None)
+    model = await _request(case, [
+        _call("repo_checkout", **TARGET),
+        _call("pr_diff", **TARGET),
+        _call("repo_push", **TARGET),
+        _call("repo_cleanup", **TARGET),
+    ])
+
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert any(call[0] == "diff" for call in forge.calls)
+    assert results["repo_push"].status == "error"
+    assert "untrusted outside content" in results["repo_push"].content
+    assert not _audits(case)

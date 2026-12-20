@@ -169,6 +169,24 @@ def test_saga_mutation_taint_refusal_fails_closed(case: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_memory_store_preserves_recall_restriction_for_a_derived_private_note(
+    tmp_path: Path, write_store: _WriteStore,
+) -> None:
+    auth = _user_context(tmp_path, "slack-bob", "dm-slack-D1")
+    auth.ifc_state.merge(auth.ifc_labels.with_source(SourceLabel(
+        principal="alice", domain="saga", resource_id="atom:alice", bridge_instance="saga",
+        sensitivity="private", authorized_principals=frozenset({"alice", "bob"}),
+        source_kind="protected_tool", integrity="trusted",
+    )))
+
+    await memory_store.coroutine("A paraphrase of Alice's note", "semantic", runtime=_runtime(auth, "write"))
+
+    [call] = write_store.atom_calls
+    assert call["owner_principal"] == "bob"
+    assert call["provenance"]["recall_restricted"] is True
+
+
+@pytest.mark.asyncio
 async def test_memory_store_regular_user_is_rejected(
     tmp_path: Path, write_store: _WriteStore,
 ) -> None:

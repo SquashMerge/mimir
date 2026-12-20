@@ -907,6 +907,7 @@ class SagaStore:
         session_boundary_weight: float | None = None,
         session_boundary_atoms_per_session: int | None = None,
         auth_context: Any = None,
+        audience_scoped: bool = False,
     ) -> dict[str, Any]:
         from ._config_io import get_config
 
@@ -955,7 +956,12 @@ class SagaStore:
 
         from .ownership import SagaReadAuthorization
 
-        read_authorization = SagaReadAuthorization(auth_context, "query")
+        audience = None
+        if audience_scoped:
+            from ..channel_audience import private_conversation_audience
+
+            audience = private_conversation_audience(auth_context) or frozenset()
+        read_authorization = SagaReadAuthorization(auth_context, "query", recall_audience=audience)
 
         confidence_gating_enabled = bool(
             cfg("retrieval", "enable_confidence_gating", True)
@@ -1165,6 +1171,25 @@ class SagaStore:
                             key: provenance.get(key)
                             for key in ("origin_trigger", "origin_ref", "captured_at")
                         })
+            if audience_scoped:
+                # A triple has its own potentially narrower ACL as well as
+                # its source atom's. Carry both into the turn.
+                if triples_payload:
+                    triple_ids = [item["id"] for item in triples_payload]
+                    placeholders = ",".join(["?"] * len(triple_ids))
+                    for triple_id, owner, visibility in conn.execute(
+                        f"SELECT id, owner_principal, visibility FROM triples WHERE id IN ({placeholders})",
+                        triple_ids,
+                    ):
+                        ifc_sources.append({
+                            "resource_id": f"triple:{triple_id}",
+                            "owner_principal": owner,
+                            "visibility": visibility,
+                            "integrity": "trusted",
+                        })
+                for source in ifc_sources:
+                    source["sensitivity"] = source["visibility"]
+                    source["authorized_principals"] = [source["owner_principal"]]
             # Translate the RecallResult into saga's response shape so
             # mimir's call sites don't change.
             return {
@@ -1184,11 +1209,19 @@ class SagaStore:
         def _do():
             try:
                 conn, should_close = self._operation_conn()
+                began = False
                 try:
+                    if audience_scoped:
+                        # Selection and label construction must see the same
+                        # atom/triple versions if consolidation writes concurrently.
+                        conn.execute("BEGIN")
+                        began = True
                     return _do_with_conn(conn)
                 finally:
                     if should_close:
                         conn.close()
+                    elif began:
+                        conn.rollback()
             finally:
                 read_authorization.finalize()
 

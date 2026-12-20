@@ -2589,6 +2589,8 @@ def test_auto_recalled_untrusted_atom_is_visible_but_never_active_ingest():
     labels = _auto_recall_source_labels(auth, {"_ifc_sources": [{
         "resource_id": "atom:a1",
         "owner_principal": "user-1",
+        "sensitivity": "private",
+        "authorized_principals": ["user-1"],
         "integrity": "untrusted",
         "origin_trigger": "research-poller:hn-ai",
         "origin_ref": "https://example.test/item/1",
@@ -2660,6 +2662,7 @@ def test_untrusted_prior_assistant_reply_does_not_taint_next_saga_write():
 def test_v13_trusted_auto_recall_payload_stays_informational():
     labels = _auto_recall_source_labels(_auth(), {"_ifc_sources": [{
         "resource_id": "atom:migrated", "owner_principal": "user-1",
+        "sensitivity": "public", "authorized_principals": ["user-1"],
         "integrity": "trusted", "origin_trigger": "github-poller:github-activity",
     }]})
 

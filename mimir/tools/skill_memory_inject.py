@@ -165,6 +165,7 @@ def _record_injected_memory(
 
         added = _auto_recall_source_labels(
             auth_context, {"_ifc_sources": ifc_sources},
+            audience_scoped=False,
         )
         merged = auth_context.ifc_state.merge(added, fallback=ctx.ifc_labels)
         ctx.ifc_labels = merged

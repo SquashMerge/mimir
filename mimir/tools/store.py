@@ -99,6 +99,22 @@ async def memory_store(
     effective_session_id = (session_id or "").strip() or None
     provenance = get_provenance_from_auth_context(auth_context)
     owner_principal = provenance["created_by"]
+    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
+    if labels is not None and (
+        labels.labels != {source.sensitivity for source in labels.sources}
+        or any(
+            not source.is_complete or (
+                source.sensitivity != "public" and (
+                    source.principal != owner_principal
+                    or source.authorized_principals != frozenset({owner_principal})
+                )
+            )
+            for source in labels.sources
+        )
+    ):
+        # Ownership permits explicit reads, but it does not attest that a
+        # derived note is safe to auto-inject into all of the owner's chats.
+        provenance["recall_restricted"] = True
     origin_channel = auth_context.channel_id
     visibility = "service" if is_trusted_service(auth_context) else "private"
 

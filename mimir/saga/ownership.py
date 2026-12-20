@@ -496,6 +496,8 @@ class SagaReadAuthorization:
 
     auth_context: Any
     surface: str
+    # None means an explicit read. An empty audience requests public-only recall.
+    recall_audience: frozenset[str] | None = None
     strict_scope: AuthorizationScope = field(init=False)
     enforcement_enabled: bool = field(init=False)
     _would_deny: dict[str, set[Any]] = field(default_factory=dict, init=False)
@@ -517,10 +519,46 @@ class SagaReadAuthorization:
         )
 
     def strict_predicate(self, table: str) -> tuple[str, list]:
-        return authorization_predicate(self.strict_scope, table=table)
+        where, params = authorization_predicate(self.strict_scope, table=table)
+        if self.recall_audience is None:
+            return where, params
+
+        # The persisted SAGA ACL is either public or owner-only. Operator
+        # read grants do not prove that the conversation shares that ACL.
+        public = (
+            f"({table}.visibility = 'public' "
+            f"AND trim(coalesce({table}.origin_domain, '')) != '' "
+            f"AND coalesce({table}.origin_channel, '') NOT LIKE 'dm-%' "
+            f"AND ({table}.origin_domain != 'slack' OR {table}.origin_channel LIKE 'slack-C%'))"
+        )
+        audience_where = public
+        if len(self.recall_audience) == 1:
+            owner = next(iter(self.recall_audience))
+            audience_where = (
+                f"({public} OR ({table}.visibility = 'private' AND {table}.owner_principal = ? "
+                f"AND {table}.owner_principal NOT IN ('service', 'system')))"
+            )
+            params.append(owner)
+
+        # Legacy synthesized records used channel metadata for their ACL,
+        # without attesting the inputs to the summary (including tool reads).
+        provenance = f"{table}.provenance"
+        proved = (
+            f"CASE WHEN json_valid({provenance}) THEN "
+            f"json_extract({provenance}, '$.created_by') = {table}.owner_principal "
+            f"AND json_type({provenance}, '$.source_session_acl') IS NULL "
+            f"AND json_type({provenance}, '$.recall_restricted') IS NULL "
+            "ELSE 0 END"
+        )
+        return (
+            f"({where}) AND {audience_where} AND ({proved}) "
+            f"AND trim({table}.owner_principal) != '' "
+            f"AND {table}.owner_principal != 'legacy_admin'",
+            params,
+        )
 
     def selection_predicate(self, table: str) -> tuple[str, list]:
-        if not self.enforcement_enabled:
+        if not self.enforcement_enabled and self.recall_audience is None:
             return "1=1", []
         return self.strict_predicate(table)
 
@@ -664,9 +702,10 @@ def intersect_acl(acls: list[Ownership]) -> Ownership:
     - origin_channel: all sources must have the same channel.
       Mixed channels → None (becomes legacy_admin).
     - visibility: most restrictive wins (public < private < service < legacy_admin).
-    - provenance: union of all source provenances; if any source has empty,
-      missing, or non-mapping provenance, result has empty provenance
-      (becomes legacy_admin).
+    - provenance: union of all source provenances; ``created_by`` attests
+      automatic recall only when every source agrees with the owner. If any
+      source has empty, missing, or non-mapping provenance, the result becomes
+      legacy_admin.
 
     A source is considered "ambiguous" if:
     - Its owner_principal is legacy_admin (pre-v7 data)
@@ -739,6 +778,11 @@ def intersect_acl(acls: list[Ownership]) -> Ownership:
             visibility=Visibility.LEGACY_ADMIN,
             provenance={},
         )
+
+    if "created_by" in provenance and any(
+        acl.provenance.get("created_by") != owner_principal for acl in acls
+    ):
+        provenance["recall_restricted"] = True
 
     return Ownership(
         owner_principal=owner_principal,
