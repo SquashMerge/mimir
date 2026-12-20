@@ -389,7 +389,7 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. |
 | `MIMIR_HEAVY_EXCLUSIVE_CLASS` | token | unset (unclassed) | At most one medium job with this class can hold a main slot. A non-empty value must match `[a-z0-9][a-z0-9-]{0,31}`; invalid values fail closed with a configured lease. Large and small jobs ignore the class for admission. Forwarded like the tier. |
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
-| `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
+| `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Worklink forwards the agent's setting with a configured lease. Invalid values fail closed; unset or empty uses the helper default. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
 | `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` | int | `0` (off) | Minimum host free memory in GiB to admit a job to a small slot. Must be a nonnegative integer. Set the same value for every participant sharing the lock directory; `25` is recommended on the shared 64 GiB host. Requires a macOS snapshot publisher for the gate to take effect. |
@@ -408,11 +408,12 @@ outcome, and taint source domains without logging option values.
 - **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
   `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
 - **Medium** (`sh scripts/heavy_run.sh`, the default): full suites, browser lanes,
-  release builds and cold cargo builds. Uses one of two main slots. Cargo builds get
-  `CARGO_BUILD_JOBS` capped at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8): each rustc can
-  hold several GB, and two builds at one rustc per CPU push the shared host into swap.
+  release builds and cold cargo builds. Uses one slot from the main pool, which
+  has two slots by default. Cargo builds get `CARGO_BUILD_JOBS` capped at
+  `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8): each rustc can hold several GB,
+  and two builds at one rustc per CPU push the shared host into swap.
 - **Large** (`MIMIR_HEAVY_TIER=large`): measurements and anything that needs a
-  quiet machine. Holds both main slots, then waits for running small jobs to
+  quiet machine. Holds all main slots, then waits for running small jobs to
   finish before its command starts (at worst the small cap). While a large job
   holds or reserves a main slot (its published owner record says `large`), new
   small jobs do not run beside it: they queue in the main FIFO as medium and run
@@ -456,9 +457,10 @@ contains `exclusive_class:<class>`. The file is removed when the class frees;
 the job's final `<lock>.metrics` record retains the reason if it waited.
 Stale holders free the class through ordinary lease recovery.
 
-Worklink carries the setting to builders, the lease relay, controller-owned
-gates and `repo_test` legs that use the shared lease. The lock path, timeout,
-tier and class are exact-name implicit exceptions to the poller `MIMIR_` deny.
+Worklink carries the class and main slot count to builders, the lease relay,
+controller-owned gates and `repo_test` legs that use the shared lease. The lock
+path, timeout, tier, class and main slot count are exact-name implicit exceptions
+to the poller `MIMIR_` deny.
 Older helpers ignore classes; exclusivity is guaranteed only among participants
 using class-aware helpers. An older helper queued behind a class-blocked waiter
 can't pass it because it follows strict FIFO order. A free slot can sit idle

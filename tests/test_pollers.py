@@ -9361,6 +9361,7 @@ async def test_run_poller_mimir_passthrough_is_exactly_the_lease(
         "MIMIR_HEAVY_LOCK_TIMEOUT": "14400",
         "MIMIR_HEAVY_TIER": "medium",
         "MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib",
+        "MIMIR_HEAVY_MAIN_SLOTS": "3",
     } if lease_set else {}
     denied = {
         "MIMIR_API_KEY": "secret",
@@ -9371,6 +9372,8 @@ async def test_run_poller_mimir_passthrough_is_exactly_the_lease(
         "MIMIR_HEAVY_TIER_SECRET": "secret",
         "MIMIR_HEAVY_EXCLUSIVE_CLASS_SECRET": "secret",
         "MIMIR_HEAVY_EXCLUSIVE_CLASS_EXTRA": "not-an-exact-name",
+        "MIMIR_HEAVY_MAIN_SLOTS_EXTRA": "not-an-exact-name",
+        "MIMIR_HEAVY_SMALL_SLOTS": "4",
         "MIMIR_HOME": "stale-host-home",
     }
     monkeypatch.setattr(os, "environ", {
