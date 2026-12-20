@@ -63,7 +63,8 @@ def _submit_pr_remediation(
     from mimir.access_control import _canonical_repo_binding_resolution
 
     from .forge import (
-        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof, prepare_pr_remediation_delivery,
+        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _UnverifiedRemediationBase, _remediation_proof,
+        prepare_pr_remediation_delivery, refund_remediation_base_attempt,
     )
     from .policy import pr_remediation_dispatch_state
     from .repository import GitDiff, GitRefusal, ProjectTestRefusal, RepoGitTools, hold_pr_checkout_lease
@@ -105,11 +106,15 @@ def _submit_pr_remediation(
             if result.code != "ci_failure_unrelated":
                 raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
-        order = prepare_pr_remediation_delivery(
-            context, state, requested_changes=decision.requested_changes,
-            code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
-            reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
-        )
+        try:
+            order, base_oid = prepare_pr_remediation_delivery(
+                context, state, requested_changes=decision.requested_changes,
+                code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
+                reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
+            )
+        except _UnverifiedRemediationBase:
+            refund_remediation_base_attempt(binding)
+            raise
         # Preserve the middleware SPAWN veto and recheck the live turn at the
         # last effect boundary after the provider and lease reads.
         if pr_remediation_dispatch_state(context, decision.candidate_id, home) is not state:
@@ -123,7 +128,7 @@ def _submit_pr_remediation(
         if decision.decision == "attach_only":
             attachment = dict(
                 head_oid=scope.observed_head_sha, source_type=binding.event_type,
-                base_ref=binding.base_ref, base_oid=binding.base_sha, actor=binding.actor,
+                base_ref=binding.base_ref, base_oid=base_oid, actor=binding.actor,
                 provider_id=binding.feedback_id, source_version=binding.feedback_version or binding.derived_version,
                 source_url=binding.feedback_url,
             )
