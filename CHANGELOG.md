@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc36] — 2026-12-19
+
+- Fix PR remediation decisions being rejected when a model sends unused optional fields as `null`. `worklink_run`'s `pr_remediation` argument now treats an explicit `null` exactly like an omitted field, so `attach_only`, `no_job` and `code_change` decisions validate, and every existing guard still applies.
+
+- Stop refused PR-remediation items from starting a model turn and an operator alert on every GitHub poller fire. A refused item is now dropped with one operator notice per distinct source, deduplicated for the 24-hour handoff lifetime. Delivered items in a mixed batch keep their recovery stash and acknowledgement.
+
+- Add `mimir worklink codex-reconcile --adopt-agent-account` so an operator who re-logs a Cultivate bot into a different ChatGPT account can move Worklink's OpenCode builders to it. Automatic reconciles still never switch accounts on their own. They now report the mismatch as `agent_opencode_account_mismatch`, with one operator alert naming the command.
+
+- Document, for deployers, how to opt in to or stay out of the shared heavy-run lease and what the small-lane memory gate does and doesn't cover.
+
 ## [1.0.0rc35] — 2026-12-18
 
 - Resume a pull request's changes-requested review after a `repo_test` job that held its checkout completes. The deferred review is re-offered uncharged instead of being dropped.
