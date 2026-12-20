@@ -31,11 +31,14 @@ monitor polling `GET /health` off-box (e.g. a hosted uptime check). See
 
 ## Install
 
-Files live in [`deploy/systemd/`](../deploy/systemd/). Edit `User=`,
-`MIMIR_HOME`, the `ExecStart` path, and `EnvironmentFile=` to match your
-install before enabling.
+Files live in [`deploy/systemd/`](../deploy/systemd/). The shipped
+`mimir.service` already sets `OnFailure=`, `StartLimitIntervalSec=`, and
+`StartLimitBurst=` in `[Unit]`. Edit `MIMIR_HOME`, the `ExecStart` path, and
+`EnvironmentFile=` as applicable to match your install before enabling.
 
 **System-wide (root):**
+
+Set `User=` in both unit files to the account that runs Mimir.
 
 ```sh
 sudo cp deploy/systemd/mimir.service        /etc/systemd/system/
@@ -45,6 +48,8 @@ sudo systemctl enable --now mimir
 ```
 
 **User-level (no root — runs as your login user):**
+
+Remove `User=` from both unit files before reloading the user manager.
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -72,12 +77,14 @@ Without at least one sink, `mimir notify-restart` runs but has nowhere to send.
 systemctl status mimir
 journalctl -u mimir -f                 # follow logs
 
-# Acceptance test — kill it hard and confirm: it restarts AND you get an alert.
+# Kill the process and confirm systemd restarts it.
 sudo systemctl kill -s KILL mimir
 #   → systemd restarts the unit (Restart=on-failure)
-#   → OnFailure fires mimir-alert@ → ntfy/webhook "service failed"
 #   → on the next boot the agent posts "restarted after an unclean shutdown"
 ```
+
+If the unit reaches the start limit and systemd gives up restarting it,
+`OnFailure=` runs the alert unit to send the ntfy/webhook failure notification.
 
 ## How this maps to the Docker deployment
 

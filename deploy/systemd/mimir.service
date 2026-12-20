@@ -25,10 +25,20 @@ Documentation=https://github.com/SquashMerge/mimir
 After=network-online.target
 Wants=network-online.target
 
+# Cap the crash-loop: >5 failures in 60s → give up (and leave the unit in
+# `failed`, which fires OnFailure= one last time) instead of spinning forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Notify an operator when this unit enters `failed`. The alert unit is a
+# oneshot that reaches ntfy/webhook directly — no live agent needed, so it
+# works precisely when the agent is down. %n expands to this unit's name.
+OnFailure=mimir-alert@%n.service
+
 [Service]
 Type=simple
-# Run as a dedicated non-root user that owns MIMIR_HOME. (Drop User= for a
-# `--user` unit.)
+# Run as a dedicated non-root user that owns MIMIR_HOME.
+# Remove User= for systemctl --user installs.
 User=mimir
 Environment=MIMIR_HOME=/home/mimir/agent
 # Secrets + config: same vars you'd put in compose.env (ANTHROPIC_API_KEY,
@@ -44,15 +54,6 @@ RestartSec=5
 # (default 30s) so `systemctl stop`/restart lets in-flight turns drain before
 # SIGKILL. systemd's default (90s) already covers it; only lower it in step.
 TimeoutStopSec=90
-# Cap the crash-loop: >5 failures in 60s → give up (and leave the unit in
-# `failed`, which fires OnFailure= one last time) instead of spinning forever.
-StartLimitIntervalSec=60
-StartLimitBurst=5
-
-# Notify an operator when this unit enters `failed`. The alert unit is a
-# oneshot that reaches ntfy/webhook directly — no live agent needed, so it
-# works precisely when the agent is down. %n expands to this unit's name.
-OnFailure=mimir-alert@%n.service
 
 # Light hardening (optional; relax if your MIMIR_HOME lives elsewhere).
 NoNewPrivileges=true

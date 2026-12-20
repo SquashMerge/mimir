@@ -464,6 +464,11 @@ using class-aware helpers.
 
 #### Small-lane memory gate
 
+The gate applies only to small-tier jobs. Worklink's own leases are never
+small-tier, so it never holds back a bot's Worklink job; see
+[Sharing a host's heavy-run lease](plugins.md#sharing-a-hosts-heavy-run-lease)
+for who it helps and what a deployer sets up.
+
 To enable the gate, update all participants and set
 `MIMIR_HEAVY_SMALL_MIN_FREE_GIB=25` on the shared 64 GiB host and in each
 container sharing its lease. Run one publisher on the **macOS host**, using the
