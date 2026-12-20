@@ -8,6 +8,22 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc37] — 2026-12-20
+
+- Let medium heavy-run jobs declare `MIMIR_HEAVY_EXCLUSIVE_CLASS` so memory-heavy builds in the same class cannot overlap. Eligible medium jobs can use a free slot while a same-class waiter keeps its place. Worklink carries the setting through builders, gates and leased `repo_test` legs. (#2447)
+
+- Fix invalid `compose.yml` output from `mimir scaffold-docker` in both PyPI and workspace modes (#2454).
+
+- Fix the systemd unit so failure alerts and restart rate limits take effect (#2455).
+
+- Report the browser session cookie and API key header in authenticated web bootstrap metadata.
+- Describe the deepagents (LangGraph) runtime in `mimir --help`.
+- Fix links to the README in seeded operator docs.
+
+- Let Worklink retry PR remediation in the same turn after a content-free refusal or deferral (#2458).
+
+- Let Worklink settle head-bound PR feedback after the base branch advances, using the verified new tip.
+
 ## [1.0.0rc36] — 2026-12-19
 
 - Fix PR remediation decisions being rejected when a model sends unused optional fields as `null`. `worklink_run`'s `pr_remediation` argument now treats an explicit `null` exactly like an omitted field, so `attach_only`, `no_job` and `code_change` decisions validate, and every existing guard still applies.
