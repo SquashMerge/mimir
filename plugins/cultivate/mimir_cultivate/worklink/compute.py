@@ -31,6 +31,7 @@ from ..contained_execution import (
     CollectedExecutionResult,
     base_worker_environment,
     execute_contained,
+    heavy_lock_environment,
     opencode_worker_environment,
 )
 from .backends.base import (
@@ -1278,8 +1279,7 @@ class _DirectCapture:
 
 
 def _heavy_lock_environment() -> dict[str, str]:
-    from ..contained_execution import heavy_lock_environment
-
+    """Forward the validated operator lease settings, including tier and class."""
     try:
         return heavy_lock_environment()
     except ValueError as exc:

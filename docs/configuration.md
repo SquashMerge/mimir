@@ -386,7 +386,8 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_POLLER_ENV_ALLOWLIST` | csv-list | `""` | Extra env-var names (beyond the builtin allowlist) forwarded into poller subprocess environments; does not bypass secret-name or `MIMIR_` denies. |
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
-| `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. |
+| `MIMIR_HEAVY_EXCLUSIVE_CLASS` | token | unset (unclassed) | At most one medium job with this class can hold a main slot. A non-empty value must match `[a-z0-9][a-z0-9-]{0,31}`; invalid values fail closed with a configured lease. Large and small jobs ignore the class for admission. Forwarded like the tier. |
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
@@ -431,6 +432,39 @@ helper sends TERM to the command's process group, then KILL after the grace
 period, and exits `125`. Rerun as medium. If a killed cargo/nextest run leaves
 link errors, run `cargo clean -p <pkg>`. The overall queue-and-run timeout still
 applies to leased runs.
+
+#### Medium-job exclusivity classes
+
+Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` on the command that takes the lease to keep
+memory-heavy builds of the same kind from overlapping:
+
+```sh
+env MIMIR_HEAVY_EXCLUSIVE_CLASS=rust-lib sh scripts/heavy_run.sh cargo test --lib
+```
+
+An unset or empty value leaves the job unclassed. Untagged medium jobs and jobs
+with a different class can use another free slot. A waiter blocked by its class
+keeps its ticket and heartbeat, but eligible medium jobs can pass it. It
+regains priority as soon as its class frees; large jobs still reserve at the
+head of the queue and cannot pass or be passed. The class has no effect on
+large jobs or on small jobs (including ones promoted into the main queue).
+Queue and run limits are unchanged.
+
+The lease and queue ticket `owner` records show the `exclusive_class` beside
+the tier and label. While the class is held, the ticket's `wait_reason` file
+contains `exclusive_class:<class>`. The file is removed when the class frees;
+the job's final `<lock>.metrics` record retains the reason if it waited.
+Stale holders free the class through ordinary lease recovery.
+
+Worklink carries the setting to builders, the lease relay, controller-owned
+gates and `repo_test` legs that use the shared lease. The lock path, timeout,
+tier and class are exact-name implicit exceptions to the poller `MIMIR_` deny.
+Older helpers ignore classes; exclusivity is guaranteed only among participants
+using class-aware helpers. An older helper queued behind a class-blocked waiter
+can't pass it because it follows strict FIFO order. A free slot can sit idle
+while that helper waits, and newer untagged jobs queued behind the older helper
+wait too. Update every participant on the shared lease before tagging jobs, or
+expect head-of-line waits when older helpers are in the queue.
 
 #### Small-lane memory gate
 

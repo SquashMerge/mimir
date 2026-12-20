@@ -316,13 +316,32 @@ an unset timeout is not forwarded, so `heavy_run`'s own default applies.
 The lease has two slots. A command run with `MIMIR_HEAVY_TIER=medium` holds one,
 so two medium commands can share the host, and medium is the default (an unset tier,
 including an agent environment that sets none, since 2026-12-15); `large` holds both
-and runs alone, after the small lane drains. Waiting commands take FIFO tickets and start in best-effort arrival order, so later medium commands cannot starve a large one. A waiter that loses its place gives back any slot it reserved, so a reordering can never wedge the lease. Worklink forwards
+and runs alone, after the small lane drains. Eligible commands start in
+best-effort FIFO order, so later medium commands cannot starve a large one.
+A waiter that loses its place gives back any slot it reserved. Worklink forwards
 a `medium` or `large` tier set in the agent's environment the same way as the
 timeout (anything else fails closed); setup does not write one. Keep anything
 whose timing or footprint is measured on `large`. Set `medium` only once every
 participant on the shared directory runs this `heavy_run` version: an older
 helper waiting on the lease sees only the first slot, so it can start beside a
 medium command.
+
+To keep a project's memory-heavy builds from overlapping while leaving other
+medium work free to run, tag each affected lease acquisition with the same
+`MIMIR_HEAVY_EXCLUSIVE_CLASS`, for example
+`env MIMIR_HEAVY_EXCLUSIVE_CLASS=rust-lib sh scripts/heavy_run.sh cargo test --lib`.
+Set a default in the agent's environment to carry it through Worklink to
+builder sessions, the builder relay, gate leases and leased `repo_test` legs.
+Use a class only for the commands that need it; empty means unclassed. Large
+and small jobs ignore the class for admission. An older helper queued behind a
+class-blocked waiter can't pass it because it follows strict FIFO order. A free
+slot can sit idle while it waits, and newer untagged jobs queued behind the
+older helper wait too. Update every participant on the shared lease before
+tagging jobs, including helpers in participating repositories and the executor
+image, or expect head-of-line waits when older helpers are in the queue. Update
+the Worklink relay alongside the helpers before using per-command class
+overrides in builder sessions. See
+[Medium-job exclusivity classes](configuration.md#medium-job-exclusivity-classes).
 
 `--embedding local` (the default) selects `voyageai/voyage-4-nano` at 1024
 dimensions on CPU. Its query and document vectors share Voyage 4's embedding

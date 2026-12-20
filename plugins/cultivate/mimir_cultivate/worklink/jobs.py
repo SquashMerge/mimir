@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 
+from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
 from ..oom import oom_kill_delta, oom_report, read_oom_kill
 
@@ -441,9 +442,10 @@ class JobService:
                         stage = "controller lease relay"
                         reader, connection = await asyncio.open_unix_connection(
                             environment["WORKLINK_LEASE_SOCKET"], limit=1024)
-                        connection.write((json.dumps({
-                            "auth": environment["WORKLINK_LEASE_AUTH"], "tier": job.tier,
-                        }) + "\n").encode())
+                        request = {"auth": environment["WORKLINK_LEASE_AUTH"], "tier": job.tier}
+                        if EXCLUSIVE_CLASS_ENV in environment:
+                            request["exclusive_class"] = environment[EXCLUSIVE_CLASS_ENV]
+                        connection.write((json.dumps(request) + "\n").encode())
                         await connection.drain()
                         if await reader.readline() != b"acquired\n":
                             raise ValueError("controller refused heavy lease")
