@@ -423,10 +423,15 @@ outcome, and taint source domains without logging option values.
   metrics records carry `promoted_from: "small"`. A main slot whose owner record is
   not yet published does not promote anyone.
 
-The main queue serves a runnable head first. If the head is a class-blocked
-medium, a free slot goes to the earliest runnable medium anywhere in the queue,
-skipping class-blocked mediums and large jobs behind the head. Large jobs
-keep their order and reach the front without passing earlier tickets. Once a
+The main queue serves a runnable head first. If a medium at the head is
+blocked by its class or has no usable slot, a free slot goes to the earliest
+runnable medium, skipping other blocked mediums and large jobs behind the head.
+For example, a three-slot medium can take the free third slot while a two-slot
+medium waits for either of the first two. Main-pool tickets and holders record
+their configured count as `main_slots`; tickets from older helpers without a
+count are treated as two-slot waiters.
+
+Large jobs keep their order and reach the front without passing earlier tickets. Once a
 large is at the front, it captures each main slot as it frees. Later mediums
 wait, even if the head large has yet to pick up a newly freed slot. The head
 large waits for running jobs to finish or stale leases to be recovered. It

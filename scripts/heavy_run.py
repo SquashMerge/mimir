@@ -44,9 +44,10 @@ medium tier only once every participant on the lease runs this helper.
 Each waiter takes a FIFO ticket in ``<file>.queue/``. A medium job can opt into
 ``MIMIR_HEAVY_EXCLUSIVE_CLASS``: jobs with the same class cannot share the main
 pool. The guarantee requires class-aware helpers. A runnable medium can
-backfill past class-blocked tickets and non-head large tickets; those tickets
-keep their positions. A large job cannot bypass another ticket. At the head it
-cannot be passed: it captures slots as they free and waits for the rest.
+backfill past mediums with a held class or no usable slot, and past non-head
+large tickets; those tickets keep their positions. A large job cannot bypass
+another ticket. At the head it cannot be passed: it captures slots as they free
+and waits for the rest.
 Ticket order is best-effort arrival order (see ``Queue``): a delayed enqueuer
 can land ahead of an earlier waiter, and a waiter that loses the head gives
 back any reserved slot, so the lease can be reordered but never wedged.
@@ -496,7 +497,7 @@ def _command_summary(command: list[str]) -> str | None:
 
 
 def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
-          exclusive_class: str | None = None) -> None:
+          exclusive_class: str | None = None, main_slots: int | None = None) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
@@ -509,6 +510,8 @@ def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
         owner["label"] = label
     if exclusive_class is not None:
         owner["exclusive_class"] = exclusive_class
+    if main_slots is not None:
+        owner["main_slots"] = main_slots
     _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
 
@@ -550,7 +553,7 @@ class Queue:
     n = highest waiting ticket + 1) and heartbeats it like a lease. A job drops
     its ticket once it holds the slots it needs. A ticket whose heartbeat
     stops goes stale and is broken exactly like a lease. Medium waiters can
-    backfill past class-blocked tickets and non-head large tickets.
+    backfill past blocked mediums and non-head large tickets.
 
     Numbering comes from a directory snapshot, so it is best-effort order, not
     a reservation: an enqueuer delayed between the snapshot and its mkdir can
@@ -655,7 +658,6 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     """
     stale = max(stale, 3 * interval)
     leases = [Lease(_main_slot_path(base, n), stale) for n in range(1, slots + 1)]
-    slot1 = leases[0]
     for lease in leases:
         _sweep_retired(lease.path)
     # Transition: helpers started before the FIFO queue (2026-11-21) mark a
@@ -668,7 +670,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, tier, "ticket", interval, exclusive_class=exclusive_class)
+    _hold(tfd, tier, "ticket", interval, exclusive_class=exclusive_class, main_slots=slots)
     _report("queued")
     next_beat = time.monotonic() + interval
     wait_reason = None
@@ -698,11 +700,35 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
                 return True
         return False
 
-    def can_bypass(owner: dict, at_head: bool) -> bool:
-        if owner.get("tier") == "large":
+    def medium_has_slot(owner: dict, reserved: int | None) -> bool:
+        limit = owner.get("main_slots")
+        if type(limit) is not int or not 2 <= limit <= 8:
+            limit = 2  # Older helpers do not advertise their count.
+        for number in range(1, limit + 1):
+            if number == reserved:
+                return True  # This slot was free before we claimed it.
+            lease = leases[number - 1] if number <= slots else Lease(_main_slot_path(base, number), stale)
+            holder = lease.holder_tier()
+            if holder is None:
+                return True
+            if holder != "medium":
+                return False  # Higher slots are only usable alongside mediums.
+        return False
+
+    def can_bypass(owner: dict, at_head: bool, *, reserved: int | None = None) -> bool:
+        earlier_tier = owner.get("tier")
+        if earlier_tier == "large":
             return not at_head
+        if earlier_tier != "medium":
+            return False
         earlier_class = _medium_class(owner)
-        return earlier_class is not None and class_blocked(earlier_class)
+        return (
+            (earlier_class is not None and class_blocked(earlier_class))
+            or not medium_has_slot(owner, reserved)
+        )
+
+    def lower_slots_hold_mediums(number: int) -> bool:
+        return all(lower.holder_tier() == "medium" for lower in leases[:number - 1])
 
     def drop(path: Path) -> None:
         fd = hb.held.pop(path)
@@ -711,7 +737,8 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         finally:
             os.close(fd)
 
-    def take(lease: Lease, role: str) -> bool:
+    def take(number: int) -> bool:
+        lease = leases[number - 1]
         fd = lease.try_take()
         if fd is None:
             return False
@@ -727,11 +754,13 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         if tier == "medium":
             # A class may have freed, or a large may now be head of the queue.
             # Recheck even if we were head ourselves before claiming the slot.
-            bypassed = queue.turn(ticket, can_bypass)
-            if bypassed is None:
+            bypassed = queue.turn(ticket, partial(can_bypass, reserved=number))
+            # A smaller large job may have taken the lower slots and dropped
+            # its ticket before our higher reservation became visible to it.
+            if bypassed is None or not lower_slots_hold_mediums(number):
                 drop(lease.path)
                 return False
-        _hold(fd, tier, role, interval, exclusive_class=exclusive_class)
+        _hold(fd, tier, f"slot{number}", interval, exclusive_class=exclusive_class, main_slots=slots)
         hb.backfill = bypassed
         return True
 
@@ -767,7 +796,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         elif tier == "large":
             for number, lease in enumerate(leases, 1):
                 if lease.path not in hb.held:
-                    take(lease, f"slot{number}")
+                    take(number)
             if all(lease.path in hb.held for lease in leases):
                 # Slots beyond our own count belong to participants configured
                 # with more. Wait for them to drain; a medium cannot take one
@@ -782,14 +811,14 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
                         return
                     give_back()
         else:
-            if take(slot1, "slot1"):
+            if take(1):
                 drop(ticket)
                 return
             # Slot k > 1 only beside mediums: a v1 or unknown lower holder
             # counts as large and must keep the machine to itself.
             for number in range(2, slots + 1):
-                if all(lower.holder_tier() == "medium" for lower in leases[:number - 1]):
-                    if take(leases[number - 1], f"slot{number}"):
+                if lower_slots_hold_mediums(number):
+                    if take(number):
                         drop(ticket)
                         return
                 leases[number - 1].probe_stale()

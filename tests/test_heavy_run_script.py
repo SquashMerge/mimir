@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import importlib.util
 import json
@@ -1306,7 +1306,7 @@ def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, sta
     assert done.exists() and not ticket.exists()
 
 
-def _legacy_lease(path: Path, tier: str, role: str, **metadata: str) -> None:
+def _legacy_lease(path: Path, tier: str, role: str, **metadata: str | int) -> None:
     path.mkdir()
     (path / "owner").write_text(json.dumps({"tier": tier, "role": role, **metadata}))
     (path / "heartbeat").write_text("1\n")
@@ -2613,7 +2613,7 @@ def test_exclusive_class_bypass_preserves_eligible_fifo(tmp_path: Path, start, l
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 
-def _seed_main_ticket(tmp_path: Path, number: int, tier: str, **metadata: str) -> Path:
+def _seed_main_ticket(tmp_path: Path, number: int, tier: str, **metadata: str | int) -> Path:
     queue = _slot(tmp_path, "queue")
     queue.mkdir(exist_ok=True)
     ticket = queue / f"{number:012d}"
@@ -2623,7 +2623,7 @@ def _seed_main_ticket(tmp_path: Path, number: int, tier: str, **metadata: str) -
 
 @contextmanager
 def _admit_main(module, tmp_path: Path, monkeypatch, tier: str, *,
-                exclusive_class: str | None = None, on_wait=None):
+                slots: int = 2, exclusive_class: str | None = None, on_wait=None):
     """Run the real admission loop with explicit events at each wait."""
     held = module.Heartbeat()
     now = 0.0
@@ -2638,7 +2638,7 @@ def _admit_main(module, tmp_path: Path, monkeypatch, tier: str, *,
         with monkeypatch.context() as patch:
             _patch_lease_clock(module, patch, sleep, monotonic=lambda: now)
             module._acquire(str(tmp_path / "heavy.lock"), tier, 600, 1, held,
-                            exclusive_class=exclusive_class)
+                            slots, exclusive_class=exclusive_class)
         yield held
     finally:
         for path, fd in reversed(held.held.items()):
@@ -2669,6 +2669,110 @@ def test_backfill_replays_the_class_blocked_host_snapshot(tmp_path: Path, monkey
     assert _tickets(_slot(tmp_path, "queue")) == [*blocked, large]
     metric = json.loads(_slot(tmp_path, "metrics").read_text())
     assert metric["backfill"] == [ticket.name for ticket in [*blocked, large]]
+
+
+@pytest.mark.parametrize("head_metadata", [{"main_slots": 2}, {}], ids=["two-slot", "legacy"])
+def test_mixed_slots_backfill_respects_each_waiters_capacity(
+    tmp_path: Path, monkeypatch, head_metadata: dict[str, int],
+) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", **head_metadata)
+
+    def two_slot_waits():
+        assert not slot3.exists()
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=two_slot_waits):
+            pytest.fail("a two-slot follower ran without a free slot in its range")
+
+    with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3) as medium:
+        assert list(medium.held) == [slot3]
+        assert medium.backfill == [head.name]
+        assert _tickets(head.parent) == [head]
+        assert json.loads((slot3 / "owner").read_text())["main_slots"] == 3
+
+
+def test_mixed_slots_recheck_counts_reserved_slot_for_earlier_waiters(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1", exclusive_class="rust-lib")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", main_slots=2)
+    earlier = _seed_main_ticket(tmp_path, 2, "medium", main_slots=3, exclusive_class="rust-lib")
+    try_take = module.Lease.try_take
+    class_freed = False
+
+    def take(lease):
+        nonlocal class_freed
+        fd = try_take(lease)
+        if fd is not None and lease.path == slot3 and not class_freed:
+            # The prior class holder finishes, but slot 1 is occupied again.
+            shutil.rmtree(slot1)
+            _legacy_lease(slot1, "medium", "slot1")
+            class_freed = True
+        return fd
+
+    def earlier_runs():
+        assert class_freed and not slot3.exists()
+        with monkeypatch.context() as patch:
+            patch.setattr(module.Queue, "enqueue",
+                          lambda _: (earlier, os.open(earlier, module._DIRECTORY_FLAGS)))
+            with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3,
+                             exclusive_class="rust-lib") as medium:
+                assert list(medium.held) == [slot3]
+                assert medium.backfill == [head.name]
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3, on_wait=earlier_runs) as later:
+        assert list(later.held) == [slot3]
+        assert _tickets(head.parent) == [head]
+
+
+def test_mixed_slots_recheck_releases_higher_slot_when_large_takes_lower_slots(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1", exclusive_class="rust-lib")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", exclusive_class="rust-lib")
+    large_ticket = _seed_main_ticket(tmp_path, 2, "large")
+    try_take = module.Lease.try_take
+    large_context = ExitStack()
+    large_acquired = False
+
+    def take(lease):
+        nonlocal large_acquired
+        if lease.path == slot3 and not large_acquired:
+            # The medium just saw both lower slots held by mediums. Let the
+            # running mediums and formerly blocked head finish before it claims slot 3.
+            for path in (slot1, slot2, head):
+                shutil.rmtree(path)
+            with monkeypatch.context() as patch:
+                patch.setattr(module.Queue, "enqueue",
+                              lambda _: (large_ticket, os.open(large_ticket, module._DIRECTORY_FLAGS)))
+                large = large_context.enter_context(_admit_main(module, tmp_path, monkeypatch, "large"))
+                large_acquired = True
+            assert set(large.held) == {slot1, slot2}
+            assert not large_ticket.exists()
+        return try_take(lease)
+
+    def wait_for_large():
+        assert large_acquired and not slot3.exists()
+        assert _published_tier(slot1) == _published_tier(slot2) == "large"
+        ticket, = _tickets(head.parent)
+        assert json.loads((ticket / "owner").read_text())["main_slots"] == 3
+        raise module.Interrupted(signal.SIGTERM)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    with large_context:
+        with pytest.raises(module.Interrupted):
+            with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3, on_wait=wait_for_large):
+                pytest.fail("a three-slot medium ran beside an admitted two-slot large")
 
 
 def test_head_large_captures_freed_slots_before_later_mediums(tmp_path: Path, monkeypatch) -> None:
