@@ -408,19 +408,35 @@ outcome, and taint source domains without logging option values.
 - **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
   `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
 - **Medium** (`sh scripts/heavy_run.sh`, the default): full suites, browser lanes,
-  release builds and cold cargo builds. Uses one slot from the main pool, which
-  has two slots by default. Cargo builds get `CARGO_BUILD_JOBS` capped at
+  release builds and other untimed heavy work. Uses one slot from the main
+  pool, which has two slots by default. Use an
+  [exclusivity class](#medium-job-exclusivity-classes) for memory-heavy jobs of
+  the same kind. Cargo builds get `CARGO_BUILD_JOBS` capped at
   `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8): each rustc can hold several GB,
   and two builds at one rustc per CPU push the shared host into swap.
-- **Large** (`MIMIR_HEAVY_TIER=large`): measurements and anything that needs a
-  quiet machine. Holds all main slots, then waits for running small jobs to
-  finish before its command starts (at worst the small cap). While a large job
-  holds or reserves a main slot (its published owner record says `large`), new
-  small jobs do not run beside it: they queue in the main FIFO as medium and run
-  after it, without the small wall-clock cap but with the small execution profile
-  (`nice +10`, the tool limits, the Linux CPU quota where available). Their
+- **Large** (`MIMIR_HEAVY_TIER=large`): only for timing and benchmark runs that
+  need a quiet machine. Once it holds all main slots, it waits
+  for running small jobs to finish before its command starts (at worst the small
+  cap). While a large job holds or reserves a main slot (its published owner
+  record says `large`), new small jobs queue in the main FIFO as medium and run
+  after it. They keep the small execution profile (`nice +10`, the tool limits,
+  the Linux CPU quota where available) and drop the small wall-clock cap. Their
   metrics records carry `promoted_from: "small"`. A main slot whose owner record is
   not yet published does not promote anyone.
+
+The main queue serves a runnable head first. If a medium at the head is
+blocked by its class or has no usable slot, a free slot goes to the earliest
+runnable medium, skipping other blocked mediums and large jobs behind the head.
+For example, a three-slot medium can take the free third slot while a two-slot
+medium waits for either of the first two. Main-pool tickets and holders record
+their configured count as `main_slots`; tickets from older helpers without a
+count are treated as two-slot waiters.
+
+Large jobs keep their order and reach the front without passing earlier tickets. Once a
+large is at the front, it captures each main slot as it frees. Later mediums
+wait, even if the head large has yet to pick up a newly freed slot. The head
+large waits for running jobs to finish or stale leases to be recovered. It
+doesn't pre-empt running jobs or use a capture timer.
 
 Small jobs use `<lock>.small.lease` and `<lock>.small.lease2` (two slots by default),
 and the separate FIFO at `<lock>.small.queue/`. Apart from that promotion they
@@ -445,9 +461,10 @@ env MIMIR_HEAVY_EXCLUSIVE_CLASS=rust-lib sh scripts/heavy_run.sh cargo test --li
 
 An unset or empty value leaves the job unclassed. Untagged medium jobs and jobs
 with a different class can use another free slot. A waiter blocked by its class
-keeps its ticket and heartbeat, but eligible medium jobs can pass it. It
-regains priority as soon as its class frees; large jobs still reserve at the
-head of the queue and cannot pass or be passed. The class has no effect on
+keeps its ticket and heartbeat while an eligible medium backfills the slot,
+even if a non-head large job is ahead of that medium. The blocked waiter
+regains priority as soon as its class frees. A large job captures slots only
+at the head, where no later medium can pass it. The class has no effect on
 large jobs or on small jobs (including ones promoted into the main queue).
 Queue and run limits are unchanged.
 
@@ -455,18 +472,22 @@ The lease and queue ticket `owner` records show the `exclusive_class` beside
 the tier and label. While the class is held, the ticket's `wait_reason` file
 contains `exclusive_class:<class>`. The file is removed when the class frees;
 the job's final `<lock>.metrics` record retains the reason if it waited.
-Stale holders free the class through ordinary lease recovery.
+Stale holders free the class through ordinary lease recovery. A head large
+holding a captured slot shows `large_capturing:1/2` in its ticket's
+`wait_reason` (one of two configured slots). A backfilled medium records
+`backfill` in `<lock>.metrics` with the queue ticket numbers it passed.
 
 Worklink carries the class and main slot count to builders, the lease relay,
 controller-owned gates and `repo_test` legs that use the shared lease. The lock
 path, timeout, tier, class and main slot count are exact-name implicit exceptions
 to the poller `MIMIR_` deny.
-Older helpers ignore classes; exclusivity is guaranteed only among participants
-using class-aware helpers. An older helper queued behind a class-blocked waiter
-can't pass it because it follows strict FIFO order. A free slot can sit idle
-while that helper waits, and newer untagged jobs queued behind the older helper
-wait too. Update every participant on the shared lease before tagging jobs, or
-expect head-of-line waits when older helpers are in the queue.
+Older queue-based helpers can share the same lease. Helpers that predate
+classes still follow strict FIFO, and class-aware helpers that predate this
+backfill rule still stop at every queued large. An otherwise runnable older
+medium in either case can leave a slot idle: newer mediums behind it also
+honor its priority. Exclusivity is guaranteed only among class-aware helpers;
+update every participant to get the full backfill behavior. A pre-queue large
+helper using `<lock>.intent` still takes precedence over queue-based helpers.
 
 #### Small-lane memory gate
 
