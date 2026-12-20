@@ -144,7 +144,8 @@ def test_help_points_to_installed_plugin_inventory(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--help"])
     assert exc.value.code == 0
-    assert "mimir plugins list" in capsys.readouterr().out
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "mimir plugins list" in help_text
 
 
 @pytest.mark.parametrize("owner,operator", [("other", True), ("cultivate", False)])

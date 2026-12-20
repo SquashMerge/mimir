@@ -1633,8 +1633,9 @@ def register_routes(
                 "turns_total": await asyncio.to_thread(read_turns_total, turns_log),
                 "auth": {
                     "required": gate,
-                    "scheme": "x-api-key",
-                    "storage": "browser-localStorage",
+                    "scheme": "session-cookie",
+                    "cookie": "mimir_session",
+                    "api_key_header": "X-API-Key",
                 },
                 "server": {
                     "web_host": web_host,
