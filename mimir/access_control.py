@@ -13606,6 +13606,25 @@ def classify_protected_result(
         )
     retained_verified = False
     if registered is not None and registered.owner != "core":
+        if (
+            tool_name == "worklink_run"
+            and registered.owner == "cultivate"
+            and failed
+            and provenance is not None
+            and not provenance.sources
+            and provenance.content_free_error is not None
+            and getattr(result, "artifact", None) is None
+            and (
+                isinstance(result, ToolMessage)
+                and result.status == "error"
+                and result.content == provenance.content_free_error
+                or isinstance(result, ToolException)
+                and str(result) == provenance.content_free_error
+            )
+        ):
+            # Cultivate attests only fixed PR remediation refusals. Any
+            # unverified Worklink error follows the plugin default below.
+            return None
         if _bound_repository_checkout_failure(
             tool_name, arguments or {}, authorization, registered,
             failed or policy_refusal is not None,
