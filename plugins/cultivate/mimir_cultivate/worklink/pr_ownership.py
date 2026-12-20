@@ -947,9 +947,15 @@ def admit_or_attach(
     with pr_ledger_transaction(home) as state:
         previous = state["deliveries"].get(delivery_id)
         if previous is not None:
+            prior_attachment = previous.get("attachment")
+            if (mode == "attach_only" and attachment is not None
+                    and isinstance(prior_attachment, dict)
+                    and "base_oid" in attachment and "base_oid" in prior_attachment):
+                # The base is a settlement snapshot, not part of the feedback's identity.
+                attachment = {**attachment, "base_oid": prior_attachment["base_oid"]}
             if (previous["key"], previous["head_repo"], previous["head_ref"],
                 previous.get("mode", "code_change"), previous.get("submission"),
-                previous.get("attachment"), previous.get("reason")) != (
+                prior_attachment, previous.get("reason")) != (
                 key, head_repo, head_ref, mode, submission, attachment, reason,
             ) or (submission is None and previous["order"] != order):
                 raise PRControlError("PR delivery identity changed")
