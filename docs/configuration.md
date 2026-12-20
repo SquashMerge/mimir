@@ -460,7 +460,11 @@ Worklink carries the setting to builders, the lease relay, controller-owned
 gates and `repo_test` legs that use the shared lease. The lock path, timeout,
 tier and class are exact-name implicit exceptions to the poller `MIMIR_` deny.
 Older helpers ignore classes; exclusivity is guaranteed only among participants
-using class-aware helpers.
+using class-aware helpers. An older helper queued behind a class-blocked waiter
+can't pass it because it follows strict FIFO order. A free slot can sit idle
+while that helper waits, and newer untagged jobs queued behind the older helper
+wait too. Update every participant on the shared lease before tagging jobs, or
+expect head-of-line waits when older helpers are in the queue.
 
 #### Small-lane memory gate
 

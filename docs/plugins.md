@@ -333,10 +333,14 @@ medium work free to run, tag each affected lease acquisition with the same
 Set a default in the agent's environment to carry it through Worklink to
 builder sessions, the builder relay, gate leases and leased `repo_test` legs.
 Use a class only for the commands that need it; empty means unclassed. Large
-and small jobs ignore the class for admission. Update all helpers that need to
-honor the limit before relying on it, including those in participating
-repositories and the executor image. Update the Worklink relay alongside the
-helpers before using per-command class overrides in builder sessions. See
+and small jobs ignore the class for admission. An older helper queued behind a
+class-blocked waiter can't pass it because it follows strict FIFO order. A free
+slot can sit idle while it waits, and newer untagged jobs queued behind the
+older helper wait too. Update every participant on the shared lease before
+tagging jobs, including helpers in participating repositories and the executor
+image, or expect head-of-line waits when older helpers are in the queue. Update
+the Worklink relay alongside the helpers before using per-command class
+overrides in builder sessions. See
 [Medium-job exclusivity classes](configuration.md#medium-job-exclusivity-classes).
 
 `--embedding local` (the default) selects `voyageai/voyage-4-nano` at 1024

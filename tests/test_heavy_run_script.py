@@ -285,8 +285,8 @@ def _acquire_slot1(module, lease: Path, stale: float = 600, interval: float = 1)
     return held.held.pop(lease.absolute())
 
 
-def _helper():
-    spec = importlib.util.spec_from_file_location("heavy_run_under_test", SCRIPT.with_suffix(".py"))
+def _helper(path: Path = SCRIPT.with_suffix(".py")):
+    spec = importlib.util.spec_from_file_location("heavy_run_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -2707,6 +2707,59 @@ def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, mon
         remaining = list(held.held.items())
         remaining.extend((lease.path, fd) for lease, fd in zip(leases, fds) if fd is not None)
         for path, fd in remaining:
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("helper_path", [
+    SCRIPT.with_suffix(".py"),
+    SCRIPT.parent.parent / "mimir" / "heavy_run" / "heavy_run.py",
+], ids=["script", "packaged"])
+def test_exclusive_class_waiter_does_not_attempt_slots(
+    tmp_path: Path, monkeypatch, helper_path: Path,
+) -> None:
+    module = _helper(helper_path)
+    base = str(tmp_path / "heavy.lock")
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    holder_fd = module.Lease(slot1, 600).try_take()
+    assert holder_fd is not None
+    module._hold(holder_fd, "medium", "slot1", exclusive_class="rust-lib")
+    assert not slot2.exists()
+    queue = _slot(tmp_path, "queue")
+    blocked_attempts: list[Path] = []
+    polls = 0
+    try_take = module.Lease.try_take
+
+    def take(lease):
+        # A failed attempt can create and drop a slot before the next poll.
+        if holder_fd is not None:
+            blocked_attempts.append(lease.path)
+        return try_take(lease)
+
+    def sleep(_):
+        nonlocal polls, holder_fd
+        polls += 1
+        assert polls <= 3, "waiter did not acquire the lease after the holder released it"
+        ticket, = _tickets(queue)
+        assert (ticket / "wait_reason").read_text().strip() == "exclusive_class:rust-lib"
+        if polls == 3:
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+            holder_fd = None
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert polls == 3
+        assert list(held.held) == [slot1]
+        assert not blocked_attempts, f"slot takes attempted while class was held: {blocked_attempts}"
+    finally:
+        if holder_fd is not None:
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+        for path, fd in held.held.items():
             module._release(path, fd)
             os.close(fd)
 
