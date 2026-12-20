@@ -2706,12 +2706,9 @@ def claim_remediation_delivery(
         if previous is not None:
             if retry_source is None:
                 return previous["expires"], None
-            previous_item = previous["item"]
-            if previous.get("checkout_deferral"):
-                # The review is bound to the published head, not the old base
-                # tip. The new binding has independently verified the live base.
-                previous_item = {**previous_item, "base_sha": item["base_sha"]}
-            if (previous_item != item or previous["delivery"] != binding.delivery_id
+            # Feedback retry bindings retain the original offered base as
+            # their ancestry anchor after separately verifying the live tip.
+            if (previous["item"] != item or previous["delivery"] != binding.delivery_id
                     or previous["proof"] != proof or previous.get("source_proof") != binding.source_proof
                     or previous.get("ci_jobs", []) != [asdict(job) for job in binding.ci_jobs]
                     or previous.get("actor") != binding.actor or previous.get("recipient") != binding.recipient
@@ -2910,16 +2907,20 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
     item = record["item"]
     head = GithubPRHead(item["repo"], item["number"], item["author"], item["head_repo"], item["head_ref"], item["head_sha"])
     kind, base_ref, base_sha = item["event_type"], item["base_ref"], item["base_sha"]
+    feedback = kind in GITHUB_PR_FEEDBACK_TYPES
     owned = _triage_owner(head, record["recipient"], kind) is not None
     try:
-        actual, live_ref, oid, pr = _observed_dispatch_target(head, token, read_base_tip=owned)
+        actual, live_ref, oid, pr = (
+            _read_dispatch_target(head, token) if feedback
+            else _observed_dispatch_target(head, token, read_base_tip=owned)
+        )
         mergeable = _dispatch_mergeability(kind, pr)
         deferral = record.get("checkout_deferral")
         stale = (pr["state"] == "closed" or actual != head or live_ref != base_ref
-                 or not deferral and kind != "pr_changes_requested_stale" and oid != base_sha)
+                 or not feedback and kind != "pr_changes_requested_stale" and oid != base_sha)
         if not stale:
             try:
-                if kind in {"issue_comment", "pr_review_comment", "pr_review"}:
+                if feedback:
                     _dispatch_feedback(head, item, record["actor"], item.get("source_version"), token)
                     if deferral:
                         stale = not _deferred_review_is_current(head, deferral["review_id"], record["recipient"], token)
@@ -2949,11 +2950,20 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                     ), "current handoff unavailable",
                 )
                 stale = stale or not verdict
-        if not stale:
-            return
-        latest, latest_ref, latest_oid, closing_pr = _observed_dispatch_target(head, token, read_base_tip=owned)
-        if ((latest, latest_ref, latest_oid, closing_pr["state"]) != (actual, live_ref, oid, pr["state"])
-                or _dispatch_mergeability(kind, closing_pr) != mergeable):
+        if stale:
+            latest, latest_ref, latest_oid, closing_pr = (
+                _read_dispatch_target(head, token) if feedback
+                else _observed_dispatch_target(head, token, read_base_tip=owned)
+            )
+            if ((latest, latest_ref, closing_pr["state"]) != (actual, live_ref, pr["state"])
+                    or not feedback and latest_oid != oid
+                    or _dispatch_mergeability(kind, closing_pr) != mergeable):
+                return
+        elif feedback:
+            _, _, descends = _observed_feedback_target(head, base_ref, base_sha, token)
+            if descends is not False:
+                return  # Unavailable proof cannot retire a pending review.
+        else:
             return
     except ForgeError:
         return
@@ -3814,32 +3824,31 @@ def _remediation_pr_base(pr: dict, repository: str) -> tuple[str, str] | None:
     return None
 
 
+def _read_dispatch_target(head: GithubPRHead, token: str) -> tuple[GithubPRHead, str, str, dict]:
+    result = _api_pr_read(f"repos/{head.repo}/pulls/{head.number}", token)
+    pr = _pr_object(result[1]) if result and result[0] == 200 else {}
+    observed = _provider_head(head.repo, pr, allow_closed=True)
+    observed = _remediation_proof(
+        observed if observed is not None and observed.number == head.number else None,
+        "the current PR could not be verified",
+    )
+    ref, sha = _remediation_proof(
+        _remediation_pr_base(pr, head.repo), "the current PR base could not be verified",
+    )
+    return observed, ref, sha, pr
+
+
 def _observed_dispatch_target(
     head: GithubPRHead, token: str, *, read_base_tip: bool,
-    before_close: Callable[[GithubPRHead, str, str | None, dict], None] | None = None,
 ) -> tuple[GithubPRHead, str, str, dict]:
-    def read() -> tuple[GithubPRHead, tuple[str, str], dict]:
-        result = _api_pr_read(f"repos/{head.repo}/pulls/{head.number}", token)
-        pr = _pr_object(result[1]) if result and result[0] == 200 else {}
-        observed = _provider_head(head.repo, pr, allow_closed=True)
-        observed = _remediation_proof(
-            observed if observed is not None and observed.number == head.number else None,
-            "the current PR could not be verified",
+    observed, ref, pr_base_sha, pr = _read_dispatch_target(head, token)
+    sha = pr_base_sha
+    if read_base_tip and pr["state"] == "open":
+        sha = _remediation_proof(
+            _remediation_base_tip(head.repo, ref, token), "the current PR base tip could not be verified",
         )
-        return observed, _remediation_proof(
-            _remediation_pr_base(pr, head.repo), "the current PR base could not be verified",
-        ), pr
-
-    observed, base, pr = read()
-    ref, pr_base_sha = base
-    bracket_tip = read_base_tip and pr["state"] == "open"
-    tip = _remediation_base_tip(head.repo, ref, token) if bracket_tip else pr_base_sha
-    if before_close is not None:
-        before_close(observed, ref, tip, pr)
-    sha = _remediation_proof(tip, "the current PR base tip could not be verified")
-    if bracket_tip:
-        closing_head, closing_base, closing_pr = read()
-        if (closing_head, closing_base, closing_pr["state"]) != (observed, base, pr["state"]):
+        closing_head, closing_ref, closing_sha, closing_pr = _read_dispatch_target(head, token)
+        if (closing_head, closing_ref, closing_sha, closing_pr["state"]) != (observed, ref, pr_base_sha, pr["state"]):
             raise PRRemediationDeferred("the PR target changed while observing its base")
         pr = closing_pr
     return observed, ref, sha, pr
@@ -3934,6 +3943,50 @@ class _ChangedReviewedDiff(_StaleRemediationSource):
 
 class _UnverifiedRemediationBase(PRRemediationDeferred):
     """The live tip could not be proven to descend from the offered base."""
+
+
+def _remediation_base_descends(repo: str, offered: str, tip: str, token: str) -> bool | None:
+    if not isinstance(offered, str) or not _SHA.fullmatch(offered):
+        return None
+    if offered == tip:
+        return True
+    # Compare immutable commits. Skip page one, which can contain large file patches.
+    result = _api_pr_read(f"repos/{repo}/compare/{offered}...{tip}?per_page=1&page=2", token)
+    comparison = _pr_object(result[1]) if result and result[0] == 200 else {}
+    status, behind = comparison.get("status"), comparison.get("behind_by")
+    merge_base = _pr_object(comparison.get("merge_base_commit")).get("sha")
+    if type(behind) is not int or not isinstance(merge_base, str) or not _SHA.fullmatch(merge_base):
+        return None
+    if status == "ahead" and behind == 0 and merge_base == offered:
+        return True
+    if status == "behind" and behind > 0 and merge_base == tip:
+        return False
+    if status == "diverged" and behind > 0 and merge_base not in (offered, tip):
+        return False
+    return None
+
+
+def _observed_feedback_target(
+    head: GithubPRHead, base_ref: str, offered: str, token: str,
+) -> tuple[dict, str, bool | None]:
+    observed, ref, _, pr = _read_dispatch_target(head, token)
+    if (observed, ref, pr["state"]) != (head, base_ref, "open"):
+        raise _StaleRemediationSource(_FRESH_HANDOFF)
+    tip = _remediation_base_tip(head.repo, ref, token)
+    for _ in range(3):
+        if tip is None:
+            raise _UnverifiedRemediationBase("the current PR base tip could not be verified")
+        descends = _remediation_base_descends(head.repo, offered, tip, token)
+        closing_head, closing_ref, _, closing_pr = _read_dispatch_target(head, token)
+        if (closing_head, closing_ref, closing_pr["state"]) != (head, base_ref, "open"):
+            raise PRRemediationDeferred("the PR target changed while observing its base")
+        # PR base.sha is a projection and can lag a branch move. Verify the
+        # live ref again before using either a positive or a negative comparison.
+        current = _remediation_base_tip(head.repo, ref, token)
+        if current == tip:
+            return closing_pr, tip, descends
+        tip = current
+    raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
 
 
 def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str) -> list[dict]:
@@ -4121,6 +4174,25 @@ def _feedback_head_bound(home: Path, live: GithubPRHeadSample, at: float, source
     return True
 
 
+def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPRReviewBinding:
+    from .worklink.pr_ownership import protected_pr_lock
+
+    # The poller payload is only a hint. Only a protected offer for this
+    # delivery may supply an earlier ancestry anchor.
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        record = _control_records(files, _REMEDIATION_DELIVERIES).get(_triage_source(binding)) if files else None
+    if record is None or record["delivery"] != binding.delivery_id or record["expires"] <= _clock.time():
+        return binding
+    item = record["item"]
+    try:
+        _, _, descends = _observed_feedback_target(binding.head, item["base_ref"], item["base_sha"], token)
+    except ForgeError:
+        descends = None
+    if descends is not True:
+        return replace(binding, candidate_id=None)
+    return replace(binding, base_sha=item["base_sha"])
+
+
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
 ) -> tuple[GithubPRReviewBinding, str] | None:
@@ -4282,6 +4354,8 @@ def bind_remediation_review(
         ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
         checkout_deferred=checkout_deferred, **feedback_fields,
     )
+    if binding.candidate_id is not None and kind in GITHUB_PR_FEEDBACK_TYPES:
+        binding = _bind_feedback_retry(binding, token)
     goal = {
         "pr_ci_failure": "Inspect the current failing checks and report whether they concern this PR.",
         "pr_changes_requested_stale": "Check whether the current reviews still need a reply.",
@@ -4301,31 +4375,19 @@ def bind_remediation_review(
 
 def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> tuple[dict, str]:
     head = binding.head
+    if binding.event_type in GITHUB_PR_FEEDBACK_TYPES:
+        pr, sha, descends = _observed_feedback_target(head, binding.base_ref, binding.base_sha, token)
+        if descends is not True:
+            raise _UnverifiedRemediationBase("the live PR base is not a verified descendant of the offered base")
+        return pr, sha
     owned = _triage_owner(head, binding.recipient, binding.event_type) is not None
-    feedback = binding.event_type in GITHUB_PR_FEEDBACK_TYPES
-
-    def confirm(observed: GithubPRHead, ref: str, sha: str | None, pr: dict) -> None:
-        if pr["state"] != "open" or observed != head or ref != binding.base_ref:
-            raise _StaleRemediationSource(_FRESH_HANDOFF)
-        if sha is None and feedback:
-            raise _UnverifiedRemediationBase("the current PR base tip could not be verified")
-        if sha is None or sha == binding.base_sha:
-            return
+    observed, ref, sha, pr = _observed_dispatch_target(head, token, read_base_tip=owned)
+    if (observed, ref, pr["state"]) != (head, binding.base_ref, "open"):
+        raise _StaleRemediationSource(_FRESH_HANDOFF)
+    if sha != binding.base_sha:
         if binding.event_type == "pr_changes_requested_stale":
             raise PRRemediationDeferred("the base moved; re-establish the published PR diff before triage")
-        if not feedback:
-            raise _StaleRemediationSource("the bound PR base moved")
-        # The authenticated comparison names the two immutable commits.
-        # Skip page one, which can also contain large file patches.
-        result = _api_pr_read(f"repos/{head.repo}/compare/{binding.base_sha}...{sha}?per_page=1&page=2", token)
-        comparison = _pr_object(result[1]) if result and result[0] == 200 else {}
-        behind = comparison.get("behind_by")
-        if (comparison.get("status") != "ahead"
-                or type(behind) is not int or behind != 0
-                or _pr_object(comparison.get("merge_base_commit")).get("sha") != binding.base_sha):
-            raise _UnverifiedRemediationBase("the live PR base is not a verified descendant of the offered base")
-
-    _, _, sha, pr = _observed_dispatch_target(head, token, read_base_tip=owned or feedback, before_close=confirm)
+        raise _StaleRemediationSource("the bound PR base moved")
     return pr, sha
 
 
