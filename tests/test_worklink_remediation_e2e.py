@@ -250,8 +250,15 @@ async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
     fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
     [binding] = fire.event.repo_pr_action_scope
     assert binding.candidate_id is not None
+    producer_deferral = (
+        "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
+    )
+    no_owner_deferral = (
+        "worklink_run deferred: no Worklink remediation job owns this PR; "
+        'settle this candidate with decision "code_change" to start one'
+    )
     if producer_bound:
-        # Let the real admission path defer a new owner when the PR is bound.
+        # Let the real admission path defer both decisions when the PR is bound.
         monkeypatch.setattr(pr_ownership, "_legacy_ownership_refusal", lambda *_: "producer still binding")
 
     # The turn installs its own policy after the scheduler has delivered the candidate.
@@ -296,9 +303,7 @@ async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
             assert not auth.ifc_state.has_untrusted_active_ingest()
             deferred = await call("attach_only")
             assert deferred.status == "error"
-            assert deferred.content == (
-                "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
-            )
+            assert deferred.content == (producer_deferral if producer_bound else no_owner_deferral)
             assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
             labels_after_deferral = auth.ifc_state.current(labels)
             result = await call("code_change", requested_changes="Fix file.txt.")
@@ -307,7 +312,7 @@ async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
 
     if producer_bound:
         assert result.status == "error"
-        assert result.content == deferred.content
+        assert result.content == producer_deferral
         assert auth.ifc_state.current(labels) == labels
         assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
         return
