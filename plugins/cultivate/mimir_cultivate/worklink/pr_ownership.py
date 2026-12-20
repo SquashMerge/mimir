@@ -528,6 +528,28 @@ def _pending_branch_owner(state: dict[str, Any], repo: str, head_repo: str, head
                  if (row["repository"], row["head_repo"], row["head_ref"]) == (repo, head_repo, head_ref)), None)
 
 
+def _unbound_pr_defers_admission(
+    home: Path, repository: str, number: int, state: dict[str, Any], *,
+    head_repo: str, head_ref: str, check_legacy: bool,
+) -> bool:
+    return (
+        _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None
+        or check_legacy and _legacy_ownership_refusal(home, repository, number, state) is not None
+    )
+
+
+def pr_remediation_has_no_live_owner(
+    home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
+) -> bool:
+    """Snapshot for triage guidance only; admission checks again under its lock."""
+    state = read_pr_ledger(home, blocking=False)
+    row = state["prs"].get(_pr_key(repository, number))
+    return (row is None or row["phase"] == "terminal") and not _unbound_pr_defers_admission(
+        home, repository, number, state,
+        head_repo=_canonical_repo(head_repo), head_ref=head_ref, check_legacy=row is None,
+    )
+
+
 def protected_leaf_claim_refusal(state: dict, issue: int) -> str | None:
     if any(row["issue"] == issue for row in state["pending_leaves"].values()):
         return "publication_intent_exists"
@@ -964,12 +986,13 @@ def admit_or_attach(
         if stale or mode == "no_job":
             status = "refused_stale" if stale else "no_job"
         elif row is None or row["phase"] == "terminal":
+            if _unbound_pr_defers_admission(
+                home, repository, number, state, head_repo=head_repo, head_ref=head_ref, check_legacy=row is None,
+            ):
+                return "deferred"
             if mode == "attach_only":
-                return "deferred"
-            if _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None:
-                return "deferred"
-            if row is None and _legacy_ownership_refusal(home, repository, number, state) is not None:
-                return "deferred"
+                # Leave the candidate unsettled so triage can submit code_change.
+                return "no_live_owner"
             if not allow_new_arm:
                 return "pressure_check"
             row = state["prs"].setdefault(key, {})

@@ -57,9 +57,14 @@ class _WorklinkRunArgs(BaseModel):
     runtime: ToolRuntime[AuthContext] = None
 
 
+_NO_LIVE_PR_REMEDIATION_OWNER = (
+    'no Worklink remediation job owns this PR; settle this candidate with decision "code_change" to start one'
+)
+
 # PRRemediationDeferred and _StaleRemediationSource accept arbitrary text.
 # Only these fixed diagnostics from PR evidence and admission can be attested.
 _CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
+    _NO_LIVE_PR_REMEDIATION_OWNER,
     "CI could not be reverified as unrelated",
     "PR remediation requires current change feedback and verified ownership",
     "base update no longer required",
@@ -121,6 +126,13 @@ def _pr_remediation_refusal(message: str) -> ToolException:
     from mimir.access_control import publish_protected_result
 
     publish_protected_result((), content_free_error=message)
+    return ToolException(message)
+
+
+def _pr_remediation_reason_error(disposition: str, reason: str) -> ToolException:
+    message = f"worklink_run {disposition}: {reason}"
+    if reason in _CONTENT_FREE_PR_REMEDIATION_REASONS:
+        return _pr_remediation_refusal(message)
     return ToolException(message)
 
 
@@ -216,14 +228,12 @@ def _submit_pr_remediation(
             object.__setattr__(state, "ci_unrelated_probe", None)
         if isinstance(exc, (PRRemediationDeferred, _StaleRemediationSource)):
             disposition = "deferred" if isinstance(exc, PRRemediationDeferred) else "refused"
-            reason = str(exc)
-            message = f"worklink_run {disposition}: {reason}"
-            if reason in _CONTENT_FREE_PR_REMEDIATION_REASONS:
-                raise _pr_remediation_refusal(message) from exc
-            raise ToolException(message) from exc
+            raise _pr_remediation_reason_error(disposition, str(exc)) from exc
         raise _pr_remediation_refusal(
             "worklink_run deferred: PR admission evidence or protected state could not be verified",
         ) from exc
+    if status == "no_live_owner":
+        raise _pr_remediation_reason_error("deferred", _NO_LIVE_PR_REMEDIATION_OWNER)
     if status == "deferred":
         raise _pr_remediation_refusal(
             "worklink_run deferred: no eligible owner or an existing producer is still binding this PR",

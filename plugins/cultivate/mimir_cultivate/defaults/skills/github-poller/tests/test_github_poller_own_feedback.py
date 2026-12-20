@@ -7,6 +7,7 @@ import hashlib
 import os
 import shlex
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from io import BytesIO
@@ -1838,12 +1839,28 @@ async def test_pr_remediation_review_rechecks_ordinary_fork_contributor(fork_rev
         assert not lease.path.exists()
 
 
+@contextmanager
+def _review_turn(auth):
+    from mimir._context import get_current_turn, is_same_turn_auth_carrier, reset_current_turn, set_current_turn
+    from mimir.models import TurnContext
+
+    if is_same_turn_auth_carrier(get_current_turn(), auth):
+        yield
+        return
+    turn = set_current_turn(TurnContext(
+        turn_id="fixture-review", session_id=auth.channel_id, trigger=auth.trigger,
+        channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_state.labels,
+    ))
+    try:
+        yield
+    finally:
+        reset_current_turn(turn)
+
+
 async def _review_tool(api, auth, name, arguments, *, backend=None):
     """Invoke the real handler behind the production tool middleware."""
     from langchain.tools import ToolRuntime
     from langchain_core.tools import StructuredTool, ToolException
-    from mimir._context import reset_current_turn, set_current_turn
-    from mimir.models import TurnContext
     from mimir.tools.budget_gate import BudgetGateMiddleware
     from mimir.tools.extra import shell_exec
     from mimir.tools.refusals import ToolPolicyRefusal
@@ -1894,15 +1911,8 @@ async def _review_tool(api, auth, name, arguments, *, backend=None):
             content=json.dumps(value, default=str), status="success", tool_call_id=name,
         )
 
-    with policy_scope(api.policy):
-        turn = set_current_turn(TurnContext(
-            turn_id="fixture-review", session_id=auth.channel_id, trigger=auth.trigger,
-            channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_state.labels,
-        ))
-        try:
-            result = await middleware.awrap_tool_call(request, handler)
-        finally:
-            reset_current_turn(turn)
+    with policy_scope(api.policy), _review_turn(auth):
+        result = await middleware.awrap_tool_call(request, handler)
     return result, effects
 
 
@@ -2632,6 +2642,92 @@ async def test_pr_remediation_dispatch_ingress(fork_review, monkeypatch, case):
         assert response.status == "error", response.content
         if case == "tainted":
             assert effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [False, True], ids=["missing-owner", "terminal-owner"])
+async def test_pr_remediation_attach_without_owner_can_queue_in_same_turn(fork_review, monkeypatch, terminal):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    if terminal:
+        ownership.begin_leaf_publication(api.home, REPO, api.pr["head"]["ref"], 38, 1, head_repo=REPO)
+        ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
+        ownership.finish_leaf_publication(api.home, 38, 1, PR_URL)
+
+    item, endpoint = api.feedback("pr_review")
+    api.records[endpoint]["state"] = item["state"] = "CHANGES_REQUESTED"
+    event, auth = await api.fire(item)
+    candidate = auth.repo_review_state.dispatch_binding
+    assert candidate.candidate_id in event.content
+    assert 'No live Worklink job owns this PR; use decision "code_change"' in event.content
+    before = ownership.read_pr_ledger(api.home)
+
+    with _review_turn(auth):
+        response, effects = await _dispatch_tool(api, auth, "attach_only")
+        assert effects and response.status == "error", response.content
+        assert response.content == (
+            "worklink_run deferred: no Worklink remediation job owns this PR; "
+            'settle this candidate with decision "code_change" to start one'
+        )
+        assert ownership.read_pr_ledger(api.home) == before
+        tainted = auth.ifc_state.has_untrusted_active_ingest()
+
+        response, effects = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+        assert effects and response.status == "success", response.content
+        assert response.content.endswith(": queued")
+        assert not tainted
+
+    ledger = ownership.read_pr_ledger(api.home)
+    delivery = ledger["deliveries"][candidate.delivery_id]
+    assert delivery["status"] == "queued"
+    assert delivery["order"]["head_oid"] == api.head
+    assert delivery["order"]["requested_changes"] == "Update file.txt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", ["pending_branch", "legacy", "head_mismatch"])
+@pytest.mark.parametrize("decision", ["attach_only", "code_change"])
+async def test_pr_remediation_producer_conflicts_keep_generic_deferral(fork_review, monkeypatch, producer, decision):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, save_run_state
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    branch = api.pr["head"]["ref"]
+    if producer == "pending_branch":
+        ownership.begin_leaf_publication(api.home, REPO, branch, 38, 1, head_repo=REPO)
+    elif producer == "legacy":
+        run = WorklinkRunState(
+            issue_id=38, attempt=1, backend="opencode", compute_name="local_subprocess",
+            handle_substrate="controller", handle_identifier="123", branch=branch,
+            base_ref="main", local_base="main", repo=str(api.source), repo_url=f"https://github.com/{REPO}.git",
+            test_command=None, started_at=api.stamp(api.now), phase="ci_wait",
+        )
+        save_run_state(api.home, run)
+        evidence = api.home / "state/worklink/evidence/38-1.json"
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text(json.dumps({
+            "issue": 38, "attempt": 1, "branch": branch, "pr_url": PR_URL, "head_sha": api.head,
+        }))
+    else:
+        ownership.begin_leaf_publication(api.home, REPO, "different-branch", 38, 1, head_repo=REPO)
+        ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
+
+    event, auth = await api.fire(api.feedback("pr_review")[0])
+    assert "PR triage candidate ID" in event.content
+    before = ownership.read_pr_ledger(api.home)
+    fields = {"requested_changes": "Update file.txt"} if decision == "code_change" else {}
+    response, effects = await _dispatch_tool(api, auth, decision, **fields)
+    assert effects and response.status == "error", response.content
+    assert response.content == "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
+    assert ownership.read_pr_ledger(api.home) == before
+    assert "No live Worklink job owns this PR" not in event.content
 
 
 @pytest.mark.asyncio
