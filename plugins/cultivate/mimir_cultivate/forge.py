@@ -3181,7 +3181,8 @@ def sample_remediation_pr_heads(home: Path, repos: str, token: str) -> None:
                     tip = _remediation_base_tip(repo, ref, token)
                     tips[ref] = tip, _clock.time()
                 tip, checked_at = tips.get(ref, (None, finished))
-                if tip is not None and base.get("sha") == tip and checked_at >= finished:
+                # The pulls API's base.sha can lag the separately observed live ref.
+                if tip is not None and checked_at >= finished:
                     sample["review_base"] = {"ref": ref, "sha": tip, "checked_at": checked_at}
             samples.append((head.number, sample))
         try:
@@ -4077,6 +4078,9 @@ def _reviewed_diff_proof(
     _remediation_proof(current, "the live PR diff could not be verified")
     if original != current:
         raise _ChangedReviewedDiff("the published diff changed since the newest blocking review")
+    # Equal diffs can survive a base rewrite; require the sampled tip in the live base's history.
+    if _remediation_base_descends(head.repo, reviewed_base, base_sha, token) is not True:
+        raise PRRemediationDeferred("the original review base could not be verified")
     return hashlib.sha256(json.dumps((reviewed_ref, reviewed_base, reviewed, original), sort_keys=True).encode()).hexdigest()
 
 
