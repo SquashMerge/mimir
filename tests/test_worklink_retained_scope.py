@@ -143,9 +143,19 @@ def test_worklink_resume_is_exact_spawn_capability() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("trigger", "priority", "shed"), [
+    ("scheduled_tick", "high", False),
+    ("scheduled_tick", "normal", True),
+    ("user_message", None, False),
+])
 async def test_worklink_resume_dispatches_exact_scope_detached(
-    retained_incident, monkeypatch: pytest.MonkeyPatch,
+    retained_incident, monkeypatch: pytest.MonkeyPatch, trigger, priority, shed,
 ) -> None:
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.billing import Severity, priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.models import TurnContext
+    from mimir.tools import registry
     from mimir_cultivate.registration import worklink_resume
     from mimir_cultivate.worklink import autonomy, detached_dispatch, factory_state
 
@@ -173,8 +183,23 @@ async def test_worklink_resume_dispatches_exact_scope_detached(
         ),
     )
 
-    output = await worklink_resume.coroutine(runtime=_retained_runtime(scope))
+    calls = []
 
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, Severity.TIGHT), "test quota", Severity.TIGHT, priority)
+
+    monkeypatch.setitem(registry._STATE, "arbiter", SimpleNamespace(should_fire=should_fire))
+    turn = set_current_turn(TurnContext("resume", "channel", trigger, "channel", 0, autonomous_priority=priority))
+    try:
+        output = await worklink_resume.coroutine(runtime=_retained_runtime(scope))
+    finally:
+        reset_current_turn(turn)
+    assert calls == ([priority] if trigger == "scheduled_tick" else [])
+    if shed:
+        assert "shed: resource pressure TIGHT (priority=normal)" in output
+        assert launches == []
+        return
     assert "recovery dispatched" in output
     assert "run_id=chainlink-1810" in output
     assert "retained_attempt=1" in output

@@ -181,11 +181,6 @@ async def report_workspace_disk_pressure(home: Path) -> None:
     log.warning("%s", message)
 
 
-def worklink_priority(home: Path) -> str:
-    """Autonomous-dispatch arbiter priority from worklink.yaml (default normal)."""
-    return worklink_defaults(home).priority
-
-
 def factory_max_concurrent() -> int:
     """Resolve the factory concurrency cap, saying so when a set value is unusable.
 

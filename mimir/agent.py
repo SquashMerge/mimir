@@ -2979,6 +2979,7 @@ class Agent:
                 turn_id=turn_id,
                 session_id=session_id,
                 trigger=event.trigger,
+                autonomous_priority=event.autonomous_priority,
                 channel_id=event.channel_id,
                 started_at=t_total_start,
                 agent_id=self._config.agent_id,

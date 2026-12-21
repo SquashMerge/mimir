@@ -3245,6 +3245,9 @@ async def run_poller(
     )
 
     async def enqueue_for_delivery(event: AgentEvent) -> bool:
+        # Always stamp the live configuration, including on a recovered event
+        # restored from the poller's writable spool.
+        event.autonomous_priority = poller.priority
         if relevance_check is None:
             return await enqueue(event)
         return await enqueue(event, relevance_check=relevance_check)
@@ -4125,7 +4128,7 @@ async def run_poller(
         try:
             pending, notices = await asyncio.to_thread(
                 review_in_fire, pr_review_backend.pending_remediation_deliveries,
-                Path(env["MIMIR_HOME"]),
+                Path(env["MIMIR_HOME"]), asyncio.get_running_loop(),
             )
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
@@ -4308,7 +4311,7 @@ async def run_poller(
                                 _ATTESTATION_POOL, review_in_fire,
                                 pr_review_backend.bind_remediation_review,
                                 Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
-                                env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
+                                env.get("GITHUB_TOKEN", ""), recipient, item_extras, author, retry_source,
                             )
                         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)

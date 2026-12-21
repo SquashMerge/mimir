@@ -1840,7 +1840,7 @@ async def test_pr_remediation_review_rechecks_ordinary_fork_contributor(fork_rev
 
 
 @contextmanager
-def _review_turn(auth):
+def _review_turn(auth, priority=None):
     from mimir._context import get_current_turn, is_same_turn_auth_carrier, reset_current_turn, set_current_turn
     from mimir.models import TurnContext
 
@@ -1850,6 +1850,7 @@ def _review_turn(auth):
     turn = set_current_turn(TurnContext(
         turn_id="fixture-review", session_id=auth.channel_id, trigger=auth.trigger,
         channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_state.labels,
+        autonomous_priority=priority,
     ))
     try:
         yield
@@ -2894,7 +2895,7 @@ async def test_pr_remediation_pressure_gate_only_sheds_new_ready_orders(fork_rev
 
     def refuse(**kwargs):
         decisions.append(kwargs)
-        return SimpleNamespace(fire=False, severity=SimpleNamespace(name="HIGH"),
+        return SimpleNamespace(fire=False, severity=SimpleNamespace(name="TIGHT"),
                                priority="normal", reason="fixture pressure")
 
     monkeypatch.setitem(registry._STATE, "arbiter", SimpleNamespace(should_fire=refuse))
@@ -2908,15 +2909,180 @@ async def test_pr_remediation_pressure_gate_only_sheds_new_ready_orders(fork_rev
     ownership.begin_leaf_publication(api.home, REPO, api.pr["head"]["ref"], 38, 1, head_repo=REPO)
     ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
     _, auth = await api.fire(api.feedback("pr_review", event_id=102)[0])
+    checked = len(decisions)
     attached, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
     assert attached.status == "success" and "attached" in attached.content
+    assert len(decisions) == checked
     _, auth = await api.fire(api.feedback("pr_review", event_id=103)[0])
+    checked = len(decisions)
     no_job, _ = await _dispatch_tool(api, auth, "no_job", reason="no_change")
     assert no_job.status == "success" and "no_job" in no_job.content
-    assert len(decisions) == 1
+    assert len(decisions) == checked
     ledger = ownership.read_pr_ledger(api.home)
     assert not ownership.charged_pr_slots(ledger)
     assert {row["status"] for row in ledger["deliveries"].values()} == {"attached", "no_job"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "resume", "headless", "head_changed", "closed", "settled", "before_ack", "stale_offer",
+    "settlement_race", "handoff_expired",
+])
+async def test_pr_remediation_pressure_deferral_preserves_attempts(fork_review, monkeypatch, outcome):
+    from mimir.billing import Severity, priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.tools import registry
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    if outcome != "handoff_expired":
+        api.pr["user"]["login"] = BOT
+        api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    await api.fire()  # Provide the pre-feedback head sample for headless comments.
+    api.now += 10
+    if outcome == "handoff_expired":
+        api.assignment()
+    item, _ = api.feedback("issue_comment" if outcome == "headless" else "pr_review")
+    severity = Severity.TIGHT
+    calls = []
+
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, severity), "private arbiter detail", severity, priority)
+
+    monkeypatch.setitem(registry._STATE, "arbiter", SimpleNamespace(should_fire=should_fire))
+    pending = api.control / forge._REMEDIATION_DELIVERIES
+
+    with monkeypatch.context() as patch:
+        if outcome == "before_ack":
+            patch.setattr(forge, "acknowledge_remediation_delivery", lambda *args: None)
+        event, auth = await api.fire(item)
+    binding = auth.repo_review_state.dispatch_binding
+    if outcome == "stale_offer":
+        api.now += forge._TRIAGE_RETRY_INTERVAL
+        _, newer_auth = await api.fire(expected=1)
+        newer_binding = newer_auth.repo_review_state.dispatch_binding
+        assert newer_binding.delivery_transport != binding.delivery_transport
+        before = pending.read_text()
+        result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+        assert result.status == "error" and "offer is no longer current" in result.content
+        assert pending.read_text() == before
+        return
+    if outcome == "settlement_race":
+        settled, _ = await _dispatch_tool(api, auth, "no_job", reason="no_change")
+        assert settled.status == "success", settled.content
+        before = pending.read_text()
+        assert not forge.defer_remediation_pressure(binding, "normal")
+        assert pending.read_text() == before
+        return
+    previous_attempts = forge._TRIAGE_ATTEMPTS - 1 if outcome == "resume" else 0
+    for _ in range(previous_attempts):
+        refused, _ = await _dispatch_tool(api, auth, "attach_only")
+        assert refused.status == "error" and "no Worklink remediation job owns this PR" in refused.content
+        api.now += forge._TRIAGE_RETRY_INTERVAL
+        event, auth = await api.fire(expected=1)
+    binding = auth.repo_review_state.dispatch_binding
+    [record] = json.loads(pending.read_text())["records"].values()
+    assert record["attempts"] == previous_attempts + (0 if outcome == "before_ack" else 1)
+    with _review_turn(auth, event.autonomous_priority):
+        result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+    assert result.status == "error"
+    assert result.content == "worklink_run shed: resource pressure TIGHT (priority=normal)"
+    assert calls == ["normal"]
+    if outcome == "before_ack":
+        forge.acknowledge_remediation_delivery(api.home, (forge._triage_source(binding), binding.delivery_transport))
+    # A replayed call must not refund the offer twice.
+    repeated, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+    assert repeated.status == "error" and "offer is no longer current" in repeated.content
+    [deferred] = json.loads(pending.read_text())["records"].values()
+    assert deferred["attempts"] == previous_attempts
+    assert deferred["pressure_deferral"]["priority"] == "normal"
+    assert not read_pr_ledger(api.home)["deliveries"]
+
+    if outcome == "settled":
+        settled, _ = await _dispatch_tool(api, auth, "no_job", reason="no_change")
+        assert settled.status == "success", settled.content
+        await api.fire()
+        assert not json.loads(pending.read_text())["records"]
+        return
+
+    api.restart_controller()
+    for _ in range(forge._TRIAGE_ATTEMPTS + 1):
+        api.now += forge._TRIAGE_RETRY_INTERVAL
+        await api.fire()
+        assert not api.last_deliveries
+        [record] = json.loads(pending.read_text())["records"].values()
+        assert record["attempts"] == previous_attempts
+    api.now += forge._HANDOFF_LIFETIME
+    await api.fire()
+    assert not api.last_deliveries
+    assert json.loads(pending.read_text())["records"] == {forge._triage_source(binding): deferred}
+    events = (api.home.parent / "events.jsonl").read_text()
+    assert "pr_remediation_delivery_gave_up" not in events
+    assert "pr_remediation_fresh_handoff_required" not in events
+
+    severity = Severity.CLEAR
+    if outcome == "resume":
+        api.base_tip = "e" * 40
+        api.records[f"repos/{REPO}/compare/{binding.base_sha}...{api.base_tip}?per_page=1&page=2"] = {
+            "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": binding.base_sha},
+        }
+    if outcome == "head_changed":
+        api.pr["head"]["sha"] = api.alternate
+    elif outcome == "closed":
+        api.pr.update(state="closed", merged=True)
+    if outcome in {"head_changed", "closed"}:
+        await api.fire()
+        assert not api.last_deliveries
+        assert read_pr_ledger(api.home)["deliveries"][binding.delivery_id]["status"] == "refused_stale"
+    elif outcome == "handoff_expired":
+        assert binding.handoff is not None
+        await api.fire()
+        assert not api.last_deliveries
+        assert read_pr_ledger(api.home)["deliveries"][binding.delivery_id]["status"] == "unsettled"
+    else:
+        # The same protected, head-bound review is freshly verified and re-offered.
+        _, auth = await api.fire(expected=1)
+        assert auth.repo_review_state.dispatch_binding.delivery_id == binding.delivery_id
+        settled, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+        assert settled.status == "success", settled.content
+        order = read_pr_ledger(api.home)["deliveries"][binding.delivery_id]
+        assert order["status"] == "queued"
+        if outcome == "resume":
+            assert order["order"]["base_oid"] == api.base_tip
+    await api.fire()
+    assert not json.loads(pending.read_text())["records"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", [False, True], ids=["attempt-limit", "expired"])
+async def test_pr_remediation_non_pressure_refusal_still_charges(fork_review, monkeypatch, expiry):
+    from mimir_cultivate import forge
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    _, auth = await api.fire(api.feedback("pr_review")[0])
+    pending = api.control / forge._REMEDIATION_DELIVERIES
+    limit = 1 if expiry else forge._TRIAGE_ATTEMPTS
+    for attempt in range(1, limit + 1):
+        refused, _ = await _dispatch_tool(api, auth, "attach_only")
+        assert refused.status == "error" and "no Worklink remediation job owns this PR" in refused.content
+        [record] = json.loads(pending.read_text())["records"].values()
+        assert record["attempts"] == attempt and "pressure_deferral" not in record
+        if attempt < limit:
+            api.now += forge._TRIAGE_RETRY_INTERVAL
+            _, auth = await api.fire(expected=1)
+    api.now += forge._HANDOFF_LIFETIME if expiry else forge._TRIAGE_RETRY_INTERVAL
+    await api.fire()
+    assert not api.last_deliveries
+    [notice] = [row for row in map(json.loads, (api.home.parent / "events.jsonl").read_text().splitlines())
+                if row["type"] == "pr_remediation_delivery_gave_up"]
+    assert notice["reason"] == ("expired" if expiry else "attempt_limit")
+    assert notice["attempts"] == limit
 
 
 @pytest.mark.asyncio

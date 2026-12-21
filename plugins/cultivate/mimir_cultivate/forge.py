@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from .repository import StarvedCIException
 
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
+
     from .policy import RepoReviewState
     from .worklink.compute import (
         PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationOrder, PRRemediationReview,
@@ -2713,6 +2715,7 @@ def claim_remediation_delivery(
                     or previous.get("ci_jobs", []) != [asdict(job) for job in binding.ci_jobs]
                     or previous.get("actor") != binding.actor or previous.get("recipient") != binding.recipient
                     or previous["expires"] <= now or previous["attempts"] >= _TRIAGE_ATTEMPTS
+                    or previous.get("pressure_deferral") is not None
                     or previous["transport"] is not None
                     or previous["last_offer"] + _TRIAGE_RETRY_INTERVAL > now):
                 return None
@@ -2729,7 +2732,7 @@ def claim_remediation_delivery(
                     return None
             else:
                 sources = {key: value for key, value in sources.items() if value["expires"] > now}
-                source_expiry = (binding.feedback_at or now) + _HANDOFF_LIFETIME
+                source_expiry = max((binding.feedback_at or now) + _HANDOFF_LIFETIME, fixed_expiry)
                 sources[source] = {"head": asdict(head), "expires": source_expiry}
                 files.replace_json(_REMEDIATION_SOURCES, {"version": 1, "records": sources})
         records[source] = {
@@ -2745,6 +2748,8 @@ def claim_remediation_delivery(
         }
         if previous and previous.get("checkout_deferral"):
             records[source]["checkout_deferral"] = previous["checkout_deferral"]
+        if previous and previous.get("pressure_feedback_at") is not None:
+            records[source]["pressure_feedback_at"] = previous["pressure_feedback_at"]
         files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
     return fixed_expiry, (source, transport)
 
@@ -2760,7 +2765,7 @@ def acknowledge_remediation_delivery(home: Path, receipt: tuple[str, str], *, ac
         record = records.get(source)
         if record is not None and record["transport"] == transport:
             record.update(attempts=record["attempts"] + int(accepted), transport=None, last_offer=int(_clock.time()))
-            if accepted and record["item"]["event_type"] in GITHUB_PR_FEEDBACK_TYPES:
+            if accepted:
                 record["accepted_transport"] = transport
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
@@ -2796,6 +2801,29 @@ def refund_remediation_base_attempt(binding: GithubPRReviewBinding) -> None:
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
 
+def defer_remediation_pressure(binding: GithubPRReviewBinding, priority: str) -> bool:
+    """Park the exact unsettled offer and refund it even if enqueue already ACKed."""
+    from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
+
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        if files is None:
+            return False
+        with locked_pr_ledger(files) as ledger:
+            if binding.delivery_id in ledger["deliveries"]:
+                return False
+        records = _control_records(files, _REMEDIATION_DELIVERIES)
+        record = _release_remediation_offer(records, binding)
+        if record is None:
+            return False
+        now = int(_clock.time())
+        due = now - _TRIAGE_RETRY_INTERVAL
+        record.update(last_offer=due, last_read=due, pressure_deferral={"priority": priority, "since": now})
+        if binding.handoff is None and binding.feedback_at is not None:
+            record["pressure_feedback_at"] = binding.feedback_at
+        files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+        return True
+
+
 def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | None) -> bool:
     """Return this checkout-busy offer to the protected delivery queue, uncharged."""
     from mimir.repo_test_jobs import get_registry
@@ -2825,10 +2853,25 @@ def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | No
     return True
 
 
-def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
+def pending_remediation_deliveries(
+    home: Path, event_loop: AbstractEventLoop | None = None,
+) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
     """Return only due hints; the caller must attest each as a new ingress."""
     from mimir.repo_test_jobs import get_registry
+    from mimir.tools import registry as core_tools
     from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
+
+    @cache
+    def pressure_allows(priority: str) -> bool:
+        arbiter = core_tools._STATE.get("arbiter")
+        if arbiter is None:
+            return True
+        try:
+            decision = arbiter.should_fire(priority=priority, event_loop=event_loop)
+        except Exception:
+            log.warning("Could not check resource pressure for pending PR remediation", exc_info=True)
+            return False
+        return decision is not None and decision.fire
 
     due, notices = [], []
     now = int(_clock.time())
@@ -2841,10 +2884,23 @@ def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], 
         with locked_pr_ledger(files) as ledger:
             for source, record in tuple(records.items()):
                 item = record["item"]
-                settled = record["delivery"] in ledger["deliveries"]
+                if record["delivery"] in ledger["deliveries"]:
+                    del records[source]
+                    changed = True
+                    continue
+                pressure = record.get("pressure_deferral")
+                if pressure is not None:
+                    if not pressure_allows(pressure["priority"]):
+                        continue
+                    # Pause the delivery clock. Delegated handoffs also have
+                    # an independent authority deadline that we cannot renew.
+                    if record["proof"] is None:
+                        record["expires"] += max(0, now - pressure["since"])
+                    del record["pressure_deferral"]
+                    changed = True
                 expired = record["expires"] <= now
                 due_at = max(record["last_offer"], record["last_read"]) + _TRIAGE_RETRY_INTERVAL
-                if not settled and record["transport"] is not None and (expired or due_at <= now):
+                if record["transport"] is not None and (expired or due_at <= now):
                     # A crash can occur between enqueue and its ACK. Charge the
                     # exact unresolved offer once before replacing its transport.
                     record["attempts"] += 1
@@ -2852,7 +2908,7 @@ def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], 
                     record["transport"] = None
                     changed = True
                 exhausted = record["attempts"] >= _TRIAGE_ATTEMPTS
-                if settled or (expired and record["noticed"]):
+                if expired and record["noticed"]:
                     del records[source]
                     changed = True
                 elif not record["noticed"] and (expired or (exhausted and due_at <= now)):
@@ -2921,7 +2977,10 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
         if not stale:
             try:
                 if feedback:
-                    _dispatch_feedback(head, item, record["actor"], item.get("source_version"), token)
+                    _dispatch_feedback(
+                        head, item, record["actor"], item.get("source_version"), token,
+                        retained_at=record.get("pressure_feedback_at"),
+                    )
                     if deferral:
                         stale = not _deferred_review_is_current(head, deferral["review_id"], record["recipient"], token)
                 elif kind == "pr_ci_failure" and owned:
@@ -3245,6 +3304,7 @@ def _feedback_endpoint(head: GithubPRHead, item: dict) -> tuple[str, int] | None
 
 def _feedback_record(
     head: GithubPRHead, item: dict, actor: str, token: str,
+    *, retained_at: float | None = None,
 ) -> tuple[dict, float] | None:
     from mimir.github_identity import same_github_url
 
@@ -3266,7 +3326,7 @@ def _feedback_record(
         return None
     at = _pr_timestamp(raw.get("submitted_at" if kind == "pr_review" else "created_at"))
     now = _clock.time()
-    if at is None or not now - _HANDOFF_LIFETIME < at <= now:
+    if at is None or at > now or (at <= now - _HANDOFF_LIFETIME and at != retained_at):
         return None
     return raw, at
 
@@ -4195,11 +4255,12 @@ def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPR
 
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
+    retry_source: str | None = None,
 ) -> tuple[GithubPRReviewBinding, str] | None:
     """Bind already-attested feedback to an independently observed open PR."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
     from .policy import pr_remediation_repo_target
-    from .worklink.pr_ownership import PRControlError, pr_remediation_has_no_live_owner
+    from .worklink.pr_ownership import PRControlError, pr_remediation_has_no_live_owner, protected_pr_lock
 
     repo, kind = item.get("repo"), item["event_type"]
     recipient = _handoff_login(login)
@@ -4231,11 +4292,19 @@ def bind_remediation_review(
     feedback_text = ""
     actionable = True
     complete = False
+    resumed_expiry = None
     checkout_deferred = item.get("checkout_deferred_review") is not None
     if kind in GITHUB_PR_FEEDBACK_TYPES:
         if not actor or actor == recipient:
             return None
-        feedback = _feedback_record(head, item, actor, token)
+        retained_at = None
+        previous = None
+        if retry_source is not None and owned:
+            with protected_pr_lock(home, create=False) as files:
+                previous = _control_records(files, _REMEDIATION_DELIVERIES).get(retry_source) if files else None
+            if previous is not None and previous["expires"] > _clock.time():
+                retained_at = previous.get("pressure_feedback_at")
+        feedback = _feedback_record(head, item, actor, token, retained_at=retained_at)
         if feedback is None:
             return None
         raw, at = feedback
@@ -4243,8 +4312,22 @@ def bind_remediation_review(
         commit = raw.get("commit_id")
         head_bound = None
         if version is not None:
-            head_bound = (commit == head.head_sha if commit is not None else
-                          _feedback_head_bound(home, live, at, _source_key(head, kind, raw["id"], version)))
+            source = _source_key(head, kind, raw["id"], version)
+            resumed = previous is not None and at == retained_at and retry_source == source
+            if resumed:
+                resumed_expiry = previous["expires"]
+            if commit is not None:
+                head_bound = commit == head.head_sha
+            elif resumed:
+                # Sample retention can elapse under pressure. Only this exact
+                # protected source can supply the original head binding.
+                original = previous["item"]
+                head_bound = head == GithubPRHead(
+                    original["repo"], original["number"], original["author"],
+                    original["head_repo"], original["head_ref"], original["head_sha"],
+                )
+            else:
+                head_bound = _feedback_head_bound(home, live, at, source)
         matched = version is not None and item.get("source_version", version) == version
         actionable = matched and head_bound is True
         if actionable and checkout_deferred:
@@ -4305,7 +4388,7 @@ def bind_remediation_review(
     if kind not in GITHUB_PR_FEEDBACK_TYPES and item.get("base_sha") != base_sha:
         return None
     expiry = int(min(
-        feedback_fields.get("feedback_at", _clock.time()) + _HANDOFF_LIFETIME,
+        resumed_expiry or feedback_fields.get("feedback_at", _clock.time()) + _HANDOFF_LIFETIME,
         proof.expires_at if proof else float("inf"),
     ))
     derived = None
@@ -4412,12 +4495,16 @@ def _dispatch_mergeability(kind: str, pr: dict) -> bool | None:
     return None
 
 
-def _dispatch_feedback(head: GithubPRHead, item: dict, actor: str, expected: str | None, token: str) -> dict:
+def _dispatch_feedback(
+    head: GithubPRHead, item: dict, actor: str, expected: str | None, token: str,
+    *, retained_at: float | None = None,
+) -> dict:
     from mimir.pollers import _github_author_is_trusted
 
     _remediation_proof(expected, "the bound feedback version is unavailable")
     raw, _ = _remediation_proof(
-        _feedback_record(head, item, actor, token), "the original feedback version could not be verified",
+        _feedback_record(head, item, actor, token, retained_at=retained_at),
+        "the original feedback version could not be verified",
     )
     version = _remediation_proof(
         _feedback_version_proof(item["event_type"], raw, token=token),
@@ -4451,7 +4538,7 @@ def _dispatch_live_review(
         if binding.feedback_id is not None:
             raw = _dispatch_feedback(binding.head, {
                 "event_type": binding.event_type, "url": binding.feedback_url,
-            }, binding.actor, binding.feedback_version, token)
+            }, binding.actor, binding.feedback_version, token, retained_at=binding.feedback_at)
             if binding.checkout_deferred and not _deferred_review_is_current(
                 binding.head, binding.feedback_id, binding.recipient, token,
             ):

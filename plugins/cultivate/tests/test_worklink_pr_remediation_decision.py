@@ -199,3 +199,41 @@ async def test_pr_remediation_attests_only_fixed_visible_errors(tmp_path, monkey
     assert result.status == "error"
     assert result.content == message
     assert provenance == (ProtectedResultProvenance((), content_free_error=message) if attested else None)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_pressure_refusal_attests_only_server_diagnostic(tmp_path, monkeypatch):
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.billing import Severity
+    from mimir.budget import FireDecision
+    from mimir.models import TurnContext
+    from mimir.tools import registry
+    from mimir_cultivate import registration
+
+    class Arbiter:
+        def should_fire(self, *, priority, event_loop):
+            return FireDecision(False, "not for display", Severity.TIGHT, priority)
+
+    binding = object()
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setitem(registry._STATE, "arbiter", Arbiter())
+    monkeypatch.setattr(registration, "_submit_pr_remediation", lambda *args, **kwargs: binding)
+    monkeypatch.setattr(forge, "defer_remediation_pressure", lambda bound, priority: bound is binding)
+    turn = set_current_turn(TurnContext("test", "test", "poller", "test", 0, autonomous_priority="normal"))
+    capture = begin_protected_result_capture()
+    try:
+        result = await worklink_run.ainvoke({
+            "name": "worklink_run",
+            "type": "tool_call",
+            "id": "worklink_run",
+            "args": {"pr_remediation": {
+                "candidate_id": CANDIDATE_ID, "decision": "code_change", "requested_changes": REQUESTED_CHANGES,
+            }},
+        })
+    finally:
+        provenance = end_protected_result_capture(capture)
+        reset_current_turn(turn)
+
+    assert result.status == "error"
+    assert result.content == "worklink_run shed: resource pressure TIGHT (priority=normal)"
+    assert provenance == ProtectedResultProvenance((), content_free_error=result.content)

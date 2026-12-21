@@ -1117,6 +1117,8 @@ class AgentEvent:
     # Typed bridge/internal metadata; generic /event never copies either field.
     slack_handoff_origin: SlackHandoffOrigin | None = field(default=None, repr=False)
     public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
+    # Server-owned priority resolved for this poller fire or scheduled tick.
+    autonomous_priority: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1599,6 +1601,7 @@ class TurnContext:
     # single-active-turn heuristics.
     auth_context: AuthContext | None = None
     plugin_slots: tuple[tuple[str, Any], ...] = field(default=(), repr=False)
+    autonomous_priority: str | None = None
 
     def __post_init__(self) -> None:
         if self.auth_context is not None:

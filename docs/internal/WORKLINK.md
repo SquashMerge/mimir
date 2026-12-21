@@ -1087,12 +1087,12 @@ content verbatim into acceptance criteria.
 
 ## 6. Mimir integrations
 
-- **Quota arbitration.** A backend whose `quota_pool` matches the
-  agent's own provider shares real quota. Autonomous dispatch (poller/tool) consults
-  `HomeostaticArbiter.should_fire(priority=<worklink priority>)` —
-  default `normal`, configurable — so worker launches shed under TIGHT
-  with everything else. Operator-invoked `mimir worklink run` always
-  proceeds.
+- **Quota arbitration.** A backend whose `quota_pool` matches the agent's own
+  provider shares real quota. `worklink_run` and `worklink_resume` check the
+  arbiter at the priority of the poller that fired (including overrides) or
+  the scheduled tick. The Worklink ready queue and GitHub activity/CI pollers
+  ship at `high`, which rides through TIGHT; BLOCKED sheds every priority.
+  Interactive tools and operator-invoked `mimir worklink run` bypass the arbiter.
 - **Events.** Leaf and epic runs share `worklink_autonomous_refused`,
   `worklink_attempts_exhausted`, `worklink_claim_failed`, `worklink_claimed`,
   `worklink_transition`, and `worklink_run_failed`. Epic-only admission failures
@@ -1180,6 +1180,11 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
   GitHub poller revalidates the review before re-offering it. The `repo_test` completion
   turn wakes the poller on exit, regardless of the test outcome.
   Settled deliveries and reviews superseded by a new published head are not re-offered.
+- If the arbiter refuses a new remediation order, the queue refunds the exact
+  offer and waits until the refused priority is allowed. It then revalidates
+  the PR and feedback before re-offering, without counting time under pressure
+  toward the delivery's 24-hour expiry. Delegated handoff authority still expires
+  on its own deadline.
 - CI evidence passes one proof gate (`forge.observe_remediation_ci`):
   - Actions jobs are identified by every run attempt's own job inventory;
   - cancellation is read per attempt;
@@ -1366,7 +1371,6 @@ defaults:
   backend: opencode
   compute_backend: local_subprocess  # the only built-in compute substrate (#832)
   timeout_s: 1800
-  priority: normal
   test_command: "uv run pytest -q"
   base_branch: main          # checkouts cut from + PRs target this branch
 
@@ -1922,7 +1926,6 @@ defaults:
   backend: opencode
   compute_backend: local_subprocess # the only built-in Worklink compute substrate (#832)
   timeout_s: 1800
-  priority: normal          # arbiter priority for autonomous dispatch (low|normal|high)
   max_concurrent: 2         # cap on concurrent autonomous claims (poller + tool); CLI uncapped
   reaper_ttl_s: 86400       # >= 2 * timeout_s; backend + gates heartbeat; lower values warn + clamp
   factory_resumable_retention_s: 86400 # >= reaper_ttl_s; grace since last durable factory observation
@@ -2097,8 +2100,8 @@ tool_pins:
 3. **Slice 2 — planner.** `mimir_cultivate/prompt_templates/decompose.md` +
    `chainlink-orchestrator` skill + executor template-refusal test.
 4. **Slice 3 — autonomy (#444, shipped).** Ready-queue poller
-   (`chainlink-orchestrator` skill `pollers.json`/`scripts/poller.py`, `priority: normal`
-   so the scheduler sheds it under TIGHT; dispatches detached `mimir worklink
+   (`chainlink-orchestrator` skill `pollers.json`/`scripts/poller.py`, `priority: high`
+   so the scheduler sheds it at BLOCKED; dispatches detached `mimir worklink
    run` up to `defaults.max_concurrent`, default 2), `worklink_run` core tool
    (arbiter-gated via `HomeostaticArbiter.should_fire` + cap; operator CLI
    bypasses both), and a TTL reaper scheduler callable (`worklink-reaper`,

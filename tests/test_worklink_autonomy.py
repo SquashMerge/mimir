@@ -10,6 +10,7 @@ ready-queue poller's discovery/dispatch (cap-respecting, detached).
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 from dataclasses import replace
 import importlib.util
 import inspect
@@ -61,7 +62,12 @@ from mimir_cultivate.worklink.dispatch_failures import (
     resolve_failure_if_current,
     save_failure_state,
 )
-from mimir.pollers import _write_delivery_receipt
+from mimir._context import reset_current_turn, set_current_turn
+from mimir.billing import Severity
+from mimir.budget import HomeostaticArbiter, SeverityAssessment
+from mimir.models import TurnContext
+from mimir.pollers import PollerConfig, _write_delivery_receipt, discover_pollers, run_poller
+from mimir.rate_limits import RateLimitStore
 
 
 def cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -2204,15 +2210,16 @@ def _write_worklink_yaml(
     home: Path,
     *,
     max_concurrent: int = 2,
-    priority: str = "normal",
+    priority: str | None = None,
     timeout_s: int = 1800,
     reaper_ttl_s: int = 86400,
     factory_resumable_retention_s: int = 86400,
 ) -> None:
     home.mkdir(parents=True, exist_ok=True)
+    priority_line = f"  priority: {priority}\n" if priority is not None else ""
     (home / "worklink.yaml").write_text(
         "defaults:\n"
-        f"  priority: {priority}\n"
+        f"{priority_line}"
         f"  max_concurrent: {max_concurrent}\n"
         f"  timeout_s: {timeout_s}\n"
         f"  reaper_ttl_s: {reaper_ttl_s}\n"
@@ -2258,11 +2265,30 @@ def test_worklink_repo_accepts_backcompat_alias(
     assert autonomy.worklink_repo() == str(tmp_path)
 
 
-def test_worklink_priority_from_config(tmp_path: Path) -> None:
+def test_legacy_worklink_priority_is_ignored_and_warns_once(tmp_path: Path, caplog) -> None:
     _write_worklink_yaml(tmp_path, priority="high")
-    assert autonomy.worklink_priority(tmp_path) == "high"
+    config = WorklinkConfig.load(tmp_path / "worklink.yaml")
+    assert config == WorklinkConfig.load(tmp_path / "worklink.yaml")
+    assert not hasattr(config.defaults, "priority")
+    [notice] = [record.message for record in caplog.records if "defaults.priority" in record.message]
+    assert "ignored" in notice and "pollers-overrides.yaml" in notice and "scheduler.yaml" in notice
 
 
+def test_worklink_shipped_poller_priorities_and_override(tmp_path: Path) -> None:
+    from mimir.plugins.manager import load_plugins
+
+    names = {"worklink-ready-queue", "github-activity", "github-ci-watch"}
+    policy = load_plugins(enable="cultivate").policy
+    skills = tmp_path / "skills"
+    overrides = tmp_path / "pollers-overrides.yaml"
+
+    def priorities():
+        return {poller.name: poller.priority for poller in
+                discover_pollers(skills, policy=policy, overrides_path=overrides) if poller.name in names}
+
+    assert priorities() == dict.fromkeys(names, "high")
+    overrides.write_text(json.dumps({name: {"priority": "normal"} for name in names}), encoding="utf-8")
+    assert priorities() == dict.fromkeys(names, "normal")
 
 def test_prune_stale_attempt_checkouts_for_home_uses_worklink_repo_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3409,6 +3435,17 @@ class _FakeArbiter:
         return _FakeDecision(self._fire, priority=priority)
 
 
+@contextmanager
+def _worklink_turn(trigger, priority=None):
+    token = set_current_turn(TurnContext(
+        "test-turn", "channel", trigger, "channel", 0, autonomous_priority=priority,
+    ))
+    try:
+        yield
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.fixture
 def _tool_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if not cultivate_selected():
@@ -3462,7 +3499,7 @@ from mimir_cultivate.worklink import orchestrator
 original = orchestrator.run_worklink
 result = pytest.main([
     "-q", "-o", "addopts=", "--basetemp", sys.argv[1],
-    "tests/test_worklink_autonomy.py::test_worklink_run_sheds_under_tight",
+    "tests/test_worklink_autonomy.py::test_worklink_run_interactive_bypasses_pressure",
     "tests/test_worklink_orchestrator.py::test_interrupted_claim_is_reapable",
 ])
 from mimir_cultivate import commands
@@ -3485,14 +3522,55 @@ raise SystemExit(result)
 
 
 @pytest.mark.asyncio
-async def test_worklink_run_sheds_under_tight(_tool_env) -> None:
-    registry, dispatched, _repo, provider_autonomy, provider_orchestrator = _tool_env
-    arbiter = _FakeArbiter(fire=False)  # severity TIGHT → should_fire False
+@pytest.mark.parametrize(("priority", "legacy_priority", "severity", "should_launch"), [
+    ("high", "normal", Severity.TIGHT, True),
+    ("normal", "high", Severity.TIGHT, False),
+    ("high", "high", Severity.BLOCKED, False),
+])
+async def test_worklink_run_uses_poller_priority(
+    _tool_env, monkeypatch, priority, legacy_priority, severity, should_launch,
+) -> None:
+    from mimir import event_logger
+
+    registry, dispatched, repo, *_ = _tool_env
+    _write_worklink_yaml(repo.parent, priority=legacy_priority)
+    home = repo.parent
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(home / "events.jsonl", "priority"))
+    arbiter = HomeostaticArbiter(home, RateLimitStore(home / "rate_limits.json"), home / "turns.jsonl")
+    arbiter.assess = lambda **_: SeverityAssessment(severity, "test quota")
     registry.set_arbiter(arbiter)
-    out = await registry.worklink_run.ainvoke({"issue_id": 443})
-    assert "shed" in out and "TIGHT" in out
-    assert dispatched == []          # provably no launch under TIGHT
-    assert arbiter.calls == ["normal"]
+    events = []
+
+    async def enqueue(event):
+        events.append(event)
+        return True
+
+    await run_poller(PollerConfig(
+        name="worklink-priority-test", command="""echo '{"prompt": "ready"}'""",
+        cron="* * * * *", skill_dir=home, env={}, priority=priority,
+    ), enqueue=enqueue, home=home)
+    [event] = events
+    assert event.autonomous_priority == priority
+    with _worklink_turn(event.trigger, event.autonomous_priority):
+        out = await registry.worklink_run.ainvoke({"issue_id": 443})
+    if should_launch:
+        assert "completed" in out
+        assert [d["issue_id"] for d in dispatched] == [443]
+    else:
+        assert f"shed: resource pressure {severity.name} (priority={priority})" in out
+        assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_worklink_run_interactive_bypasses_pressure(_tool_env) -> None:
+    registry, dispatched, *_ = _tool_env
+    arbiter = _FakeArbiter(fire=False)
+    registry.set_arbiter(arbiter)
+    with _worklink_turn("user_message"):
+        out = await registry.worklink_run.ainvoke({"issue_id": 443})
+    assert "completed" in out
+    assert [d["issue_id"] for d in dispatched] == [443]
+    assert arbiter.calls == []
 
 
 @pytest.mark.asyncio
@@ -3528,9 +3606,8 @@ async def test_worklink_run_arbiter_gate_does_not_block_loop(_tool_env) -> None:
                 finished.set()
 
     registry.set_arbiter(SlowArbiter())
-    run_task = asyncio.create_task(
-        registry.worklink_run.ainvoke({"issue_id": 443})
-    )
+    with _worklink_turn("scheduled_tick", "normal"):
+        run_task = asyncio.create_task(registry.worklink_run.ainvoke({"issue_id": 443}))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         # The loop itself releases the worker only after proving progress.

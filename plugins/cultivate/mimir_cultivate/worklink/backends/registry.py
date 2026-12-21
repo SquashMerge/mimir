@@ -8,6 +8,7 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
 import yaml
@@ -33,6 +34,8 @@ from .claude_code import ClaudeCodeBackend
 
 
 log = logging.getLogger(__name__)
+_priority_warning_lock = Lock()
+_priority_warned_paths: set[Path] = set()
 
 
 def valid_repository_slug(value: object) -> bool:
@@ -138,7 +141,6 @@ class TieredReviewConfig:
 class WorklinkDefaults:
     backend: str = "opencode"
     timeout_s: int = 1800
-    priority: str = "normal"
     test_command: str = "uv run pytest -q"
     gate_rerun_max_failures: int = 10
     max_ci_repair_rounds: int = 3
@@ -341,6 +343,17 @@ class WorklinkConfig:
         defaults_data = data.get("defaults") or {}
         if not isinstance(defaults_data, dict):
             raise ValueError("worklink defaults must be a mapping")
+        if "priority" in defaults_data:
+            config_path = path.absolute()
+            with _priority_warning_lock:
+                warn = config_path not in _priority_warned_paths
+                _priority_warned_paths.add(config_path)
+            if warn:
+                log.warning(
+                    "Worklink config %s: defaults.priority is ignored; set priority on the "
+                    "triggering poller (pollers.json or pollers-overrides.yaml) or tick (scheduler.yaml).",
+                    config_path,
+                )
         category_defaults = defaults_data.get("backend_by_category") or defaults_data.get(
             "category_defaults"
         ) or {}
@@ -368,7 +381,6 @@ class WorklinkConfig:
         defaults = WorklinkDefaults(
             backend=backend_name,
             timeout_s=timeout_s,
-            priority=str(defaults_data.get("priority", default_values.priority)),
             test_command=str(
                 defaults_data.get("test_command", default_values.test_command)
             ),
