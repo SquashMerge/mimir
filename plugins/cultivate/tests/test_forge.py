@@ -30,6 +30,51 @@ from mimir.tools.refusals import ToolPolicyRefusal
 from mimir_cultivate import forge
 
 
+@pytest.mark.parametrize("read_step", [1, -1], ids=["later", "clock-went-backwards"])
+def test_head_sample_review_base_ref_guards(tmp_path, monkeypatch, read_step):
+    repo = "owner/repo"
+    live_tip = "b" * 40
+    refs = ("main", "main", "fork-base", "invalid..ref", "release1", "release2", "release3", "release4")
+    pulls = [
+        {
+            "number": number, "state": "open", "user": {"login": "bot"},
+            "head": {"repo": {"full_name": "contributor/fork" if ref == "fork-base" else repo},
+                     "ref": "change", "sha": "a" * 40},
+            "base": {"repo": {"full_name": repo}, "ref": ref, "sha": "c" * 40},
+        }
+        for number, ref in enumerate(refs, start=1)
+    ]
+    now = 100
+    monkeypatch.setattr(forge, "_clock", SimpleNamespace(time=lambda: now))
+    ref_reads = []
+
+    def provider(endpoint, token):
+        nonlocal now
+        assert token == "test-token"
+        if endpoint == f"repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=100":
+            now += 10
+            return 200, pulls
+        ref = endpoint.removeprefix(f"repos/{repo}/git/ref/heads/")
+        ref_reads.append(ref)
+        now += read_step
+        return 200, {"ref": f"refs/heads/{ref}", "object": {"type": "commit", "sha": live_tip}}
+
+    monkeypatch.setattr(forge, "_api_pr_read", provider)
+    forge.sample_remediation_pr_heads(tmp_path, repo, "test-token")
+
+    assert ref_reads == ["main", "release1", "release2", "release3"]
+    history = tmp_path / ".mimir/cultivate/pr-control/head-samples-v1.json"
+    records = json.loads(history.read_text())["records"]
+    expected = {ref: 111 + i for i, ref in enumerate(ref_reads)} if read_step > 0 else {}
+    for number, ref in enumerate(refs, start=1):
+        [sample] = records[f"{repo}#{number}"]
+        assert sample["finished_at"] == 110
+        if ref in expected:
+            assert sample["review_base"] == {"ref": ref, "sha": live_tip, "checked_at": expected[ref]}
+        else:
+            assert "review_base" not in sample
+
+
 def _runtime() -> ToolRuntime[AuthContext]:
     scope = RepoPRActionScope(
         provenance="poller_payload", canonical_repo="owner/repo",
