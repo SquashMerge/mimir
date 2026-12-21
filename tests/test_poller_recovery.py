@@ -663,6 +663,62 @@ async def test_transient_poller_retry_backoff_cap_and_exhaustion(
     assert len([kind for kind, _ in emitted if kind == "poller_turn_gave_up"]) == 1
 
 
+@pytest.mark.parametrize("outcome", ["turn_completed", "turn_failed"])
+async def test_checkout_author_trust_deferral_outlives_retry_budget(tmp_path, monkeypatch, outcome):
+    clock = [datetime(2026, 10, 13, tzinfo=timezone.utc)]
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX", "0")
+    notices = []
+
+    async def emit(kind, **fields):
+        notices.append((kind, fields))
+
+    monkeypatch.setattr(poller_recovery, "log_event", emit)
+    event = _make_event("deferred-review", channel_id="poller:github-activity")
+    events = tmp_path / "events.jsonl"
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, event, enqueued_at=(clock[0] - timedelta(seconds=2)).isoformat(),
+    )
+    _write_outcome(
+        events, type_=outcome, channel_id=event.channel_id, source_id=event.source_id,
+        ts=(clock[0] - timedelta(seconds=1)).isoformat(),
+        attempt_disposition="transient_checkout_attestation", checkout_attestation_cause="collaborator_rate_limited",
+    )
+    ready = None
+
+    async def check(pending, cause):
+        assert pending.source_id == event.source_id
+        assert cause == "collaborator_rate_limited"
+        return ready
+
+    enq = _FakeEnqueue()
+
+    async def reconcile():
+        return await poller_recovery.reconcile_failed_turns(
+            poller_name="github-activity", channel_id=event.channel_id, persist_dir=tmp_path,
+            events_path=events, enqueue=enq, recover_failed_turns=False, checkout_retry_check=check,
+        )
+
+    assert (await reconcile())["reenqueued"] == 0
+    clock[0] += timedelta(days=3)  # Pass the ordinary abandoned-turn TTL.
+    assert (await reconcile())["reenqueued"] == 0
+    assert not enq.calls
+    state = poller_recovery._load_state(tmp_path)
+    assert not state["settled_refusals"]
+    entry = state["inflight"][event.source_id]
+    assert entry["attempts"] == 0 and entry["outcome_disposition"] == "transient_checkout_attestation"
+    [(kind, fields)] = notices
+    assert kind == "poller_review_attestation_retry_exhausted"
+    assert fields["operator_visible"] and fields["failure_class"] == "rate_limited"
+
+    ready = True
+    assert (await reconcile())["reenqueued"] == 1
+    assert [event.source_id] == [replayed.source_id for replayed in enq.calls]
+    entry = poller_recovery._load_state(tmp_path)["inflight"][event.source_id]
+    assert entry["stashed_at"] == clock[0].isoformat()
+    assert len(notices) == 1
+
+
 async def test_transient_retry_after_and_nontransient_charge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

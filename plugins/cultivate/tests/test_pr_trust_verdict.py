@@ -79,6 +79,37 @@ def test_native_identity_snapshot_must_match_scoped_head_repository():
     assert pr_trust_verdict(context, scope, client) is None
     metadata.repo = "acme/repo"
     assert pr_trust_verdict(context, scope, client) is True
+    metadata.number = 8
+    assert pr_trust_verdict(context, scope, client) is None
+
+
+@pytest.mark.parametrize("case", ["unconfigured_repo", "unverified_login", "wrong_pr_number"])
+def test_deferred_review_readiness_requires_configured_identity(monkeypatch, case):
+    from mimir_cultivate import forge
+
+    item = {"event_type": "pr_review_requested", "repo": "acme/repo", "number": 7, "head_sha": "a" * 40}
+    cause = "github_identity_verification_failed" if case == "unverified_login" else "author_unresolved"
+    calls = []
+
+    def provider(endpoint, _token):
+        calls.append(endpoint)
+        if case == "unverified_login":
+            assert endpoint == "user"
+            return 200, {"login": "other-bot"}
+        assert endpoint == "repos/acme/repo/pulls/7"
+        return 200, {
+            "state": "open", "number": 8, "user": {"login": "bot"},
+            "base": {"repo": {"full_name": "acme/repo"}},
+            "head": {"repo": {"full_name": "acme/repo"}, "ref": "change", "sha": item["head_sha"]},
+            "requested_reviewers": [{"login": "bot"}],
+        }
+
+    monkeypatch.setattr(forge, "_api_pr_read", provider)
+    configured = "acme/other" if case == "unconfigured_repo" else "acme/repo"
+    assert forge.deferred_review_attestation_ready([item], configured, "token", "bot", cause) is None
+    assert calls == {
+        "unconfigured_repo": [], "unverified_login": ["user"], "wrong_pr_number": ["repos/acme/repo/pulls/7"],
+    }[case]
 
 
 def test_fork_head_identity_lookup_unavailable():

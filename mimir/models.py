@@ -1548,6 +1548,7 @@ class TurnContext:
     # or tool boundary. The model only receives rendered ToolMessages and cannot
     # populate this classification itself.
     hard_boundary_denials: list[dict[str, str]] = field(default_factory=list)
+    pr_checkout_attestation_deferred: str | None = None
     # Host-generated test job identity, copied only from an admitted continuation.
     escalation_job_id: str | None = None
     tracker_delivery_key: str | None = None

@@ -850,6 +850,7 @@ def _log_pr_remediation_refusal(
 
 GITHUB_AUTHOR_FAILURE_CLASSES = frozenset({
     "budget", "timeout", "transport", "malformed_payload", "unexpected_status",
+    "rate_limited", "server_error",
 })
 GITHUB_AUTHOR_UNAVAILABLE_CAUSES = frozenset({
     "budget_exhausted", "deadline_exceeded", "author_unresolved",
@@ -858,7 +859,8 @@ GITHUB_AUTHOR_UNAVAILABLE_CAUSES = frozenset({
     "ifc_state_missing", "pr_identity_reader_missing", "head_identity_reader_missing",
     "pr_number_mismatch", "pr_head_sha_mismatch", "pr_author_mismatch",
     "pr_repository_mismatch", "pr_head_repository_mismatch",
-    "head_committer_unavailable", "github_identity_verification_failed",
+    "head_committer_unavailable", "head_identity_unavailable", "pr_identity_unavailable",
+    "github_identity_verification_failed", "handoff_attestation_unavailable",
     "scope_binding_mismatch",
 }) | frozenset(
     f"{request}_{failure}" for request in ("collaborator", "membership")
@@ -992,6 +994,11 @@ def _github_author_is_trusted(
             # Diagnostics must not change a trust verdict or trigger a retry.
             pass
 
+    def unexpected_status(status: int) -> str:
+        if status == 429:
+            return "rate_limited"
+        return "server_error" if status >= 500 else "unexpected_status"
+
     escaped_repo = "/".join(urllib.parse.quote(value, safe="") for value in parts)
     escaped_author = urllib.parse.quote(author, safe="")
     # The permission endpoint reports ``read`` for any user on a public repo,
@@ -1010,7 +1017,7 @@ def _github_author_is_trusted(
     if collaborator[0] == 204:
         return True
     if collaborator[0] != 404:
-        unavailable("collaborator", "unexpected_status")
+        unavailable("collaborator", unexpected_status(collaborator[0]))
         return None
 
     _github_attestation_failure.set(None)
@@ -1026,7 +1033,7 @@ def _github_author_is_trusted(
     if membership[0] != 200 or not isinstance(membership[1], dict):
         unavailable(
             "membership",
-            "unexpected_status" if membership[0] != 200 else "malformed_payload",
+            unexpected_status(membership[0]) if membership[0] != 200 else "malformed_payload",
         )
         return None
     return membership[1].get("state") == "active"
@@ -3438,6 +3445,14 @@ async def run_poller(
         with policy_scope(policy):
             return _github_attest_in_fire(github_fire, function, *args)
 
+    async def checkout_retry_check(event: AgentEvent, cause: str) -> bool | None:
+        # This check gives no scope or label to the eventual replay.
+        return await run_in_pool(
+            _ATTESTATION_POOL, review_in_fire, pr_review_backend.deferred_review_attestation_ready,
+            event.extra.get("items"), env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
+            env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip(), cause,
+        )
+
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
     # Share the assembled fire environment so attestation credentials obey
@@ -3466,6 +3481,7 @@ async def run_poller(
                 ),
                 recover_failed_turns=poller.recover_failed_turns,
                 relevance_check=relevance_check,
+                checkout_retry_check=checkout_retry_check if pr_review_backend is not None else None,
             )
             if _rec["state_unreadable"]:
                 await log_event(
