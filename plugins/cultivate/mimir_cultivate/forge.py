@@ -281,7 +281,6 @@ class CIJobLog:
 class ForgeClient(Protocol):
     """Narrow adapter contract; every target comes from an immutable scope."""
 
-    def repository_is_public(self, repository: str) -> bool: ...
 
     def get_pull_request_snapshot(
         self, repository: str, number: int,
@@ -561,17 +560,6 @@ class GitHubForgeClient:
         if token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
         return headers
-
-    def repository_is_public(self, repository: str) -> bool:
-        """Check the live visibility and identity without exposing metadata to the model."""
-        if _REPOSITORY.fullmatch(repository) is None:
-            return False
-        data = self._request("GET", f"/repos/{repository}")
-        return (
-            isinstance(data, Mapping)
-            and str(data.get("full_name", "")).lower() == repository.lower()
-            and data.get("private") is False and data.get("visibility") == "public"
-        )
 
     def verify_identity(self, declared_login: str) -> str:
         """Resolve and process-cache the token owner, refusing any mismatch."""
@@ -5146,18 +5134,6 @@ def resolve_issue_comment_target(repository: str, issue: int) -> IssueTarget:
             ToolPolicyRefusal,
         )
     return _call(lambda: _client_for_repository(repo).get_open_issue_target(repo, number))
-
-
-def public_handoff_repository(repository: str) -> bool:
-    """Fail closed unless the configured forge provider attests this exact repo."""
-    from mimir.access_control import is_configured_github_repo
-
-    if not is_configured_github_repo(repository):
-        return False
-    try:
-        return _client_for_repository(repository).repository_is_public(repository)
-    except ForgeError:
-        return False
 
 
 def _path(value: str) -> str:

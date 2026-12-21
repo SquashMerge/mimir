@@ -12,6 +12,7 @@ skill on a non-poller turn. Coverage:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 
 import pytest
@@ -19,7 +20,7 @@ from langchain.agents.middleware import ToolCallRequest
 from langchain_core.messages import ToolMessage
 
 from mimir._context import reset_current_turn, set_current_turn
-from mimir.models import AuthContext, InformationFlowLabels, TurnContext
+from mimir.models import AuthContext, InformationFlowLabels, InformationFlowState, TurnContext
 from mimir.saga.client import SagaStore
 from mimir.skill_memory import (
     SKILL_LEARNING_SOURCE_TYPE,
@@ -72,9 +73,10 @@ ADMIN_AUTH = AuthContext(
     principal="test-admin",
     canonical_principal="test-admin",
     roles=("admin",),
-    event_ingress="test",
+    event_ingress=None,
     trigger="user_message",
-    channel_id="test-channel",
+    channel_id="dm-slack-DTEST",
+    slack_channel_type="im",
     interactivity=None,
 )
 
@@ -82,11 +84,11 @@ ADMIN_AUTH = AuthContext(
 def _turn_context(*, auth_context: AuthContext = ADMIN_AUTH) -> TurnContext:
     return TurnContext(
         turn_id="t",
-        session_id="test-channel",
+        session_id=auth_context.channel_id,
         trigger="user_message",
-        channel_id="test-channel",
+        channel_id=auth_context.channel_id,
         started_at=time.monotonic(),
-        auth_context=auth_context,
+        auth_context=replace(auth_context, ifc_state=InformationFlowState()),
     )
 
 
@@ -143,10 +145,14 @@ def _skill_path(skill_source, skill: str) -> str:
     return str(skill_source / skill / "SKILL.md")
 
 
-async def _add_learning(store, skill, kind, content):
+async def _add_learning(store, skill, kind, content, **ownership):
+    ownership.setdefault("owner_principal", "test-admin")
+    ownership.setdefault("visibility", "private")
+    ownership.setdefault("provenance", {"created_by": "test-admin"})
     return await store.store(
         content, source_type=SKILL_LEARNING_SOURCE_TYPE,
         metadata=build_metadata(skill, kind),
+        **ownership,
     )
 
 
@@ -188,6 +194,35 @@ def _make_handler(result: ToolMessage):
 
 
 class TestAsyncInjection:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enforced", [True, False])
+    async def test_read_file_skill_recall_uses_public_audience(self, store, skill_source, enforced):
+        await _add_learning(store, "memory", "tip", "owner-only learning",
+                            owner_principal="test-admin", visibility="private",
+                            provenance={"created_by": "test-admin"})
+        public = await _add_learning(store, "memory", "tip", "public learning",
+                                     owner_principal="test-admin", visibility="public",
+                                     origin_domain="repository", origin_channel="owner/repo",
+                                     provenance={"created_by": "test-admin"})
+        ctx = _turn_context(auth_context=replace(
+            ADMIN_AUTH, channel_id="slack-CPUBLIC", slack_channel_type="channel",
+            enforcement_enabled=enforced,
+        ))
+        token = set_current_turn(ctx)
+        try:
+            _, handler, _ = _make_handler(_read_result("BODY"))
+            result = await _middleware(skill_source).awrap_tool_call(
+                _read_request(_skill_path(skill_source, "memory")), handler,
+            )
+        finally:
+            reset_current_turn(token)
+        assert "owner-only learning" not in result.content
+        assert "public learning" in result.content
+        assert ctx.injected_skill_atom_ids == [public["atom_id"]]
+        [source] = ctx.ifc_labels.sources
+        assert source.sensitivity == "public"
+        assert source.authorized_principals == frozenset({"test-admin"})
+
     @pytest.mark.asyncio
     async def test_augments_skill_md_with_learnings(self, store, skill_source):
         await _add_learning(store, "memory", "failure-mode", "trips on empty input")
@@ -343,9 +378,7 @@ class TestInjectedIdCapture:
             assert learning_source.source_kind == "auto_recall"
             assert learning_source.integrity == "trusted"
             assert learning_source.integrity_effect == "informational"
-            assert learning_source.authorized_principals == frozenset({
-                "legacy_admin", "test-admin",
-            })
+            assert learning_source.authorized_principals == frozenset({"test-admin"})
         finally:
             reset_current_turn(tok)
 
