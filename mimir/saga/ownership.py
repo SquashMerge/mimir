@@ -58,6 +58,22 @@ RESERVED_SENTINEL_PRINCIPALS: frozenset[str] = frozenset({
 })
 
 
+def saga_author_release_eligible(provenance: Any, owner: str | None) -> bool:
+    """Require an explicit, owner-bound derivation attestation."""
+    if isinstance(provenance, str):
+        try:
+            provenance = json.loads(provenance)
+        except ValueError:
+            return False
+    return bool(
+        owner and isinstance(provenance, Mapping)
+        and provenance.get("created_by") == owner
+        and provenance.get("author_release_eligible") is True
+        and "recall_restricted" not in provenance
+        and "source_session_acl" not in provenance
+    )
+
+
 @dataclass(frozen=True)
 class Ownership:
     """Ownership metadata for atoms, sessions, observations, and triples.
@@ -518,6 +534,13 @@ class SagaReadAuthorization:
             and self.auth_context.enforcement_enabled is True
         )
 
+    @classmethod
+    def for_recall(cls, auth_context: Any, surface: str) -> SagaReadAuthorization:
+        from mimir.channel_audience import private_conversation_audience
+
+        audience = private_conversation_audience(auth_context) or frozenset()
+        return cls(auth_context, surface, recall_audience=audience)
+
     def strict_predicate(self, table: str) -> tuple[str, list]:
         where, params = authorization_predicate(self.strict_scope, table=table)
         if self.recall_audience is None:
@@ -525,11 +548,16 @@ class SagaReadAuthorization:
 
         # The persisted SAGA ACL is either public or owner-only. Operator
         # read grants do not prove that the conversation shares that ACL.
+        provenance = f"{table}.provenance"
         public = (
             f"({table}.visibility = 'public' "
             f"AND trim(coalesce({table}.origin_domain, '')) != '' "
             f"AND coalesce({table}.origin_channel, '') NOT LIKE 'dm-%' "
-            f"AND ({table}.origin_domain != 'slack' OR {table}.origin_channel LIKE 'slack-C%'))"
+            f"AND (({table}.origin_domain != 'slack' "
+            f"AND coalesce({table}.origin_channel, '') NOT LIKE 'slack-%') "
+            f"OR ({table}.origin_domain = 'slack' AND {table}.origin_channel LIKE 'slack-C%' "
+            f"AND CASE WHEN json_valid({provenance}) "
+            f"THEN json_extract({provenance}, '$.slack_channel_type') = 'channel' ELSE 0 END)))"
         )
         audience_where = public
         if len(self.recall_audience) == 1:
@@ -542,7 +570,6 @@ class SagaReadAuthorization:
 
         # Legacy synthesized records used channel metadata for their ACL,
         # without attesting the inputs to the summary (including tool reads).
-        provenance = f"{table}.provenance"
         proved = (
             f"CASE WHEN json_valid({provenance}) THEN "
             f"json_extract({provenance}, '$.created_by') = {table}.owner_principal "
@@ -783,6 +810,12 @@ def intersect_acl(acls: list[Ownership]) -> Ownership:
         acl.provenance.get("created_by") != owner_principal for acl in acls
     ):
         provenance["recall_restricted"] = True
+
+    if not all(saga_author_release_eligible(acl.provenance, owner_principal) for acl in acls):
+        provenance.pop("author_release_eligible", None)
+    slack_type = provenance.get("slack_channel_type")
+    if slack_type is not None and any(acl.provenance.get("slack_channel_type") != slack_type for acl in acls):
+        provenance.pop("slack_channel_type", None)
 
     return Ownership(
         owner_principal=owner_principal,

@@ -7334,8 +7334,12 @@ def slack_admin_author_releases(source: Any, auth_context: Any) -> bool:
         and source.principal == principal
         and source.authorized_principals == frozenset({principal})
         and (
-            source.source_kind in {SourceKind.CHANNEL, SourceKind.RECENT_ACTIVITY_USER, SourceKind.AUTO_RECALL}
-            or (source.source_kind == SourceKind.PROTECTED_TOOL and source.domain == "saga")
+            source.source_kind in {SourceKind.CHANNEL, SourceKind.RECENT_ACTIVITY_USER}
+            or (
+                source.source_kind in {SourceKind.AUTO_RECALL, SourceKind.PROTECTED_TOOL}
+                and source.domain == "saga"
+                and source.author_release_eligible is True
+            )
         )
     )
 
@@ -8804,7 +8808,10 @@ class SinkGate:
 
         private_audience = (
             private_conversation_audience(auth_context) or frozenset()
-            if getattr(auth_context, "slack_channel_type", None) is not None else None
+            if (
+                getattr(auth_context, "slack_channel_type", None) is not None
+                or getattr(auth_context, "bridge_instance", None) == "web"
+            ) else None
         )
         for source in sources:
             if not _source_is_triggering_channel_compatible(
@@ -14868,6 +14875,7 @@ def get_provenance_from_auth_context(
     - trigger: the event trigger
     - event_ingress: server-owned ingress point
     - is_service: whether this is a service principal
+    - slack_channel_type: bridge-attested conversation type, when available
     """
     if auth_context is None:
         return {}
@@ -14878,12 +14886,50 @@ def get_provenance_from_auth_context(
         else getattr(auth_context, "canonical_principal", None)
         or getattr(auth_context, "principal", None)
     )
-    return {
+    provenance = {
         "created_by": created_by,
         "trigger": getattr(auth_context, "trigger", None),
         "event_ingress": getattr(auth_context, "event_ingress", None),
         "is_service": service is not None,
     }
+    slack_type = getattr(auth_context, "slack_channel_type", None)
+    if (
+        slack_type in {"channel", "im", "mpim", "group"}
+        and auth_context.trigger == "user_message"
+        and auth_context.event_ingress is None
+    ):
+        provenance["slack_channel_type"] = slack_type
+    return provenance
+
+
+def saga_atom_write_provenance(auth_context: "AuthContext") -> dict[str, Any]:
+    """Attest derivation only when every input is public or exclusively the owner's."""
+    from .models import InformationFlowLabels
+
+    provenance = get_provenance_from_auth_context(auth_context)
+    owner = provenance["created_by"]
+    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
+    if (
+        owner and isinstance(labels, InformationFlowLabels) and labels.sources
+        and labels.labels == {source.sensitivity for source in labels.sources}
+        and all(
+            source.is_complete
+            and (
+                source.sensitivity == "public"
+                or (
+                    source.sensitivity == "private"
+                    and source.principal == owner
+                    and source.authorized_principals == frozenset({owner})
+                    and (source.domain != "saga" or source.author_release_eligible is True)
+                )
+            )
+            for source in labels.sources
+        )
+    ):
+        provenance["author_release_eligible"] = True
+    else:
+        provenance["recall_restricted"] = True
+    return provenance
 
 
 @dataclass(frozen=True)

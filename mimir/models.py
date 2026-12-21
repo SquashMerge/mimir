@@ -203,6 +203,8 @@ class SourceLabel(_SourceLabelAuthoritySlot):
     integrity_effect: str = IntegrityEffect.ACTIVE_INGEST
     owner_attestation: InitVar[_RedactedOwnerAttestation] = None
     domain_qualifier: str | None = None
+    # Live SAGA derivation proof; reader access alone never sets this.
+    author_release_eligible: bool = False
 
     def __post_init__(
         self,
@@ -268,6 +270,7 @@ class SourceLabel(_SourceLabelAuthoritySlot):
             self.integrity,
             self.integrity_effect,
             self.owner_attestation,
+            self.author_release_eligible,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -304,6 +307,7 @@ class SourceLabel(_SourceLabelAuthoritySlot):
     def from_record(cls, record: dict[str, Any]) -> "SourceLabel":
         """Decode persisted label fields, including the legacy qualified domain."""
         values = dict(record)
+        values.pop("author_release_eligible", None)  # Only live SAGA reads attest release.
         domain = values.get("domain")
         if isinstance(domain, str) and ":" in domain:
             domain, qualifier = domain.split(":", 1)
@@ -1114,6 +1118,7 @@ class SessionACL:
     origin_domain: str | None = None
     visibility: str = "legacy_admin"
     provenance_complete: bool = False
+    slack_channel_type: str | None = None
 
     @classmethod
     def from_auth_context(
@@ -1140,6 +1145,7 @@ class SessionACL:
             origin_domain=origin_domain,
             visibility=visibility,
             provenance_complete=True,
+            slack_channel_type=auth_context.slack_channel_type if origin_domain == "slack" else None,
         )
 
     def intersect(self, other: "SessionACL") -> "SessionACL":
@@ -1162,6 +1168,9 @@ class SessionACL:
             origin_domain=self.origin_domain,
             visibility=visibility,
             provenance_complete=True,
+            slack_channel_type=(
+                self.slack_channel_type if self.slack_channel_type == other.slack_channel_type else None
+            ),
         )
 
 

@@ -187,6 +187,38 @@ async def test_memory_store_preserves_recall_restriction_for_a_derived_private_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["channel", "group"])
+async def test_slack_atom_writer_records_bridge_conversation_type(tmp_path, write_store, channel_type):
+    from unittest.mock import AsyncMock
+
+    from mimir.agent import _initialize_ifc_labels
+    from mimir.bridges.slack import SlackBridge
+
+    resolver = _resolver(tmp_path)
+    enqueue = AsyncMock(return_value=True)
+    bridge = SlackBridge("test-bot", "test-app", enqueue)
+    await bridge._on_message({
+        "user": "bob", "channel": "CMODERN", "channel_type": channel_type,
+        "text": "deployment note", "ts": "1734650200.005000",
+    })
+    [call] = enqueue.await_args_list
+    [event] = call.args
+    labels = _initialize_ifc_labels(event, resolver=resolver)
+    auth = create_auth_context(event, resolver, enforce=True, ifc_labels=labels)
+    runtime = _runtime(auth, "write")
+    await memory_store.coroutine("deployment note", "semantic", runtime=runtime)
+    await saga_ops.saga_record_skill_learning.coroutine("verify", "tip", "verify a deployment", runtime=runtime)
+
+    assert len(write_store.atom_calls) == 2
+    for call in write_store.atom_calls:
+        assert call["origin_domain"] == "slack"
+        assert call["origin_channel"] == "slack-CMODERN"
+        assert call["visibility"] == "private"
+        assert call["provenance"]["slack_channel_type"] == channel_type
+        assert call["provenance"]["author_release_eligible"] is True
+
+
+@pytest.mark.asyncio
 async def test_memory_store_regular_user_is_rejected(
     tmp_path: Path, write_store: _WriteStore,
 ) -> None:

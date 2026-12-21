@@ -428,12 +428,7 @@ def _recent_message_is_self_authored(message: Any) -> bool:
     return message.integrity == Integrity.TRUSTED
 
 
-def _auto_recall_source_labels(
-    auth_context: AuthContext,
-    payload: Mapping[str, Any],
-    *,
-    audience_scoped: bool = True,
-) -> InformationFlowLabels:
+def _auto_recall_source_labels(payload: Mapping[str, Any]) -> InformationFlowLabels:
     """Build per-atom informational labels from authorized recall metadata."""
     labels = InformationFlowLabels()
     sources = payload.get("_ifc_sources")
@@ -446,36 +441,28 @@ def _auto_recall_source_labels(
         resource_id = item.get("resource_id")
         if not isinstance(resource_id, str) or not resource_id:
             continue
-        if audience_scoped:
-            sensitivity = item.get("sensitivity")
-            principals = item.get("authorized_principals")
-            if (
-                sensitivity not in ("public", "private")
-                or not isinstance(owner, str) or not owner
-                or not isinstance(principals, list) or not principals
-                or any(not isinstance(principal, str) or not principal for principal in principals)
-            ):
-                continue
-            acl = frozenset(principals)
-        else:
-            # Skill learnings retain their existing authorization and labelling.
-            sensitivity = "private"
-            acl = _protected_owner_acl(
-                auth_context, owner if isinstance(owner, str) else None,
-                requester_visible=True,
-            )
+        sensitivity = item.get("sensitivity")
+        principals = item.get("authorized_principals")
+        if (
+            sensitivity not in ("public", "private")
+            or not isinstance(owner, str) or not owner
+            or not isinstance(principals, list) or not principals
+            or any(not isinstance(principal, str) or not principal for principal in principals)
+        ):
+            continue
         integrity = item.get("integrity")
         if integrity not in Integrity._value2member_map_:
             integrity = Integrity.UNTRUSTED
         labels = labels.with_source(SourceLabel(
-            principal=owner if isinstance(owner, str) and owner else None,
+            principal=owner,
             domain="saga",
             resource_id=resource_id,
             bridge_instance="saga",
             sensitivity=sensitivity,
-            authorized_principals=acl,
+            authorized_principals=frozenset(principals),
             source_kind="auto_recall",
             integrity=integrity,
+            author_release_eligible=item.get("author_release_eligible") is True,
             # Recall is retained for audit but does not participate in the
             # durable-write trust boundary.
             integrity_effect=IntegrityEffect.INFORMATIONAL,
@@ -3776,7 +3763,7 @@ class Agent:
                         not triple.get("id") or not triple.get("source_atom_id") for triple in triples
                     ):
                         return None, InformationFlowLabels()
-                    labels = _auto_recall_source_labels(initial_auth_context, payload)
+                    labels = _auto_recall_source_labels(payload)
                     expected = {f"atom:{aid}" for aid in ids + triple_ids}
                     expected.update(f"triple:{triple['id']}" for triple in triples)
                     if expected != {source.resource_id for source in labels.sources}:
@@ -5995,7 +5982,7 @@ class Agent:
         # with it — appended under the same Skill section. Best-effort:
         # only when a concrete SagaStore is wired; recall errors leave the
         # body unchanged (skill load must not fail on a memory miss).
-        skill_ifc_sources: list[dict[str, str | None]] = []
+        skill_ifc_sources: list[dict[str, Any]] = []
         if auto_skill_block is not None and self._saga_store is not None:
             from . import skill_memory
             _skill_name, _skill_body = auto_skill_block
@@ -6075,10 +6062,7 @@ class Agent:
             if skill_ifc_sources:
                 auto_skill_labels = _merge_ifc_labels(
                     auto_skill_labels,
-                    _auto_recall_source_labels(
-                        auth_context, {"_ifc_sources": skill_ifc_sources},
-                        audience_scoped=False,
-                    ),
+                    _auto_recall_source_labels({"_ifc_sources": skill_ifc_sources}),
                 )
             source_blocks.append(PromptBlock(
                 auto_skill_block[1],

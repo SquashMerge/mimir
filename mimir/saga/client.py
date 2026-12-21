@@ -954,14 +954,12 @@ class SagaStore:
                 rewritten_query = None
         effective_query = rewritten_query or query
 
-        from .ownership import SagaReadAuthorization
+        from .ownership import SagaReadAuthorization, saga_author_release_eligible
 
-        audience = None
-        if audience_scoped:
-            from ..channel_audience import private_conversation_audience
-
-            audience = private_conversation_audience(auth_context) or frozenset()
-        read_authorization = SagaReadAuthorization(auth_context, "query", recall_audience=audience)
+        read_authorization = (
+            SagaReadAuthorization.for_recall(auth_context, "query")
+            if audience_scoped else SagaReadAuthorization(auth_context, "query")
+        )
 
         confidence_gating_enabled = bool(
             cfg("retrieval", "enable_confidence_gating", True)
@@ -1136,11 +1134,12 @@ class SagaStore:
                 ]
             ))
             ifc_sources: list[dict[str, Any]] = []
+            triple_source_ids = {item["source_atom_id"] for item in triples_payload if item.get("source_atom_id")}
             if provenance_ids:
                 placeholders = ",".join(["?"] * len(provenance_ids))
                 rows = conn.execute(
                     "SELECT id, owner_principal, origin_channel, origin_domain, visibility, "
-                    "origin_trigger, origin_ref, created_at "
+                    "origin_trigger, origin_ref, created_at, provenance "
                     f"FROM atoms WHERE id IN ({placeholders})",
                     provenance_ids,
                 ).fetchall()
@@ -1159,6 +1158,12 @@ class SagaStore:
                             "origin_trigger": row[5],
                             "origin_ref": row[6],
                             "captured_at": row[7],
+                            # Explicit query labels otherwise describe only
+                            # the source atom, not a triple's derived inputs.
+                            "author_release_eligible": (
+                                (audience_scoped or row[0] not in triple_source_ids)
+                                and saga_author_release_eligible(row[8], row[1])
+                            ),
                         })
                 provenance_by_id = {
                     item["resource_id"].removeprefix("atom:"): item
@@ -1177,8 +1182,8 @@ class SagaStore:
                 if triples_payload:
                     triple_ids = [item["id"] for item in triples_payload]
                     placeholders = ",".join(["?"] * len(triple_ids))
-                    for triple_id, owner, visibility in conn.execute(
-                        f"SELECT id, owner_principal, visibility FROM triples WHERE id IN ({placeholders})",
+                    for triple_id, owner, visibility, provenance in conn.execute(
+                        f"SELECT id, owner_principal, visibility, provenance FROM triples WHERE id IN ({placeholders})",
                         triple_ids,
                     ):
                         ifc_sources.append({
@@ -1186,6 +1191,7 @@ class SagaStore:
                             "owner_principal": owner,
                             "visibility": visibility,
                             "integrity": "trusted",
+                            "author_release_eligible": saga_author_release_eligible(provenance, owner),
                         })
                 for source in ifc_sources:
                     source["sensitivity"] = source["visibility"]
@@ -1341,7 +1347,7 @@ class SagaStore:
         if not clean:
             return {"atoms": [], "missing": []}
 
-        from .ownership import SagaReadAuthorization
+        from .ownership import SagaReadAuthorization, saga_author_release_eligible
 
         read_authorization = SagaReadAuthorization(auth_context, "get_atoms")
 
@@ -1366,6 +1372,7 @@ class SagaStore:
                 "visibility",
                 "origin_trigger",
                 "origin_ref",
+                "provenance",
             )
             unique = list(dict.fromkeys(clean))
             placeholders = ",".join(["?"] * len(unique))
@@ -1418,6 +1425,9 @@ class SagaStore:
                         "origin_trigger": found[a["id"]].get("origin_trigger"),
                         "origin_ref": found[a["id"]].get("origin_ref"),
                         "captured_at": found[a["id"]].get("created_at"),
+                        "author_release_eligible": saga_author_release_eligible(
+                            found[a["id"]]["provenance"], a["owner_principal"],
+                        ),
                     }
                     for a in atoms
                 ],

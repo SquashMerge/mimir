@@ -110,7 +110,7 @@ def _is_success_text(result: Any) -> bool:
 
 def _compute_augmented(
     file_path: str, content: Any, client: Any, skill_sources: tuple[Path, ...],
-) -> tuple[str | None, list[str], list[dict[str, str | None]]]:
+) -> tuple[str | None, list[str], list[dict[str, Any]]]:
     """Return ``(augmented_content_or_None, injected_atom_ids, ifc_sources)``.
 
     ``None`` for the content leaves the read unchanged. The atom IDs are
@@ -128,7 +128,9 @@ def _compute_augmented(
         ctx = get_current_turn()
         auth_context = getattr(ctx, "auth_context", None) if ctx else None
     except Exception:  # noqa: BLE001 — context resolution is best-effort
-        auth_context = None
+        return None, [], []
+    if auth_context is None:
+        return None, [], []
     try:
         from .. import skill_memory
         augmented, ids, ifc_sources = client.run_locked_read(
@@ -144,34 +146,32 @@ def _compute_augmented(
 
 
 def _record_injected_memory(
-    ids: list[str], ifc_sources: list[dict[str, str | None]],
-) -> None:
-    """Best-effort: record injected atom IDs and merge their IFC provenance."""
+    ids: list[str], ifc_sources: list[dict[str, Any]],
+) -> bool:
+    """Publish provenance before returning any augmented tool content."""
     if not ids:
-        return
+        return False
     try:
         from .._context import get_current_turn
         ctx = get_current_turn()
         bucket = getattr(ctx, "injected_skill_atom_ids", None)
-        if bucket is None:
-            return
-        for aid in ids:
-            if aid not in bucket:
-                bucket.append(aid)
         auth_context = getattr(ctx, "auth_context", None)
-        if auth_context is None or not ifc_sources:
-            return
-        from ..agent import _auto_recall_source_labels, _merge_ifc_labels
+        if bucket is None or auth_context is None:
+            return False
+        from ..agent import _auto_recall_source_labels
 
-        added = _auto_recall_source_labels(
-            auth_context, {"_ifc_sources": ifc_sources},
-            audience_scoped=False,
-        )
+        added = _auto_recall_source_labels({"_ifc_sources": ifc_sources})
+        if {source.resource_id for source in added.sources} != {f"atom:{aid}" for aid in ids}:
+            return False
         merged = auth_context.ifc_state.merge(added, fallback=ctx.ifc_labels)
         ctx.ifc_labels = merged
         ctx.auth_context = replace(auth_context, ifc_labels=merged)
-    except Exception:  # noqa: BLE001 — injection bookkeeping is best-effort
-        pass
+        for aid in ids:
+            if aid not in bucket:
+                bucket.append(aid)
+        return True
+    except Exception:  # noqa: BLE001 — leave the original file read usable
+        return False
 
 
 class SkillMemoryInjectionMiddleware(AgentMiddleware):
@@ -203,9 +203,8 @@ class SkillMemoryInjectionMiddleware(AgentMiddleware):
             _file_path_arg(request), result.content, _resolve_client(),
             self._skill_sources,
         )
-        if augmented is not None:
+        if augmented is not None and _record_injected_memory(ids, ifc_sources):
             result.content = augmented
-            _record_injected_memory(ids, ifc_sources)
         return result
 
     async def awrap_tool_call(
@@ -221,7 +220,6 @@ class SkillMemoryInjectionMiddleware(AgentMiddleware):
             _file_path_arg(request), result.content, _resolve_client(),
             self._skill_sources,
         )
-        if augmented is not None:
+        if augmented is not None and _record_injected_memory(ids, ifc_sources):
             result.content = augmented
-            _record_injected_memory(ids, ifc_sources)
         return result

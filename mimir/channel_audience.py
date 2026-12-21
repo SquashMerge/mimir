@@ -39,8 +39,18 @@ def private_conversation_audience(auth_context: AuthContext | None) -> Audience:
         return frozenset({principal})
     if auth_context.slack_channel_type in {"channel", "unknown"}:
         return None
+    if auth_context.domain_qualifier == "public":
+        return None
+    if auth_context.bridge_instance == "web" and auth_context.trigger == "user_message":
+        from .web_channels import web_channel_for_identity
+
+        # Web chat authenticates the principal and computes this route on
+        # the server. Neither generic HTTP ingress nor shared web chat qualifies.
+        if auth_context.canonical_principal and channel == web_channel_for_identity(principal):
+            return frozenset({principal})
+        return None
     provider = auth_context.audience_provider
-    if auth_context.domain_qualifier == "public" or provider is None:
+    if provider is None:
         return None
     if auth_context.slack_channel_type in {"group", "mpim"} and isinstance(provider, ServerChannelAudienceProvider):
         # The built-in provider only attests DMs and ACP sessions. A

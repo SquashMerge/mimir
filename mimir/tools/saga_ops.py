@@ -313,6 +313,8 @@ async def saga_end_session(
             "derived_by": get_provenance_from_auth_context(auth_context).get("created_by"),
             "source_session_acl": True,
         }
+        if source_acl.slack_channel_type is not None:
+            provenance["slack_channel_type"] = source_acl.slack_channel_type
     else:
         channel_id = auth_context.channel_id
         owner_principal = "legacy_admin"
@@ -487,8 +489,8 @@ async def saga_record_skill_learning(
     """
     from ..access_control import (
         can_write_saga,
-        get_provenance_from_auth_context,
         is_trusted_service,
+        saga_atom_write_provenance,
         saga_mutation_taint_refusal,
     )
 
@@ -525,7 +527,7 @@ async def saga_record_skill_learning(
             "Shorten the learning to one self-contained sentence within the limit."
         )
 
-    provenance = get_provenance_from_auth_context(auth_context)
+    provenance = saga_atom_write_provenance(auth_context)
     owner_principal = provenance["created_by"]
     origin_channel = auth_context.channel_id
     visibility = "service" if is_trusted_service(auth_context) else "private"
@@ -541,7 +543,7 @@ async def saga_record_skill_learning(
             origin_channel=origin_channel,
             origin_trigger=auth_context.origin_trigger or auth_context.trigger,
             origin_ref=auth_context.origin_ref,
-            origin_domain=None,
+            origin_domain="slack" if "slack_channel_type" in provenance else None,
             visibility=visibility,
             provenance=provenance,
         )

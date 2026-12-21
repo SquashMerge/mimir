@@ -45,6 +45,9 @@ NO_ORIGIN = "unattested provenance domain"
 MALFORMED = "malformed provenance record"
 LEGACY_OWNER = "unknown legacy owner"
 RESTRICTED = "note based on another principal's private data"
+LEGACY_PRIVATE = "private note with no derivation attestation"
+LEGACY_PUBLIC = "Slack record without a conversation attestation"
+PRIVATE_C_ORIGIN = "Slack private channel with historically public visibility"
 LEGACY_SUMMARY = "unattested session summary"
 PRIVATE_TRIPLE = "private-triple-datum"
 TARGET = {"repository": "owner/repo", "pull_request": 17}
@@ -85,10 +88,12 @@ def saga_case(tmp_path, monkeypatch):
             origin_channel=channel, origin_domain=domain, provenance=provenance,
         ).atom_id
 
-    public_id = add(PUBLIC, "operator", "public", "slack-CRELEASE", "slack", {"created_by": "operator"})
+    public_id = add(PUBLIC, "operator", "public", "slack-CRELEASE", "slack",
+                    {"created_by": "operator", "slack_channel_type": "channel"})
     forge_id = add(PUBLIC_FORGE, "service:forge", "public", "owner/repo", "repository",
                    {"created_by": "service:forge"})
-    own_id = add(OWN_DM, "operator", "private", "dm-slack-DORIGIN", "slack", {"created_by": "operator"})
+    own_id = add(OWN_DM, "operator", "private", "dm-slack-DORIGIN", "slack",
+                 {"created_by": "operator", "author_release_eligible": True})
     other_id = add(OTHER_DM, "reader", "private", "dm-slack-DOTHER", "slack", {"created_by": "reader"})
     add(UNKNOWN, "operator", "public", "slack-CUNKNOWN", "slack", {"created_by": "reader"})
     add(BAD_ORIGIN, "operator", "public", "dm-discord-DORIGIN", "discord", {"created_by": "operator"})
@@ -98,8 +103,12 @@ def saga_case(tmp_path, monkeypatch):
     conn.execute("UPDATE atoms SET provenance = '{' WHERE id = ?", (malformed_id,))
     conn.commit()
     add(LEGACY_OWNER, "legacy_admin", "public", "slack-CLEGACY", "slack", {"created_by": "legacy_admin"})
-    add(RESTRICTED, "operator", "private", "dm-slack-DORIGIN", "slack",
-        {"created_by": "operator", "recall_restricted": True})
+    restricted_id = add(RESTRICTED, "operator", "private", "dm-slack-DORIGIN", "slack",
+                        {"created_by": "operator", "recall_restricted": True})
+    legacy_id = add(LEGACY_PRIVATE, "operator", "private", "dm-slack-DORIGIN", "slack", {})
+    add(LEGACY_PUBLIC, "operator", "public", "slack-COLD", "slack", {"created_by": "operator"})
+    add(PRIVATE_C_ORIGIN, "operator", "public", "slack-CPRIVATE", "slack",
+        {"created_by": "operator", "slack_channel_type": "group"})
     add(LEGACY_SUMMARY, "operator", "public", "slack-CLEGACY", "slack",
         {"created_by": "operator", "source_session_acl": True})
     triple = {"subject": "deployment", "predicate": "has", "object": PRIVATE_TRIPLE}
@@ -107,7 +116,10 @@ def saga_case(tmp_path, monkeypatch):
     store_triples(conn, [triple], source_atom_id=public_id, evidence_ids=[own_id], embed_fn=embed)
     conn.commit()
     monkeypatch.setitem(_MEMORY_STATE, "client", saga)
-    yield SimpleNamespace(saga=saga, public_id=public_id, forge_id=forge_id, own_id=own_id, other_id=other_id)
+    yield SimpleNamespace(
+        saga=saga, public_id=public_id, forge_id=forge_id, own_id=own_id, other_id=other_id,
+        restricted_id=restricted_id, legacy_id=legacy_id,
+    )
     conn.close()
 
 
@@ -278,7 +290,10 @@ async def test_public_turn_recall_excludes_dm_atoms_even_for_an_admin(slack_case
     assert OWN_DM not in prompt
     assert OTHER_DM not in prompt
     assert PRIVATE_TRIPLE not in prompt
-    excluded = (UNKNOWN, BAD_ORIGIN, UNKNOWN_CHANNEL, NO_ORIGIN, MALFORMED, LEGACY_OWNER, LEGACY_SUMMARY)
+    excluded = (
+        UNKNOWN, BAD_ORIGIN, UNKNOWN_CHANNEL, NO_ORIGIN, MALFORMED, LEGACY_OWNER, LEGACY_SUMMARY,
+        LEGACY_PUBLIC, PRIVATE_C_ORIGIN,
+    )
     assert [datum for datum in excluded if datum in prompt] == []
 
 
@@ -317,6 +332,60 @@ async def test_explicit_read_of_another_principal_still_blocks_public_sink(forge
     assert "ifc_label_blocked:forge" in results["pr_comment"].content
     assert not any(call[0] == "comment" for call in forge.calls)
     assert not _audits(case)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("atom_field", "content", "released"), [
+    ("restricted_id", RESTRICTED, False),
+    ("legacy_id", LEGACY_PRIVATE, False),
+    ("own_id", OWN_DM, True),
+])
+async def test_explicit_read_requires_derivation_proof_for_author_release(
+    slack_case, saga_case, atom_field, content, released,
+):
+    slack_case.tools = [memory_get, registry.send_message]
+    model = await _request(slack_case, [
+        _call("memory_get", atom_ids=[getattr(saga_case, atom_field)]),
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="im")
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert content in results["memory_get"].content
+    assert (results["send_message"].status != "error") is released
+    assert any(call.kwargs["channel"] == "CDEST" for call in slack_case.client.chat_postMessage.await_args_list) is released
+    assert bool(_audits(slack_case)) is released
+
+
+@pytest.mark.asyncio
+async def test_authenticated_web_audience_recalls_only_own_private_atoms(slack_case, saga_case):
+    from mimir.access_control import create_auth_context
+    from mimir.agent import _auto_recall_source_labels
+    from mimir.harness_egress import harness_sink_allowed
+    from mimir.models import AgentEvent
+    from mimir.web_channels import web_channel_for_identity
+
+    channel = web_channel_for_identity("operator")
+    event = AgentEvent(
+        trigger="user_message", channel_id=channel,
+        author="operator", source="web",
+    )
+    auth = create_auth_context(
+        event, slack_case.agent._identity_resolver, enforce=True,
+        audience_provider=slack_case.agent._audience_provider,
+    )
+
+    payload = await saga_case.saga.query("deployment", auth_context=auth, audience_scoped=True)
+    found = {atom["id"] for atom in payload["raws"] + payload["observations"]}
+    assert saga_case.own_id in found
+    assert saga_case.other_id not in found
+    assert harness_sink_allowed("harness_auto_deliver", channel, _auto_recall_source_labels(payload), auth)
+
+    for unverified in (
+        replace(auth, event_ingress="http_event"),
+        replace(auth, channel_id=web_channel_for_identity("reader")),
+    ):
+        payload = await saga_case.saga.query("deployment", auth_context=unverified, audience_scoped=True)
+        found = {atom["id"] for atom in payload["raws"] + payload["observations"]}
+        assert saga_case.own_id not in found
 
 
 @pytest.mark.asyncio

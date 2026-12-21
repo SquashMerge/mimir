@@ -212,6 +212,16 @@ def test_intersect_acl_cannot_supply_recall_proof_for_another_input(other_proven
     assert "recall_restricted" not in intersect_acl([proved, proved]).provenance
 
 
+def test_intersect_acl_does_not_inherit_attestation_from_only_one_input() -> None:
+    proved = _owned(channel="slack-CMODERN", domain="slack", provenance={
+        "created_by": "user:123", "slack_channel_type": "channel", "author_release_eligible": True,
+    })
+    legacy = _owned(channel="slack-CMODERN", domain="slack", provenance={"created_by": "user:123"})
+    assert intersect_acl([proved, proved]).provenance == proved.provenance
+    assert intersect_acl([legacy, proved]).provenance == legacy.provenance
+    assert intersect_acl([proved, legacy]).provenance == legacy.provenance
+
+
 def test_intersect_acl_from_rows_json_null_fails_closed() -> None:
     row = {
         "owner_principal": "user:123",
