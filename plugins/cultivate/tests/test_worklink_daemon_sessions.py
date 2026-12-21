@@ -53,7 +53,8 @@ async def create(client, tmp_path, kind="leaf"):
 @pytest.mark.parametrize(
     "case", [
         "ordinary", "explicit_default", "relative", "absolute", "absolute_via_bare", "bare_via_absolute", "shared_env",
-        "moved", "dirty", "configured_filter", "max_evidence", "quote_heavy_paths", "unicode_paths",
+        "leg_environment", "runtime_environment", "moved", "dirty", "configured_filter", "max_evidence",
+        "quote_heavy_paths", "unicode_paths",
     ],
 )
 async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monkeypatch, exact_pr_root, case, request):
@@ -149,6 +150,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     backend = OpenCodeBackend()
     expected_argv = [["git", "rev-parse", "HEAD"]]
     expected_tier = "medium"
+    expected_overrides = []
     if case == "unicode_paths":
         # A normally permitted argv makes the required inline payload exceed
         # even the application cap, independently of the host socket buffer.
@@ -168,17 +170,48 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         monkeypatch.delenv("RUSTC_WRAPPER", raising=False)
         inventory.write_text(repository + (
             "  test_suites:\n  - name: focused\n    legs:\n"
-            "    - name: first\n      command: env -u MIMIR_PLUGINS git rev-parse HEAD\n"
+            "    - name: first\n      command: git rev-parse HEAD\n"
             "      env: {RUSTUP_HOME: /opt/fixture-rust}\n"
+            "  - name: another\n    legs:\n"
             "    - name: second\n      command: git rev-parse HEAD\n"
             "      env: {RUSTUP_HOME: /opt/fixture-rust}\n"
         ))
+        order = replace(order, suite_ids=("focused", "another"))
         expected_argv *= 2
+        expected_overrides = [{"RUSTUP_HOME": "/opt/fixture-rust"}] * 2
+    elif case == "leg_environment":
+        inventory.write_text(repository + (
+            "  test_suites:\n  - name: python\n    default: true\n    legs:\n"
+            "    - name: core\n      command: env -u MIMIR_PLUGINS git rev-parse HEAD\n"
+            "    - name: cultivate\n      command: git rev-parse HEAD\n"
+            "      env: {MIMIR_PLUGINS: cultivate}\n"
+            "  - name: cultivate\n    legs:\n"
+            "    - name: cultivate\n      command: git rev-parse HEAD\n"
+            "      env: {MIMIR_PLUGINS: cultivate}\n"
+        ))
+        order = replace(order, suite_ids=("python", "cultivate"))
+        expected_argv *= 3
+        expected_overrides = [{"MIMIR_PLUGINS": None}, {"MIMIR_PLUGINS": "cultivate"}, {"MIMIR_PLUGINS": "cultivate"}]
     if case in {"absolute", "bare_via_absolute"}:
         backend = OpenCodeBackend(bash_allowlist=(f"{git_path} *",))
         expected_argv = [[git_path, "rev-parse", "HEAD"]]
 
     reserved = lease.path / checkout.PR_REMEDIATION_EVIDENCE_DIR
+    if case == "runtime_environment":
+        inventory.write_text(repository + (
+            "  test_suites:\n  - name: focused\n    legs:\n"
+            "    - name: plugin\n      command: git rev-parse HEAD\n"
+            "      env: {MIMIR_HEAVY_TIER: large}\n"
+        ))
+        with pytest.raises(ValueError, match="contains a disallowed name or value"):
+            prepare_pr_remediation_leaf(order, lease, backend=backend, home=home, timeout_s=30)
+        # env -u is accepted by the repo_test resolver. Worklink must still
+        # refuse directives naming values that JobService will supply later.
+        inventory.write_text(configuration.replace("command: git ", "command: env -u MIMIR_HEAVY_TIER git "))
+        with pytest.raises(ValueError, match="ordinary job environment for MIMIR_HEAVY_TIER"):
+            prepare_pr_remediation_leaf(order, lease, backend=backend, home=home, timeout_s=30)
+        assert not reserved.exists()
+        return
     if case == "explicit_default":
         for suites in ("", command_suite):
             inventory.write_text(repository + "  test_command: git rev-parse HEAD\n" + suites)
@@ -210,25 +243,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                 order, lease, backend=OpenCodeBackend(bash_allowlist=("uv *",)), home=home, timeout_s=30,
             )
         assert not reserved.exists()
-        inventory.write_text(repository + (
-            "  test_suites:\n  - name: focused\n    legs:\n"
-            "    - name: core\n      command: env -u MIMIR_PLUGINS git rev-parse HEAD\n"
-            "    - name: plugin\n      command: git rev-parse HEAD\n"
-            "      env: {MIMIR_PLUGINS: cultivate}\n"
-        ))
-        with pytest.raises(ValueError, match="incompatible ordinary job environments for MIMIR_PLUGINS"):
-            prepare_pr_remediation_leaf(order, lease, backend=backend, home=home, timeout_s=30)
-        assert not reserved.exists()
-        inventory.write_text(repository + (
-            "  test_suites:\n  - name: focused\n    legs:\n"
-            "    - name: plugin\n      command: git rev-parse HEAD\n"
-            "      env: {MIMIR_PLUGINS: cultivate}\n"
-        ))
-        with pytest.raises(ValueError, match="cannot use the ordinary leaf test environment"):
-            prepare_pr_remediation_leaf(order, lease, backend=backend, home=home, timeout_s=30)
-        assert not reserved.exists()
         inventory.write_text(configuration.replace("command: git ", "command: env -u PATH git "))
-        with pytest.raises(ValueError, match="incompatible ordinary job environments for PATH"):
+        with pytest.raises(ValueError, match="ordinary job environment for PATH"):
             prepare_pr_remediation_leaf(order, lease, backend=backend, home=home, timeout_s=30)
         assert not reserved.exists()
         long_command = "git '" + "\x01" * 11000 + "'"
@@ -279,8 +295,17 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         )
         assert repeated.spec.session_request.text == spec.session_request.text
         prepared, spec = repeated, repeated.spec
-    advertised = section(spec.session_request.text, "focused")["focused"]
-    assert [step["argv"] for step in advertised] == expected_argv
+    def advertised_steps(text):
+        suites = section(text, order.suite_ids[0])
+        return [step for name in order.suite_ids for step in suites[name]]
+
+    advertised = advertised_steps(spec.session_request.text)
+    if expected_overrides:
+        directives = [step.environment for suite in prepared.suites for step in suite.directives]
+        assert directives == expected_overrides
+        assert all("step" in step and "argv" not in step for step in advertised)
+    else:
+        assert [step["argv"] for step in advertised] == expected_argv
     assert {step["tier"] for step in advertised} == {expected_tier}
     assert "8-9.log" not in spec.session_request.text
 
@@ -341,11 +366,11 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     # scheduler and payload rather than launching a live worker.
     services, job_launches, lease_requests = {}, [], []
 
-    async def start_jobs(controller, sid, *, policy, checkout, environment, deadline_ms):
+    async def start_jobs(controller, sid, *, policy, checkout, environment, deadline_ms, configured_steps):
         logs = Path(environment["HOME"]) / "fake-jobs"
         logs.mkdir()
         service = jobs.JobService(policy=policy, checkout=checkout, logs=logs, environment=dict(environment),
-                                  token="fixture-test-token", local_key="fixture")
+                                  token="fixture-test-token", local_key="fixture", configured_steps=configured_steps)
         services[sid] = service
         return {jobs.SOCKET_ENV: "fixture", jobs.AUTH_ENV: service.token}
 
@@ -461,7 +486,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             received = section(daemon_input, "requested_changes")
             assert received == payload
             assert received["requested_changes"] == order.requested_changes
-            steps = section(daemon_input, "focused")["focused"]
+            steps = advertised_steps(daemon_input)
             assert steps == advertised
             if full_evidence:
                 if case == "unicode_paths":
@@ -547,13 +572,21 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             with pytest.raises(ValueError, match="outside session shell allowlist"):
                 await job_request("start", argv=["printf", "unapproved"], cwd=str(lease.path), tier="medium")
             with pytest.raises(ValueError, match="outside session checkout"):
-                await job_request("start", argv=steps[0]["argv"], cwd=str(source), tier=steps[0]["tier"])
+                await job_request("start", argv=expected_argv[0], cwd=str(source), tier=steps[0]["tier"])
+            if expected_overrides:
+                assert all(name not in env for overrides in expected_overrides for name in overrides)
+                with pytest.raises(ValueError, match="unknown configured job step"):
+                    await job_request("start-step", step="not-a-step", argv=expected_argv[0], tier="medium")
             assert await job_request("active") == {"active": False, "jobs": 0}
             for step in steps:
-                command = shlex.join(step["argv"])
-                assert permits("shell", command) == "allow"
-                assert permits("shell", f"worklink-job start --tier {step['tier']} -- {command}") == "allow"
-                job = await job_request("start", argv=step["argv"], cwd=str(lease.path), tier=step["tier"])
+                if "step" in step:
+                    assert permits("shell", f"worklink-job start-step {step['step']}") == "allow"
+                    job = await job_request("start-step", step=step["step"])
+                else:
+                    command = shlex.join(step["argv"])
+                    assert permits("shell", command) == "allow"
+                    assert permits("shell", f"worklink-job start --tier {step['tier']} -- {command}") == "allow"
+                    job = await job_request("start", argv=step["argv"], cwd=str(lease.path), tier=step["tier"])
                 finished = await job_request("wait", id=job["id"], timeout=10)
                 assert finished["exit_code"] == 0 and finished["log"] == "fixture result"
             assert lease_requests == [(expected_tier, "rust-lib")] * len(steps)
@@ -563,9 +596,18 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                 assert job_env["MIMIR_HEAVY_TIER"] == expected_tier
                 assert job_env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
                 assert job_env["MIMIR_HEAVY_LOCK_HELD"] == "1"
-                if case == "shared_env":
-                    assert job_env["RUSTUP_HOME"] == "/opt/fixture-rust"
-                    assert "MIMIR_PLUGINS" not in job_env
+            if expected_overrides:
+                for (_, _, job_env), overrides in zip(job_launches, expected_overrides, strict=True):
+                    for name, value in overrides.items():
+                        if value is None:
+                            assert name not in job_env
+                        else:
+                            assert job_env[name] == value
+                    if case == "shared_env":
+                        assert job_env["RUSTUP_AUTO_INSTALL"] == "0"
+                job = await job_request("start", argv=expected_argv[0], cwd=str(lease.path), tier=expected_tier)
+                assert (await job_request("wait", id=job["id"], timeout=10))["exit_code"] == 0
+                assert all(name not in job_launches[-1][2] for overrides in expected_overrides for name in overrides)
             signal = 'WORKLINK_COMPLETE: {"complete":true,"acceptance_criteria":["fixed"],"pending_work":[]}'
             state.messages.append({
                 "id": "msg_result", "type": "assistant", "time": {"created": 2}, "agent": "build",
