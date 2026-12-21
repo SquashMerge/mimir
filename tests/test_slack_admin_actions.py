@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain.agents import create_agent
+from langchain.tools import ToolRuntime
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import Field
@@ -31,6 +32,7 @@ from mimir.saga.triples import store_triples
 from mimir.tools import registry
 from mimir.tools.budget_gate import BudgetGateMiddleware
 from mimir.tools.memory import _MEMORY_STATE, memory_get
+from mimir.tools.store import memory_store
 from tests.test_agent import _build_agent
 
 
@@ -79,6 +81,7 @@ def saga_case(tmp_path, monkeypatch):
         return struct.pack("4f", 1, 0, 0, 0), "test", "test", 4
 
     monkeypatch.setattr("mimir.saga.client._query_embed_sync", lambda _: [1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr("mimir.saga.client._embed_text_sync", embed)
     saga = SagaStore(db_path=tmp_path / "recall.db", embedding_dim=4)
     conn = saga.connection()
 
@@ -118,7 +121,7 @@ def saga_case(tmp_path, monkeypatch):
     monkeypatch.setitem(_MEMORY_STATE, "client", saga)
     yield SimpleNamespace(
         saga=saga, public_id=public_id, forge_id=forge_id, own_id=own_id, other_id=other_id,
-        restricted_id=restricted_id, legacy_id=legacy_id,
+        restricted_id=restricted_id, legacy_id=legacy_id, add=add,
     )
     conn.close()
 
@@ -353,6 +356,138 @@ async def test_explicit_read_requires_derivation_proof_for_author_release(
     assert (results["send_message"].status != "error") is released
     assert any(call.kwargs["channel"] == "CDEST" for call in slack_case.client.chat_postMessage.await_args_list) is released
     assert bool(_audits(slack_case)) is released
+
+
+def _written_atom(saga, content):
+    (atom_id, raw_provenance), = saga.run_locked_read(lambda conn: conn.execute(
+        "SELECT id, provenance FROM atoms WHERE content = ? AND tombstoned = 0", (content,),
+    ).fetchall())
+    return atom_id, json.loads(raw_provenance)
+
+
+def _write_runtime(auth):
+    return ToolRuntime(
+        state={}, context=auth, config={}, stream_writer=lambda _: None, tool_call_id="write", store=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_shared_private_input_stays_restricted_after_store_and_read(slack_case, saga_case):
+    channel = "slack-CPRIVATE"
+    labels = InformationFlowLabels(sources=(SourceLabel(
+        principal="operator", domain="channel", resource_id=channel, bridge_instance="slack",
+        sensitivity="private", authorized_principals=frozenset({"operator", "reader"}),
+        integrity="trusted",
+    ),))
+    auth = AuthContext(
+        principal="slack-UADMIN", canonical_principal="operator", roles=("admin",),
+        event_ingress=None, trigger="user_message", channel_id=channel, interactivity=None,
+        enforcement_enabled=True, slack_channel_type="group", ifc_labels=labels,
+    )
+    note = "A note about the team's private deployment"
+    result = await memory_store.coroutine(note, "semantic", runtime=_write_runtime(auth))
+    atom_id, provenance = _written_atom(saga_case.saga, note)
+    assert result == f"memory_store: stored atom_id={atom_id}"
+
+    slack_case.tools = [memory_get, registry.send_message]
+    model = await _request(slack_case, [
+        _call("memory_get", atom_ids=[atom_id]),
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="im")
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert note in results["memory_get"].content
+    assert "ifc_label_blocked" in results["send_message"].content
+    assert not any(call.kwargs["channel"] == "CDEST" for call in slack_case.client.chat_postMessage.await_args_list)
+    assert not _audits(slack_case)
+    assert provenance["recall_restricted"] is True
+    assert "author_release_eligible" not in provenance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parent_field", "parent_content", "eligible"), [
+    pytest.param("restricted_id", RESTRICTED, False, id="restricted"),
+    pytest.param("legacy_id", LEGACY_PRIVATE, False, id="legacy"),
+    pytest.param("own_id", OWN_DM, True, id="eligible"),
+])
+async def test_memory_store_inherits_live_saga_release_restriction(
+    slack_case, saga_case, parent_field, parent_content, eligible,
+):
+    parent_id = getattr(saga_case, parent_field)
+    slack_case.tools = [memory_get]
+    model = await _request(slack_case, [
+        _call("memory_get", atom_ids=[parent_id]),
+    ], channel_type="im")
+    [read] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert parent_content in read.content
+
+    # Exercise the writer's independent attestation using the read's actual
+    # live IFC state. The Slack middleware can separately refuse SAGA sinks.
+    auth = model.auth_contexts[-1]
+    [parent_source] = [
+        source for source in auth.ifc_state.current(auth.ifc_labels).sources
+        if source.resource_id == f"atom:{parent_id}" and source.source_kind == "protected_tool"
+    ]
+    assert parent_source.authorized_principals == frozenset({"operator"})
+    assert parent_source.author_release_eligible is eligible
+    note = "A new paraphrase of the explicitly read note"
+    result = await memory_store.coroutine(note, "semantic", runtime=_write_runtime(auth))
+    assert result.startswith("memory_store: stored atom_id="), result
+    atom_id, provenance = _written_atom(saga_case.saga, note)
+    assert result == f"memory_store: stored atom_id={atom_id}"
+    if eligible:
+        assert provenance["author_release_eligible"] is True
+        assert "recall_restricted" not in provenance
+    else:
+        assert provenance["recall_restricted"] is True
+        assert "author_release_eligible" not in provenance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provenance", [
+    pytest.param({"created_by": "operator", "recall_restricted": True}, id="restricted"),
+    pytest.param({"created_by": "reader"}, id="owner-mismatch"),
+])
+async def test_explicit_read_rejects_conflicting_release_attestation(slack_case, saga_case, provenance):
+    note = "Private note with a contradictory release attestation"
+    atom_id = saga_case.add(
+        note, "operator", "private", "dm-slack-DORIGIN", "slack",
+        {**provenance, "author_release_eligible": True},
+    )
+    slack_case.tools = [memory_get, registry.send_message]
+    model = await _request(slack_case, [
+        _call("memory_get", atom_ids=[atom_id]),
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="im")
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert note in results["memory_get"].content
+    assert results["send_message"].status == "error"
+    assert "ifc_label_blocked" in results["send_message"].content
+    assert not _audits(slack_case)
+
+
+@pytest.mark.asyncio
+async def test_decoded_source_label_cannot_grant_author_release(slack_case):
+    decoded = SourceLabel.from_record({
+        "principal": "operator", "domain": "saga", "resource_id": "atom:archived",
+        "bridge_instance": "saga", "sensitivity": "private", "authorized_principals": ["operator"],
+        "source_kind": "protected_tool", "integrity": "trusted", "author_release_eligible": True,
+    })
+    assert decoded.is_complete
+    enqueue = slack_case.bridge.enqueue
+
+    async def with_decoded_label(event):
+        event.ifc_labels = InformationFlowLabels(sources=(decoded,))
+        return await enqueue(event)
+
+    slack_case.bridge.enqueue = with_decoded_label
+    slack_case.tools = [registry.send_message]
+    model = await _request(slack_case, [
+        _call("send_message", channel_id="slack-CDEST", text="Public update."),
+    ], channel_type="im")
+    [result] = [message for message in model.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.status == "error" and "ifc_label_blocked" in result.content
+    assert not any(call.kwargs["channel"] == "CDEST" for call in slack_case.client.chat_postMessage.await_args_list)
+    assert not _audits(slack_case)
 
 
 @pytest.mark.asyncio
