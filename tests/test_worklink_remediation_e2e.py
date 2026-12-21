@@ -229,35 +229,97 @@ async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case)
 
 
 @pytest.mark.asyncio
-async def test_scheduler_review_admits_pr_remediation_order(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("enforce", "producer_bound"), [
+    pytest.param(True, False, id="enforced"),
+    pytest.param(False, False, id="shadow"),
+    pytest.param(False, True, id="both-deferred"),
+])
+async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
+    tmp_path, monkeypatch, enforce, producer_bound,
+):
+    from langchain.agents.middleware import ToolCallRequest
     from langchain.tools import ToolRuntime
+    from langgraph.runtime import Runtime
 
+    from mimir.tools import registry as core_tools
+    from mimir.tools.budget_gate import BudgetGateMiddleware
     from mimir_cultivate.registration import worklink_run
-    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+    from mimir_cultivate.worklink import pr_ownership
 
+    monkeypatch.delitem(core_tools._STATE, "arbiter", raising=False)
     fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
     [binding] = fire.event.repo_pr_action_scope
     assert binding.candidate_id is not None
+    producer_deferral = (
+        "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
+    )
+    no_owner_deferral = (
+        "worklink_run deferred: no Worklink remediation job owns this PR; "
+        'settle this candidate with decision "code_change" to start one'
+    )
+    if producer_bound:
+        # Let the real admission path defer both decisions when the PR is bound.
+        monkeypatch.setattr(pr_ownership, "_legacy_ownership_refusal", lambda *_: "producer still binding")
 
     # The turn installs its own policy after the scheduler has delivered the candidate.
     with policy_scope(fire.policy):
+        labels = _initialize_ifc_labels(fire.event, policy=fire.policy)
         auth = _create_turn_auth_context(
-            fire.event, None, policy_version=None, enforce=True,
-            ifc_labels=_initialize_ifc_labels(fire.event, policy=fire.policy), policy=fire.policy,
+            fire.event, None, policy_version=None, enforce=enforce,
+            ifc_labels=labels, policy=fire.policy,
         )
-        runtime = ToolRuntime(
-            state={}, context=auth, config={}, stream_writer=lambda _: None,
-            tool_call_id="worklink_run", store=None,
+        turn = TurnContext(
+            turn_id="pr-remediation-deferral", session_id=fire.event.channel_id,
+            trigger=fire.event.trigger, channel_id=fire.event.channel_id, started_at=0.0,
+            auth_context=auth, ifc_labels=labels,
         )
-        result = await worklink_run.ainvoke({
-            "name": "worklink_run", "type": "tool_call", "id": "worklink_run",
-            "args": {"runtime": runtime, "pr_remediation": {
-                "candidate_id": binding.candidate_id, "decision": "code_change",
-                "requested_changes": "Fix file.txt.",
-            }},
-        })
+        gate = BudgetGateMiddleware(fire.policy)
+
+        async def call(decision, **fields):
+            request = ToolCallRequest(
+                tool_call={
+                    "name": "worklink_run", "type": "tool_call", "id": decision,
+                    "args": {"pr_remediation": {
+                        "candidate_id": binding.candidate_id, "decision": decision, **fields,
+                    }},
+                },
+                tool=worklink_run, state={}, runtime=Runtime(context=auth),
+            )
+
+            async def invoke(tool_request):
+                runtime = ToolRuntime(
+                    state={}, context=auth, config={}, stream_writer=lambda _: None,
+                    tool_call_id=decision, store=None,
+                )
+                tool_call = tool_request.tool_call
+                return await worklink_run.ainvoke({
+                    **tool_call, "args": {**tool_call["args"], "runtime": runtime},
+                })
+
+            return await gate.awrap_tool_call(request, invoke)
+
+        token = set_current_turn(turn)
+        try:
+            assert not auth.ifc_state.has_untrusted_active_ingest()
+            deferred = await call("attach_only")
+            assert deferred.status == "error"
+            assert deferred.content == (producer_deferral if producer_bound else no_owner_deferral)
+            assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
+            labels_after_deferral = auth.ifc_state.current(labels)
+            result = await call("code_change", requested_changes="Fix file.txt.")
+        finally:
+            reset_current_turn(token)
+
+    if producer_bound:
+        assert result.status == "error"
+        assert result.content == producer_deferral
+        assert auth.ifc_state.current(labels) == labels
+        assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
+        return
+
     assert result.status == "success", result.content
-    order = read_pr_ledger(fire.home)["deliveries"][binding.delivery_id]
+    assert labels_after_deferral == labels
+    order = pr_ownership.read_pr_ledger(fire.home)["deliveries"][binding.delivery_id]
     assert order["status"] == "queued"
     assert order["order"]["head_oid"] == fire.head
     assert order["order"]["reviews"][0]["provider_id"] == fire.review_id

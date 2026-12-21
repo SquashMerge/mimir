@@ -866,6 +866,8 @@ jobs:
       # bot containers (/Users/Shared, since the runner user's HOME differs), and cap xdist:
       # -n auto would start one worker per logical CPU (18) on a shared machine.
       MIMIR_HEAVY_LOCK_FILE: /Users/Shared/mimir-heavy-locks/heavy.lock
+      # Owner-approved 3-slot trial (2026-12-20); remove the next line to revert.
+      MIMIR_HEAVY_MAIN_SLOTS: "3"
       MIMIR_HEAVY_TIER: medium
       MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
       # 4 (2026-12-15, Jason): up to three medium lease holders share the 18 cores, and

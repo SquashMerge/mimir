@@ -20,8 +20,8 @@ Every step that grants an effect is proof-or-defer:
   re-gating the exact result, within the same bounded race as a moved head
   (#2414). The controller merges a clean base; a conflict is the builder's
   work. Base history that no longer descends from its last verified tip refuses;
-* a fresh exact-candidate gate (one combined command, one lease per leg) must
-  pass before the full-ref compare-and-swap;
+* a local gate or a configured CI quick gate must pass on the exact candidate
+  before the full-ref compare-and-swap;
 * every send (the CAS push, or update-branch) is recorded before it runs, with
   everything its report needs. The live base check is the last step before
   the send; a refusal there withdraws the unsent record;
@@ -52,6 +52,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -82,6 +83,7 @@ _SEQUENCE_STRIDE = 10
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
 _COMMENT_MARKER = "<!-- worklink-pr-remediation {owner} {sha} -->"
+log = logging.getLogger(__name__)
 
 
 class PRPublishDeferred(RuntimeError):
@@ -637,10 +639,16 @@ async def _build(
         limit = gen.order.ci_limit
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
-        prepared = prepare_pr_remediation_leaf(
-            order, checkout, backend=runtime.backend, home=runtime.home,
-            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
-        )
+        try:
+            prepared = prepare_pr_remediation_leaf(
+                order, checkout, backend=runtime.backend, home=runtime.home,
+                timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
+            )
+        except Exception as exc:
+            # A preparation error is local to this order. Details can contain
+            # controller configuration; report only the exception class.
+            log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
+            raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
         complete = await runtime.builder(prepared)
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
@@ -725,13 +733,20 @@ def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
 
 
 async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
-    """Fresh exact-candidate proof through the path-addressed executor, before any CAS."""
+    """Observe the repository's pre-publication gate on the exact candidate."""
+    from ..repository import RepositoryInventory
     from .checkout import create_pr_gate_checkout
-    from .compute import resolve_pr_remediation_suites
+    from .compute import WorkSpec, resolve_pr_remediation_suites
     from .evidence import observe_evidence
 
     runtime = gen.runtime
+    repository = RepositoryInventory.load(runtime.home / "repositories.yaml").repository(gen.repo)
+    ci_gate = repository is not None and repository.worklink_gate == "ci"
+    quick_command = repository.quick_gate_command if ci_gate else None
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    if ci_gate and quick_command is None:
+        return {"mode": "ci", "command": None, "tree": tree, "suites": [], "status": "pending_ci"}
+
     sequence = gen.next_sequence()
     checkout = create_pr_gate_checkout(
         gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
@@ -741,11 +756,13 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
         # The allocator proved the exact candidate tree before any execution.
         # Running the gate may refresh its index or add files; publication
         # uses the mirror's object, never this checkout.
-        suites = resolve_pr_remediation_suites(gen.order, root=checkout.path)
-        leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
-        command = gate_command(suites, leased=leased)
-        from .compute import WorkSpec
-
+        suites = ()
+        if quick_command is not None:
+            command = quick_command
+        else:
+            suites = resolve_pr_remediation_suites(gen.order, root=checkout.path, repository=repository)
+            leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
+            command = gate_command(suites, leased=leased)
         spec = WorkSpec(
             gen.number, sequence, f"https://github.com/{gen.repo}.git", candidate, checkout.branch, "", None,
             command, "opencode", runtime.timeout_s, local_checkout=checkout.path,
@@ -754,16 +771,20 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
         validation = await observe_evidence(
             issue=gen.number, attempt=sequence, backend="opencode", branch=checkout.branch,
             checkout=checkout.path, started_at=started, base_ref=base, backend_status="success",
-            test_command=command, gate_mode="local", work_spec=spec, compute=runtime.gate_compute,
+            test_command=command, gate_mode="ci" if ci_gate else "local",
+            work_spec=spec, compute=runtime.gate_compute,
             builder_complete=True,
         )
         tests = validation.evidence.tests
         if tests is None or not tests.observed or tests.cmd != command or tests.skipped_reason is not None:
             raise PRPublishDeferred("the gate produced no fresh observed result for the exact command")
         if tests.exit_code != 0:
-            raise PRPublishRefused("gate_failed", "the exact candidate failed its configured suites")
+            check = "quick gate" if ci_gate else "configured suites"
+            raise PRPublishRefused("gate_failed", f"the exact candidate failed its {check}")
+        if ci_gate and validation.status != "completed":
+            raise PRPublishDeferred("the quick gate did not prove a passing result")
         return {"command": command, "sequence": sequence, "tree": tree, "suites": [s.name for s in suites],
-                "status": validation.status}
+                "status": validation.status, **({"mode": "ci"} if ci_gate else {})}
     finally:
         checkout.retire()
 
@@ -901,10 +922,18 @@ def _park(runtime: PRPublishRuntime, key: str, row: dict, sha: str) -> None:
 def _publication_report(order: Any, cas: dict[str, Any]) -> str:
     gate, published = cas["gate"], cas["candidate"]
     merged = f" It merges the verified base `{cas['base']}`." if cas.get("base") else ""
+    if gate.get("mode") == "ci":
+        detail = (
+            f"Quick gate: `{gate['command']}` passed on the exact candidate (tree `{gate['tree']}`). "
+            if gate["command"] is not None else ""
+        )
+        testing = f"{detail}Hosted CI for `{published}` is pending and is the full-suite gate."
+    else:
+        testing = (f"Gate: `{gate['command']}` passed on the exact candidate (tree `{gate['tree']}`; "
+                   f"suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending.")
     return (
         f"Worklink published remediation `{published}` to `{order.head_ref}` "
-        f"(conditional on `{cas['expected']}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
-        f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending."
+        f"(conditional on `{cas['expected']}`).{merged}\n\n{testing}"
     )
 
 
@@ -1347,15 +1376,15 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     backend = BackendRegistry(WorklinkConfig.load(home / "worklink.yaml")).get("opencode")
     if not isinstance(backend, OpenCodeBackend):
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
-    compute = OpenCodeDaemonComputeBackend(report_home=home)
 
     async def builder(prepared: Any) -> bool:
+        compute = OpenCodeDaemonComputeBackend(report_home=home)
         handle = await compute.launch(prepared.spec)
         try:
             result = await compute.wait(handle, prepared.spec.timeout_s)
         finally:
             await compute.cleanup(handle)
-        return bool(backend.interpret(prepared.work_order, result).builder_complete)
+        return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     metadata = home / ".mimir" / "cultivate" / "pr-publication"
@@ -1383,14 +1412,16 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI for free, then run one armed owner."""
+    """One ready-queue kick: recover, observe parked CI, and skip failed preparations."""
     recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
-    armed = arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)
-    if armed is None:
-        return None
-    key, row = armed
-    with owner_lock(runtime.home, key) as held:
-        if not held:
-            return None
-        return await run_generation(runtime, key, row)
+    outcome = None
+    while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)) is not None:
+        key, row = armed
+        with owner_lock(runtime.home, key) as held:
+            if not held:
+                break
+            outcome = await run_generation(runtime, key, row)
+        if outcome != "refused:builder_preparation_failed":
+            break
+    return outcome

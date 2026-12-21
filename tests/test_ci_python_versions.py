@@ -209,6 +209,7 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     # per logical CPU.
     env = job["env"]
     assert env["MIMIR_HEAVY_LOCK_FILE"] == "/Users/Shared/mimir-heavy-locks/heavy.lock"
+    assert env["MIMIR_HEAVY_MAIN_SLOTS"] == "3"
     assert env["MIMIR_HEAVY_TIER"] == "medium"
     # Three medium holders x 4 workers fit the shared 18-core host with headroom.
     assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 4

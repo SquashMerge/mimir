@@ -9,7 +9,10 @@ from enum import StrEnum
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Any, Iterator, Literal, NoReturn, Protocol, TypeVar
 
-from mimir.pollers import GithubCIFailureJob, GithubPRHandoff, GithubPRHead, GithubPRHeadSample, GithubPRReviewBinding
+from mimir.pollers import (
+    GITHUB_PR_FEEDBACK_TYPES, GithubCIFailureJob, GithubPRHandoff, GithubPRHead, GithubPRHeadSample,
+    GithubPRReviewBinding,
+)
 
 from mimir.models import NormalizedPullRequestSnapshot
 from .policy import RepoPRActionScope
@@ -2691,12 +2694,9 @@ def claim_remediation_delivery(
         if previous is not None:
             if retry_source is None:
                 return previous["expires"], None
-            previous_item = previous["item"]
-            if previous.get("checkout_deferral"):
-                # The review is bound to the published head, not the old base
-                # tip. The new binding has independently verified the live base.
-                previous_item = {**previous_item, "base_sha": item["base_sha"]}
-            if (previous_item != item or previous["delivery"] != binding.delivery_id
+            # Feedback retry bindings retain the original offered base as
+            # their ancestry anchor after separately verifying the live tip.
+            if (previous["item"] != item or previous["delivery"] != binding.delivery_id
                     or previous["proof"] != proof or previous.get("source_proof") != binding.source_proof
                     or previous.get("ci_jobs", []) != [asdict(job) for job in binding.ci_jobs]
                     or previous.get("actor") != binding.actor or previous.get("recipient") != binding.recipient
@@ -2748,8 +2748,39 @@ def acknowledge_remediation_delivery(home: Path, receipt: tuple[str, str], *, ac
         record = records.get(source)
         if record is not None and record["transport"] == transport:
             record.update(attempts=record["attempts"] + int(accepted), transport=None, last_offer=int(_clock.time()))
-            if accepted and record["item"]["event_type"] == "pr_review":
+            if accepted and record["item"]["event_type"] in GITHUB_PR_FEEDBACK_TYPES:
                 record["accepted_transport"] = transport
+            files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+
+
+def _release_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
+    transport = binding.delivery_transport
+    record = records.get(_triage_source(binding))
+    if transport is None or record is None or record["delivery"] != binding.delivery_id:
+        return None
+    if record["transport"] != transport:
+        # Refusals can happen on either side of the enqueue ACK. Never
+        # refund a different offer or refund the same offer twice.
+        if record.get("accepted_transport") != transport:
+            return None
+        record["attempts"] -= 1
+    record.pop("accepted_transport", None)
+    record["transport"] = None
+    return record
+
+
+def refund_remediation_base_attempt(binding: GithubPRReviewBinding) -> None:
+    """Release the exact offer whose feedback base ancestry could not be established."""
+    from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
+
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        if files is None:
+            return
+        with locked_pr_ledger(files) as ledger:
+            if binding.delivery_id in ledger["deliveries"]:
+                return
+        records = _control_records(files, _REMEDIATION_DELIVERIES)
+        if _release_remediation_offer(records, binding) is not None:
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
 
@@ -2758,29 +2789,20 @@ def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | No
     from mimir.repo_test_jobs import get_registry
     from .worklink.pr_ownership import protected_pr_lock
 
-    transport = binding.delivery_transport
     if (binding.event_type != "pr_review" or binding.feedback_state != "CHANGES_REQUESTED"
-            or binding.feedback_id is None or transport is None):
+            or binding.feedback_id is None or binding.delivery_transport is None):
         return False
     with protected_pr_lock(Path(binding.home), create=False) as files:
         if files is None:
             return False
         records = _control_records(files, _REMEDIATION_DELIVERIES)
-        record = records.get(_triage_source(binding))
-        if record is None or record["delivery"] != binding.delivery_id:
+        record = _release_remediation_offer(records, binding)
+        if record is None:
             return False
-        if record["transport"] != transport:
-            # The agent can see the refusal on either side of the enqueue ACK.
-            # Refund only this offer; a delayed or repeated deferral cannot
-            # release another offer or subtract from its attempts.
-            if record.get("accepted_transport") != transport:
-                return False
-            record["attempts"] -= 1
-        record.pop("accepted_transport", None)
         # The next poll can offer it immediately once there is no lease holder.
         due = int(_clock.time()) - _TRIAGE_RETRY_INTERVAL
         record.update(
-            transport=None, last_offer=due, last_read=due,
+            last_offer=due, last_read=due,
             checkout_deferral={"job_id": job_id, "review_id": binding.feedback_id},
         )
         files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
@@ -2873,16 +2895,20 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
     item = record["item"]
     head = GithubPRHead(item["repo"], item["number"], item["author"], item["head_repo"], item["head_ref"], item["head_sha"])
     kind, base_ref, base_sha = item["event_type"], item["base_ref"], item["base_sha"]
+    feedback = kind in GITHUB_PR_FEEDBACK_TYPES
     owned = _triage_owner(head, record["recipient"], kind) is not None
     try:
-        actual, live_ref, oid, pr = _observed_dispatch_target(head, token, owned=owned)
+        actual, live_ref, oid, pr = (
+            _read_dispatch_target(head, token) if feedback
+            else _observed_dispatch_target(head, token, read_base_tip=owned)
+        )
         mergeable = _dispatch_mergeability(kind, pr)
         deferral = record.get("checkout_deferral")
         stale = (pr["state"] == "closed" or actual != head or live_ref != base_ref
-                 or not deferral and kind != "pr_changes_requested_stale" and oid != base_sha)
+                 or not feedback and kind != "pr_changes_requested_stale" and oid != base_sha)
         if not stale:
             try:
-                if kind in {"issue_comment", "pr_review_comment", "pr_review"}:
+                if feedback:
                     _dispatch_feedback(head, item, record["actor"], item.get("source_version"), token)
                     if deferral:
                         stale = not _deferred_review_is_current(head, deferral["review_id"], record["recipient"], token)
@@ -2912,11 +2938,20 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                     ), "current handoff unavailable",
                 )
                 stale = stale or not verdict
-        if not stale:
-            return
-        latest, latest_ref, latest_oid, closing_pr = _observed_dispatch_target(head, token, owned=owned)
-        if ((latest, latest_ref, latest_oid, closing_pr["state"]) != (actual, live_ref, oid, pr["state"])
-                or _dispatch_mergeability(kind, closing_pr) != mergeable):
+        if stale:
+            latest, latest_ref, latest_oid, closing_pr = (
+                _read_dispatch_target(head, token) if feedback
+                else _observed_dispatch_target(head, token, read_base_tip=owned)
+            )
+            if ((latest, latest_ref, closing_pr["state"]) != (actual, live_ref, pr["state"])
+                    or not feedback and latest_oid != oid
+                    or _dispatch_mergeability(kind, closing_pr) != mergeable):
+                return
+        elif feedback:
+            _, _, descends = _observed_feedback_target(head, base_ref, base_sha, token)
+            if descends is not False:
+                return  # Unavailable proof cannot retire a pending review.
+        else:
             return
     except ForgeError:
         return
@@ -3134,7 +3169,8 @@ def sample_remediation_pr_heads(home: Path, repos: str, token: str) -> None:
                     tip = _remediation_base_tip(repo, ref, token)
                     tips[ref] = tip, _clock.time()
                 tip, checked_at = tips.get(ref, (None, finished))
-                if tip is not None and base.get("sha") == tip and checked_at >= finished:
+                # The pulls API's base.sha can lag the separately observed live ref.
+                if tip is not None and checked_at >= finished:
                     sample["review_base"] = {"ref": ref, "sha": tip, "checked_at": checked_at}
             samples.append((head.number, sample))
         try:
@@ -3777,29 +3813,31 @@ def _remediation_pr_base(pr: dict, repository: str) -> tuple[str, str] | None:
     return None
 
 
-def _observed_dispatch_target(
-    head: GithubPRHead, token: str, *, owned: bool,
-) -> tuple[GithubPRHead, str, str, dict]:
-    def read() -> tuple[GithubPRHead, tuple[str, str], dict]:
-        result = _api_pr_read(f"repos/{head.repo}/pulls/{head.number}", token)
-        pr = _pr_object(result[1]) if result and result[0] == 200 else {}
-        observed = _provider_head(head.repo, pr, allow_closed=True)
-        observed = _remediation_proof(
-            observed if observed is not None and observed.number == head.number else None,
-            "the current PR could not be verified",
-        )
-        return observed, _remediation_proof(
-            _remediation_pr_base(pr, head.repo), "the current PR base could not be verified",
-        ), pr
+def _read_dispatch_target(head: GithubPRHead, token: str) -> tuple[GithubPRHead, str, str, dict]:
+    result = _api_pr_read(f"repos/{head.repo}/pulls/{head.number}", token)
+    pr = _pr_object(result[1]) if result and result[0] == 200 else {}
+    observed = _provider_head(head.repo, pr, allow_closed=True)
+    observed = _remediation_proof(
+        observed if observed is not None and observed.number == head.number else None,
+        "the current PR could not be verified",
+    )
+    ref, sha = _remediation_proof(
+        _remediation_pr_base(pr, head.repo), "the current PR base could not be verified",
+    )
+    return observed, ref, sha, pr
 
-    observed, base, pr = read()
-    ref, sha = base
-    if owned and pr["state"] == "open":
+
+def _observed_dispatch_target(
+    head: GithubPRHead, token: str, *, read_base_tip: bool,
+) -> tuple[GithubPRHead, str, str, dict]:
+    observed, ref, pr_base_sha, pr = _read_dispatch_target(head, token)
+    sha = pr_base_sha
+    if read_base_tip and pr["state"] == "open":
         sha = _remediation_proof(
             _remediation_base_tip(head.repo, ref, token), "the current PR base tip could not be verified",
         )
-        closing_head, closing_base, closing_pr = read()
-        if (closing_head, closing_base, closing_pr["state"]) != (observed, base, pr["state"]):
+        closing_head, closing_ref, closing_sha, closing_pr = _read_dispatch_target(head, token)
+        if (closing_head, closing_ref, closing_sha, closing_pr["state"]) != (observed, ref, pr_base_sha, pr["state"]):
             raise PRRemediationDeferred("the PR target changed while observing its base")
         pr = closing_pr
     return observed, ref, sha, pr
@@ -3892,6 +3930,54 @@ class _ChangedReviewedDiff(_StaleRemediationSource):
     """Both published diffs were verified and they differ."""
 
 
+class _UnverifiedRemediationBase(PRRemediationDeferred):
+    """The live tip could not be proven to descend from the offered base."""
+
+
+def _remediation_base_descends(repo: str, offered: str, tip: str, token: str) -> bool | None:
+    if not isinstance(offered, str) or not _SHA.fullmatch(offered):
+        return None
+    if offered == tip:
+        return True
+    # Compare immutable commits. Skip page one, which can contain large file patches.
+    result = _api_pr_read(f"repos/{repo}/compare/{offered}...{tip}?per_page=1&page=2", token)
+    comparison = _pr_object(result[1]) if result and result[0] == 200 else {}
+    status, behind = comparison.get("status"), comparison.get("behind_by")
+    merge_base = _pr_object(comparison.get("merge_base_commit")).get("sha")
+    if type(behind) is not int or not isinstance(merge_base, str) or not _SHA.fullmatch(merge_base):
+        return None
+    if status == "ahead" and behind == 0 and merge_base == offered:
+        return True
+    if status == "behind" and behind > 0 and merge_base == tip:
+        return False
+    if status == "diverged" and behind > 0 and merge_base not in (offered, tip):
+        return False
+    return None
+
+
+def _observed_feedback_target(
+    head: GithubPRHead, base_ref: str, offered: str, token: str,
+) -> tuple[dict, str, bool | None]:
+    observed, ref, _, pr = _read_dispatch_target(head, token)
+    if (observed, ref, pr["state"]) != (head, base_ref, "open"):
+        raise _StaleRemediationSource(_FRESH_HANDOFF)
+    tip = _remediation_base_tip(head.repo, ref, token)
+    for _ in range(3):
+        if tip is None:
+            raise _UnverifiedRemediationBase("the current PR base tip could not be verified")
+        descends = _remediation_base_descends(head.repo, offered, tip, token)
+        closing_head, closing_ref, _, closing_pr = _read_dispatch_target(head, token)
+        if (closing_head, closing_ref, closing_pr["state"]) != (head, base_ref, "open"):
+            raise PRRemediationDeferred("the PR target changed while observing its base")
+        # PR base.sha is a projection and can lag a branch move. Verify the
+        # live ref again before using either a positive or a negative comparison.
+        current = _remediation_base_tip(head.repo, ref, token)
+        if current == tip:
+            return closing_pr, tip, descends
+        tip = current
+    raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
+
+
 def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str) -> list[dict]:
     rows = []
     ids = set()
@@ -3980,6 +4066,9 @@ def _reviewed_diff_proof(
     _remediation_proof(current, "the live PR diff could not be verified")
     if original != current:
         raise _ChangedReviewedDiff("the published diff changed since the newest blocking review")
+    # Equal diffs can survive a base rewrite; require the sampled tip in the live base's history.
+    if _remediation_base_descends(head.repo, reviewed_base, base_sha, token) is not True:
+        raise PRRemediationDeferred("the original review base could not be verified")
     return hashlib.sha256(json.dumps((reviewed_ref, reviewed_base, reviewed, original), sort_keys=True).encode()).hexdigest()
 
 
@@ -4077,13 +4166,32 @@ def _feedback_head_bound(home: Path, live: GithubPRHeadSample, at: float, source
     return True
 
 
+def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPRReviewBinding:
+    from .worklink.pr_ownership import protected_pr_lock
+
+    # The poller payload is only a hint. Only a protected offer for this
+    # delivery may supply an earlier ancestry anchor.
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        record = _control_records(files, _REMEDIATION_DELIVERIES).get(_triage_source(binding)) if files else None
+    if record is None or record["delivery"] != binding.delivery_id or record["expires"] <= _clock.time():
+        return binding
+    item = record["item"]
+    try:
+        _, _, descends = _observed_feedback_target(binding.head, item["base_ref"], item["base_sha"], token)
+    except ForgeError:
+        descends = None
+    if descends is not True:
+        return replace(binding, candidate_id=None)
+    return replace(binding, base_sha=item["base_sha"])
+
+
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
 ) -> tuple[GithubPRReviewBinding, str] | None:
     """Bind already-attested feedback to an independently observed open PR."""
-    from mimir.pollers import GITHUB_PR_FEEDBACK_TYPES, _github_author_is_trusted, github_feedback_locator
+    from mimir.pollers import _github_author_is_trusted, github_feedback_locator
     from .policy import pr_remediation_repo_target
-    from .worklink.pr_ownership import PRControlError
+    from .worklink.pr_ownership import PRControlError, pr_remediation_has_no_live_owner
 
     repo, kind = item.get("repo"), item["event_type"]
     recipient = _handoff_login(login)
@@ -4216,7 +4324,7 @@ def bind_remediation_review(
                 derived = None
     if actionable or complete:
         try:
-            latest, latest_ref, latest_sha, closing = _observed_dispatch_target(head, token, owned=owned)
+            latest, latest_ref, latest_sha, closing = _observed_dispatch_target(head, token, read_base_tip=owned)
             if ((latest, latest_ref, latest_sha, closing["state"]) != (head, base_ref, base_sha, "open")
                     or _dispatch_mergeability(kind, closing) != mergeable):
                 raise PRRemediationDeferred("the live PR target could not be bound")
@@ -4238,6 +4346,8 @@ def bind_remediation_review(
         ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
         checkout_deferred=checkout_deferred, **feedback_fields,
     )
+    if binding.candidate_id is not None and kind in GITHUB_PR_FEEDBACK_TYPES:
+        binding = _bind_feedback_retry(binding, token)
     goal = {
         "pr_ci_failure": "Inspect the current failing checks and report whether they concern this PR.",
         "pr_changes_requested_stale": "Check whether the current reviews still need a reply.",
@@ -4248,24 +4358,43 @@ def bind_remediation_review(
         " Current source evidence could not be verified; defer remediation and report that limitation."
         if not actionable and not complete else ""
     )
+    owner_guidance = ""
+    if binding.candidate_id is not None:
+        try:
+            no_owner = pr_remediation_has_no_live_owner(
+                home, repo, number, head_repo=head.head_repo, head_ref=f"refs/heads/{head.head_ref}",
+            )
+        except (OSError, ValueError, PRControlError):
+            pass  # This optional snapshot does not affect candidate authority.
+        else:
+            if no_owner:
+                owner_guidance = (
+                    ' No live Worklink job owns this PR; use decision "code_change" '
+                    "if settling a candidate that needs code changes."
+                )
     return binding, (
         f"Review-only triage for {repo}#{number} at {head.head_sha}. "
         f"Start with `repo_checkout` before scoped PR reads. {goal} "
-        f"Leave edits and publication to Worklink.{limitation}{feedback_text}"
+        f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{feedback_text}"
     )
 
 
-def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> dict:
+def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> tuple[dict, str]:
     head = binding.head
+    if binding.event_type in GITHUB_PR_FEEDBACK_TYPES:
+        pr, sha, descends = _observed_feedback_target(head, binding.base_ref, binding.base_sha, token)
+        if descends is not True:
+            raise _UnverifiedRemediationBase("the live PR base is not a verified descendant of the offered base")
+        return pr, sha
     owned = _triage_owner(head, binding.recipient, binding.event_type) is not None
-    observed, ref, sha, pr = _observed_dispatch_target(head, token, owned=owned)
-    if pr["state"] != "open" or observed != head or ref != binding.base_ref:
+    observed, ref, sha, pr = _observed_dispatch_target(head, token, read_base_tip=owned)
+    if (observed, ref, pr["state"]) != (head, binding.base_ref, "open"):
         raise _StaleRemediationSource(_FRESH_HANDOFF)
     if sha != binding.base_sha:
         if binding.event_type == "pr_changes_requested_stale":
             raise PRRemediationDeferred("the base moved; re-establish the published PR diff before triage")
         raise _StaleRemediationSource("the bound PR base moved")
-    return pr
+    return pr, sha
 
 
 def _dispatch_mergeability(kind: str, pr: dict) -> bool | None:
@@ -4297,7 +4426,7 @@ def _dispatch_feedback(head: GithubPRHead, item: dict, actor: str, expected: str
 def _dispatch_live_review(
     context: AuthContext, state: RepoReviewState, client: ForgeClient, *, reason: str | None = None,
     before_close: Callable[[], None] | None = None,
-) -> tuple[str | None, list[tuple[str, dict]]]:
+) -> tuple[str | None, list[tuple[str, dict]], str]:
     """Recheck authority, source version and both branch identities on use."""
     binding, scope = state.dispatch_binding, state.action_scope
     if binding is None or not binding.expires_at or binding.expires_at <= _clock.time():
@@ -4306,7 +4435,7 @@ def _dispatch_live_review(
     owner = _triage_owner(binding.head, binding.recipient, binding.event_type)
     owned = owner is not None
     basis = owner or (binding.handoff.kind if binding.handoff else None)
-    pr = _confirm_dispatch_target(binding, token)
+    pr, _ = _confirm_dispatch_target(binding, token)
     mergeable = _dispatch_mergeability(binding.event_type, pr)
     sources = []
     stale = None
@@ -4345,7 +4474,7 @@ def _dispatch_live_review(
         trusted = _remediation_proof(
             _live_handoff(scope, token, proof=binding.handoff), "current handoff could not be verified",
         ) and trusted
-    latest = _confirm_dispatch_target(binding, token)
+    latest, base_oid = _confirm_dispatch_target(binding, token)
     if not trusted:
         raise _StaleRemediationSource(_FRESH_HANDOFF)
     if _dispatch_mergeability(binding.event_type, latest) != mergeable:
@@ -4354,7 +4483,7 @@ def _dispatch_live_review(
         raise stale
     if binding.expires_at <= _clock.time():
         raise _StaleRemediationSource(_FRESH_HANDOFF)
-    return basis, sources
+    return basis, sources, base_oid
 
 
 def _remediation_reviews(
@@ -4513,7 +4642,8 @@ def prepare_pr_remediation_delivery(
     code_change: bool, actionable: bool, reason: str | None,
     revalidate_ci: Callable[[PRRemediationCILimit, RemediationCIEvidence], None],
     revalidate_unrelated_ci: Callable[[RemediationCIEvidence], None],
-) -> PRRemediationOrder | None:
+) -> tuple[PRRemediationOrder | None, str]:
+    """Prepare the disposition with the base OID from the closing forge observation."""
     from .repository import RepositoryInventory
     from .worklink.compute import (
         PR_BASE_UPDATES, PRRemediationHandoff, PRRemediationOrder, resolve_pr_remediation_suites,
@@ -4529,7 +4659,7 @@ def prepare_pr_remediation_delivery(
     if not ci_only and reason in {"unrelated_ci", "green_rerun"}:
         raise PRRemediationDeferred("the candidate does not bind a CI failure")
     client = _client(scope)
-    basis, sources = _dispatch_live_review(context, state, client, reason=reason)
+    basis, sources, base_oid = _dispatch_live_review(context, state, client, reason=reason)
     if actionable and (not basis or binding.feedback_state in {"APPROVED", "DISMISSED"}):
         raise _StaleRemediationSource("PR remediation requires current change feedback and verified ownership")
     token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
@@ -4542,10 +4672,10 @@ def prepare_pr_remediation_delivery(
 
     if not code_change:
         if ci_only and reason == "unrelated_ci":
-            _dispatch_live_review(
+            _, _, base_oid = _dispatch_live_review(
                 context, state, client, reason=reason, before_close=lambda: revalidate_unrelated_ci(current_ci()),
             )
-        return None
+        return None, base_oid
     if not requested_changes:
         raise ForgeError("PR remediation requires current change feedback and verified ownership")
     limit = _remediation_proof(
@@ -4571,7 +4701,7 @@ def prepare_pr_remediation_delivery(
     order = PRRemediationOrder(
         binding.delivery_id, state.repo, state.pr_number, binding.head.pr_author,
         scope.head_repo, scope.destination_ref, scope.observed_head_sha, state.repo,
-        f"refs/heads/{scope.base_ref}", scope.observed_base_sha, basis, requested_changes,
+        f"refs/heads/{scope.base_ref}", base_oid, basis, requested_changes,
         reviews=reviews, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
         suite_ids=suites, ci_limit=limit,
         handoff=PRRemediationHandoff(
@@ -4581,7 +4711,7 @@ def prepare_pr_remediation_delivery(
         # Worklink brings the PR current with the verified base tip above.
         base_update=PR_BASE_UPDATES.get(binding.event_type),
     )
-    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root))
+    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root), repository=record)
 
     def recheck_ci() -> None:
         frozen_limit = order.ci_limit
@@ -4594,8 +4724,12 @@ def prepare_pr_remediation_delivery(
         current = current_ci(capture_logs=frozen_limit.override is None)
         revalidate_ci(frozen_limit, current)
 
-    _dispatch_live_review(context, state, client, before_close=recheck_ci if limit is not None else None)
-    return order
+    _, _, latest_base_oid = _dispatch_live_review(
+        context, state, client, before_close=recheck_ci if limit is not None else None,
+    )
+    if latest_base_oid != base_oid:
+        order = replace(order, base_oid=latest_base_oid)
+    return order, latest_base_oid
 
 
 def _live_handoff(

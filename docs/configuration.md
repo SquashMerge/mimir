@@ -386,9 +386,10 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_POLLER_ENV_ALLOWLIST` | csv-list | `""` | Extra env-var names (beyond the builtin allowlist) forwarded into poller subprocess environments; does not bypass secret-name or `MIMIR_` denies. |
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
-| `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. |
+| `MIMIR_HEAVY_EXCLUSIVE_CLASS` | token | unset (unclassed) | At most one medium job with this class can hold a main slot. A non-empty value must match `[a-z0-9][a-z0-9-]{0,31}`; invalid values fail closed with a configured lease. Large and small jobs ignore the class for admission. Forwarded like the tier. |
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
-| `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
+| `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Worklink forwards the agent's setting with a configured lease. Invalid values fail closed; unset or empty uses the helper default. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
 | `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` | int | `0` (off) | Minimum host free memory in GiB to admit a job to a small slot. Must be a nonnegative integer. Set the same value for every participant sharing the lock directory; `25` is recommended on the shared 64 GiB host. Requires a macOS snapshot publisher for the gate to take effect. |
@@ -407,18 +408,35 @@ outcome, and taint source domains without logging option values.
 - **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
   `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
 - **Medium** (`sh scripts/heavy_run.sh`, the default): full suites, browser lanes,
-  release builds and cold cargo builds. Uses one of two main slots. Cargo builds get
-  `CARGO_BUILD_JOBS` capped at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8): each rustc can
-  hold several GB, and two builds at one rustc per CPU push the shared host into swap.
-- **Large** (`MIMIR_HEAVY_TIER=large`): measurements and anything that needs a
-  quiet machine. Holds both main slots, then waits for running small jobs to
-  finish before its command starts (at worst the small cap). While a large job
-  holds or reserves a main slot (its published owner record says `large`), new
-  small jobs do not run beside it: they queue in the main FIFO as medium and run
-  after it, without the small wall-clock cap but with the small execution profile
-  (`nice +10`, the tool limits, the Linux CPU quota where available). Their
+  release builds and other untimed heavy work. Uses one slot from the main
+  pool, which has two slots by default. Use an
+  [exclusivity class](#medium-job-exclusivity-classes) for memory-heavy jobs of
+  the same kind. Cargo builds get `CARGO_BUILD_JOBS` capped at
+  `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8): each rustc can hold several GB,
+  and two builds at one rustc per CPU push the shared host into swap.
+- **Large** (`MIMIR_HEAVY_TIER=large`): only for timing and benchmark runs that
+  need a quiet machine. Once it holds all main slots, it waits
+  for running small jobs to finish before its command starts (at worst the small
+  cap). While a large job holds or reserves a main slot (its published owner
+  record says `large`), new small jobs queue in the main FIFO as medium and run
+  after it. They keep the small execution profile (`nice +10`, the tool limits,
+  the Linux CPU quota where available) and drop the small wall-clock cap. Their
   metrics records carry `promoted_from: "small"`. A main slot whose owner record is
   not yet published does not promote anyone.
+
+The main queue serves a runnable head first. If a medium at the head is
+blocked by its class or has no usable slot, a free slot goes to the earliest
+runnable medium, skipping other blocked mediums and large jobs behind the head.
+For example, a three-slot medium can take the free third slot while a two-slot
+medium waits for either of the first two. Main-pool tickets and holders record
+their configured count as `main_slots`; tickets from older helpers without a
+count are treated as two-slot waiters.
+
+Large jobs keep their order and reach the front without passing earlier tickets. Once a
+large is at the front, it captures each main slot as it frees. Later mediums
+wait, even if the head large has yet to pick up a newly freed slot. The head
+large waits for running jobs to finish or stale leases to be recovered. It
+doesn't pre-empt running jobs or use a capture timer.
 
 Small jobs use `<lock>.small.lease` and `<lock>.small.lease2` (two slots by default),
 and the separate FIFO at `<lock>.small.queue/`. Apart from that promotion they
@@ -431,6 +449,45 @@ helper sends TERM to the command's process group, then KILL after the grace
 period, and exits `125`. Rerun as medium. If a killed cargo/nextest run leaves
 link errors, run `cargo clean -p <pkg>`. The overall queue-and-run timeout still
 applies to leased runs.
+
+#### Medium-job exclusivity classes
+
+Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` on the command that takes the lease to keep
+memory-heavy builds of the same kind from overlapping:
+
+```sh
+env MIMIR_HEAVY_EXCLUSIVE_CLASS=rust-lib sh scripts/heavy_run.sh cargo test --lib
+```
+
+An unset or empty value leaves the job unclassed. Untagged medium jobs and jobs
+with a different class can use another free slot. A waiter blocked by its class
+keeps its ticket and heartbeat while an eligible medium backfills the slot,
+even if a non-head large job is ahead of that medium. The blocked waiter
+regains priority as soon as its class frees. A large job captures slots only
+at the head, where no later medium can pass it. The class has no effect on
+large jobs or on small jobs (including ones promoted into the main queue).
+Queue and run limits are unchanged.
+
+The lease and queue ticket `owner` records show the `exclusive_class` beside
+the tier and label. While the class is held, the ticket's `wait_reason` file
+contains `exclusive_class:<class>`. The file is removed when the class frees;
+the job's final `<lock>.metrics` record retains the reason if it waited.
+Stale holders free the class through ordinary lease recovery. A head large
+holding a captured slot shows `large_capturing:1/2` in its ticket's
+`wait_reason` (one of two configured slots). A backfilled medium records
+`backfill` in `<lock>.metrics` with the queue ticket numbers it passed.
+
+Worklink carries the class and main slot count to builders, the lease relay,
+controller-owned gates and `repo_test` legs that use the shared lease. The lock
+path, timeout, tier, class and main slot count are exact-name implicit exceptions
+to the poller `MIMIR_` deny.
+Older queue-based helpers can share the same lease. Helpers that predate
+classes still follow strict FIFO, and class-aware helpers that predate this
+backfill rule still stop at every queued large. An otherwise runnable older
+medium in either case can leave a slot idle: newer mediums behind it also
+honor its priority. Exclusivity is guaranteed only among class-aware helpers;
+update every participant to get the full backfill behavior. A pre-queue large
+helper using `<lock>.intent` still takes precedence over queue-based helpers.
 
 #### Small-lane memory gate
 

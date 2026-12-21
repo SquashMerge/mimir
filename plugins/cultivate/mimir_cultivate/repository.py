@@ -9547,6 +9547,8 @@ class RepoProjectTests:
                 environment["UV_NO_CONFIG"] = "1"
                 environment.setdefault("UV_CACHE_DIR", f'{environment["XDG_CACHE_HOME"]}/uv')
             if lease_wrapper is not None:
+                # Each wrapper acquires with the operator's validated lease
+                # settings, including the tier and optional exclusivity class.
                 environment.update(lease_environment)
                 environment.setdefault("MIMIR_HEAVY_TIER", "medium")
                 environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))

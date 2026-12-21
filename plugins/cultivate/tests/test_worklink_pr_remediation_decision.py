@@ -5,6 +5,12 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from mimir.access_control import (
+    ProtectedResultProvenance,
+    begin_protected_result_capture,
+    end_protected_result_capture,
+)
+from mimir_cultivate import forge, policy
 from mimir_cultivate.registration import PRRemediationDecision, worklink_run
 
 
@@ -123,22 +129,73 @@ async def test_worklink_run_validates_nullable_payload_before_refusing_unauthori
     tmp_path, monkeypatch, decision, requested_changes, reason,
 ):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    result = await worklink_run.ainvoke({
-        "name": "worklink_run",
-        "type": "tool_call",
-        "id": "worklink_run",
-        "args": {
-            "issue_id": None,
-            "backend": None,
-            "pr_remediation": {
-                "candidate_id": CANDIDATE_ID,
-                "decision": decision,
-                "requested_changes": requested_changes,
-                "reason": reason,
+    capture = begin_protected_result_capture()
+    try:
+        result = await worklink_run.ainvoke({
+            "name": "worklink_run",
+            "type": "tool_call",
+            "id": "worklink_run",
+            "args": {
+                "issue_id": None,
+                "backend": None,
+                "pr_remediation": {
+                    "candidate_id": CANDIDATE_ID,
+                    "decision": decision,
+                    "requested_changes": requested_changes,
+                    "reason": reason,
+                },
             },
-        },
-    })
+        })
+    finally:
+        provenance = end_protected_result_capture(capture)
 
     # Only the submission path can return this refusal.
     assert result.status == "error"
     assert result.content == "worklink_run refused: no authorized current-turn PR candidate for the target"
+    assert provenance == ProtectedResultProvenance((), content_free_error=result.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "message", "attested"), [
+    pytest.param(
+        forge.PRRemediationDeferred("the current PR could not be verified"),
+        "worklink_run deferred: the current PR could not be verified", True, id="fixed-deferral",
+    ),
+    pytest.param(
+        forge._StaleRemediationSource("the bound PR base moved"),
+        "worklink_run refused: the bound PR base moved", True, id="fixed-stale-refusal",
+    ),
+    pytest.param(
+        forge.PRRemediationDeferred("the current PR could not be verified: provider diagnostic"),
+        "worklink_run deferred: the current PR could not be verified: provider diagnostic", False,
+        id="unknown-deferral",
+    ),
+    pytest.param(
+        forge._StaleRemediationSource("provider diagnostic"),
+        "worklink_run refused: provider diagnostic", False, id="unknown-stale-refusal",
+    ),
+    pytest.param(
+        forge.ForgeError("provider diagnostic"),
+        "worklink_run deferred: PR admission evidence or protected state could not be verified", True,
+        id="masked-provider-error",
+    ),
+])
+async def test_pr_remediation_attests_only_fixed_visible_errors(tmp_path, monkeypatch, error, message, attested):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+
+    def refuse(*_args):
+        raise error
+
+    monkeypatch.setattr(policy, "pr_remediation_dispatch_state", refuse)
+    capture = begin_protected_result_capture()
+    try:
+        result = await worklink_run.ainvoke({
+            "name": "worklink_run", "type": "tool_call", "id": "worklink_run",
+            "args": {"pr_remediation": {"candidate_id": CANDIDATE_ID, "decision": "attach_only"}},
+        })
+    finally:
+        provenance = end_protected_result_capture(capture)
+
+    assert result.status == "error"
+    assert result.content == message
+    assert provenance == (ProtectedResultProvenance((), content_free_error=message) if attested else None)

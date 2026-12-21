@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import errno
@@ -26,8 +26,11 @@ import socket
 import subprocess
 import sys
 import time
+from typing import NotRequired, TypedDict
 
+from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
+from .rust_environment import disable_rustup_auto_install
 from ..oom import oom_kill_delta, oom_report, read_oom_kill
 
 SOCKET_ENV = "WORKLINK_JOB_SOCKET"
@@ -322,6 +325,70 @@ def command_allowed(policy: list[str], argv: list[str]) -> bool:
     return False
 
 
+class JobSelectorRouting(TypedDict):
+    name: str
+    selector_prefixes: tuple[str, ...]
+    selector_suffixes: tuple[str, ...]
+
+
+class ConfiguredJobStep(TypedDict):
+    """Controller-resolved command and environment for one repository test step."""
+
+    argv: list[str]
+    tier: str
+    environment: dict[str, str | None]
+    selector_routing: NotRequired[JobSelectorRouting]
+
+
+def _configured_step_argv(step: ConfiguredJobStep, selectors: object, root: Path) -> list[str]:
+    routing = step.get("selector_routing")
+    argv = step["argv"]
+    if routing is None:
+        if selectors != []:
+            raise ValueError("this configured step does not take selectors")
+        return argv
+    if not isinstance(selectors, list) or not selectors:
+        raise ValueError("this configured step requires selectors")
+
+    from ..repository import (
+        RepositoryTestSuite, _nextest_selector_arguments, _selector_matches, _validated_selectors,
+    )
+
+    # JSON transports the routing tuples as lists. Reuse repo_test's canonical
+    # path and node-ID checks, then match the canonical path against this suite.
+    suite = RepositoryTestSuite(
+        routing["name"], "", selector_prefixes=tuple(routing["selector_prefixes"]),
+        selector_suffixes=tuple(routing["selector_suffixes"]),
+    )
+    selected = _validated_selectors(root, tuple(selectors), suite=suite.name)
+    for selector in selected:
+        path = selector.partition("::")[0]
+        if path.startswith("-") or not (root / path).is_file():
+            raise ValueError("focused test selectors must name checkout files")
+        if (suite.selector_prefixes or suite.selector_suffixes) and not _selector_matches(selector, suite):
+            raise ValueError("test selector outside configured suite routing")
+    if Path(argv[0]).name == "cargo" and argv[1:3] == ["nextest", "run"]:
+        selected = _nextest_selector_arguments(root, selected)
+    return [*argv, *selected]
+
+
+def validate_configured_job_environment(
+    directives: Mapping[str, str | None], ordinary: Mapping[str, str],
+) -> None:
+    from .compute import _validate_worker_value
+    from .lease_wait import AUTH_ENV as LEASE_AUTH_ENV, SOCKET_ENV as LEASE_SOCKET_ENV
+
+    # Some names are installed by the controller/relay or job service after the
+    # ordinary environment is projected, so checking for conflicts alone is insufficient.
+    runtime = {"GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY", "MIMIR_MODEL_SPEC",
+               LEASE_SOCKET_ENV, LEASE_AUTH_ENV, "MIMIR_HEAVY_TIER", "MIMIR_HEAVY_LOCK_HELD"}
+    for name, value in directives.items():
+        if name in runtime or (name in ordinary and ordinary[name] != value):
+            raise ValueError(f"configured PR test step conflicts with the ordinary job environment for {name}")
+        if value:
+            _validate_worker_value(name, value)
+
+
 def address(value: str) -> str:
     # Linux abstract sockets avoid sockaddr_un's path limit on private homes.
     return "\0" + value.removeprefix("@")
@@ -346,15 +413,18 @@ class Job:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     queue_position: int = 0
     oom_killed: int = 0
+    env_overrides: Mapping[str, str | None] = field(default_factory=dict, repr=False)
 
 
 class JobService:
     def __init__(self, *, policy: list[str], checkout: Path, logs: Path,
-                 environment: dict[str, str], token: str, local_key: str | None = None) -> None:
+                 environment: dict[str, str], token: str, local_key: str | None = None,
+                 configured_steps: Mapping[str, ConfiguredJobStep] | None = None) -> None:
         self.policy = policy
         self.checkout = checkout.resolve()
         self.logs = logs
         self.environment = environment
+        self.configured_steps = dict(configured_steps or {})
         self.token = token
         self.local_key = local_key if local_key is not None else local_job_key(environment)
         self.jobs: dict[str, Job] = {}
@@ -402,7 +472,8 @@ class JobService:
         with os.fdopen(fd, "wb") as stream:
             stream.write(job.log)
 
-    def start(self, argv: object, cwd: object, tier: object) -> Job:
+    def start(self, argv: object, cwd: object, tier: object, *,
+              env_overrides: Mapping[str, str | None] | None = None) -> Job:
         if (not isinstance(argv, list) or not argv or len(argv) > 1024
                 or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
                 or sum(len(arg.encode()) for arg in argv) > 32768):
@@ -417,7 +488,10 @@ class JobService:
             raise ValueError("job directory outside session checkout")
         if self.stopping or self.cleanup_error or len(self.jobs) >= MAX_JOBS:
             raise ValueError("session jobs closed or full")
-        job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier)
+        overrides = dict(env_overrides or {})
+        if overrides:
+            validate_configured_job_environment(overrides, self.environment)
+        job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier, env_overrides=overrides)
         self.jobs[job.identifier] = job
         job.task = asyncio.create_task(self.run(job))
         return job
@@ -441,9 +515,10 @@ class JobService:
                         stage = "controller lease relay"
                         reader, connection = await asyncio.open_unix_connection(
                             environment["WORKLINK_LEASE_SOCKET"], limit=1024)
-                        connection.write((json.dumps({
-                            "auth": environment["WORKLINK_LEASE_AUTH"], "tier": job.tier,
-                        }) + "\n").encode())
+                        request = {"auth": environment["WORKLINK_LEASE_AUTH"], "tier": job.tier}
+                        if EXCLUSIVE_CLASS_ENV in environment:
+                            request["exclusive_class"] = environment[EXCLUSIVE_CLASS_ENV]
+                        connection.write((json.dumps(request) + "\n").encode())
                         await connection.drain()
                         if await reader.readline() != b"acquired\n":
                             raise ValueError("controller refused heavy lease")
@@ -456,6 +531,12 @@ class JobService:
                     await slot.acquire(checkpoint)
                     self.admission_error = None
                     stage = "command execution"
+                    for name, value in job.env_overrides.items():
+                        if value is None:
+                            environment.pop(name, None)
+                        else:
+                            environment[name] = value
+                    disable_rustup_auto_install(environment)
                     # Nested helpers MUST honor this signal before trying either
                     # the shared lock or the relay. Cultivate's installed .sh does.
                     environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
@@ -566,6 +647,14 @@ class JobService:
             return {"recovered": True, "listener": self.infrastructure}
         if op == "start":
             return self.result(self.start(request.get("argv"), request.get("cwd"), request.get("tier")))
+        if op == "start-step":
+            step = self.configured_steps.get(request.get("step"))
+            if step is None:
+                raise ValueError("unknown configured job step")
+            return self.result(self.start(
+                _configured_step_argv(step, request.get("selectors", []), self.checkout),
+                str(self.checkout), step["tier"], env_overrides=step["environment"],
+            ))
         if op == "active":
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
                       "jobs": len(self.jobs)}
@@ -726,7 +815,8 @@ def _startup_stderr(captured: bytearray, sensitive: list[str]) -> str:
 
 
 async def start_service(controller: Path, session: str, *, policy: list[str], checkout: Path,
-                        environment: dict[str, str], deadline_ms: int) -> dict[str, str]:
+                        environment: dict[str, str], deadline_ms: int,
+                        configured_steps: Mapping[str, ConfiguredJobStep] | None = None) -> dict[str, str]:
     from .daemon_service import atomic_json
 
     logs = Path(environment["HOME"]) / (session + ".jobs")
@@ -736,7 +826,7 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
                  "finished": str(logs / "closed.json")}
     config = {"policy": policy, "checkout": str(checkout), "logs": str(logs),
               "environment": environment, "reference": reference, "deadline_ms": deadline_ms,
-              "local_key": local_job_key(environment)}
+              "local_key": local_job_key(environment), "configured_steps": configured_steps or {}}
     loop = asyncio.get_running_loop()
     started = loop.time()
     remaining = deadline_ms / 1000 - time.time()
@@ -903,7 +993,8 @@ async def serve(config: dict, *, on_ready: Callable[[], None] | None = None) -> 
         raise RuntimeError("job service requires Linux child subreaper")
     service = JobService(policy=config["policy"], checkout=Path(config["checkout"]),
                          logs=Path(config["logs"]), environment=config["environment"],
-                         token=config["reference"]["auth"], local_key=config["local_key"])
+                         token=config["reference"]["auth"], local_key=config["local_key"],
+                         configured_steps=config.get("configured_steps"))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, service.stop.set)
@@ -948,6 +1039,9 @@ def main() -> int:
     start = sub.add_parser("start")
     start.add_argument("--tier", choices=("medium", "large"), default="medium")
     start.add_argument("argv", nargs=argparse.REMAINDER)
+    start_step = sub.add_parser("start-step", help="Run a controller-configured test step")
+    start_step.add_argument("step")
+    start_step.add_argument("selectors", nargs=argparse.REMAINDER)
     report = sub.add_parser("report", help="Record a builder problem for the operator")
     report.add_argument("category")
     report.add_argument("text")
@@ -972,6 +1066,8 @@ def main() -> int:
     if op == "start":
         args["argv"] = args["argv"][1:] if args["argv"][:1] == ["--"] else args["argv"]
         args["cwd"] = os.getcwd()
+    if op == "start-step" and args["selectors"][:1] == ["--"]:
+        args["selectors"] = args["selectors"][1:]
     try:
         reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV],
                      "host_socket": os.environ.get(HOST_ENV)}

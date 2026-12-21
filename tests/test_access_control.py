@@ -18212,6 +18212,70 @@ def test_autonomous_worklink_requires_trusted_turn_and_spawn_stays_blocked(
     assert spawn.reason == "ifc_label_blocked:spawn"
 
 
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("case", [
+    "attested-message", "attested-exception", "missing", "empty", "mismatched-message",
+    "mismatched-exception", "prefixed-message", "sources", "artifact", "other-tool",
+    "other-owner", "not-failed", "success-message", "raw-string",
+])
+def test_worklink_content_free_error_is_exact_and_fails_closed(case, monkeypatch) -> None:
+    from langchain_core.messages import ToolMessage
+    from langchain_core.tools import ToolException
+
+    from mimir.access_control import ProtectedResultProvenance, ToolAuthorization
+    from mimir.plugins.core import selected_policy_registry
+
+    message = "worklink_run refused: no authorized current-turn PR candidate for the target"
+    policy = selected_policy_registry()
+    tool_name = "worklink_resume" if case == "other-tool" else "worklink_run"
+    if case == "other-owner":
+        monkeypatch.setitem(policy._tools, tool_name, replace(policy.tools[tool_name], owner="other"))
+    auth = _write_auth(admin=True)
+    authorization = ToolAuthorization(tool_name, OperationDecision.RESOURCE_SCOPED, allowed=True, policy=policy)
+    source = SourceLabel(
+        principal="alice", domain="worklink", resource_id="private input", bridge_instance="worklink",
+        sensitivity="private", authorized_principals=frozenset({"alice"}),
+        source_kind="protected_tool", integrity="untrusted", integrity_effect="active_ingest",
+    )
+    provenance = ProtectedResultProvenance((), content_free_error=message)
+    if case == "missing":
+        provenance = None
+    elif case == "empty":
+        provenance = ProtectedResultProvenance(())
+    elif case == "sources":
+        provenance = ProtectedResultProvenance((source,), content_free_error=message)
+    text = message
+    if case.startswith("mismatched"):
+        text = f"{message}: external diagnostic"
+    elif case == "prefixed-message":
+        text = f"Error: {message}"
+    if case.endswith("-exception"):
+        result = ToolException(text)
+    elif case == "raw-string":
+        result = text
+    else:
+        result = ToolMessage(
+            content=text, tool_call_id="worklink-refusal",
+            status="success" if case == "success-message" else "error",
+            artifact=ProtectedResultProvenance((source,)) if case == "artifact" else None,
+        )
+    labels = classify_protected_result(
+        tool_name, {"pr_remediation": {"decision": "attach_only"}}, auth, authorization,
+        result=result, provenance=provenance, failed=case != "not-failed",
+    )
+    if case in {"attested-message", "attested-exception"}:
+        assert labels is None
+        return
+
+    assert labels is not None
+    [untrusted] = labels.sources
+    assert (untrusted.source_kind, untrusted.domain, untrusted.resource_id) == (
+        "protected_tool", "worklink", f"<unresolved-resource:protected_tool:{tool_name}>",
+    )
+    auth.ifc_state.merge(labels)
+    assert auth.ifc_state.has_untrusted_active_ingest()
+
+
 @pytest.mark.parametrize("tool_name", ["worklink_run", "worklink_resume"])
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize("route", ["service", "operator"])

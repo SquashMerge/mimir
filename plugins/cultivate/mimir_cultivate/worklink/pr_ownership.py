@@ -528,6 +528,28 @@ def _pending_branch_owner(state: dict[str, Any], repo: str, head_repo: str, head
                  if (row["repository"], row["head_repo"], row["head_ref"]) == (repo, head_repo, head_ref)), None)
 
 
+def _unbound_pr_defers_admission(
+    home: Path, repository: str, number: int, state: dict[str, Any], *,
+    head_repo: str, head_ref: str, check_legacy: bool,
+) -> bool:
+    return (
+        _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None
+        or check_legacy and _legacy_ownership_refusal(home, repository, number, state) is not None
+    )
+
+
+def pr_remediation_has_no_live_owner(
+    home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
+) -> bool:
+    """Snapshot for triage guidance only; admission checks again under its lock."""
+    state = read_pr_ledger(home, blocking=False)
+    row = state["prs"].get(_pr_key(repository, number))
+    return (row is None or row["phase"] == "terminal") and not _unbound_pr_defers_admission(
+        home, repository, number, state,
+        head_repo=_canonical_repo(head_repo), head_ref=head_ref, check_legacy=row is None,
+    )
+
+
 def protected_leaf_claim_refusal(state: dict, issue: int) -> str | None:
     if any(row["issue"] == issue for row in state["pending_leaves"].values()):
         return "publication_intent_exists"
@@ -947,9 +969,15 @@ def admit_or_attach(
     with pr_ledger_transaction(home) as state:
         previous = state["deliveries"].get(delivery_id)
         if previous is not None:
+            prior_attachment = previous.get("attachment")
+            if (mode == "attach_only" and attachment is not None
+                    and isinstance(prior_attachment, dict)
+                    and "base_oid" in attachment and "base_oid" in prior_attachment):
+                # The base is a settlement snapshot, not part of the feedback's identity.
+                attachment = {**attachment, "base_oid": prior_attachment["base_oid"]}
             if (previous["key"], previous["head_repo"], previous["head_ref"],
                 previous.get("mode", "code_change"), previous.get("submission"),
-                previous.get("attachment"), previous.get("reason")) != (
+                prior_attachment, previous.get("reason")) != (
                 key, head_repo, head_ref, mode, submission, attachment, reason,
             ) or (submission is None and previous["order"] != order):
                 raise PRControlError("PR delivery identity changed")
@@ -958,12 +986,13 @@ def admit_or_attach(
         if stale or mode == "no_job":
             status = "refused_stale" if stale else "no_job"
         elif row is None or row["phase"] == "terminal":
+            if _unbound_pr_defers_admission(
+                home, repository, number, state, head_repo=head_repo, head_ref=head_ref, check_legacy=row is None,
+            ):
+                return "deferred"
             if mode == "attach_only":
-                return "deferred"
-            if _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None:
-                return "deferred"
-            if row is None and _legacy_ownership_refusal(home, repository, number, state) is not None:
-                return "deferred"
+                # Leave the candidate unsettled so triage can submit code_change.
+                return "no_live_owner"
             if not allow_new_arm:
                 return "pressure_check"
             row = state["prs"].setdefault(key, {})
@@ -1063,7 +1092,7 @@ def charged_pr_slots(state: dict[str, Any]) -> int:
 def claim_lock_identity(claims: ChainlinkClaims, issue: int) -> dict | None:
     from .claims import worklink_lock_claimant
 
-    locks = claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False))
+    locks = claims._reconciliation_locks()
     lock = locks.get(issue)
     if lock is not None and lock.get("agent_id") == worklink_lock_claimant(claims.home_path):
         stamp = lock.get("claimed_at")
@@ -1076,9 +1105,11 @@ def claim_identity(record: ClaimRecord) -> list:
     return [record.attempt, record.agent_id, record.claimed_at.isoformat()]
 
 
-def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
+def local_issue_claim_ids(
+    state: dict, claims: ChainlinkClaims, *, require_lock_table: bool = False,
+) -> set[int]:
     from .ci_recovery import latest_ci_claim
-    from .claims import WORKLINK_EPIC_LABEL
+    from .claims import WORKLINK_EPIC_LABEL, _LockTableUnavailable
 
     active = claims._active_worklink_lock_ids(require_identity=True) - set(claims._list_issue_ids(WORKLINK_EPIC_LABEL))
     for issue in tuple(active):
@@ -1090,7 +1121,9 @@ def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
             if (latest is not None and claim_identity(latest) == remote["claim"]
                     and claim_lock_identity(claims, issue) == remote["lock"]):
                 active.remove(issue)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError) as exc:
+            if require_lock_table and isinstance(exc, _LockTableUnavailable):
+                raise
             continue  # Unverifiable lock identity is charged.
     return active
 
