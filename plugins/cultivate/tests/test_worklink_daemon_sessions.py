@@ -102,6 +102,13 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     wrapper = source / "gradlew"
     wrapper.write_text("#!/bin/sh\nexit 0\n")
     wrapper.chmod(0o755)
+    uses_uv_runner = case in {"explicit_default", "ci_focused_steps", "local_full_steps"}
+    if uses_uv_runner:
+        # Job execution is faked below. Give the real resolver an executable
+        # without depending on uv being installed on Worklink's fixed PATH.
+        runner = source / "uv"
+        runner.write_text("#!/bin/sh\nexit 0\n")
+        runner.chmod(0o755)
     if case in {"ci_focused_steps", "local_full_steps"}:
         (source / "tests" / "nested").mkdir(parents=True)
         (source / "tests" / "nested" / "test_widget.py").write_text("def test_widget(): pass\n")
@@ -153,6 +160,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         reviewed_head=reviewed, head_ref=order.head_ref,
     )
     backend = OpenCodeBackend()
+    if uses_uv_runner:
+        backend = OpenCodeBackend(bash_allowlist=(*backend.bash_allowlist, "./uv *"))
     expected_argv = [["git", "rev-parse", "HEAD"]]
     expected_tier = "medium"
     expected_overrides = []
@@ -207,14 +216,14 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             f"  worklink_gate: {mode}\n{legacy_command}"
             "  test_suites:\n  - name: python\n    selector_prefixes: [tests/]\n"
             "    selector_suffixes: [_other.py]\n    legs:\n"
-            "    - name: core\n      command: env -u MIMIR_PLUGINS uv run --all-packages pytest -q -n 6 .\n"
-            "    - name: cultivate\n      command: uv run --all-packages pytest -q -n 6 tests\n"
+            "    - name: core\n      command: env -u MIMIR_PLUGINS ./uv run --all-packages pytest -q -n 6 .\n"
+            "    - name: cultivate\n      command: ./uv run --all-packages pytest -q -n 6 tests\n"
             "      env: {MIMIR_PLUGINS: cultivate}\n"
             "      default_paths: [tests, plugins/cultivate/tests]\n"
             f"{unrouted}"
         ))
         order = replace(order, suite_ids=("default", "python", "unrouted") if focused else ("python",))
-        launcher = ["uv", "run", "--all-packages", "pytest", "-q"]
+        launcher = ["./uv", "run", "--all-packages", "pytest", "-q"]
         expected_argv = (
             [[*launcher, "-o", "addopts=", "--", *selectors]] * 2 if focused else
             [[*launcher, "-n", "6", path] for path in (".", "tests")]
@@ -249,7 +258,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             assert [suite.name for suite in prepared.suites] == ["default"]
             assert prepared.suites[0].legs[0].command[1:] == ("rev-parse", "HEAD")
             cleanup_pr_remediation_evidence(lease, prepared.projection)
-        inventory.write_text(repository + "  worklink_gate: ci\n  test_command: uv run pytest -q\n")
+        inventory.write_text(repository + "  worklink_gate: ci\n  test_command: ./uv run pytest -q\n")
         prepared = prepare_pr_remediation_leaf(
             replace(order, suite_ids=("default",)), lease, backend=backend, home=home, timeout_s=30,
         )
