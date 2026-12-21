@@ -26,7 +26,7 @@ import socket
 import subprocess
 import sys
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
@@ -325,12 +325,51 @@ def command_allowed(policy: list[str], argv: list[str]) -> bool:
     return False
 
 
+class JobSelectorRouting(TypedDict):
+    name: str
+    selector_prefixes: tuple[str, ...]
+    selector_suffixes: tuple[str, ...]
+
+
 class ConfiguredJobStep(TypedDict):
     """Controller-resolved command and environment for one repository test step."""
 
     argv: list[str]
     tier: str
     environment: dict[str, str | None]
+    selector_routing: NotRequired[JobSelectorRouting]
+
+
+def _configured_step_argv(step: ConfiguredJobStep, selectors: object, root: Path) -> list[str]:
+    routing = step.get("selector_routing")
+    argv = step["argv"]
+    if routing is None:
+        if selectors != []:
+            raise ValueError("this configured step does not take selectors")
+        return argv
+    if not isinstance(selectors, list) or not selectors:
+        raise ValueError("this configured step requires selectors")
+
+    from ..repository import (
+        RepositoryTestSuite, _nextest_selector_arguments, _selector_matches, _validated_selectors,
+    )
+
+    # JSON transports the routing tuples as lists. Reuse repo_test's canonical
+    # path and node-ID checks, then match the canonical path against this suite.
+    suite = RepositoryTestSuite(
+        routing["name"], "", selector_prefixes=tuple(routing["selector_prefixes"]),
+        selector_suffixes=tuple(routing["selector_suffixes"]),
+    )
+    selected = _validated_selectors(root, tuple(selectors), suite=suite.name)
+    for selector in selected:
+        path = selector.partition("::")[0]
+        if path.startswith("-") or not (root / path).is_file():
+            raise ValueError("focused test selectors must name checkout files")
+        if (suite.selector_prefixes or suite.selector_suffixes) and not _selector_matches(selector, suite):
+            raise ValueError("test selector outside configured suite routing")
+    if Path(argv[0]).name == "cargo" and argv[1:3] == ["nextest", "run"]:
+        selected = _nextest_selector_arguments(root, selected)
+    return [*argv, *selected]
 
 
 def validate_configured_job_environment(
@@ -613,7 +652,8 @@ class JobService:
             if step is None:
                 raise ValueError("unknown configured job step")
             return self.result(self.start(
-                step["argv"], str(self.checkout), step["tier"], env_overrides=step["environment"],
+                _configured_step_argv(step, request.get("selectors", []), self.checkout),
+                str(self.checkout), step["tier"], env_overrides=step["environment"],
             ))
         if op == "active":
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
@@ -999,7 +1039,9 @@ def main() -> int:
     start = sub.add_parser("start")
     start.add_argument("--tier", choices=("medium", "large"), default="medium")
     start.add_argument("argv", nargs=argparse.REMAINDER)
-    sub.add_parser("start-step", help="Run a controller-configured test step").add_argument("step")
+    start_step = sub.add_parser("start-step", help="Run a controller-configured test step")
+    start_step.add_argument("step")
+    start_step.add_argument("selectors", nargs=argparse.REMAINDER)
     report = sub.add_parser("report", help="Record a builder problem for the operator")
     report.add_argument("category")
     report.add_argument("text")
@@ -1024,6 +1066,8 @@ def main() -> int:
     if op == "start":
         args["argv"] = args["argv"][1:] if args["argv"][:1] == ["--"] else args["argv"]
         args["cwd"] = os.getcwd()
+    if op == "start-step" and args["selectors"][:1] == ["--"]:
+        args["selectors"] = args["selectors"][1:]
     try:
         reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV],
                      "host_socket": os.environ.get(HOST_ENV)}

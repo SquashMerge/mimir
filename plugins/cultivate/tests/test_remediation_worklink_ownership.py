@@ -1366,6 +1366,65 @@ def _queue_second_pr(case, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("quick_command", "verdict"), [
+    (None, "parked_ci"), ("git status --short", "parked_ci"),
+    ("git rev-parse --verify HEAD:missing-quick-gate-file", "refused:gate_failed"),
+    ("git status --short", "deferred"),
+])
+async def test_pr_remediation_ci_gate_runs_only_configured_quick_gate(publish_case, monkeypatch, quick_command, verdict):
+    from mimir_cultivate.worklink import evidence
+
+    case = publish_case
+    inventory = case.home / "repositories.yaml"
+    # This full command would refuse publication under local gating.
+    quick_gate = f"  quick_gate_command: {quick_command}\n" if quick_command else ""
+    inventory.write_text(inventory.read_text().replace(
+        "  test_suites:\n  - name: focused\n    command: git rev-parse HEAD\n",
+        f"  worklink_gate: ci\n{quick_gate}"
+        "  test_suites:\n  - name: focused\n    selector_suffixes: [.py]\n"
+        "    setup:\n    - name: prepare\n      command: git rev-parse HEAD\n"
+        "    command: git rev-parse --verify HEAD:absent\n",
+    ))
+    if verdict == "deferred":
+        observe_evidence = evidence.observe_evidence
+
+        async def incomplete_evidence(**kwargs):
+            validation = await observe_evidence(**kwargs)
+            # Exit zero without a valid gate proof is not sufficient.
+            assert validation.evidence.tests.exit_code == 0
+            return replace(validation, status="failed")
+
+        monkeypatch.setattr(evidence, "observe_evidence", incomplete_evidence)
+
+    outcome = await case.drain()
+    [build] = case.builds
+    assert "PR CI is the full-suite gate after publication" in build.work_order.prompt
+    [step] = build.spec.session_request.configured_job_steps.values()
+    assert step["selector_routing"]["selector_suffixes"] == (".py",) and not step["environment"]
+    assert [argv[-1] for _, _, _, argv in case.gate.commands] == ([quick_command] if quick_command else [])
+    assert outcome == verdict
+    if verdict != "parked_ci":
+        assert not case.pushes
+        assert case.provider.head() == case.reviewed
+        return
+
+    published = case.provider.head()
+    row = case.row()
+    assert published != case.reviewed
+    assert row["ci"]["head"] == published
+    gate = row["result"]["gate"]
+    assert (gate["mode"], gate["command"], gate["suites"]) == ("ci", quick_command, [])
+    assert gate["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+    [report] = case.provider.posted
+    assert ("Quick gate:" in report) == (quick_command is not None)
+    assert "pending and is the full-suite gate" in report
+
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    assert case.row()["ci"]["outcome"] == "green"
+
+
+@pytest.mark.asyncio
 async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case, monkeypatch):
     from mimir_cultivate.worklink import compute
 
@@ -1390,42 +1449,6 @@ async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case
     assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
     assert ledger["prs"][f"{_SLUG}#32"]["result"] == {"refused": "builder_incomplete"}
     assert not case.pushes
-
-
-def _unreleased_builder(case):
-    from mimir_cultivate.worklink.compute import ComputeCleanupError, LaunchHandle
-
-    handle = LaunchHandle("opencode_daemon", "ses_retained", opencode_session_id="ses_retained",
-                          launch_generation="daemon-generation")
-
-    def build(work, prepared):
-        if prepared.spec.issue_id != case.order.pr_number:
-            return False
-        (work / "app.py").write_text("value = 30\n")
-        _sh(work, "commit", "-qam", "Retained repair")
-        raise ComputeCleanupError(handle, "session release timed out")
-
-    case.builder.hook = build
-    return handle
-
-
-@pytest.mark.asyncio
-async def test_pr_remediation_drain_continues_after_builder_cleanup_failure(publish_case, monkeypatch, caplog):
-    case = publish_case
-    second = _queue_second_pr(case, monkeypatch)
-    _unreleased_builder(case)
-
-    assert await case.drain(cap=1) == "refused:builder_incomplete"
-    first_build, second_build = case.builds
-    assert (first_build.spec.issue_id, second_build.spec.issue_id) == (case.order.pr_number, second.pr_number)
-    retained = first_build.spec.local_checkout
-    assert _sh(retained, "show", "HEAD:app.py") == "value = 30"
-    assert not second_build.spec.local_checkout.exists()
-    row = case.row()
-    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
-    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
-    assert str(retained) in caplog.text and "builder_cleanup_unverified" in caplog.text
-    assert case.pushes == [] and case.gate.commands == []
 
 
 @pytest.mark.asyncio
@@ -1501,6 +1524,42 @@ async def test_pr_remediation_drain_rebuilds_only_after_retained_session_recover
 
 
 @pytest.mark.asyncio
+async def test_pr_remediation_drain_continues_after_builder_cleanup_failure(publish_case, monkeypatch, caplog):
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
+    _unreleased_builder(case)
+
+    assert await case.drain(cap=1) == "refused:builder_incomplete"
+    first_build, second_build = case.builds
+    assert (first_build.spec.issue_id, second_build.spec.issue_id) == (case.order.pr_number, second.pr_number)
+    retained = first_build.spec.local_checkout
+    assert _sh(retained, "show", "HEAD:app.py") == "value = 30"
+    assert not second_build.spec.local_checkout.exists()
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and "builder_cleanup_unverified" in caplog.text
+    assert case.pushes == [] and case.gate.commands == []
+
+
+def _unreleased_builder(case):
+    from mimir_cultivate.worklink.compute import ComputeCleanupError, LaunchHandle
+
+    handle = LaunchHandle("opencode_daemon", "ses_retained", opencode_session_id="ses_retained",
+                          launch_generation="daemon-generation")
+
+    def build(work, prepared):
+        if prepared.spec.issue_id != case.order.pr_number:
+            return False
+        (work / "app.py").write_text("value = 30\n")
+        _sh(work, "commit", "-qam", "Retained repair")
+        raise ComputeCleanupError(handle, "session release timed out")
+
+    case.builder.hook = build
+    return handle
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, conflict):
     case = publish_case
@@ -1562,6 +1621,9 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
     from mimir_cultivate.worklink.compute import PRRemediationCILimit
 
     case = publish_case
+    if problem in {"builder_incomplete", "no_change", "evidence_committed", "unresolved_conflict", "merge_ignored"}:
+        inventory = case.home / "repositories.yaml"
+        inventory.write_text(inventory.read_text().replace("  base_branch: main\n", "  base_branch: main\n  worklink_gate: ci\n"))
 
     def build(work, prepared):
         if problem == "no_change":
@@ -2639,7 +2701,7 @@ async def test_pr_remediation_publish_finishes_a_confirmed_cas_and_repairs_from_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("order_type", ["repair", "repair_crash", "merge"])
+@pytest.mark.parametrize("order_type", ["repair", "ci_repair", "repair_crash", "merge"])
 async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publish_case, monkeypatch, order_type):
     """The base check is the last step before the send, after checkout allocation and capture.
 
@@ -2651,6 +2713,9 @@ async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publis
     from mimir_cultivate.worklink import safe_git
 
     case = publish_case
+    if order_type == "ci_repair":
+        inventory = case.home / "repositories.yaml"
+        inventory.write_text(inventory.read_text().replace("  base_branch: main\n", "  base_branch: main\n  worklink_gate: ci\n"))
     if order_type == "merge":
         base = _advance_base(case, "app.py", "value = 5\n")
         _base_update_order(case, "merge", base)
@@ -2707,7 +2772,8 @@ async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publis
     published = case.provider.head()
     [push] = case.pushes  # Only the reconciled candidate was ever sent.
     assert push[-1].startswith(f"{published}^{{commit}}:")
-    assert tip in _parents(case, published) and len(case.gate.commands) == 2
+    assert tip in _parents(case, published)
+    assert len(case.gate.commands) == (0 if order_type == "ci_repair" else 2)
     assert case.row()["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
 
 

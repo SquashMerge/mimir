@@ -740,6 +740,64 @@ async def test_pr_remediation_configured_job_cli_runs_bound_step(service, tmp_pa
         await jobs.rpc(reference, "start-step", step="3")
 
 
+async def test_pr_remediation_focused_step_cli_only_adds_validated_selectors(service, tmp_path):
+    argv = [sys.executable, "-c", "import os, sys; print(os.environ['MIMIR_PLUGINS'], *sys.argv[1:])"]
+    restricted = [sys.executable, "-c", "print('restricted')"]
+    routing = {"name": "python", "selector_prefixes": ["tests/"], "selector_suffixes": [".test.py"]}
+    step = {"argv": argv, "tier": "medium", "environment": {"MIMIR_PLUGINS": "cultivate"},
+            "selector_routing": routing}
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_app.py").touch()
+    (tmp_path / "-option.test.py").touch()
+    (tmp_path / "tests/link.py").symlink_to("test_app.py")
+    selector = "tests/test_app.py::test_example"
+    bytes_remaining = 32768 - sum(len(arg.encode()) for arg in argv)
+    _, reference, values = await service(
+        policy=[shlex.join(argv) + " *", shlex.join([*restricted, "tests/test_app.py"])],
+        configured_steps={
+            "1": step,
+            "2": {**step, "argv": [*argv, *([""] * (1024 - len(argv)))]},
+            "3": {**step, "argv": restricted},
+            "4": {**step, "environment": {"MIMIR_HEAVY_TIER": None}},
+            "5": {**step, "argv": [*argv, "x" * bytes_remaining]},
+        },
+    )
+    for step_id, selectors in (
+        ("1", {selector: True}), ("1", ["./-option.test.py"]), ("1", ["tests/link.py"]),
+        ("2", [selector]), ("3", [selector]), ("4", [selector]), ("5", [selector]),
+    ):
+        with pytest.raises(ValueError, match="refused"):
+            await jobs.rpc(reference, "start-step", step=step_id, selectors=selectors)
+    assert await jobs.rpc(reference, "active") == {"active": False, "jobs": 0}
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs", "start-step", "1", "--", selector,
+        cwd=tmp_path, env={**os.environ, **values}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    assert process.returncode == 0, stderr.decode()
+    result = await done(reference, json.loads(stdout)["id"])
+    assert result["exit_code"] == 0 and result["log"] == f"cultivate {selector}"
+
+
+def test_pr_remediation_frontend_step_forwards_focused_files_to_npm(tmp_path):
+    from mimir_cultivate.repository import ProjectTestRefusal
+    from mimir_cultivate.worklink.compute import _pr_focused_test_argv
+
+    path = "frontend/test_app.tsx"
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / path).touch()
+    step = {
+        "argv": _pr_focused_test_argv(["npm", "run", "test:ci"]),
+        "tier": "medium",
+        "environment": {},
+        "selector_routing": {"name": "frontend", "selector_prefixes": ("frontend/",), "selector_suffixes": ()},
+    }
+    assert jobs._configured_step_argv(step, [path], tmp_path) == ["npm", "run", "test:ci", "--", path]
+    with pytest.raises(ProjectTestRefusal, match="without node ids"):
+        jobs._configured_step_argv(step, [f"{path}::test_app"], tmp_path)
+
+
 async def test_worklink_job_cli_has_no_service_or_policy_entrypoint(service, tmp_path):
     _, _, values = await service()
     # A valid private configuration, not empty stdin: exposing the internal

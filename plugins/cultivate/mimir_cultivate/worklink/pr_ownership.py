@@ -1094,7 +1094,7 @@ def charged_pr_slots(state: dict[str, Any]) -> int:
 def claim_lock_identity(claims: ChainlinkClaims, issue: int) -> dict | None:
     from .claims import worklink_lock_claimant
 
-    locks = claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False))
+    locks = claims._reconciliation_locks()
     lock = locks.get(issue)
     if lock is not None and lock.get("agent_id") == worklink_lock_claimant(claims.home_path):
         stamp = lock.get("claimed_at")
@@ -1107,9 +1107,11 @@ def claim_identity(record: ClaimRecord) -> list:
     return [record.attempt, record.agent_id, record.claimed_at.isoformat()]
 
 
-def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
+def local_issue_claim_ids(
+    state: dict, claims: ChainlinkClaims, *, require_lock_table: bool = False,
+) -> set[int]:
     from .ci_recovery import latest_ci_claim
-    from .claims import WORKLINK_EPIC_LABEL
+    from .claims import WORKLINK_EPIC_LABEL, _LockTableUnavailable
 
     active = claims._active_worklink_lock_ids(require_identity=True) - set(claims._list_issue_ids(WORKLINK_EPIC_LABEL))
     for issue in tuple(active):
@@ -1121,7 +1123,9 @@ def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
             if (latest is not None and claim_identity(latest) == remote["claim"]
                     and claim_lock_identity(claims, issue) == remote["lock"]):
                 active.remove(issue)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError) as exc:
+            if require_lock_table and isinstance(exc, _LockTableUnavailable):
+                raise
             continue  # Unverifiable lock identity is charged.
     return active
 
