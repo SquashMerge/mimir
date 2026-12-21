@@ -1248,8 +1248,18 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
         self._quiescent.add(handle.identifier)
 
     async def _cleanup(self, handle: LaunchHandle) -> None:
+        from .session_diagnostics import SessionOperationError
+
         try:
-            await self._client.session_release(handle)
+            try:
+                await self._client.session_release(handle)
+            except SessionOperationError as exc:
+                if exc.operation != "session_release" or exc.error_type not in {"TimeoutExpired", "TimeoutError"}:
+                    raise
+                # Release is idempotent: the next helper accepts a durable
+                # retirement witness if only the first reply was lost.
+                await asyncio.sleep(1)
+                await self._client.session_release(handle)
         except (OSError, RuntimeError, ValueError) as exc:
             raise ComputeCleanupError(handle, str(exc)) from exc
         self._deadlines.pop(handle.identifier, None)
