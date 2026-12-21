@@ -4723,7 +4723,7 @@ def prepare_pr_remediation_delivery(
         # Worklink brings the PR current with the verified base tip above.
         base_update=PR_BASE_UPDATES.get(binding.event_type),
     )
-    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root))
+    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root), repository=record)
 
     def recheck_ci() -> None:
         frozen_limit = order.ci_limit

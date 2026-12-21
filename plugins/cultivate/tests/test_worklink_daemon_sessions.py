@@ -54,7 +54,7 @@ async def create(client, tmp_path, kind="leaf"):
     "case", [
         "ordinary", "explicit_default", "relative", "absolute", "absolute_via_bare", "bare_via_absolute", "shared_env",
         "leg_environment", "runtime_environment", "moved", "dirty", "configured_filter", "max_evidence",
-        "quote_heavy_paths", "unicode_paths",
+        "quote_heavy_paths", "unicode_paths", "ci_focused_steps", "local_full_steps",
     ],
 )
 async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monkeypatch, exact_pr_root, case, request):
@@ -102,6 +102,11 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     wrapper = source / "gradlew"
     wrapper.write_text("#!/bin/sh\nexit 0\n")
     wrapper.chmod(0o755)
+    if case in {"ci_focused_steps", "local_full_steps"}:
+        (source / "tests" / "nested").mkdir(parents=True)
+        (source / "tests" / "nested" / "test_widget.py").write_text("def test_widget(): pass\n")
+        (source / "tests" / "test_widget.py").write_text("def test_widget(): pass\n")
+        (source / "test_other.py").write_text("def test_other(): pass\n")
     git(source, "add", ".")
     git(source, "commit", "-qm", "Reviewed head")
     reviewed = git(source, "rev-parse", "HEAD")
@@ -151,6 +156,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     expected_argv = [["git", "rev-parse", "HEAD"]]
     expected_tier = "medium"
     expected_overrides = []
+    focused = case == "ci_focused_steps"
+    selectors = ["tests/test_widget.py::test_widget", "test_other.py"]
     if case == "unicode_paths":
         # A normally permitted argv makes the required inline payload exceed
         # even the application cap, independently of the host socket buffer.
@@ -192,6 +199,27 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         order = replace(order, suite_ids=("python", "cultivate"))
         expected_argv *= 3
         expected_overrides = [{"MIMIR_PLUGINS": None}, {"MIMIR_PLUGINS": "cultivate"}, {"MIMIR_PLUGINS": "cultivate"}]
+    elif case in {"ci_focused_steps", "local_full_steps"}:
+        mode = "ci" if focused else "local"
+        legacy_command = "  test_command: git rev-parse HEAD\n" if focused else ""
+        unrouted = "  - name: unrouted\n    command: git rev-parse HEAD\n" if focused else ""
+        inventory.write_text(repository + (
+            f"  worklink_gate: {mode}\n{legacy_command}"
+            "  test_suites:\n  - name: python\n    selector_prefixes: [tests/]\n"
+            "    selector_suffixes: [_other.py]\n    legs:\n"
+            "    - name: core\n      command: env -u MIMIR_PLUGINS uv run --all-packages pytest -q -n 6 .\n"
+            "    - name: cultivate\n      command: uv run --all-packages pytest -q -n 6 tests\n"
+            "      env: {MIMIR_PLUGINS: cultivate}\n"
+            "      default_paths: [tests, plugins/cultivate/tests]\n"
+            f"{unrouted}"
+        ))
+        order = replace(order, suite_ids=("default", "python", "unrouted") if focused else ("python",))
+        launcher = ["uv", "run", "--all-packages", "pytest", "-q"]
+        expected_argv = (
+            [[*launcher, "-o", "addopts=", "--", *selectors]] * 2 if focused else
+            [[*launcher, "-n", "6", path] for path in (".", "tests")]
+        )
+        expected_overrides = [{"MIMIR_PLUGINS": None}, {"MIMIR_PLUGINS": "cultivate"}]
     if case in {"absolute", "bare_via_absolute"}:
         backend = OpenCodeBackend(bash_allowlist=(f"{git_path} *",))
         expected_argv = [[git_path, "rev-parse", "HEAD"]]
@@ -221,6 +249,13 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             assert [suite.name for suite in prepared.suites] == ["default"]
             assert prepared.suites[0].legs[0].command[1:] == ("rev-parse", "HEAD")
             cleanup_pr_remediation_evidence(lease, prepared.projection)
+        inventory.write_text(repository + "  worklink_gate: ci\n  test_command: uv run pytest -q\n")
+        prepared = prepare_pr_remediation_leaf(
+            replace(order, suite_ids=("default",)), lease, backend=backend, home=home, timeout_s=30,
+        )
+        [step] = prepared.spec.session_request.configured_job_steps.values()
+        assert step["selector_routing"] == {"name": "default", "selector_prefixes": (), "selector_suffixes": ()}
+        cleanup_pr_remediation_evidence(lease, prepared.projection)
         return
     if case == "ordinary":
         deployment = home / "worklink.yaml"
@@ -296,10 +331,18 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         assert repeated.spec.session_request.text == spec.session_request.text
         prepared, spec = repeated, repeated.spec
     def advertised_steps(text):
-        suites = section(text, order.suite_ids[0])
-        return [step for name in order.suite_ids for step in suites[name]]
+        suites = section(text, prepared.suites[0].name)
+        if focused:
+            assert list(suites) == ["python"]
+        return [step for suite_steps in suites.values() for step in suite_steps]
 
     advertised = advertised_steps(spec.session_request.text)
+    if focused:
+        assert "Run focused tests for the code you changed and the tests requested by the reviewer" in spec.prompt
+        assert "PR CI is the full-suite gate after publication" in spec.prompt
+        assert all(step["selectors"] == {"prefixes": ["tests/"], "suffixes": ["_other.py"]} for step in advertised)
+    else:
+        assert all("selectors" not in step for step in advertised)
     if expected_overrides:
         directives = [step.environment for suite in prepared.suites for step in suite.directives]
         assert directives == expected_overrides
@@ -581,7 +624,18 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             for step in steps:
                 if "step" in step:
                     assert permits("shell", f"worklink-job start-step {step['step']}") == "allow"
-                    job = await job_request("start-step", step=step["step"])
+                    if focused:
+                        with pytest.raises(ValueError, match="requires selectors"):
+                            await job_request("start-step", step=step["step"])
+                        with pytest.raises(ValueError, match="outside configured suite routing"):
+                            await job_request("start-step", step=step["step"], selectors=[selectors[0], "source.py"])
+                        with pytest.raises(ValueError, match="must name checkout files"):
+                            await job_request("start-step", step=step["step"], selectors=["tests/nested"])
+                        job = await job_request("start-step", step=step["step"], selectors=selectors)
+                    else:
+                        with pytest.raises(ValueError, match="does not take selectors"):
+                            await job_request("start-step", step=step["step"], selectors=selectors)
+                        job = await job_request("start-step", step=step["step"])
                 else:
                     command = shlex.join(step["argv"])
                     assert permits("shell", command) == "allow"
@@ -605,9 +659,10 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                             assert job_env[name] == value
                     if case == "shared_env":
                         assert job_env["RUSTUP_AUTO_INSTALL"] == "0"
-                job = await job_request("start", argv=expected_argv[0], cwd=str(lease.path), tier=expected_tier)
-                assert (await job_request("wait", id=job["id"], timeout=10))["exit_code"] == 0
-                assert all(name not in job_launches[-1][2] for overrides in expected_overrides for name in overrides)
+                if not focused:
+                    job = await job_request("start", argv=expected_argv[0], cwd=str(lease.path), tier=expected_tier)
+                    assert (await job_request("wait", id=job["id"], timeout=10))["exit_code"] == 0
+                    assert all(name not in job_launches[-1][2] for overrides in expected_overrides for name in overrides)
             signal = 'WORKLINK_COMPLETE: {"complete":true,"acceptance_criteria":["fixed"],"pending_work":[]}'
             state.messages.append({
                 "id": "msg_result", "type": "assistant", "time": {"created": 2}, "agent": "build",
