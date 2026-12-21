@@ -1293,8 +1293,8 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     )
     claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
 
-    async def drain():
-        return await pr_publish.drain(runtime, claims=claims, cap=2, controller_identity={"pid": 1})
+    async def drain(*, cap=2):
+        return await pr_publish.drain(runtime, claims=claims, cap=cap, controller_identity={"pid": 1})
 
     return SimpleNamespace(home=home, origin=origin, source=source, reviewed=reviewed, order=order, provider=provider,
                            builder=builder, builds=builds, pushes=pushes, gate=gate, runtime=runtime, drain=drain,
@@ -1346,11 +1346,7 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     assert await case.drain() is None and len(case.provider.posted) == 2
 
 
-@pytest.mark.asyncio
-async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case, monkeypatch):
-    from mimir_cultivate.worklink import compute
-
-    case = publish_case
+def _queue_second_pr(case, monkeypatch):
     second = replace(case.order, order_id="delivery-2", pr_number=32, head_ref="refs/heads/fix/second")
     _sh(case.origin, "update-ref", second.head_ref, second.head_oid)
     assert ownership.admit_or_attach(
@@ -1366,6 +1362,15 @@ async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case
         return live
 
     monkeypatch.setattr(case.provider, "live_pr", read_pr)
+    return second
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import compute
+
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
     prepare = compute.prepare_pr_remediation_leaf
 
     def prepare_leaf(order, checkout, **kwargs):
@@ -1385,6 +1390,114 @@ async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case
     assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
     assert ledger["prs"][f"{_SLUG}#32"]["result"] == {"refused": "builder_incomplete"}
     assert not case.pushes
+
+
+def _unreleased_builder(case):
+    from mimir_cultivate.worklink.compute import ComputeCleanupError, LaunchHandle
+
+    handle = LaunchHandle("opencode_daemon", "ses_retained", opencode_session_id="ses_retained",
+                          launch_generation="daemon-generation")
+
+    def build(work, prepared):
+        if prepared.spec.issue_id != case.order.pr_number:
+            return False
+        (work / "app.py").write_text("value = 30\n")
+        _sh(work, "commit", "-qam", "Retained repair")
+        raise ComputeCleanupError(handle, "session release timed out")
+
+    case.builder.hook = build
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_drain_continues_after_builder_cleanup_failure(publish_case, monkeypatch, caplog):
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
+    _unreleased_builder(case)
+
+    assert await case.drain(cap=1) == "refused:builder_incomplete"
+    first_build, second_build = case.builds
+    assert (first_build.spec.issue_id, second_build.spec.issue_id) == (case.order.pr_number, second.pr_number)
+    retained = first_build.spec.local_checkout
+    assert _sh(retained, "show", "HEAD:app.py") == "value = 30"
+    assert not second_build.spec.local_checkout.exists()
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and "builder_cleanup_unverified" in caplog.text
+    assert case.pushes == [] and case.gate.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_checkout", [False, True])
+async def test_pr_remediation_drain_rebuilds_only_after_retained_session_recovery(
+    publish_case, monkeypatch, replaced_checkout,
+):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    case = publish_case
+    handle = _unreleased_builder(case)
+    assert await case.drain() == "builder_cleanup_unverified"
+    [original] = case.builds
+    retained = original.spec.local_checkout
+    retained_commit = _sh(retained, "rev-parse", "HEAD")
+    assert case.row()["phase"] == "builder_cleanup_unverified" and not case.pushes
+
+    releases = []
+    quiescent = False
+
+    async def release(client, operation, payload):
+        releases.append((operation, payload, client.path_checkout, client.issue_id, client.attempt))
+        if not quiescent:
+            return {"session_failure": {"operation": "session_cancel", "error_type": "CancellationUnverified",
+                                        "message": "worker tree is still active"}}
+        return {"released": True}
+
+    monkeypatch.setattr(WorkerClient, "_session_rpc", release)
+    case.builder.hook = None
+    key = f"{_SLUG}#31"
+    with pr_publish.owner_lock(case.home, key) as held:
+        assert held
+        assert await case.drain() is None
+        assert not releases
+    if replaced_checkout:
+        displaced = retained.rename(retained.with_name("displaced"))
+        retained.mkdir()
+
+    # A second drain may have scanned this owner while its builder was still
+    # running, then acquired the lock after the cleanup failure was recorded.
+    read_ledger = pr_publish.read_pr_ledger
+    stale = read_ledger(case.home)
+    stale["prs"][key].update(phase="running", slot=True, result=None)
+    snapshots = iter([stale])
+
+    def read_stale_once(home):
+        return next(snapshots, None) or read_ledger(home)
+
+    with monkeypatch.context() as overlap:
+        overlap.setattr(pr_publish, "read_pr_ledger", read_stale_once)
+        assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified"
+    assert case.builds == [original] and not case.pushes and retained.is_dir()
+    release_call = ("session_release", {"generation": handle.launch_generation,
+                                        "opencode_session_id": handle.opencode_session_id},
+                    retained, case.order.pr_number, original.spec.attempt)
+    assert releases == ([] if replaced_checkout else [release_call])
+    if replaced_checkout:
+        retained.rmdir()
+        displaced.rename(retained)
+    assert _sh(retained, "rev-parse", "HEAD") == retained_commit
+
+    quiescent = True
+    assert await case.drain() == "parked_ci"
+    assert releases[-1] == release_call
+    _, rebuilt = case.builds
+    assert rebuilt.spec.local_checkout != retained and not retained.exists()
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+    assert len(case.pushes) == len(case.gate.commands) == 1
 
 
 @pytest.mark.asyncio
@@ -1677,7 +1790,7 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
     # Editable ordinary state cannot stand in for the protected record.
     (case.home / "state/worklink").mkdir(parents=True, exist_ok=True)
     (case.home / "state/worklink/pr-publish.json").write_text(json.dumps({"phase": "terminal"}))
-    recovered = pr_publish.recover_orphaned_owners(case.runtime)
+    recovered = await pr_publish.recover_orphaned_owners(case.runtime)
     row = case.row()
     if observed == "candidate" and gate is None:
         # A confirmed CAS without its gate evidence cannot be reported: it waits.
@@ -1707,7 +1820,7 @@ async def test_pr_remediation_publish_live_owner_is_not_recovered(publish_case):
         controller_identity={"pid": 2})
     with pr_publish.owner_lock(case.home, f"{_SLUG}#31") as held:
         assert held
-        assert pr_publish.recover_orphaned_owners(case.runtime) == []
+        assert await pr_publish.recover_orphaned_owners(case.runtime) == []
     assert case.row()["phase"] == "running" and row["launch_generation"] == 1
 
 
@@ -3016,7 +3129,7 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
         land()
         if when.startswith("after_an_unknown"):
             # Recovery resolves the resumed send's record (observed alone: a later push would also readmit CI).
-            assert pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+            assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
         else:
             assert await case.drain() == "parked_ci"
         generations = 2 if when.startswith("after_an_unknown") else 3

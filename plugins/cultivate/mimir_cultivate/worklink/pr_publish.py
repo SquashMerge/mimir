@@ -60,13 +60,14 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Protocol
 
 from .pr_ownership import (
-    PRControlError, pr_control_directory, pr_ledger_transaction, read_pr_ledger, try_arm_pr, update_pr_owner,
+    BUILDER_CLEANUP_UNVERIFIED, PRControlError, pr_control_directory, pr_ledger_transaction,
+    read_pr_ledger, try_arm_pr, update_pr_owner,
 )
 
 MAX_GENERATIONS = 3
@@ -92,6 +93,10 @@ class PRPublishDeferred(RuntimeError):
 
 class _EffectRefused(PRPublishDeferred):
     """The provider refused this repair's own effect: retried, and charged to the budget."""
+
+
+class _BuilderCleanupPending(Exception):
+    """The protected owner is waiting for verified session release."""
 
 
 class PRPublishRefused(RuntimeError):
@@ -126,6 +131,7 @@ class PRPublishRuntime:
     home: Path
     provider: PRPublishProvider
     backend: Any
+    # A return certifies cleanup, even when the builder did not report completion.
     builder: Callable[[Any], Awaitable[bool]]
     gate_compute: Any
     origin_url: str
@@ -279,8 +285,8 @@ def _key_parts(key: str) -> tuple[str, int]:
     return repo, int(number)
 
 
-def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
-    """Recover running/publishing owners whose process died, from protected state only.
+async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
+    """Recover interrupted owners, from protected state only.
 
     A recorded send (a push or an update-branch) is resolved by ``_resolve_send``:
     - one that landed is finished from its protected record: one report with
@@ -293,17 +299,28 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     - anything inconclusive (or a report that cannot be confirmed yet) stays
       ``publishing`` and is observed again next cycle.
     A running owner never sent anything and readmits, without charge.
+    A builder with unverified cleanup waits for release of its exact session
+    before it can readmit and rebuild.
     """
+    phases = {"running", "publishing", BUILDER_CLEANUP_UNVERIFIED}
     recovered = []
     for key, row in read_pr_ledger(runtime.home)["prs"].items():
-        if row["owner_kind"] != "pr" or row["phase"] not in {"running", "publishing"}:
+        if row["owner_kind"] != "pr" or row["phase"] not in phases:
             continue
         with owner_lock(runtime.home, key) as held:
             if not held:
                 continue  # A live generation still owns it.
+            # An earlier "running" snapshot must not readmit a generation
+            # that recorded an unverified cleanup before we acquired its lock.
+            row = read_pr_ledger(runtime.home)["prs"].get(key)
+            if row is None or row["owner_kind"] != "pr" or row["phase"] not in phases:
+                continue
             cas = row.get("cas") or {}
             try:
-                if row["phase"] == "publishing" and cas.get("expected"):
+                if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
+                    if not await _recover_builder_cleanup(runtime, key, row):
+                        continue
+                elif row["phase"] == "publishing" and cas.get("expected"):
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
                     outcome, cas = _resolve_send(gen, cas)
@@ -331,6 +348,42 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     return recovered
 
 
+async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> bool:
+    """Release the original session before allowing a fresh checkout to build."""
+    from .checkout import ExactPRCheckout
+    from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
+
+    try:
+        pending = row["result"]["builder_cleanup"]
+        record = pending["checkout"]
+        checkout = ExactPRCheckout(**{
+            **record, "path": Path(record["path"]), "repo": Path(record["repo"]),
+            "boundary": tuple(tuple(identity) for identity in record["boundary"]),
+        })
+        handle = LaunchHandle(**pending["handle"])
+        # Rebind only to the original allocation. Opening checks identity and
+        # does not inspect or modify the builder's files.
+        os.close(checkout.open())
+        compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
+        compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
+        # Release either proves quiescence now or checks the executor's durable
+        # retirement witness if the earlier release succeeded without replying.
+        await compute.cleanup(handle)
+    except Exception as exc:
+        log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
+        return False
+
+    # Commit the retry before removing the checkout on which release depends.
+    # A crash between these steps leaves a quiescent checkout and a rebuild
+    # queued on a new generation/sequence, with no need to release it again.
+    _readmit(runtime, key, row)
+    try:
+        checkout.retire()
+    except (OSError, RuntimeError, ValueError) as exc:
+        log.warning("Could not retire released PR builder checkout %s (%s)", checkout.path, type(exc).__name__)
+    return True
+
+
 def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False) -> None:
     """Return an owner to the shared FIFO; the next arm takes a new (fencing) generation.
 
@@ -338,8 +391,12 @@ def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = F
     provider outage or other system failure is simply retried on a later cycle.
     """
     repo, number = _key_parts(key)
+    updates = {}
+    if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
+        result = {name: value for name, value in row["result"].items() if name != "builder_cleanup"}
+        updates["result"] = result or None
     update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
-                    generation=row["launch_generation"], phase="queued", charge=charge)
+                    generation=row["launch_generation"], phase="queued", charge=charge, **updates)
 
 
 def arm_next_pr(runtime: PRPublishRuntime, *, claims: Any, cap: int,
@@ -621,7 +678,7 @@ async def _build(
     builder resolves that merge first, and the candidate must contain it.
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
-    from .compute import cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
     from .safe_git import ControllerGitPublication
 
     runtime = gen.runtime
@@ -632,6 +689,7 @@ async def _build(
         reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
         extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
     )
+    safe_to_retire = True  # No builder admitted yet.
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -649,7 +707,19 @@ async def _build(
             # controller configuration; report only the exception class.
             log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
             raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
-        complete = await runtime.builder(prepared)
+        safe_to_retire = False
+        try:
+            complete = await runtime.builder(prepared)
+        except ComputeCleanupError as exc:
+            pending = {
+                "checkout": {**asdict(checkout), "path": str(checkout.path), "repo": str(checkout.repo)},
+                "handle": asdict(exc.handle),
+            }
+            log.warning("%s for %s; retained checkout %s: %s",
+                        BUILDER_CLEANUP_UNVERIFIED, gen.key, checkout.path, exc)
+            gen.update(BUILDER_CLEANUP_UNVERIFIED, result={**(gen.row["result"] or {}), "builder_cleanup": pending})
+            raise _BuilderCleanupPending from exc
+        safe_to_retire = True  # A builder return includes successful cleanup.
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
         except RuntimeError as exc:
@@ -668,7 +738,8 @@ async def _build(
             target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
             publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
     finally:
-        checkout.retire()
+        if safe_to_retire:
+            checkout.retire()
     _resolve(gen.mirror, candidate)
     if candidate == start:
         raise PRPublishRefused("no_change", "the builder made no change")
@@ -1234,6 +1305,8 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         else:
             raise PRPublishDeferred("the PR head or base kept moving; the bounded race is exhausted")
         return _finish(gen, cas)
+    except _BuilderCleanupPending:
+        return BUILDER_CLEANUP_UNVERIFIED
     except PRPublishRefused as exc:
         if gen.priors and (landed := _landed_prior(gen)) is not None:
             return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
@@ -1345,7 +1418,7 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     from .autonomy import make_claims, worklink_defaults
     from .backends.opencode import OpenCodeBackend
     from .backends.registry import BackendRegistry, WorklinkConfig
-    from .compute import LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
+    from .compute import ComputeCleanupError, LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
     from .identities import get_identities
 
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -1362,7 +1435,12 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
         try:
             result = await compute.wait(handle, prepared.spec.timeout_s)
         finally:
-            await compute.cleanup(handle)
+            try:
+                await compute.cleanup(handle)
+            except ComputeCleanupError:
+                raise
+            except Exception as exc:
+                raise ComputeCleanupError(handle, type(exc).__name__) from exc
         return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
@@ -1391,8 +1469,8 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI, and skip failed preparations."""
-    recover_orphaned_owners(runtime)
+    """One ready-queue kick: recover, observe parked CI, and skip isolated builder failures."""
+    await recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
     outcome = None
     while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)) is not None:
@@ -1401,6 +1479,6 @@ async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_
             if not held:
                 break
             outcome = await run_generation(runtime, key, row)
-        if outcome != "refused:builder_preparation_failed":
+        if outcome not in {"refused:builder_preparation_failed", BUILDER_CLEANUP_UNVERIFIED}:
             break
     return outcome

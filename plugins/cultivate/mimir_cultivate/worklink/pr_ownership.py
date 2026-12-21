@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 LEDGER = "pr-remediation-v1.json"
 _LOCK = "pr-control.lock"
 _REPO = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
-_PHASES = {"queued", "running", "publishing", "parked_ci", "terminal"}
+BUILDER_CLEANUP_UNVERIFIED = "builder_cleanup_unverified"
+_PHASES = {"queued", "running", "publishing", "parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
 _CLASSES = {"issue", "pr"}
 _MAX_STATE_BYTES = 32 * 1024 * 1024
 
@@ -366,9 +367,9 @@ def _validate_ledger(state: Any) -> None:
                 or (row["owner_kind"] == "pr") != isinstance(row["order"], dict)
                 or (row["phase"] == "queued") != (row["ready_sequence"] is not None)):
             raise PRControlError("invalid protected PR record")
+        if row["phase"] in {"queued", BUILDER_CLEANUP_UNVERIFIED} and row["owner_kind"] != "pr":
+            raise PRControlError("invalid protected PR owner kind")
         if row["phase"] == "queued":
-            if row["owner_kind"] != "pr":
-                raise PRControlError("invalid queued PR owner")
             sequence(row["ready_sequence"])
         if (_canonical_repo(row["head_repo"]) != row["head_repo"]
                 or not row["head_ref"].startswith("refs/heads/")):
@@ -1049,7 +1050,8 @@ def update_pr_owner(
     # missing proof, a recovered crash or red CI); the next arm bumps the
     # generation, so a stale process cannot keep acting on the old one.
     transitions = {
-        "running": {"running", "publishing", "parked_ci", "queued", "terminal"},
+        "running": {"running", "publishing", "parked_ci", "queued", "terminal", BUILDER_CLEANUP_UNVERIFIED},
+        BUILDER_CLEANUP_UNVERIFIED: {"queued"},
         "publishing": {"publishing", "parked_ci", "queued", "terminal"},
         "parked_ci": {"parked_ci", "queued", "terminal"},
     }
@@ -1065,7 +1067,7 @@ def update_pr_owner(
             raise PRControlError("PR generation is no longer owned")
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
             raise PRControlError("cannot park without a protected CI checkpoint")
-        freed = row["slot"] and phase in {"parked_ci", "terminal"}
+        freed = row["slot"] and phase in {"parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
         row.update(updates, phase=phase, slot=phase in {"running", "publishing"})
         if charge:
             row["charged"] += 1
