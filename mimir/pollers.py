@@ -99,7 +99,8 @@ from .background_io import run_in_pool
 from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, NamedTuple
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from .plugins.registry import PolicyRegistry
@@ -717,6 +718,7 @@ class GithubPRReviewBinding:
     source_stale: bool = False
     delivery_transport: str | None = None
     checkout_deferred: bool = False
+    cleared_blocking_reviews: bool = False
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -757,6 +759,119 @@ def github_feedback_locator(item: dict) -> tuple[str, int] | None:
 _PR_REFUSAL_NOTICES_FILE = ".pr-remediation-refusals.json"
 _PR_REFUSAL_NOTICE_LIMIT = 1024
 _pr_refusal_notice_lock = threading.Lock()
+
+
+_PR_TRIAGE_PRESENTATIONS_FILE = ".pr-triage-presentations.json"
+_PR_TRIAGE_RECHECK_SECONDS = 24 * 60 * 60
+_PR_TRIAGE_PRESENTATION_LIMIT = 4096
+_pr_triage_presentations_lock = threading.Lock()
+_pr_triage_enqueuing: set[tuple[Path, str, str]] = set()
+
+
+class _PrTriagePresentation(NamedTuple):
+    fingerprint: str
+    timestamp: float  # Accepted enqueue time until a successful outcome supplies its completion time.
+    pending_turn: str | None
+
+
+def pr_triage_presentation_source(repo: str, number: int, kind: str, feedback_id: int | None = None) -> str:
+    return hashlib.sha256(json.dumps((repo.casefold(), number, kind, feedback_id)).encode()).hexdigest()
+
+
+def read_pr_triage_presentations(persist_dir: Path) -> dict[str, _PrTriagePresentation]:
+    """Read the bounded advisory presentation cache, never delivery authority."""
+    limit = _PR_TRIAGE_PRESENTATION_LIMIT * 256
+    try:
+        fd = os.open(
+            persist_dir / _PR_TRIAGE_PRESENTATIONS_FILE,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+        try:
+            raw = os.read(fd, limit + 1)
+        finally:
+            os.close(fd)
+        stored = json.loads(raw) if len(raw) <= limit else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(stored, dict) or len(stored) > _PR_TRIAGE_PRESENTATION_LIMIT:
+        return {}
+    now = time.time()
+    return {
+        key: _PrTriagePresentation(*row) for key, row in stored.items()
+        if re.fullmatch(r"[0-9a-f]{64}", key)
+        and isinstance(row, list) and len(row) == 3
+        and isinstance(row[0], str) and re.fullmatch(r"[0-9a-f]{64}", row[0])
+        and type(row[1]) in (int, float) and now - 2 * _PR_TRIAGE_RECHECK_SECONDS < row[1] <= now
+        and (row[2] is None or isinstance(row[2], str) and len(row[2]) <= 128)
+    }
+
+
+def _update_pr_triage_presentations(
+    persist_dir: Path, updates: dict[str, _PrTriagePresentation | None],
+    *, expected: dict[str, _PrTriagePresentation] | None = None,
+) -> None:
+    with _pr_triage_presentations_lock:
+        records = read_pr_triage_presentations(persist_dir)
+        for key, row in updates.items():
+            if expected is not None and records.get(key) != expected.get(key):
+                continue  # A concurrent fire has already offered newer evidence.
+            if expected is None and row is not None and key in records and records[key].timestamp > row.timestamp:
+                continue
+            if row is None:
+                records.pop(key, None)
+            else:
+                records[key] = row
+        newest = sorted(records, key=lambda key: records[key].timestamp, reverse=True)
+        try:
+            atomic_write_json(
+                persist_dir / _PR_TRIAGE_PRESENTATIONS_FILE,
+                {key: records[key] for key in newest[:_PR_TRIAGE_PRESENTATION_LIMIT]}, indent=None,
+            )
+        except OSError as exc:
+            log.warning("Could not save PR triage presentations (%s)", type(exc).__name__)
+
+
+def _reconcile_pr_triage_presentations(
+    persist_dir: Path, channel_id: str, events_path: Path | None,
+) -> dict[str, _PrTriagePresentation]:
+    records = read_pr_triage_presentations(persist_dir)
+    pending: dict[str, list[str]] = {}
+    for key, row in records.items():
+        if row.pending_turn is not None:
+            pending.setdefault(row.pending_turn, []).append(key)
+    if not pending or events_path is None:
+        return records
+    oldest = min(row.timestamp for row in records.values() if row.pending_turn is not None)
+    updates = {}
+    for outcome in poller_recovery._read_outcomes_since(
+        events_path, channel_id, datetime.fromtimestamp(oldest, tz=timezone.utc).isoformat(),
+        additional_types=("poller_delivery_stale_dropped",),
+    ):
+        source_id = outcome.get("source_id")
+        keys = pending.get(source_id, ()) if isinstance(source_id, str) else ()
+        finished = poller_recovery._parse_iso(outcome.get("timestamp"))
+        completed = (
+            outcome["type"] == "turn_completed"
+            and outcome.get("attempt_disposition") != "exempt_hard_refusal"
+        )
+        for key in keys:
+            if finished is not None and completed:
+                updates[key] = _PrTriagePresentation(records[key].fingerprint, finished.timestamp(), None)
+            else:
+                updates[key] = None
+    if updates:
+        _update_pr_triage_presentations(persist_dir, updates, expected=records)
+        return read_pr_triage_presentations(persist_dir)
+    return records
+
+
+def _pr_triage_repeat(
+    record: _PrTriagePresentation | None, fingerprint: str, now: float,
+) -> bool:
+    return (
+        record is not None and record.fingerprint == fingerprint
+        and now - record.timestamp < _PR_TRIAGE_RECHECK_SECONDS
+    )
 
 
 def _pr_refusal_source_key(
@@ -4188,6 +4303,89 @@ async def run_poller(
     # Phase 3: assemble + dispatch each batch as one AgentEvent.
     event_count = 0
     rejected_count = 0
+    triage_presentations: dict[str, _PrTriagePresentation] | None = None
+    review_rechecks = []
+
+    async def acknowledge_producer(keys: list[object]) -> None:
+        for key in keys:
+            await asyncio.to_thread(_write_delivery_receipt, persist_dir, key)
+
+    async def dispatch_batch(
+        event: AgentEvent, enqueued_at: str, batch_idx: int,
+        remediation_receipt: tuple[str, str] | None, producer_keys: list[object],
+        fingerprints: dict[str, str], review_only_batch: bool,
+    ) -> None:
+        nonlocal event_count, rejected_count
+        bound = bool(event.repo_pr_action_scope)
+        started = time.time()
+        claims = {(persist_dir, key, version) for key, version in fingerprints.items()}
+        busy = claims & _pr_triage_enqueuing
+        claims -= busy
+        _pr_triage_enqueuing.update(claims)
+        try:
+            if review_only_batch and fingerprints:
+                # Reserve before the read: an overlapping fire can be between
+                # dispatcher acceptance and persistence. A daily recheck may
+                # also have waited until other batches were dispatched.
+                current = await asyncio.to_thread(read_pr_triage_presentations, persist_dir)
+                if all(
+                    (persist_dir, key, version) in busy
+                    or _pr_triage_repeat(current.get(key), version, started)
+                    for key, version in fingerprints.items()
+                ):
+                    return
+            accepted = await enqueue_for_delivery(event)
+            if accepted and fingerprints and triage_presentations is not None:
+                updates = {
+                    key: _PrTriagePresentation(version, started, event.source_id)
+                    for key, version in fingerprints.items()
+                }
+                await asyncio.to_thread(_update_pr_triage_presentations, persist_dir, updates)
+                triage_presentations.update(updates)
+        except Exception as exc:  # noqa: BLE001
+            if not bound:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
+            await log_event(
+                "poller_enqueue_error", poller=poller.name,
+                error=f"{type(exc).__name__}: {exc}", batch_index=batch_idx,
+            )
+            return
+        finally:
+            _pr_triage_enqueuing.difference_update(claims)
+
+        if accepted:
+            event_count += 1
+            if not bound:
+                await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
+        else:
+            rejected_count += 1
+        if remediation_receipt is not None:
+            try:
+                await asyncio.to_thread(
+                    pr_review_backend.acknowledge_remediation_delivery,
+                    Path(env["MIMIR_HOME"]), remediation_receipt, accepted=accepted,
+                )
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                if accepted:
+                    return
+        if accepted:
+            await acknowledge_producer(producer_keys)
+        else:
+            if not bound:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
+            preview = (
+                {"prompt_chars": len(event.content)} if poller.trust_source == "tracker"
+                else {"prompt_preview": _redact_poller_env_values(
+                    event.content, env, explicit_env_redact_keys,
+                )[:POLLER_REJECTION_PREVIEW_CHARS]}
+            )
+            await log_event("poller_event_rejected", poller=poller.name, batch_index=batch_idx, **preview)
+
     # One immutable principal serves every batch of this fire.
     service_principal = f"service:{authority.canonical}"
     tracker_budget = _TrackerAttestationBudget(
@@ -4214,8 +4412,6 @@ async def run_poller(
         channel_id = poller.channel_id()
         item_labels = InformationFlowLabels()
         attestation_deferred = False
-        review_bindings: list[GithubPRReviewBinding] = []
-        review_presentations: list[str] = []
         deliverable_items = []
         remediation_batch = False
         protected_delivery = False
@@ -4354,8 +4550,8 @@ async def run_poller(
                                 "Use worklink_run with pr_remediation to settle this candidate after triage. "
                                 + presentation
                             )
-                        review_bindings.append(binding)
-                        review_presentations.append(presentation)
+                        item["review_binding"] = binding
+                        item["review_presentation"] = presentation
                         item_extras.update(
                             repo=binding.head.repo, number=binding.head.number,
                             head_sha=binding.head.head_sha, head_repo=binding.head.head_repo,
@@ -4405,21 +4601,63 @@ async def run_poller(
         if not batch:
             continue
 
-        async def acknowledge_producer() -> None:
+        producer_keys = []
+        if not any("review_binding" in item for item in batch) or protected_delivery or complete_discovery:
             for item in batch:
                 extras = item["extras"]
-                await asyncio.to_thread(
-                    _write_delivery_receipt, persist_dir,
-                    item.get("producer_delivery_key", extras.get("delivery_key")),
-                )
+                producer_keys.append(item.get("producer_delivery_key", extras.get("delivery_key")))
                 hint_key = extras.get("triage_hint_key")
                 if ((protected_delivery or complete_discovery) and isinstance(hint_key, str)
                         and re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", hint_key)):
-                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, hint_key)
+                    producer_keys.append(hint_key)
 
         if duplicate_delivery:
-            await acknowledge_producer()
+            await acknowledge_producer(producer_keys)
             continue
+
+        fingerprints = {}
+        recheck_count = 0
+        retained = []
+        # A mixed batch keeps its established rendering and attestation.
+        # Suppressing its scoped item could expose previously withheld prose.
+        review_only_batch = all(
+            "review_binding" in item and item["review_binding"].candidate_id is None for item in batch
+        )
+        for item in batch:
+            if review_only_batch:
+                binding = item["review_binding"]
+                version = await run_in_pool(
+                    _ATTESTATION_POOL, review_in_fire, pr_review_backend.review_only_presentation_version,
+                    binding, env.get("GITHUB_TOKEN", ""),
+                )
+                if version is not None:
+                    if triage_presentations is None:
+                        triage_presentations = await asyncio.to_thread(
+                            _reconcile_pr_triage_presentations, persist_dir, channel_id, _events_path,
+                        )
+                    head = binding.head
+                    source = pr_triage_presentation_source(
+                        head.repo, head.number, binding.event_type, binding.feedback_id,
+                    )
+                    fingerprint = hashlib.sha256(json.dumps((
+                        source, head.head_sha, head.head_repo, head.head_ref, binding.base_ref, binding.base_sha,
+                        version,
+                    )).encode()).hexdigest()
+                    last = triage_presentations.get(source)
+                    if (
+                        fingerprints.get(source) == fingerprint
+                        or _pr_triage_repeat(last, fingerprint, time.time())
+                    ):
+                        continue
+                    recheck_count += last is not None and last.fingerprint == fingerprint
+                    fingerprints[source] = fingerprint
+            retained.append(item)
+        if not retained:
+            await acknowledge_producer(producer_keys)
+            continue
+        batch = retained
+        review_bindings = tuple(item["review_binding"] for item in batch if "review_binding" in item)
+        review_presentations = [item["review_presentation"] for item in batch if "review_presentation" in item]
 
         content = _render_batch(poller.name, batch, batch_idx, len(batches))
         cuts = []
@@ -4472,6 +4710,11 @@ async def run_poller(
         if poller.deliver:  # chainlink #508 — raw value; resolved at turn time
             extra["deliver"] = poller.deliver
 
+        source_id = f"{POLLER_CHANNEL_PREFIX}{poller.name}:{fire_ts_ms}:batch:{batch_idx}"
+        if fingerprints:
+            # The cache consumes this exact outcome, even for concurrent fires
+            # that started in the same millisecond.
+            source_id += f":{uuid4().hex}"
         event = AgentEvent(
             trigger="poller",
             channel_id=channel_id,
@@ -4483,7 +4726,7 @@ async def run_poller(
                 ] if review_presentations else content
             ),
             source="poller",
-            source_id=f"{POLLER_CHANNEL_PREFIX}{poller.name}:{fire_ts_ms}:batch:{batch_idx}",
+            source_id=source_id,
             extra=_redact_poller_payload(extra, env, explicit_env_redact_keys),
             # Stamp provenance before recovery stashes the event. Retries now
             # round-trip the exact service label instead of rebuilding it from
@@ -4498,77 +4741,19 @@ async def run_poller(
                 persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
             )
             continue
-        # Stash the plain event here, not this live server carrier. Recovery
-        # replays cannot consume the carrier even on a different enqueue path.
-        delivery_event = dataclasses.replace(
-            event, repo_pr_action_scope=tuple(review_bindings),
-        ) if review_bindings else event
-        try:
-            accepted = await enqueue_for_delivery(delivery_event)
-        except Exception as exc:  # noqa: BLE001
-            if not review_bindings:
-                await poller_recovery.stash_enqueued_event(
-                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-                )
-            await log_event(
-                "poller_enqueue_error",
-                poller=poller.name,
-                error=f"{type(exc).__name__}: {exc}",
-                batch_index=batch_idx,
-            )
-            continue
-        if accepted:
-            event_count += 1
-            if not review_bindings:
-                await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
-            if remediation_receipt is not None:
-                try:
-                    await asyncio.to_thread(
-                        pr_review_backend.acknowledge_remediation_delivery,
-                        Path(env["MIMIR_HOME"]), remediation_receipt,
-                    )
-                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
-                    continue
-            if not review_bindings or protected_delivery or complete_discovery:
-                await acknowledge_producer()
+        # Only unbound events may be stashed for recovery.
+        delivery_event = dataclasses.replace(event, repo_pr_action_scope=review_bindings) if review_bindings else event
+        dispatch = (
+            delivery_event, enqueued_at, batch_idx,
+            remediation_receipt, producer_keys, fingerprints, len(fingerprints) == len(batch),
+        )
+        if recheck_count == len(batch):
+            review_rechecks.append(dispatch)
         else:
-            rejected_count += 1
-            if remediation_receipt is not None:
-                try:
-                    await asyncio.to_thread(
-                        pr_review_backend.acknowledge_remediation_delivery,
-                        Path(env["MIMIR_HOME"]), remediation_receipt, accepted=False,
-                    )
-                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
-            if not review_bindings:
-                await poller_recovery.stash_enqueued_event(
-                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-                )
-            # Back-pressure observability: when the dispatcher refuses
-            # an event (queue cap hit, channel saturated, etc.) record
-            # it so the events_emitted vs events_rejected gap on
-            # poller_complete is grep-able. Truncated preview keeps
-            # events.jsonl small for chatty pollers.
-            if poller.trust_source == "tracker":
-                await log_event(
-                    "poller_event_rejected",
-                    poller=poller.name,
-                    prompt_chars=len(content),
-                    batch_index=batch_idx,
-                )
-            else:
-                await log_event(
-                    "poller_event_rejected",
-                    poller=poller.name,
-                    prompt_preview=_redact_poller_env_values(
-                        content,
-                        env,
-                        explicit_env_redact_keys,
-                    )[:POLLER_REJECTION_PREVIEW_CHARS],
-                    batch_index=batch_idx,
-                )
+            await dispatch_batch(*dispatch)
+
+    for dispatch in review_rechecks:
+        await dispatch_batch(*dispatch)
 
     # ``events_emitted`` counts AgentEvents enqueued (= batches that
     # the dispatcher accepted). Pre-batching it counted parsed JSONL
