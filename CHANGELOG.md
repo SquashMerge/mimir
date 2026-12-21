@@ -8,6 +8,12 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc39] — 2026-12-21
+
+- Let Worklink remediate outstanding changes requests using sampled live PR base tips when GitHub's recorded PR base SHA lags the branch (#2467).
+
+- Fix Worklink PR remediation for suites with per-leg environments, and keep the PR drain moving when one builder cannot be prepared (#2468).
+
 ## [1.0.0rc38] — 2026-12-20
 
 - Fix PR remediation stalling on Worklink-authored PRs with no live job. An `attach_only` decision for a PR that no Worklink job owns now returns a distinct, attested refusal telling the agent to settle the same candidate with `code_change`, and the triage presentation and github-poller skill say so up front. Genuine binding conflicts keep the generic deferral.
