@@ -305,12 +305,13 @@ async def service(tmp_path, monkeypatch, scheduler_key):
     # Own the scheduler namespace too; ambient builders are not test fixtures.
     monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: scheduler_key)
 
-    async def start(*, policy=None, environment=None, deadline_s=60, session=None):
+    async def start(*, policy=None, environment=None, deadline_s=60, session=None, configured_steps=None):
         sid = session or f"ses_test{len(references)}"
         env = {"PATH": os.environ["PATH"], "HOME": str(home), **(environment or {})}
         values = await jobs.start_service(
             tmp_path / "controller.json", sid, policy=policy or [f"{sys.executable} *"],
             checkout=tmp_path, environment=env, deadline_ms=int((time.time() + deadline_s) * 1000),
+            configured_steps=configured_steps,
         )
         reference = read_json(jobs.reference_path(tmp_path / "controller.json", sid),
                               uid=os.geteuid(), mode=0o600)
@@ -698,6 +699,45 @@ async def test_worklink_job_original_policy_not_client_environment(service, tmp_
     assert process.returncode == 1
     assert b"refused" in stderr and not stdout
     assert not (await jobs.rpc(reference, "active"))["active"]
+
+
+@pytest.mark.parametrize("value", [None, "large"])
+def test_pr_remediation_configured_job_refuses_runtime_environment(value):
+    with pytest.raises(ValueError, match="ordinary job environment for MIMIR_HEAVY_TIER"):
+        jobs.validate_configured_job_environment({"MIMIR_HEAVY_TIER": value}, {})
+
+
+def test_pr_remediation_configured_job_refuses_controller_home():
+    from mimir_cultivate.worklink.compute import ComputeLaunchError
+
+    with pytest.raises(ComputeLaunchError, match="refers to controller home"):
+        jobs.validate_configured_job_environment({"RUSTUP_HOME": "/home/mimir/.rustup"}, {})
+
+
+async def test_pr_remediation_configured_job_cli_runs_bound_step(service, tmp_path):
+    argv = [sys.executable, "-c", "import os; print(os.environ['MIMIR_PLUGINS'])"]
+    _, reference, values = await service(configured_steps={
+        "1": {"argv": argv, "tier": "medium", "environment": {"MIMIR_PLUGINS": "cultivate"}},
+        "2": {"argv": ["/bin/false"], "tier": "medium", "environment": {}},
+        "3": {"argv": argv, "tier": "medium", "environment": {"PATH": "/conflicting-path"}},
+    })
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs", "start-step", "1",
+        cwd=tmp_path, env={**os.environ, **values}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    assert process.returncode == 0, stderr.decode()
+    result = await done(reference, json.loads(stdout)["id"])
+    assert result["exit_code"] == 0 and result["log"] == "cultivate"
+    job = await jobs.rpc(reference, "start-step", step="1", environment={"MIMIR_PLUGINS": "core"})
+    result = await done(reference, job["id"])
+    assert result["exit_code"] == 0 and result["log"] == "cultivate"
+    # The client cannot supply replacement argv or environment for a step.
+    with pytest.raises(ValueError, match="refused"):
+        await jobs.rpc(reference, "start-step", step="2", argv=argv, environment={"MIMIR_PLUGINS": "core"})
+    # Check against the worker's actual ordinary environment before starting.
+    with pytest.raises(ValueError, match="refused"):
+        await jobs.rpc(reference, "start-step", step="3")
 
 
 async def test_worklink_job_cli_has_no_service_or_policy_entrypoint(service, tmp_path):

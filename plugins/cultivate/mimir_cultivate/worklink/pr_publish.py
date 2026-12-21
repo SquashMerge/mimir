@@ -52,6 +52,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -82,6 +83,7 @@ _SEQUENCE_STRIDE = 10
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
 _COMMENT_MARKER = "<!-- worklink-pr-remediation {owner} {sha} -->"
+log = logging.getLogger(__name__)
 
 
 class PRPublishDeferred(RuntimeError):
@@ -637,10 +639,16 @@ async def _build(
         limit = gen.order.ci_limit
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
-        prepared = prepare_pr_remediation_leaf(
-            order, checkout, backend=runtime.backend, home=runtime.home,
-            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
-        )
+        try:
+            prepared = prepare_pr_remediation_leaf(
+                order, checkout, backend=runtime.backend, home=runtime.home,
+                timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
+            )
+        except Exception as exc:
+            # A preparation error is local to this order. Details can contain
+            # controller configuration; report only the exception class.
+            log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
+            raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
         complete = await runtime.builder(prepared)
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
@@ -1347,15 +1355,15 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     backend = BackendRegistry(WorklinkConfig.load(home / "worklink.yaml")).get("opencode")
     if not isinstance(backend, OpenCodeBackend):
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
-    compute = OpenCodeDaemonComputeBackend(report_home=home)
 
     async def builder(prepared: Any) -> bool:
+        compute = OpenCodeDaemonComputeBackend(report_home=home)
         handle = await compute.launch(prepared.spec)
         try:
             result = await compute.wait(handle, prepared.spec.timeout_s)
         finally:
             await compute.cleanup(handle)
-        return bool(backend.interpret(prepared.work_order, result).builder_complete)
+        return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     metadata = home / ".mimir" / "cultivate" / "pr-publication"
@@ -1383,14 +1391,16 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI for free, then run one armed owner."""
+    """One ready-queue kick: recover, observe parked CI, and skip failed preparations."""
     recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
-    armed = arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)
-    if armed is None:
-        return None
-    key, row = armed
-    with owner_lock(runtime.home, key) as held:
-        if not held:
-            return None
-        return await run_generation(runtime, key, row)
+    outcome = None
+    while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)) is not None:
+        key, row = armed
+        with owner_lock(runtime.home, key) as held:
+            if not held:
+                break
+            outcome = await run_generation(runtime, key, row)
+        if outcome != "refused:builder_preparation_failed":
+            break
+    return outcome

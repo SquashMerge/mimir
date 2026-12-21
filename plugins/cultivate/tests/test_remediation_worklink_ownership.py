@@ -1347,6 +1347,47 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
 
 
 @pytest.mark.asyncio
+async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import compute
+
+    case = publish_case
+    second = replace(case.order, order_id="delivery-2", pr_number=32, head_ref="refs/heads/fix/second")
+    _sh(case.origin, "update-ref", second.head_ref, second.head_oid)
+    assert ownership.admit_or_attach(
+        case.home, _SLUG, second.pr_number, head_repo=_SLUG, head_ref=second.head_ref,
+        delivery_id=second.order_id, order=asdict(second), expires=int(time.time()) + 3600,
+    ) == "queued"
+    live_pr = case.provider.live_pr
+
+    def read_pr(repo, number):
+        live = live_pr(repo, number)
+        if number == second.pr_number:
+            live["head_ref"] = second.head_ref
+        return live
+
+    monkeypatch.setattr(case.provider, "live_pr", read_pr)
+    prepare = compute.prepare_pr_remediation_leaf
+
+    def prepare_leaf(order, checkout, **kwargs):
+        if order.pr_number == case.order.pr_number:
+            raise ValueError("bad configuration for the first PR")
+        return prepare(order, checkout, **kwargs)
+
+    monkeypatch.setattr(compute, "prepare_pr_remediation_leaf", prepare_leaf)
+    case.builder.hook = lambda *_: False
+
+    assert await case.drain() == "refused:builder_incomplete"
+    [built] = case.builds
+    assert built.work_order.issue_id == second.pr_number
+    row = case.row()
+    assert (row["phase"], row["slot"], row["result"]) == ("terminal", False, {"refused": "builder_preparation_failed"})
+    ledger = ownership.read_pr_ledger(case.home)
+    assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
+    assert ledger["prs"][f"{_SLUG}#32"]["result"] == {"refused": "builder_incomplete"}
+    assert not case.pushes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, conflict):
     case = publish_case

@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from .backends.base import WorkOrder
     from .backends.opencode import OpenCodeBackend
     from .checkout import ExactPRCheckout, PREvidenceProjection
+    from .jobs import ConfiguredJobStep
     from .worker_client import CheckoutCapability, WorkerClient
 
 
@@ -390,28 +391,6 @@ def resolve_pr_remediation_suites(order: PRRemediationOrder, *, root: Path) -> t
     return tuple(suites)
 
 
-def _pr_worker_test_environment(
-    suites: tuple[PRRemediationSuite, ...], ordinary: Mapping[str, str],
-) -> dict[str, str]:
-    from .lease_wait import AUTH_ENV, SOCKET_ENV
-
-    directives = [item.environment for suite in suites for item in suite.directives]
-    # These can be added after the initial environment projection, by the
-    # snapshot, session controller, lease relay or JobService itself.
-    runtime = {"GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY", "MIMIR_MODEL_SPEC",
-               SOCKET_ENV, AUTH_ENV, "MIMIR_HEAVY_TIER", "MIMIR_HEAVY_LOCK_HELD"}
-    additions = {}
-    for name in sorted({name for env in directives for name in env}):
-        current = ordinary.get(name)
-        values = {env.get(name, current) for env in directives}
-        if len(values) != 1 or name in runtime or (current is not None and values != {current}):
-            raise ValueError(f"configured PR suites require incompatible ordinary job environments for {name}")
-        value, = values
-        if value is not None and current is None:
-            additions[name] = value
-    return additions
-
-
 def _pr_runner_spellings(runner: str, resolved: str, *, root: Path, worker_path: str) -> Iterator[str]:
     target = Path(resolved).resolve(strict=True)
     basename = Path(runner).name
@@ -433,19 +412,22 @@ def _pr_runner_spellings(runner: str, resolved: str, *, root: Path, worker_path:
 
 
 def _pr_worker_test_commands(
-    suites: tuple[PRRemediationSuite, ...], *, allowlist: Sequence[str], root: Path, worker_path: str,
-) -> dict[str, list[dict[str, object]]]:
-    from .jobs import MAX_JOBS, command_allowed
+    suites: tuple[PRRemediationSuite, ...], *, allowlist: Sequence[str], root: Path,
+    ordinary: Mapping[str, str],
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, ConfiguredJobStep]]:
+    from .jobs import MAX_JOBS, command_allowed, validate_configured_job_environment
 
     if sum(len(suite.legs) for suite in suites) > MAX_JOBS:
         raise ValueError("configured PR suites exceed the ordinary leaf job count")
     policy = list(allowlist)
     commands: dict[str, list[dict[str, object]]] = {}
+    configured: dict[str, ConfiguredJobStep] = {}
     for suite in suites:
         steps = commands[suite.name] = []
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
+            validate_configured_job_environment(directives.environment, ordinary)
             resolved, *args = leg.command
-            for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=worker_path):
+            for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]
                 if (len(argv) > 1024 or sum(len(arg.encode()) for arg in argv) > 32768
                         or any("\x00" in arg for arg in argv) or not command_allowed(policy, argv)):
@@ -454,13 +436,22 @@ def _pr_worker_test_commands(
                 # the fixed-width token and the checkout cwd.
                 request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": leg.tier, "argv": argv}
                 if len(json.dumps(request)) <= 65536:
-                    steps.append({"name": leg.name, "argv": argv, "tier": leg.tier, "setup": leg.is_setup})
                     break
             else:
                 raise ValueError(
                     f"configured PR suite {suite.name!r} is outside the ordinary leaf shell allowlist or job limits"
                 )
-    return commands
+            step: dict[str, object] = {"name": leg.name, "tier": leg.tier, "setup": leg.is_setup}
+            if directives.environment:
+                # Keep env and argv together in the controller-to-worker request.
+                # The prompt only needs a reference; the job CLI cannot supply env.
+                step_id = str(len(configured) + 1)
+                configured[step_id] = {"argv": argv, "tier": leg.tier, "environment": dict(directives.environment)}
+                step["step"] = step_id
+            else:
+                step["argv"] = argv
+            steps.append(step)
+    return commands, configured
 
 
 @dataclass(frozen=True)
@@ -540,7 +531,7 @@ def prepare_pr_remediation_leaf(
         if order.base_update is not None or merge_base:
             raise ValueError("only PR repair merges its verified live base")
     from .backends.base import WorkOrder
-    from .backends.opencode import OpenCodeBackend, _prompt_for_order, validate_test_env
+    from .backends.opencode import OpenCodeBackend, _prompt_for_order
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
     from .daemon_sessions import session_environment
 
@@ -590,23 +581,10 @@ def prepare_pr_remediation_leaf(
     validation_home = Path("/var/lib/mimir-worklink/session-validation")
     pass_env = {name: spec.env[name] for name in spec.backend_config["pass_env"]}
     environment = session_environment(pass_env, home=validation_home, git_settings=(), credentials={})
-    additions = _pr_worker_test_environment(suites, environment)
-    if additions:
-        exports = backend.project_tool_env if backend.repository == order.repo_slug else {}
-        try:
-            validate_test_env(additions, exports)
-            environment = session_environment(
-                {**pass_env, **additions}, home=validation_home, git_settings=(), credentials={},
-            )
-        except (ValueError, ComputeLaunchError) as exc:
-            raise ValueError(f"configured PR suites cannot use the ordinary leaf test environment: {exc}") from exc
-        spec = with_worker_environment(spec, additions)
-        spec = replace(spec, backend_config={
-            **spec.backend_config, "test_env": {**pass_env, **additions},
-        })
-    commands = _pr_worker_test_commands(
-        suites, allowlist=request.shell_allowlist, root=checkout.path, worker_path=environment["PATH"],
+    commands, configured = _pr_worker_test_commands(
+        suites, allowlist=request.shell_allowlist, root=checkout.path, ordinary=environment,
     )
+    request = replace(request, configured_job_steps=configured)
     spec = replace(spec, builder_lease_credit=True, pr_remediation_checkout=checkout)
 
     wire_limit = _pr_admission_wire_limit()
@@ -721,9 +699,10 @@ def _pr_remediation_prompt(
         "Stay within the requested fix and any CI edit limit. Leave a patch in this checkout; "
         "do not stage the evidence directory, publish, push or open a PR. The controller handles publication.\n"
         f"{merge}{limit}"
-        "Use only the following configured tests from the checkout root. Run steps in order with "
-        "`worklink-job start --tier <tier> -- <argv>` and wait for each job before starting the next. "
-        "The ordinary shell allowlist and job environment still apply. "
+        "Use only the following configured tests from the checkout root. Run steps in order and wait for each job. "
+        "For a record with `step`, use `worklink-job start-step <step>`; the worker supplies that step's "
+        "command, tier and environment. For a record with `argv`, use `worklink-job start --tier <tier> -- <argv>`. "
+        "The ordinary shell allowlist still applies. "
         "An empty mapping of suites does not authorize an ad hoc command.\n"
         f"{_pr_prompt_json(commands)}\n"
         f"{_PR_TEST_REPAIR_GUIDANCE}\n"
