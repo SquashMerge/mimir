@@ -58,7 +58,7 @@ from .claims import (
     ChainlinkClaims, ClaimRecord, ClaimResult, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
     SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
     SESSION_NOT_ADMITTED_PREFIX, WORKLINK_EPIC_LABEL, record_clean_park,
-    claim_records_from_comments,
+    _LockTableUnavailable, claim_records_from_comments,
 )
 from .control import operator_stop_requested
 from .autonomy import (
@@ -3564,12 +3564,13 @@ class WorklinkRunner:
             decision = read_leaf_ci_terminal(self.home, issue_id, claim.attempt, evidence.pr_url)
             # A protected producer can corroborate the retired worker pointer
             # left behind by a crash before writing the next ordinary phase.
+            # Waiting for a slot changes only the phase of the checkpointed wait.
             previous_run = (decision or protected_checkpoint).get("previous_run")
             known_retired = retained is None or (
                 retained.attempt == claim.attempt
                 and (retained.to_json() == previous_run or (
-                    retained.handle_substrate == "controller" and retained.phase == "ci_wait"
-                    and retained == state
+                    retained.handle_substrate == "controller" and retained.phase in {"ci_wait", "ci_slot_wait"}
+                    and replace(retained, phase="ci_wait") == state
                 ))
             )
             held = claims._lock_still_held_by(claim) if protected_leaf else False
@@ -3610,6 +3611,8 @@ class WorklinkRunner:
                 )
             labels = claims._issue_labels(issue_id, strict=True)
             if _restart_state is not None:
+                if _restart_state.phase == "ci_slot_wait":
+                    _restart_state = replace(_restart_state, phase="ci_wait")
                 if (state != _restart_state or state.phase != "ci_wait"
                         or state.handle_substrate != "controller" or state.ci_deadline_at is None):
                     return refused("CI restart checkpoint does not match the retained wait")
@@ -4048,7 +4051,7 @@ class WorklinkRunner:
             execution = None
         if (execution is not None and execution.home_projection_profile != "none"
                 and execution.retained_state == "none"
-                and not (state.handle_substrate == "controller" and state.phase == "ci_wait")):
+                 and not (state.handle_substrate == "controller" and state.phase in {"ci_wait", "ci_slot_wait"})):
             reason = ("contained worker is still live; fresh attempt refused" if process_is_alive(state)
                       else "nonpersistent backend requires a fresh attempt after quiescence verification")
             return WorklinkRunResult(issue_id, state.attempt, "failed", reason=f"reattach: {reason}")
@@ -4120,7 +4123,7 @@ class WorklinkRunner:
                 incident_owner.bind(write_exc)
                 raise
         if (state.phase in {"ci_wait", "ci_slot_wait", "ci_repair"} and session_handle is not None
-                or state.phase == "ci_wait" and state.handle_substrate == "controller"):
+                or state.phase in {"ci_wait", "ci_slot_wait"} and state.handle_substrate == "controller"):
             if process_is_alive(state):
                 from .control import _mark_operator_stop
 
@@ -4134,13 +4137,13 @@ class WorklinkRunner:
                 if recovery_failure is not None:
                     return recovery_failure
             reason = "CI wait interrupted by controller restart; session cancellation verified"
-            if state.phase == "ci_wait":
+            if state.phase in {"ci_wait", "ci_slot_wait"}:
                 try:
                     resumed = await self.resume_starved_ci(issue_id, _restart_state=state)
                     if resumed.status != "refused":
                         return resumed
                     reason += ": " + (resumed.reason or "CI continuation refused")
-                except (_TransientForgeReadError, _CIStateChanged) as exc:
+                except (_TransientForgeReadError, _CIStateChanged, _LockTableUnavailable) as exc:
                     if isinstance(exc, _RateLimited):
                         _log_event("worklink_ci_rate_limited", issue_id=issue_id, attempt=state.attempt,
                                    reset_at=exc.reset_at, retry_at=exc.retry_time)
