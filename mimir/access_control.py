@@ -14902,13 +14902,14 @@ def get_provenance_from_auth_context(
     return provenance
 
 
-def saga_atom_write_provenance(auth_context: "AuthContext") -> dict[str, Any]:
-    """Attest derivation only when every input is public or exclusively the owner's."""
+def saga_atom_write_provenance(
+    auth_context: "AuthContext", labels: "InformationFlowLabels | None",
+) -> dict[str, Any]:
+    """Attest a write's live IFC snapshot when every input is public or owner-only."""
     from .models import InformationFlowLabels
 
     provenance = get_provenance_from_auth_context(auth_context)
     owner = provenance["created_by"]
-    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
     if (
         owner and isinstance(labels, InformationFlowLabels) and labels.sources
         and labels.labels == {source.sensitivity for source in labels.sources}

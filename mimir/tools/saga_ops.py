@@ -33,7 +33,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 from pydantic import BeforeValidator, Field
 
-from ..models import AuthContext
+from ..models import AuthContext, InformationFlowLabels
 from ..sagatools import _ATOM_CONTENT_CAP
 from .memory import _MEMORY_STATE
 from .refusals import ToolPolicyRefusal
@@ -489,7 +489,6 @@ async def saga_record_skill_learning(
     """
     from ..access_control import (
         can_write_saga,
-        is_trusted_service,
         saga_atom_write_provenance,
         saga_mutation_taint_refusal,
     )
@@ -527,10 +526,23 @@ async def saga_record_skill_learning(
             "Shorten the learning to one self-contained sentence within the limit."
         )
 
-    provenance = saga_atom_write_provenance(auth_context)
+    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
+    provenance = saga_atom_write_provenance(auth_context, labels)
     owner_principal = provenance["created_by"]
     origin_channel = auth_context.channel_id
-    visibility = "service" if is_trusted_service(auth_context) else "private"
+    origin_domain = "slack" if "slack_channel_type" in provenance else None
+    visibility = "private"
+    if provenance["is_service"]:
+        origin_domain = "service"
+        # Exclusive derivation alone can include owner-private input. A service
+        # learning is public only when the live provenance is complete and all public.
+        visibility = (
+            "public"
+            if provenance.get("author_release_eligible") is True
+            and isinstance(labels, InformationFlowLabels)
+            and labels.labels == {"public"}
+            else "service"
+        )
 
     try:
         result = await client.store(
@@ -543,7 +555,7 @@ async def saga_record_skill_learning(
             origin_channel=origin_channel,
             origin_trigger=auth_context.origin_trigger or auth_context.trigger,
             origin_ref=auth_context.origin_ref,
-            origin_domain="slack" if "slack_channel_type" in provenance else None,
+            origin_domain=origin_domain,
             visibility=visibility,
             provenance=provenance,
         )

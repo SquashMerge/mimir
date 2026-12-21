@@ -96,7 +96,8 @@ async def memory_store(
     # ``session_id`` is attribution-only. It may label the write, but cannot
     # select a TurnContext or influence any authority/ownership field.
     effective_session_id = (session_id or "").strip() or None
-    provenance = saga_atom_write_provenance(auth_context)
+    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
+    provenance = saga_atom_write_provenance(auth_context, labels)
     owner_principal = provenance["created_by"]
     origin_channel = auth_context.channel_id
     visibility = "service" if is_trusted_service(auth_context) else "private"
