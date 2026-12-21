@@ -102,6 +102,17 @@ class PRPublishRefused(RuntimeError):
         self.code = code
 
 
+class _CheckoutRetireFailed(PRPublishRefused):
+    def __init__(self, candidate_ref: str | None) -> None:
+        message = "the builder checkout could not be retired"
+        if candidate_ref is not None:
+            message += f"; the unpublished candidate is retained at `{candidate_ref}`"
+        super().__init__("checkout_retire_failed", message)
+        self.result = {"refused": self.code}
+        if candidate_ref is not None:
+            self.result["candidate_ref"] = candidate_ref
+
+
 class PRPublishProvider(Protocol):
     """Live, authenticated provider reads and writes; every miss returns None."""
 
@@ -324,7 +335,7 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                 else:
                     _readmit(runtime, key, row)
             except PRPublishRefused as exc:
-                _settle(gen, "stale", code=exc.code, message=str(exc))
+                _settle(gen, exc)
             except (PRControlError, PRPublishDeferred):
                 continue
             recovered.append(key)
@@ -627,11 +638,8 @@ async def _build(
     runtime = gen.runtime
     sequence = gen.next_sequence()
     merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
-    checkout = create_pr_remediation_checkout(
-        gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
-        reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-        extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
-    )
+    checkout = None
+    candidate_ref = None
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -640,6 +648,11 @@ async def _build(
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         try:
+            checkout = create_pr_remediation_checkout(
+                gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
+                reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
+                extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
+            )
             prepared = prepare_pr_remediation_leaf(
                 order, checkout, backend=runtime.backend, home=runtime.home,
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
@@ -667,8 +680,16 @@ async def _build(
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
             target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
             publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
+            candidate_ref = target
     finally:
-        checkout.retire()
+        if checkout is not None:
+            try:
+                checkout.retire()
+            except Exception as exc:
+                refusal = _CheckoutRetireFailed(candidate_ref)
+                log.warning("PR remediation %s for %s: %s (%s)",
+                            refusal.code, gen.key, refusal, type(exc).__name__)
+                raise refusal from exc
     _resolve(gen.mirror, candidate)
     if candidate == start:
         raise PRPublishRefused("no_change", "the builder made no change")
@@ -1236,8 +1257,13 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         return _finish(gen, cas)
     except PRPublishRefused as exc:
         if gen.priors and (landed := _landed_prior(gen)) is not None:
+            if isinstance(exc, _CheckoutRetireFailed):
+                # A prior send's acknowledgement still has to survive recovery,
+                # as does the refusal of this generation's unpublished build.
+                _finish_prior(gen, {**landed, "checkout_retirement": exc.result})
+                return f"refused:{exc.code}"
             return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
-        _settle(gen, "stale", code=exc.code, message=str(exc))
+        _settle(gen, exc)
         return f"refused:{exc.code}"
     except PRPublishDeferred as exc:
         # A system failure (an unavailable or unproven read, a provider error)
@@ -1256,10 +1282,11 @@ def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
     return "parked_ci"
 
 
-def _settle(gen: _Generation, disposition: str, *, code: str, message: str) -> None:
+def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     with contextlib.suppress(PRPublishDeferred):
-        _comment(gen, f"refused-{code}", f"Worklink stopped this PR remediation without publishing: {message}.")
-    gen.update("terminal", disposition=disposition, result={"refused": code})
+        _comment(gen, f"refused-{refusal.code}", f"Worklink stopped this PR remediation without publishing: {refusal}.")
+    result = refusal.result if isinstance(refusal, _CheckoutRetireFailed) else {"refused": refusal.code}
+    gen.update("terminal", disposition="stale", result=result)
 
 
 def observe_parked_ci(runtime: PRPublishRuntime) -> dict[str, str]:
@@ -1391,7 +1418,7 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI, and skip failed preparations."""
+    """One ready-queue kick: recover, observe parked CI, and skip isolated builder failures."""
     recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
     outcome = None
@@ -1401,6 +1428,6 @@ async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_
             if not held:
                 break
             outcome = await run_generation(runtime, key, row)
-        if outcome != "refused:builder_preparation_failed":
+        if outcome not in {"refused:builder_preparation_failed", "refused:checkout_retire_failed"}:
             break
     return outcome

@@ -46,7 +46,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v34-factory-build-outputs"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v35-exact-pr-retire"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -1222,8 +1222,9 @@ def _handle_delete_attempt(
     following links, then let rmtree's fd-based walker unlink worker content.
     No ownership transfer or privileged chmod/walk of worker paths is needed.
     """
-    if fds or set(request) != _ATTEMPT_DELETE_FIELDS:
-        raise RuntimeError("attempt deletion requires the exact contract and no FDs")
+    exact = request.get("op") == "retire_pr_checkout"
+    if len(fds) != (2 if exact else 0) or set(request) != _ATTEMPT_DELETE_FIELDS:
+        raise RuntimeError("attempt deletion requires the exact contract")
     _validate_executor_identity(request)
     issue = _positive_integer(request, "issue")
     attempt = _positive_integer(request, "attempt")
@@ -1243,6 +1244,12 @@ def _handle_delete_attempt(
         or relative.parts[1] != f"{issue}-{attempt}"
     ):
         raise RuntimeError("attempt deletion shape is invalid")
+    if exact:
+        if re.fullmatch(r"pr-remediation-[0-9a-f]{64}", relative.parts[0]) is None:
+            raise RuntimeError("exact PR retirement requires a remediation allocation")
+        _delete_exact_pr_attempt(path, *fds)
+        _send(connection, {"status": "deleted", "path": raw})
+        return
     if not shutil.rmtree.avoids_symlink_attacks:
         raise RuntimeError("symlink-safe attempt deletion is unavailable")
     identities = get_identities()
@@ -1279,6 +1286,22 @@ def _handle_delete_attempt(
     finally:
         os.close(parent_fd)
     _send(connection, {"status": "deleted", "path": raw})
+
+
+def _delete_exact_pr_attempt(path: Path, pinned_parent: int, pinned_checkout: int) -> None:
+    from .checkout import _open_pr_allocation, _pr_parent, _pr_rmtree
+
+    # Reopen beneath the executor's configured root. Do not authorize deletion
+    # using only the supplied path or only the descriptors.
+    with _pr_parent(path) as (parent, _):
+        if not os.path.samestat(os.fstat(parent), os.fstat(pinned_parent)):
+            raise RuntimeError("exact PR checkout parent changed during retirement")
+        original = os.fstat(pinned_checkout)
+        fd = _open_pr_allocation(parent, path.name, (original.st_dev, original.st_ino))
+        try:
+            _pr_rmtree(parent, path.name)
+        finally:
+            os.close(fd)
 
 
 def _handle_reclaim_checkout(
@@ -2174,7 +2197,7 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_cancel_factory_handle(connection, request, fds)
         elif request.get("op") == "identity":
             _handle_identity(connection, request, fds)
-        elif request.get("op") == "delete_attempt":
+        elif request.get("op") in {"delete_attempt", "retire_pr_checkout"}:
             _handle_delete_attempt(connection, request, fds)
         elif request.get("op") == "close_repo_test":
             _handle_close_repo_test(connection, request, fds)

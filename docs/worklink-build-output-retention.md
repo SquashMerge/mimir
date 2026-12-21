@@ -79,7 +79,8 @@ unreadable Git metadata fails closed.
 
 ## Deployment and visibility
 
-Slice cleanup requires executor protocol `worklink-executor-v34-factory-build-outputs`: **rebuild the
+Slice cleanup requires a matching executor that supports build-output cleanup
+(introduced in `worklink-executor-v34-factory-build-outputs`): **rebuild the
 executor image and restart with the controller update**. A stale executor refuses
 the operation, rather than falling back to controller deletion.
 

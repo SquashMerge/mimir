@@ -230,6 +230,86 @@ def test_attempt_delete_requires_symlink_safe_walker(attempt_deletion, monkeypat
     assert attempt_deletion.checkout.is_dir()
 
 
+@pytest.mark.parametrize(("defect", "message"), [
+    ("ordinary_namespace", "requires a remediation allocation"),
+    ("outside", "outside the Worklink root"),
+    ("ancestor_symlink", "Not a directory"),
+    ("checkout_symlink", "Not a directory"),
+    ("parent_replaced", "parent changed during retirement"),
+    ("checkout_replaced", "identity, ownership or mode changed"),
+    ("checkout_owner", "identity, ownership or mode changed"),
+    ("checkout_group", "identity, ownership or mode changed"),
+    ("checkout_mode", "identity, ownership or mode changed"),
+    ("missing_fds", "requires the exact contract"),
+    ("no_safe_walker", "requires no-follow directory removal"),
+])
+def test_exact_pr_retire_refuses_unsafe_removal(attempt_deletion, monkeypatch, defect, message):
+    from mimir_cultivate.worklink import checkout as checkout_module
+
+    boundary = attempt_deletion
+    monkeypatch.setattr(checkout_module, "get_identities", lambda: boundary.identities)
+    boundary.root.parent.chmod(0o755)
+    namespace = boundary.checkout.parent
+    if defect != "ordinary_namespace":
+        renamed = namespace.with_name("pr-remediation-" + "a" * 64)
+        namespace.rename(renamed)
+        namespace = renamed
+    checkout = namespace / boundary.checkout.name
+    (checkout / "original").touch()
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    parent_fd = os.open(namespace, flags)
+    checkout_fd = os.open(checkout, flags)
+    try:
+        if defect in {"outside", "ancestor_symlink", "parent_replaced"}:
+            moved = boundary.outside / namespace.name
+            namespace.rename(moved)
+            if defect == "outside":
+                checkout = moved / checkout.name
+            elif defect == "ancestor_symlink":
+                namespace.symlink_to(moved, target_is_directory=True)
+            else:
+                namespace.mkdir(mode=0o750)
+                (moved / checkout.name).rename(checkout)
+        elif defect in {"checkout_replaced", "checkout_symlink"}:
+            moved = boundary.outside / checkout.name
+            checkout.rename(moved)
+            if defect == "checkout_replaced":
+                checkout.mkdir()
+                checkout.chmod(0o2770)
+                (checkout / "replacement").touch()
+            else:
+                checkout.symlink_to(moved, target_is_directory=True)
+        elif defect == "no_safe_walker":
+            monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False)
+        elif defect == "checkout_mode":
+            checkout.chmod(0o2777)
+        elif defect in {"checkout_owner", "checkout_group"}:
+            original = checkout.stat()
+            fstat = os.fstat
+
+            def changed_identity(fd):
+                observed = fstat(fd)
+                if os.path.samestat(observed, original):
+                    if defect == "checkout_owner":
+                        return stat_with(observed, st_uid=boundary.identities.worklink_uid)
+                    return stat_with(observed, st_gid=boundary.identities.worklink_gid + 1)
+                return observed
+
+            monkeypatch.setattr(os, "fstat", changed_identity)
+
+        request = {**boundary.request, "path": str(checkout), "op": "retire_pr_checkout"}
+        fds = [] if defect == "missing_fds" else [parent_fd, checkout_fd]
+        with pytest.raises((OSError, RuntimeError), match=message):
+            worker_exec._handle_delete_attempt(Mock(), request, fds)
+        assert os.listdir(checkout_fd) == ["original"]
+        if defect == "checkout_replaced":
+            assert (checkout / "replacement").exists()
+        assert (boundary.outside / "canary").read_text() == "outside"
+    finally:
+        os.close(checkout_fd)
+        os.close(parent_fd)
+
+
 @pytest.mark.parametrize("response", [{"status": "deleted", "path": "/sibling"},
     {"status": "ok"}, {"error": "deletion denied"}, None])
 def test_attempt_delete_client_requires_exact_success(attempt_deletion, monkeypatch, response):
