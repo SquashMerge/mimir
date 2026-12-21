@@ -369,16 +369,19 @@ def test_publication_metadata_guard_mutants(restart_rig, monkeypatch, fault, old
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["boot", "reaper"])
-@pytest.mark.parametrize("with_session", [True, False])
+@pytest.mark.parametrize("with_session,slot_wait", [(True, False), (False, False), (False, True)])
 @pytest.mark.parametrize("renumbered", [False, True])
 async def test_ci_wait_restart_resumes_then_green(
-    restart_rig, monkeypatch, entry, with_session, renumbered,
+    restart_rig, monkeypatch, entry, with_session, renumbered, slot_wait,
 ):
     rig = restart_rig
     rig.with_session = with_session
     state = await crash_during_wait(rig, monkeypatch)
     deadline = (datetime.now(UTC) + timedelta(seconds=45)).isoformat()
-    path = update_checkpoint_state(rig, replace(state, ci_deadline_at=deadline))
+    state = replace(state, ci_deadline_at=deadline)
+    path = update_checkpoint_state(rig, state)
+    if slot_wait:
+        save_run_state(rig.home, replace(state, phase="ci_slot_wait"))
     if renumbered:
         renumber_metadata(rig.publication.metadata_path)
     observed = []
@@ -453,6 +456,26 @@ def green_ci(rig, monkeypatch, observed):
 
 def tracker_snapshot(rig):
     return json.dumps([sorted(rig.forge.labels), rig.forge.locks, rig.forge.comments], sort_keys=True)
+
+
+@pytest.mark.asyncio
+async def test_ci_slot_wait_recovery_requires_exact_checkpoint(restart_rig, monkeypatch):
+    rig = restart_rig
+    state = await dead_protected_wait(rig, monkeypatch)
+    deadline = datetime.fromisoformat(state.ci_deadline_at) + timedelta(seconds=1)
+    mismatched = replace(state, phase="ci_slot_wait", ci_deadline_at=deadline.isoformat())
+    save_run_state(rig.home, mismatched)
+    before = tracker_snapshot(rig)
+
+    def unexpected_ci(*args, **kwargs):
+        pytest.fail("a mismatched slot waiter entered CI recovery")
+
+    monkeypatch.setattr(ci_gate, "_snapshot", unexpected_ci)
+    result = await ci_recovery.reconcile_checkpoint(rig.home, 2050)
+    assert result.status == "refused"
+    assert "cannot verify its retained reservation" in result.reason
+    assert load_run_state(rig.home, 2050) == mismatched
+    assert tracker_snapshot(rig) == before and not rig.cancellations
 
 
 @pytest.mark.asyncio
@@ -899,9 +922,9 @@ async def test_ci_wait_restart_checkpoint_retention_mutant(restart_rig, monkeypa
 @pytest.mark.asyncio
 async def test_ci_wait_restart_resume_path_mutant(restart_rig, monkeypatch):
     mutate(monkeypatch, type(restart_rig.worker), "_reattach_under_issue_lock",
-        'if state.phase == "ci_wait":', "if False:")
+        'if state.phase in {"ci_wait", "ci_slot_wait"}:', "if False:")
     with pytest.raises(AssertionError):
-        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
+        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", False, False, True)
 
 
 @pytest.mark.asyncio
@@ -910,7 +933,7 @@ async def test_ci_wait_restart_deadline_reset_mutant(restart_rig, monkeypatch):
         "ci_deadline_at=state.ci_deadline_at if _restart_state is not None or restarting_protected else None,",
         "ci_deadline_at=None,")
     with pytest.raises(AssertionError):
-        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
+        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False, False)
 
 
 @pytest.mark.asyncio
@@ -932,11 +955,14 @@ async def test_ci_wait_restart_open_pr_guard_mutant(restart_rig, monkeypatch, fa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["boot", "reaper"])
-async def test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, entry):
+@pytest.mark.parametrize("phase", ["ci_wait", "ci_slot_wait"])
+async def test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, entry, phase):
     from mimir_cultivate import server
 
     rig = restart_rig
     state = await crash_during_wait(rig, monkeypatch)
+    state = replace(state, phase=phase)
+    save_run_state(rig.home, state)
     monkeypatch.setattr(run_state, "process_is_alive", lambda state: True)
 
     async def no_reattach(*args, **kwargs):
@@ -958,7 +984,8 @@ async def test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, e
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["boot", "reaper"])
-async def test_ci_wait_live_controller_guard_mutants(restart_rig, monkeypatch, entry):
+@pytest.mark.parametrize("phase", ["ci_wait", "ci_slot_wait"])
+async def test_ci_wait_live_controller_guard_mutants(restart_rig, monkeypatch, entry, phase):
     from mimir_cultivate import server
 
     if entry == "boot":
@@ -967,7 +994,7 @@ async def test_ci_wait_live_controller_guard_mutants(restart_rig, monkeypatch, e
     else:
         mutate(monkeypatch, ci_recovery, "reconcile_checkpoint", "if process_is_alive(retained):", "if False:")
     with pytest.raises((AssertionError, pytest.fail.Exception)):
-        await test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, entry)
+        await test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, entry, phase)
 
 
 @pytest.mark.asyncio
