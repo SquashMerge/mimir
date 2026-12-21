@@ -135,23 +135,29 @@ def test_orphan_lock_reconciliation_revalidates_after_backoff(orphan_claims):
     assert locks["2152"]["agent_id"] == "human"
 
 
-def test_orphan_lock_reconciliation_failed_read_is_not_trusted(orphan_claims):
+@pytest.mark.parametrize("persistent", [False, True])
+def test_orphan_lock_reconciliation_retries_failed_revalidation(orphan_claims, persistent):
     claims, _, releases, _ = orphan_claims
     original = claims.runner
+    failures = claims.contention_max_attempts if persistent else 2
     reads = 0
+    backoffs = []
 
     def runner(args):
         nonlocal reads
         result = original(args)
         if args[1:3] == ["locks", "list"]:
             reads += 1
-            if reads == 2:
+            if 2 <= reads < 2 + failures:
                 return subprocess.CompletedProcess(args, 1, result.stdout, "lock read failed")
         return result
 
     claims.runner = runner
-    assert claims.reconcile_orphan_locks() == []
-    assert reads == 2 and releases == []
+    claims.sleeper = backoffs.append
+    expected = [] if persistent else [2152]
+    assert claims.reconcile_orphan_locks() == releases == expected
+    assert reads == (1 + failures if persistent else 2 + failures)
+    assert backoffs == ([0.1, 0.2, 0.4, 0.8, 1.6, 3.2] if persistent else [0.1, 0.2])
 
 
 @pytest.mark.parametrize("phase", ["spawned", "retained", "malformed", "symlink"])
@@ -822,7 +828,7 @@ def test_lock_table_supported_shapes_agree_with_reconciliation(
     claims = lock_table_claims(payload)
     assert claims._active_worklink_lock_ids(require_identity=require_identity) == expected
     assert claims.active_worklink_lock_count() == len(expected)
-    assert set(claims._reconciliation_locks(claims._run("locks", "list", "--json"))) == expected
+    assert set(claims._reconciliation_locks()) == expected
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -866,7 +872,7 @@ def test_lock_table_unknown_shapes_fail_closed_with_parser_parity(lock_table_cla
     with pytest.raises(RuntimeError, match="^chainlink locks list --json returned unexpected shape$"):
         claims.active_worklink_lock_count()
     with pytest.raises(ValueError, match="^reconciliation lock table has an invalid shape$"):
-        claims._reconciliation_locks(claims._run("locks", "list", "--json"))
+        claims._reconciliation_locks()
 
 
 def test_claim_issue_enforces_max_active_locks_after_reservation() -> None:
