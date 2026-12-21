@@ -5357,9 +5357,17 @@ async def test_pr_remediation_review_revalidates_retained_proof(fork_review, cha
             api.now = proof.expires_at
         else:
             api.records[endpoint] = {}  # Inconclusive provider response, not deletion.
-        with pytest.raises(repository.LeaseAttestationRefusal):
-            repository.checkout_scoped_pr(REPO, 372, runtime)
-        assert lease.revoked and auth.repo_review_state.checkout_lease is None
+        state = auth.repo_review_state
+        if change == "inconclusive":
+            with pytest.raises(repository.LeaseAttestationDeferred) as deferred:
+                repository.checkout_scoped_pr(REPO, 372, runtime)
+            assert deferred.value.cause == "handoff_attestation_unavailable"
+            assert not state.pinned_checkout_refused
+        else:
+            with pytest.raises(repository.LeaseAttestationRefusal):
+                repository.checkout_scoped_pr(REPO, 372, runtime)
+            assert state.pinned_checkout_refused
+        assert lease.revoked and state.checkout_lease is None
         assert scope.scope_id not in auth.ifc_state.framework_pr_checkouts
 
     if change in {"expired", "inconclusive"}:

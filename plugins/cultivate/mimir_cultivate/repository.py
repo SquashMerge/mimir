@@ -10577,6 +10577,10 @@ def checkout_scoped_pr(
     )
 
     def live_review_verdict() -> bool | None:
+        from mimir.pollers import _github_author_trust_cause
+
+        # A new checkout check must never inherit another lookup's cause.
+        _github_author_trust_cause.set(None)
         if context is None or context.ifc_state is None:
             return False if scope.pinned_review else None
         verdict = pr_trust_verdict(context, scope, _client(scope))
