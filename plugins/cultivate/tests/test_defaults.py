@@ -26,10 +26,10 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2462-live-remediation-owner"
-CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
+GITHUB_POLLER_RELEASE = "2466-worklink-trigger-priority"
+CI_WATCH_RELEASE = "2466-worklink-trigger-priority"
 TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
-ORCHESTRATOR_RELEASE = "2379-pr-dispatch"
+ORCHESTRATOR_RELEASE = "2466-worklink-trigger-priority"
 REVIEW_RELEASE = "2389-auto-review-per-head"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.

@@ -2274,11 +2274,19 @@ def test_legacy_worklink_priority_is_ignored_and_warns_once(tmp_path: Path, capl
     assert "ignored" in notice and "pollers-overrides.yaml" in notice and "scheduler.yaml" in notice
 
 
-def test_worklink_shipped_poller_priorities_and_override(tmp_path: Path) -> None:
+def test_worklink_shipped_poller_priorities_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from mimir.plugins.manager import load_plugins
+    from mimir.plugins.skills import install_skill, skills_for_candidates
 
     names = {"worklink-ready-queue", "github-activity", "github-ci-watch"}
     policy = load_plugins(enable="cultivate").policy
+    monkeypatch.setenv("WORKLINK_REPO", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    for skill in skills_for_candidates(policy.selected_plugin_candidates):
+        if skill.name in {"github-poller", "github-ci-watch"}:
+            install_skill(tmp_path, skill)
     skills = tmp_path / "skills"
     overrides = tmp_path / "pollers-overrides.yaml"
 
@@ -2289,6 +2297,7 @@ def test_worklink_shipped_poller_priorities_and_override(tmp_path: Path) -> None
     assert priorities() == dict.fromkeys(names, "high")
     overrides.write_text(json.dumps({name: {"priority": "normal"} for name in names}), encoding="utf-8")
     assert priorities() == dict.fromkeys(names, "normal")
+
 
 def test_prune_stale_attempt_checkouts_for_home_uses_worklink_repo_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
