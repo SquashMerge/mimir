@@ -1046,8 +1046,10 @@ async def test_review_only_last_blocking_review_dismissal_is_presented_once(revi
     assert "no longer contain a trusted request for changes" in event.content
     [binding] = event.repo_pr_action_scope
     assert binding.candidate_id is None and binding.discovery_complete
+    assert _delivery_receipt_path(api.persist, cleared["triage_hint_key"]).exists()
     api.finish(event)
     api.now += 300
+    capsys.readouterr()  # Earlier attestation may print a diagnostic; capture this replay only.
     poller._emit_pending_triage_hints()
     [old] = map(json.loads, capsys.readouterr().out.splitlines())
     assert old["source_version"] != cleared["source_version"]
