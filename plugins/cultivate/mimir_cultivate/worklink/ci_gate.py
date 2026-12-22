@@ -782,18 +782,18 @@ async def wait_for_ci(
                 unobserved + f"{transient_failures} consecutive transient forge read failures: "
                 + redact_text(str(exc))[:500]
             )
+            # An inconclusive read does not invalidate earlier starvation
+            # evidence or authorize a terminal decision on the publication.
+            latest = CIResult("pending", reason, latest.checks, starved=latest.starved)
             remaining = deadline - time.monotonic()
             if transient_failures >= _MAX_TRANSIENT_FAILURES or remaining <= 0:
-                return CIResult("error", reason + "; operator action required: restore forge access and retry CI", latest.checks)
-            latest = CIResult("pending", reason, latest.checks)
+                if stopped():
+                    return CIResult("stopped", "stopped by operator", latest.checks)
+                return timed_out()
             no_checks_since = None
             # Keep ownership while backing off; neither retries nor individual
             # request timeouts may restart this wait's absolute deadline.
             await asyncio.sleep(min(poll_s * 2 ** (transient_failures - 1), 60, remaining))
-            if stopped():
-                return CIResult("stopped", "stopped by operator", latest.checks)
-            if time.monotonic() >= deadline:
-                return CIResult("error", reason + "; CI wait deadline expired; operator action required: restore forge access and retry CI", latest.checks)
             continue
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
             return CIResult("error", unobserved + redact_text(str(exc))[:500]
