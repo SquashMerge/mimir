@@ -1092,6 +1092,17 @@ def test_dockerfile_has_valid_path_env(home_with_two_skills: Path):
 # ── render_compose_yml() ─────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("mode", ["pypi", "workspace"])
+def test_render_compose_yml_parses_with_intact_build_toggle_comment(mode):
+    import yaml
+
+    from mimir.scaffold_docker import render_compose_yml
+
+    out = render_compose_yml(service_name="my-agent", web_port=8091, mode=mode)
+    assert "my-agent" in yaml.safe_load(out)["services"]
+    assert r"#   printf 'MIMIR_ENABLE_CLAUDE_CODE=1\n' > .env  # optional build toggle" in out.splitlines()
+
+
 def test_render_compose_yml_substitutes_service_name():
     from mimir.scaffold_docker import render_compose_yml
     out = render_compose_yml(service_name="muninn-mimir", web_port=8091)

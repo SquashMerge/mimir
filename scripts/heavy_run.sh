@@ -6,12 +6,13 @@
 # interoperate, and kernel locks don't cross a VM bind mount.
 #
 # MIMIR_HEAVY_TIER=medium (the default) holds one slot, so two medium commands can
-# share the machine. large holds both main slots and waits for running small jobs. Waiters start in
-# (best-effort) arrival order, so later medium commands cannot starve a large
-# one. Use large for anything whose timing is measured. A
-# holder without a recorded tier (an older helper) counts as large, but an older
-# helper still WAITING sees only slot 1 and can start beside a medium: set medium
-# only once every participant on the lease runs this version. See heavy_run.py.
+# share the machine. A runnable medium can backfill past class-blocked waiters
+# and non-head large jobs. At the front a large job captures each main slot as
+# it frees, then waits for running small jobs. Use large only for timing and
+# benchmark runs that need a quiet machine; use medium for untimed heavy work.
+# A holder without a recorded tier counts as large. A slot-1-only helper that is
+# still waiting can start beside a slot-2 medium: use medium only once all
+# participants know about both main slots. See heavy_run.py.
 # small (also scripts/heavy-small.sh) has separate slots and a separate FIFO,
 # with a wall-clock cap and lower CPU priority. It runs beside medium jobs; while a
 # large job holds the machine, a new small job queues as medium and runs after it.
@@ -45,6 +46,7 @@
 #   MIMIR_HEAVY_LOCK_FILE       shared path (parent must exist and be writable)
 #   MIMIR_HEAVY_LOCK_TIMEOUT    overall timeout seconds (default 7200)
 #   MIMIR_HEAVY_TIER            small, medium or large (default medium)
+#   MIMIR_HEAVY_EXCLUSIVE_CLASS  optional per-class limit for medium jobs
 #   MIMIR_HEAVY_MAIN_SLOTS      main-pool slot count, 2-8 (default 2)
 #   MIMIR_HEAVY_MEDIUM_CARGO_JOBS  medium-job CARGO_BUILD_JOBS cap, 1-256 (default 8)
 #   MIMIR_HEAVY_SMALL_SLOTS     separate slot count (default 2)

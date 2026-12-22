@@ -85,16 +85,20 @@ from ..access_control import (
     ToolAuthorization,
     approve_live_declassification,
     approved_fetch_urls,
+    audit_admin_sink_authorization,
     fetch_url_is_approved,
     classify_protected_result,
     configured_project_test_cwd,
     get_tool_registry,
     get_trusted_service_from_auth_context,
+    is_admin,
     ingested_fetch_urls,
     normalize_sink_destination,
     parse_service_shell_argv_with_diagnostics,
     record_external_ingested_urls,
     resolve_repository_review_state,
+    slack_admin_author_releases,
+    slack_external_sink,
     ServicePrincipal,
     ServiceShellBindingRule,
     _OPERATOR_SHELL_BINDING_ISSUER,
@@ -1160,9 +1164,6 @@ def _authorized_fetch_urls_for_tool(
             normalized = normalize_sink_destination(SinkCategory.NETWORK, target)
             if normalized is not None:
                 approved.add(normalized)
-        handoff = getattr(auth_context, "public_handoff", None)
-        if handoff is not None:
-            approved.intersection_update({handoff.destination})
         return frozenset(approved)
     if kind is FetchAuthorizationKind.WEB_SEARCH:
         from ..access_control import _fixed_web_search_url
@@ -3625,14 +3626,6 @@ class _ToolExecutionCapture:
     retained_receipt: Any = None
 
 
-def _record_public_handoff_refusal(auth_context: AuthContext | None, reason: str) -> None:
-    """Report a fixed reason, never a tool result or provider error, to Slack."""
-    if getattr(auth_context, "public_handoff", None) is not None:
-        turn = _get_current_turn_context()
-        if turn is not None and turn.public_handoff_result != "success":
-            turn.public_handoff_result = reason
-
-
 def _prepare_tool_call_review(
     request: ToolCallRequest,
 ) -> _ToolCallReview | ToolMessage:
@@ -3644,10 +3637,6 @@ def _prepare_tool_call_review(
         return _malformed_arguments_refusal(request, tool_name)
     auth_context = _auth_context_from_request(request)
     raw_arguments = (getattr(request, "tool_call", None) or {}).get("args", {})
-    if tool_name == "handoff_public_action" and (
-        not isinstance(raw_arguments, dict) or raw_arguments.keys() != {"action", "destination"}
-    ):
-        return _malformed_arguments_refusal(request, tool_name)
     request = _strip_server_only_shell_args(request)
     repeated_refusal = _operator_shell_recorded_refusal(request)
     if repeated_refusal is not None:
@@ -3661,14 +3650,7 @@ def _prepare_tool_call_review(
         not isinstance(raw_arguments, dict) or tool_name.startswith("hands_")
     ):
         return _malformed_arguments_refusal(request, tool_name)
-    call = _ToolCallReview(request, tool_name, auth_context, arguments)
-    handoff = getattr(auth_context, "public_handoff", None)
-    # Standing-review resolution performs a live forge read. Check the bound
-    # destination before the resolver as well as at ordinary tool authorization.
-    if handoff is not None and not handoff.allows(tool_name, arguments or {}):
-        _record_public_handoff_refusal(auth_context, "a tool or destination was outside the authorized scope")
-        return _tool_call_refusal(call, "public_handoff_scope_denied", arguments=None)
-    return call
+    return _ToolCallReview(request, tool_name, auth_context, arguments)
 
 
 def _tool_call_refusal(
@@ -3721,7 +3703,6 @@ def _prepare_tool_call_execution(
     auth_context = call.auth_context
     arguments = call.arguments
     if review_denial is not None:
-        _record_public_handoff_refusal(auth_context, "the live PR scope or head could not be verified")
         return _tool_call_refusal(
             call, review_denial, arguments=arguments, record_outcome=True,
         )
@@ -3797,11 +3778,6 @@ def _prepare_tool_call_execution(
     if mutation_refusal is not None:
         return mutation_refusal
     if admin_denial is not None:
-        _record_public_handoff_refusal(auth_context, {
-            "write_blocked_by_untrusted_ingest": "untrusted content blocked the action",
-            "egress_destination_not_approved": "the URL is not approved for egress",
-            "repo_pr_grant_denied": "the pull request or checkout grant was refused",
-        }.get(getattr(authorization, "reason", None), "the normal tool authorization policy refused the action"))
         if (authorization is not None
                 and authorization.reason == "write_blocked_by_untrusted_ingest"):
             _offer_acp_ingest_trust(auth_context)
@@ -4044,6 +4020,37 @@ def _prepare_tool_call_execution(
             call, service_shell_refusal, arguments=arguments,
             operator_shell_audit=operator_shell_audit,
         )
+    if (
+        auth_context is not None and auth_context.slack_channel_type is not None
+        and is_admin(auth_context) and isinstance(ifc_labels, InformationFlowLabels)
+    ):
+        descriptor = _descriptor_for_policy(tool_name, policy)
+        category = descriptor.sink_category if descriptor is not None else (
+            SinkCategory.EXTERNAL_MCP if validated_mcp else SinkCategory.UNKNOWN
+        )
+        turn = _get_current_turn_context()
+        for target in target_channels:
+            if target is None and authorization is not None:
+                target = authorization.resolved_sink_target
+            if category == SinkCategory.SAME_CHANNEL and target is None:
+                target = auth_context.channel_id
+            if not slack_external_sink(tool_name, category, target, auth_context):
+                continue
+            destination = normalize_sink_destination(category, target)
+            if destination is None or not audit_admin_sink_authorization(
+                auth_context, ifc_labels, category=category, destination=destination,
+                reason="Public sink from an authenticated Slack request",
+                authorization_kind="slack_admin_sink", action=tool_name,
+                author_released=any(
+                    slack_admin_author_releases(source, auth_context) for source in ifc_labels.sources
+                ),
+                origin_channel_id=auth_context.channel_id,
+                origin_channel_type=auth_context.slack_channel_type,
+                source_turn_id=getattr(turn, "turn_id", None),
+            ):
+                return _tool_call_refusal(
+                    call, "Slack admin sink authorization audit failed", arguments=None,
+                )
     return _PreparedToolCall(
         request=request,
         execution_request=execution_request,
@@ -4108,14 +4115,6 @@ def _begin_tool_execution(
     )
     if mutation_refusal is not None:
         return mutation_refusal
-    handoff = getattr(call.auth_context, "public_handoff", None)
-    if handoff is not None and call.tool_name == handoff.action:
-        turn = _get_current_turn_context()
-        if turn is None or turn.public_handoff_action_started:
-            return _tool_call_refusal(
-                call, "The handoff permits one attempt at the public action.", arguments=None,
-            )
-        turn.public_handoff_action_started = True
     direct_argv = call.execution_request.tool_call.get("args", {}).get(
         "mimir_direct_argv"
     )
@@ -4346,15 +4345,6 @@ def _finish_tool_result(
         return lease_refusal
     if not is_error:
         _record_tool_outcome(call.tool_name, policy=call.policy)
-    handoff = getattr(call.auth_context, "public_handoff", None)
-    if handoff is not None and call.tool_name == handoff.action:
-        turn = _get_current_turn_context()
-        if turn is not None and turn.public_handoff_result != "success":
-            turn.public_handoff_result = "the public tool reported a failure" if is_error else "success"
-    lease_refusal = _scoped_pr_lease_observation_refusal(call, result)
-    if lease_refusal is not None:
-        _taint_expired_pr_result(call)
-        return lease_refusal
     # langchain-core 1.9 gives omitted ToolMessage IDs a random default.
     # Like gate-created messages, leave those IDs for LangGraph's reducer
     # to assign. Preserve explicit message IDs and the separate tool_call_id.

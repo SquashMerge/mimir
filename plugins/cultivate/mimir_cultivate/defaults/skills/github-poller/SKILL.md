@@ -123,9 +123,12 @@ reviewed head; never reconstruct it from history or a cursor.
   complete test failure on the verified job, or a verified, current
   literal-path override must apply. Report insufficient evidence rather than
   guessing from part of a traceback or an unverified override.
-- To add feedback to a Worklink job already owning the PR, use
-  `decision: "attach_only"` and no other decision fields. This cannot start
-  a job. Do not wait on the owning job or try a second launch.
+- Use `decision: "attach_only"` only when a Worklink job is currently running
+  for the PR, with no other decision fields. A PR Worklink authored may have
+  no live job. `attach_only` cannot start a job. If it is deferred because no
+  Worklink job owns the PR, settle the same candidate with `decision: "code_change"`
+  and the `requested_changes`. If feedback is attached, do not wait on the
+  owning job or try a second launch.
 - For a feedback reply or clarification, use the usual forge route and settle
   with `decision: "no_job"` and `reason` of `no_change` or `clarification`.
   A CI-only delivery can settle without a job only as `unrelated_ci` after a

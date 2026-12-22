@@ -51,6 +51,7 @@ SITES = {
     ("checkout.py", "cleanup_checkout", "rmtree_missing_ok"): (2, "completed checkout transition only"),
     ("orchestrator.py", "_cleanup_checkout_after_transition", "cleanup_checkout"): (1, "completed leaf transition only"),
     ("orchestrator.py", "_close_attempt_capabilities", "WorkerClient.delete_attempt"): (1, "completed leaf publication explicitly requests executor-owned deletion; never controller rmtree"),
+    ("checkout.py", "retire", "WorkerClient.delete_attempt"): (1, "PR remediation retire on permission denial; the executor rechecks the pinned parent and allocation"),
     ("worker_exec.py", "_handle_delete_attempt", "rmtree_missing_ok"): (1, "executor only: exact attempt under trusted FD-anchored parent, symlink-safe deletion"),
     ("checkout.py", "_clone_attempt_checkout", "shutil.rmtree"): (1, "failed checkout construction before launch"),
     ("checkout.py", "create_isolated_checkout", "shutil.rmtree"): (3, "failed checkout construction before launch"),

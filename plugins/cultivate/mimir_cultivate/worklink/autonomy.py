@@ -54,6 +54,7 @@ from .claims import (
     WORKLINK_EPIC_LABEL,
     _CLAIM_CRITICAL_SECTION,
     _ChainlinkContentionExhausted,
+    _LockTableUnavailable,
     _is_git_contention,
     admission_timeout_credited,
     worklink_lock_claimant,
@@ -355,7 +356,7 @@ _UNOBSERVED_LOCK = "unobserved"
 
 def _issue_lock_entry(claims: ChainlinkClaims, issue_id: int) -> dict | None:
     """The lock-table entry for ``issue_id``; raises when the table is unreadable."""
-    return claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False)).get(issue_id)
+    return claims._reconciliation_locks().get(issue_id)
 
 
 def _observe_claim_send(
@@ -959,31 +960,39 @@ def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimR
         with pr_ledger_transaction(home) as state, _locked_tracker_claims(home):
             run = load_run_state(home, issue_id)
             remote = state["remote_claims"].get(key)
-            if (run is None or run.attempt != record.attempt or run.handle_substrate != "controller"
-                    or run.phase not in {"ci_wait", "ci_slot_wait"}
-                    or not claims._lock_still_held_by(record)
-                    or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
-                    or (remote is not None and (
-                        claim_identity(record) != remote["claim"] or claim_lock_identity(claims, issue_id) != remote["lock"]
-                    ))):
+            if (run is None or run.issue_id != issue_id or run.attempt != record.attempt
+                    or run.handle_substrate != "controller" or run.phase not in {"ci_wait", "ci_slot_wait"}):
                 raise PRControlError("CI repair admission lost its exact claim or wait state")
             arm_issue(state, issue_id, expires=int(time.time()) + 300)
-            if (next_ready_owner(state) != ("issue", key)
-                    or len(local_issue_claim_ids(state, claims) - {issue_id}) + charged_pr_slots(state) >= cap):
-                return False
+            try:
+                if (not claims._lock_still_held_by(record)
+                        or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
+                        or (remote is not None and (
+                            claim_identity(record) != remote["claim"]
+                            or claim_lock_identity(claims, issue_id) != remote["lock"]
+                        ))):
+                    raise PRControlError("CI repair admission lost its exact claim or wait state")
+                if (next_ready_owner(state) != ("issue", key)
+                        or len(local_issue_claim_ids(state, claims, require_lock_table=True) - {issue_id})
+                        + charged_pr_slots(state) >= cap):
+                    return False
+                repair = dataclasses.replace(run, phase="ci_repair")
+                binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
+                if binding is not None:
+                    lock = claim_lock_identity(claims, issue_id)
+                    if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
+                        raise PRControlError("CI repair charge lost the protected checkpoint reservation")
+                    binding["charged_before_launch"] = {
+                        "wait": run.to_json(), "repair": repair.to_json(),
+                        "claim": claim_identity(record), "lock": lock, "started": False,
+                    }
+            except _LockTableUnavailable:
+                return claims._defer_ci_slot_for_lock_table(home, run)
+            # Keep the remote reservation and queue position until every
+            # admission read, including the protected charge check, succeeds.
             state["remote_claims"].pop(key, None)
             state["last_admitted_class"] = "issue"
             state["issues"].pop(key, None)
-            repair = dataclasses.replace(run, phase="ci_repair")
-            binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
-            if binding is not None:
-                lock = claim_lock_identity(claims, issue_id)
-                if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
-                    raise PRControlError("CI repair charge lost the protected checkpoint reservation")
-                binding["charged_before_launch"] = {
-                    "wait": run.to_json(), "repair": repair.to_json(),
-                    "claim": claim_identity(record), "lock": lock, "started": False,
-                }
         # The exact reservation is already charged. A failed write cannot
         # authorize local work or make the reservation invisible to admission.
         save_run_state(home, repair)

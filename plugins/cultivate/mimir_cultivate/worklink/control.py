@@ -1088,7 +1088,7 @@ def reconcile_run_states(
     )
     for state in known_paths.values():
         if (state.opencode_session_id is not None or state.compute_name != "local_subprocess" or process_is_alive(state)
-                or state.handle_substrate == "controller" and state.phase == "ci_wait"
+                or state.handle_substrate == "controller" and state.phase in {"ci_wait", "ci_slot_wait"}
                 or state.handle_substrate == "controller"
                 and (settled_leaves is None or state.issue_id in settled_leaves)):
             # Correlated gates and CI waiters need session-aware terminal

@@ -131,6 +131,77 @@ async def test_wait_beyond_original_deadline_then_brief_command_completes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [None, "rust-lib", ""], ids=["inherit", "override", "clear"])
+async def test_builder_relay_honors_exclusive_class(tmp_path, monkeypatch, lease_environment, requested):
+    key = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
+    environment = {
+        "MIMIR_HEAVY_LOCK_FILE": lease_environment["MIMIR_HEAVY_LOCK_FILE"],
+        "MIMIR_HEAVY_LOCK_TIMEOUT": "60", "MIMIR_HEAVY_TIER": "medium",
+        key: "rust-other" if requested == "rust-lib" else "rust-lib",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    builder = RealBuilder()
+    builder.environment = {"MIMIR_HEAVY_LOCK_FILE": environment["MIMIR_HEAVY_LOCK_FILE"]}
+    if requested is not None:
+        builder.environment[key] = requested
+    occupying = await holder({**lease_environment, "MIMIR_HEAVY_TIER": "medium", key: "rust-lib"})
+    work = replace(spec(tmp_path), timeout_s=8)
+    handle = await builder.launch(work)
+    waiting = asyncio.create_task(builder.wait(handle, work.timeout_s))
+    try:
+        if requested != "":
+            queue = tmp_path / "heavy.lock.queue"
+            await eventually(lambda: any(queue.glob("*/wait_reason")))
+            ticket, = queue.glob("*/wait_reason")
+            assert ticket.read_text().strip() == "exclusive_class:rust-lib"
+            assert not waiting.done()
+            assert not (tmp_path / "heavy.lock.lease2").exists()
+            occupying.stdin.close()
+            await occupying.wait()
+        result = await asyncio.wait_for(waiting, 5)
+        assert result.exit_code == 0 and result.stdout == "done\n", result.stderr
+        if requested != "":
+            assert result.lease_wait_s > 0
+        else:
+            assert occupying.returncode is None
+    finally:
+        if occupying.returncode is None:
+            occupying.stdin.close()
+            await occupying.wait()
+        await builder.cleanup(handle)
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main_slots", [None, "3"], ids=["helper-default", "agent-setting"])
+async def test_builder_relay_uses_agent_main_slots(tmp_path, monkeypatch, main_slots):
+    key = "MIMIR_HEAVY_MAIN_SLOTS"
+    lock = tmp_path / "heavy.lock"
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(lock))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "60")
+    if main_slots is not None:
+        monkeypatch.setenv(key, main_slots)
+
+    # A large request exposes the relay helper's slot count while it holds the lease.
+    builder = RealBuilder()
+    builder.environment = {"MIMIR_HEAVY_LOCK_FILE": str(lock), "MIMIR_HEAVY_TIER": "large"}
+    builder.payload = (
+        f"from pathlib import Path; print(len(list(Path({str(tmp_path)!r}).glob('heavy.lock.lease*'))))"
+    )
+    work = replace(spec(tmp_path), timeout_s=8)
+    handle = await builder.launch(work)
+    try:
+        relay, _ = builder._lease_relays[handle.identifier]
+        assert relay.environment.get(key) == main_slots
+        result = await builder.wait(handle, work.timeout_s)
+        assert result.exit_code == 0, result.stderr
+        assert result.stdout == f"{main_slots or '2'}\n"
+    finally:
+        await builder.cleanup(handle)
+
+
+@pytest.mark.asyncio
 async def test_extension_cap_stops_a_real_queued_builder(tmp_path, monkeypatch, lease_environment):
     environment = dict(lease_environment)
     monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment",
@@ -283,6 +354,7 @@ async def test_daemon_ceiling_snapshots_queue_before_cleanup(lease_environment, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forgery", [
     "wrong_auth", "reported_wait", "reported_acquired", "bad_tier", "garbage_tier",
+    "bad_class", "class_not_string",
 ])
 async def test_forged_builder_wait_reports_grant_no_extension(lease_environment, forgery, monkeypatch):
     # An invalid tier can also be refused by the installed helper itself. Zero
@@ -299,6 +371,10 @@ async def test_forged_builder_wait_reports_grant_no_extension(lease_environment,
             request["tier"] = "unknown"
         elif forgery == "garbage_tier":
             request["tier"] = "large; echo forged"
+        elif forgery == "bad_class":
+            request["exclusive_class"] = "Rust/lib"
+        elif forgery == "class_not_string":
+            request["exclusive_class"] = None
         else:
             request[forgery] = 14400
         reader, writer = await asyncio.open_unix_connection(relay.path)

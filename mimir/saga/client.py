@@ -907,6 +907,7 @@ class SagaStore:
         session_boundary_weight: float | None = None,
         session_boundary_atoms_per_session: int | None = None,
         auth_context: Any = None,
+        audience_scoped: bool = False,
     ) -> dict[str, Any]:
         from ._config_io import get_config
 
@@ -953,9 +954,12 @@ class SagaStore:
                 rewritten_query = None
         effective_query = rewritten_query or query
 
-        from .ownership import SagaReadAuthorization
+        from .ownership import SagaReadAuthorization, saga_author_release_eligible
 
-        read_authorization = SagaReadAuthorization(auth_context, "query")
+        read_authorization = (
+            SagaReadAuthorization.for_recall(auth_context, "query")
+            if audience_scoped else SagaReadAuthorization(auth_context, "query")
+        )
 
         confidence_gating_enabled = bool(
             cfg("retrieval", "enable_confidence_gating", True)
@@ -1130,11 +1134,12 @@ class SagaStore:
                 ]
             ))
             ifc_sources: list[dict[str, Any]] = []
+            triple_source_ids = {item["source_atom_id"] for item in triples_payload if item.get("source_atom_id")}
             if provenance_ids:
                 placeholders = ",".join(["?"] * len(provenance_ids))
                 rows = conn.execute(
                     "SELECT id, owner_principal, origin_channel, origin_domain, visibility, "
-                    "origin_trigger, origin_ref, created_at "
+                    "origin_trigger, origin_ref, created_at, provenance "
                     f"FROM atoms WHERE id IN ({placeholders})",
                     provenance_ids,
                 ).fetchall()
@@ -1153,6 +1158,12 @@ class SagaStore:
                             "origin_trigger": row[5],
                             "origin_ref": row[6],
                             "captured_at": row[7],
+                            # Explicit query labels otherwise describe only
+                            # the source atom, not a triple's derived inputs.
+                            "author_release_eligible": (
+                                (audience_scoped or row[0] not in triple_source_ids)
+                                and saga_author_release_eligible(row[8], row[1])
+                            ),
                         })
                 provenance_by_id = {
                     item["resource_id"].removeprefix("atom:"): item
@@ -1165,6 +1176,26 @@ class SagaStore:
                             key: provenance.get(key)
                             for key in ("origin_trigger", "origin_ref", "captured_at")
                         })
+            if audience_scoped:
+                # A triple has its own potentially narrower ACL as well as
+                # its source atom's. Carry both into the turn.
+                if triples_payload:
+                    triple_ids = [item["id"] for item in triples_payload]
+                    placeholders = ",".join(["?"] * len(triple_ids))
+                    for triple_id, owner, visibility, provenance in conn.execute(
+                        f"SELECT id, owner_principal, visibility, provenance FROM triples WHERE id IN ({placeholders})",
+                        triple_ids,
+                    ):
+                        ifc_sources.append({
+                            "resource_id": f"triple:{triple_id}",
+                            "owner_principal": owner,
+                            "visibility": visibility,
+                            "integrity": "trusted",
+                            "author_release_eligible": saga_author_release_eligible(provenance, owner),
+                        })
+                for source in ifc_sources:
+                    source["sensitivity"] = source["visibility"]
+                    source["authorized_principals"] = [source["owner_principal"]]
             # Translate the RecallResult into saga's response shape so
             # mimir's call sites don't change.
             return {
@@ -1184,11 +1215,19 @@ class SagaStore:
         def _do():
             try:
                 conn, should_close = self._operation_conn()
+                began = False
                 try:
+                    if audience_scoped:
+                        # Selection and label construction must see the same
+                        # atom/triple versions if consolidation writes concurrently.
+                        conn.execute("BEGIN")
+                        began = True
                     return _do_with_conn(conn)
                 finally:
                     if should_close:
                         conn.close()
+                    elif began:
+                        conn.rollback()
             finally:
                 read_authorization.finalize()
 
@@ -1308,7 +1347,7 @@ class SagaStore:
         if not clean:
             return {"atoms": [], "missing": []}
 
-        from .ownership import SagaReadAuthorization
+        from .ownership import SagaReadAuthorization, saga_author_release_eligible
 
         read_authorization = SagaReadAuthorization(auth_context, "get_atoms")
 
@@ -1333,6 +1372,7 @@ class SagaStore:
                 "visibility",
                 "origin_trigger",
                 "origin_ref",
+                "provenance",
             )
             unique = list(dict.fromkeys(clean))
             placeholders = ",".join(["?"] * len(unique))
@@ -1385,6 +1425,9 @@ class SagaStore:
                         "origin_trigger": found[a["id"]].get("origin_trigger"),
                         "origin_ref": found[a["id"]].get("origin_ref"),
                         "captured_at": found[a["id"]].get("created_at"),
+                        "author_release_eligible": saga_author_release_eligible(
+                            found[a["id"]]["provenance"], a["owner_principal"],
+                        ),
                     }
                     for a in atoms
                 ],

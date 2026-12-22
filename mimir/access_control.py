@@ -55,7 +55,6 @@ from .models import (
     SourceKind,
 )
 from .poller_tracker import safe_adapter, safe_ref, safe_url
-from .public_handoff import TRIGGER as PUBLIC_HANDOFF_TRIGGER, PublicHandoff
 from .read_policy import (
     READ_RESOURCE_OPERATIONS,
     framework_large_tool_results_root,
@@ -3015,8 +3014,15 @@ def _repo_review_diff_pathspecs_allowed(pathspecs: list[str], root: Path | None)
             or ".." in Path(pathspec).parts
         ):
             return False
+        candidate = root / pathspec
         try:
-            if not (root / pathspec).resolve().is_relative_to(root):
+            try:
+                resolved = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                # Best-effort resolution may also swallow loops and other errors.
+                # Fall back only for a missing historical path.
+                resolved = candidate.resolve()
+            if not resolved.is_relative_to(root):
                 return False
         except (OSError, RuntimeError, ValueError):
             return False
@@ -7031,12 +7037,14 @@ def _source_is_triggering_channel_compatible(
     cross_platform_pull: bool,
     admin_operator_cross_channel: bool = False,
     triggering_bridge_instance: str | None = None,
+    private_audience: frozenset[str] | None = None,
 ) -> bool:
     """Return whether one IFC source may flow to the triggering channel.
 
-    After completeness and requester-ACL checks, ``agent_self`` permits trusted
-    informational data, while ``auto_recall`` and ``mcp`` require the destination
-    audience to be within their source ACL. All remaining known kinds may use the
+    Complete public recall can flow to any conversation. After completeness
+    and requester-ACL checks, ``agent_self`` permits trusted informational data,
+    while private ``auto_recall`` and ``mcp`` require the destination audience to
+    be within their source ACL. All remaining known kinds may use the
     same-channel shortcut. Otherwise, ``recent_activity_user`` requires an owner
     attestation and the requester-only destination audience;
     ``owner_attested_feedback`` requires an attestation and the requester-only
@@ -7052,13 +7060,15 @@ def _source_is_triggering_channel_compatible(
     """
     if not getattr(source, "is_complete", False):
         return False
+    source_kind = getattr(source, "source_kind", SourceKind.CHANNEL)
+    if source_kind == SourceKind.AUTO_RECALL and source.sensitivity == "public":
+        return True
     if not effective_principal:
         return False
     if effective_principal not in getattr(source, "authorized_principals", ()):
         return False
     if admin_operator_cross_channel:
         return True
-    source_kind = getattr(source, "source_kind", SourceKind.CHANNEL)
     # Version-skewed records and duck-typed producers can supply unknown strings.
     # They gain no automatic flow rights, even back to their source channel,
     # until classified. The deliberate operator bypass above is the exception.
@@ -7071,6 +7081,8 @@ def _source_is_triggering_channel_compatible(
     ):
         return True
     if source_kind in _SOURCE_KIND_SOURCE_ACL:
+        if source_kind == SourceKind.AUTO_RECALL and private_audience is not None:
+            return bool(private_audience and private_audience <= source.authorized_principals)
         if audience_provider is None or not resolved_triggering:
             return False
         try:
@@ -7279,6 +7291,75 @@ def _trusted_forge_repository_source(source: Any) -> bool:
         and source.domain_qualifier is None
         and source.integrity == "trusted"
         and source.is_complete
+    )
+
+
+# These use the forge scope checks but do not publish to the forge.
+_LOCAL_FORGE_TOOLS = frozenset({
+    "package_compare", "repo_checkout", "repo_cleanup", "repo_commit",
+    "repo_delete_paths", "repo_exec", "repo_fetch", "repo_format", "repo_merge",
+    "repo_merge_abort", "repo_rebase", "repo_rebase_abort", "repo_restore_file",
+    "repo_revert", "repo_revert_abort", "repo_stage", "repo_test",
+})
+
+
+def slack_external_sink(
+    tool_name: str, category: SinkCategory, target: str | None, auth_context: Any,
+) -> bool:
+    """Identify Slack-turn outputs that may reach an audience outside the request."""
+    if getattr(auth_context, "slack_channel_type", None) is None:
+        return False
+    if category == SinkCategory.FORGE:
+        return tool_name not in _LOCAL_FORGE_TOOLS
+    if category == SinkCategory.SAME_CHANNEL:
+        return (
+            auth_context.slack_channel_type in {"channel", "unknown"}
+            or ChannelResourceAdapter._resolve_channel(target)
+            != ChannelResourceAdapter._resolve_channel(auth_context.channel_id)
+        )
+    return category in {
+        SinkCategory.CROSS_CHANNEL, SinkCategory.DIRECT_MESSAGE, SinkCategory.PUBLIC,
+        SinkCategory.NETWORK, SinkCategory.HTTP_WEBHOOK, SinkCategory.EXTERNAL_MCP,
+        SinkCategory.NOTIFICATION,
+    }
+
+
+def slack_admin_author_releases(source: Any, auth_context: Any) -> bool:
+    """Release only the requesting admin's provably exclusive private sources."""
+    principal = auth_context.canonical_principal
+    return (
+        auth_context.slack_channel_type in {"im", "mpim", "group"}
+        and source.is_complete
+        and source.sensitivity == "private"
+        and source.principal == principal
+        and source.authorized_principals == frozenset({principal})
+        and (
+            source.source_kind in {SourceKind.CHANNEL, SourceKind.RECENT_ACTIVITY_USER}
+            or (
+                source.source_kind in {SourceKind.AUTO_RECALL, SourceKind.PROTECTED_TOOL}
+                and source.domain == "saga"
+                and source.author_release_eligible is True
+            )
+        )
+    )
+
+
+def _slack_source_can_leave(
+    source: Any, auth_context: Any, *, verified_admin: bool, same_forge_repository: str | None,
+) -> bool:
+    if source.is_complete and source.sensitivity == "public":
+        return True
+    if verified_admin and slack_admin_author_releases(source, auth_context):
+        return True
+    # Keep the existing same-repository flow for typed forge tools. Untrusted
+    # repository results still have to match PR/head at the scope gate above.
+    return bool(
+        same_forge_repository
+        and source.domain == "repository"
+        and source.domain_qualifier is None
+        and source.sensitivity == "internal"
+        and source.is_complete
+        and source.resource_id.split("#", 1)[0].casefold() == same_forge_repository.casefold()
     )
 
 
@@ -7877,6 +7958,7 @@ class SinkGate:
         resolved_target = resolve_sink_target(
             tool_name, sink_category, target, service,
         )
+        slack_external = slack_external_sink(tool_name, sink_category, target, auth_context)
         # Hands results carry complete, untrusted, active-ingest labels scoped to the
         # originating ACP channel (see classify_protected_result). The general
         # untrusted-active-ingest veto and the channel-compatibility predicate already
@@ -8284,7 +8366,7 @@ class SinkGate:
                     repo_pr_action_scope=scope,
                 )
 
-        if not ifc_labels.labels:
+        if not ifc_labels.labels and not slack_external:
             return ToolAuthorization(
                 tool_name=tool_name,
                 decision=OperationDecision.OPEN,
@@ -8363,6 +8445,24 @@ class SinkGate:
         )
 
         can_flow = ifc_labels.can_flow_to(effective_target or "", allowed_sinks)
+        if slack_external:
+            verified_admin = (
+                is_admin(auth_context) and cls._is_trusted_operator_turn(ifc_labels, auth_context)
+            )
+            same_forge_repository = (
+                getattr(repo_pr_action_scope, "canonical_repo", None)
+                if sink_category == SinkCategory.FORGE else None
+            )
+            can_flow = (
+                (can_flow or (verified_admin and not has_untrusted_active_ingest))
+                and normalized_target is not None
+                and bool(ifc_labels.sources)
+                and ifc_labels.labels == {source.sensitivity for source in ifc_labels.sources}
+                and all(_slack_source_can_leave(
+                    source, auth_context, verified_admin=verified_admin,
+                    same_forge_repository=same_forge_repository,
+                ) for source in ifc_labels.sources)
+            )
 
         if not can_flow:
             normalized_target = normalize_sink_destination(sink_category, target)
@@ -8582,6 +8682,15 @@ class SinkGate:
                     )
                 )
                 or (
+                    getattr(auth_context, "slack_channel_type", None) is not None
+                    and trusted_operator_turn
+                    and is_admin(auth_context)
+                    and (
+                        (source.is_complete and source.sensitivity == "public")
+                        or slack_admin_author_releases(source, auth_context)
+                    )
+                )
+                or (
                     _is_registered_retained_scope(repo_pr_action_scope)
                     and source.domain == "worklink_retained_repository"
                     and source.resource_id == (
@@ -8695,6 +8804,15 @@ class SinkGate:
         if not isinstance(sources, tuple) or not sources:
             return frozenset()
 
+        from .channel_audience import private_conversation_audience
+
+        private_audience = (
+            private_conversation_audience(auth_context) or frozenset()
+            if (
+                getattr(auth_context, "slack_channel_type", None) is not None
+                or getattr(auth_context, "bridge_instance", None) == "web"
+            ) else None
+        )
         for source in sources:
             if not _source_is_triggering_channel_compatible(
                 source,
@@ -8706,6 +8824,7 @@ class SinkGate:
                 triggering_bridge_instance=getattr(
                     auth_context, "bridge_instance", None,
                 ),
+                private_audience=private_audience,
             ):
                 return frozenset()
         if ChannelResourceAdapter._resolve_channel(resource_id) != resolved_triggering:
@@ -10765,14 +10884,6 @@ class ToolRegistry:
             return auth
 
         service = get_trusted_service_from_auth_context(auth_context)
-        if getattr(auth_context, "trigger", None) == PUBLIC_HANDOFF_TRIGGER:
-            handoff = getattr(auth_context, "public_handoff", None)
-            if not isinstance(handoff, PublicHandoff) or not handoff.allows(tool_name, arguments or {}):
-                return finish(ToolAuthorization(
-                    tool_name=tool_name, decision=OperationDecision.RESOURCE_SCOPED,
-                    allowed=False, reason="public_handoff_scope_denied",
-                    enforcement_enabled=True, would_block=True,
-                ))
         if tool_name in {
             "read_file", "aread", "write_file", "edit_file", "replace_file",
             "ls", "als", "glob", "aglob", "grep", "agrep",
@@ -13599,6 +13710,25 @@ def classify_protected_result(
         )
     retained_verified = False
     if registered is not None and registered.owner != "core":
+        if (
+            tool_name == "worklink_run"
+            and registered.owner == "cultivate"
+            and failed
+            and provenance is not None
+            and not provenance.sources
+            and provenance.content_free_error is not None
+            and getattr(result, "artifact", None) is None
+            and (
+                isinstance(result, ToolMessage)
+                and result.status == "error"
+                and result.content == provenance.content_free_error
+                or isinstance(result, ToolException)
+                and str(result) == provenance.content_free_error
+            )
+        ):
+            # Cultivate attests only fixed PR remediation refusals. Any
+            # unverified Worklink error follows the plugin default below.
+            return None
         if _bound_repository_checkout_failure(
             tool_name, arguments or {}, authorization, registered,
             failed or policy_refusal is not None,
@@ -14629,10 +14759,6 @@ def can_resolve_forge_review_scope(
         and bool(principal)
         and "admin" in roles
     )
-    handoff_operator = (
-        trigger == PUBLIC_HANDOFF_TRIGGER and not is_service and ingress is None and "admin" in roles
-        and getattr(auth_context, "public_handoff", None) is not None
-    )
     poller_service = (
         trigger == "poller"
         and trusted_service is not None
@@ -14655,9 +14781,9 @@ def can_resolve_forge_review_scope(
             scheduled_service and not heartbeat_git_authority_enabled(trusted_service)
         )
     if stage == "fetch":
-        return operator_user or handoff_operator or poller_service or heartbeat_git
+        return operator_user or poller_service or heartbeat_git
     if stage == "accept":
-        return (heartbeat_git and bool(self_login) and pr_author == self_login) or operator_user or handoff_operator or (
+        return (heartbeat_git and bool(self_login) and pr_author == self_login) or operator_user or (
             poller_service
             and bool(self_login)
             and (
@@ -14749,6 +14875,7 @@ def get_provenance_from_auth_context(
     - trigger: the event trigger
     - event_ingress: server-owned ingress point
     - is_service: whether this is a service principal
+    - slack_channel_type: bridge-attested conversation type, when available
     """
     if auth_context is None:
         return {}
@@ -14759,12 +14886,51 @@ def get_provenance_from_auth_context(
         else getattr(auth_context, "canonical_principal", None)
         or getattr(auth_context, "principal", None)
     )
-    return {
+    provenance = {
         "created_by": created_by,
         "trigger": getattr(auth_context, "trigger", None),
         "event_ingress": getattr(auth_context, "event_ingress", None),
         "is_service": service is not None,
     }
+    slack_type = getattr(auth_context, "slack_channel_type", None)
+    if (
+        slack_type in {"channel", "im", "mpim", "group"}
+        and auth_context.trigger == "user_message"
+        and auth_context.event_ingress is None
+    ):
+        provenance["slack_channel_type"] = slack_type
+    return provenance
+
+
+def saga_atom_write_provenance(
+    auth_context: "AuthContext", labels: "InformationFlowLabels | None",
+) -> dict[str, Any]:
+    """Attest a write's live IFC snapshot when every input is public or owner-only."""
+    from .models import InformationFlowLabels
+
+    provenance = get_provenance_from_auth_context(auth_context)
+    owner = provenance["created_by"]
+    if (
+        owner and isinstance(labels, InformationFlowLabels) and labels.sources
+        and labels.labels == {source.sensitivity for source in labels.sources}
+        and all(
+            source.is_complete
+            and (
+                source.sensitivity == "public"
+                or (
+                    source.sensitivity == "private"
+                    and source.principal == owner
+                    and source.authorized_principals == frozenset({owner})
+                    and (source.domain != "saga" or source.author_release_eligible is True)
+                )
+            )
+            for source in labels.sources
+        )
+    ):
+        provenance["author_release_eligible"] = True
+    else:
+        provenance["recall_restricted"] = True
+    return provenance
 
 
 @dataclass(frozen=True)
@@ -14943,23 +15109,6 @@ def create_auth_context(
         roles = access.roles if event_ingress is None else ()
         is_service = access.is_service
 
-    handoff = None
-    if event.trigger == PUBLIC_HANDOFF_TRIGGER:
-        # Do not carry the originating AuthContext, approvals, or roles forward.
-        # The bridge identity must still resolve to this exact admin at delivery.
-        carried = event.public_handoff
-        decision = authorize_action(event, resolver, admin=True, enforce=True)
-        if (
-            event_ingress is None
-            and isinstance(carried, PublicHandoff) and decision.allowed and not is_service
-            and carried.matches_delivery(event)
-            and decision.canonical_author == carried.requesting_admin
-        ):
-            handoff = carried
-            canonical, roles = decision.canonical_author, decision.roles
-        else:
-            roles = ()
-
     registered_service = (
         get_event_service_principal(event, policy=policy)
         if policy is not None else get_event_service_principal(event)
@@ -15035,7 +15184,7 @@ def create_auth_context(
              registered_service.authority_profile in _PR_REVIEW_SCOPE_AUTHORITY_PROFILES)
         and event_ingress is None and extra.get(HTTP_EVENT_INGRESS_EXTRA_KEY) is None
     )
-    if (operator_user or handoff is not None or service_grants) and selected.scoped_actions:
+    if (operator_user or service_grants) and selected.scoped_actions:
         scoped_pr_grants = ScopedPRGrants(
             canonical, (state.action_scope for state in repo_pr_scope_registry.review_states)
             if service_grants and repo_pr_scope_registry is not None else (),
@@ -15183,7 +15332,11 @@ def create_auth_context(
             else event.trigger
         ),
         origin_ref=event.source_id,
-        public_handoff=handoff,
+        slack_channel_type=(
+            event.slack_channel_type
+            if event.source == "slack" and event.trigger == "user_message"
+            and event_ingress is None else None
+        ),
         audience_provider=audience_provider,
         cross_platform_pull=cross_platform_pull,
         _plugin_slot_policy=policy if policy is not None else selected_policy_registry(),
