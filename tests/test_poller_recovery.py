@@ -664,18 +664,35 @@ async def test_transient_poller_retry_backoff_cap_and_exhaustion(
 
 
 @pytest.mark.parametrize("outcome", ["turn_completed", "turn_failed"])
-async def test_checkout_author_trust_deferral_outlives_retry_budget(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("notice_fails_once", [False, True])
+async def test_checkout_author_trust_deferral_outlives_retry_budget(
+    tmp_path, monkeypatch, outcome, notice_fails_once,
+):
+    from mimir.feedback.rules import classify
+
     clock = [datetime(2026, 10, 13, tzinfo=timezone.utc)]
     monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
     monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX", "0")
-    notices = []
-
-    async def emit(kind, **fields):
-        notices.append((kind, fields))
-
-    monkeypatch.setattr(poller_recovery, "log_event", emit)
-    event = _make_event("deferred-review", channel_id="poller:github-activity")
     events = tmp_path / "events.jsonl"
+    logger = event_logger.EventLogger(events, "test")
+    monkeypatch.setattr(event_logger, "_logger", logger)
+    append = logger._append_record_sync
+    notice_attempts = 0
+
+    def flaky_append(record, **kwargs):
+        nonlocal notice_attempts
+        if record["type"] == "poller_review_attestation_retry_exhausted":
+            notice_attempts += 1
+            if notice_fails_once and notice_attempts == 1:
+                raise OSError("notice write failed")
+        return append(record, **kwargs)
+
+    def notices():
+        return [row for line in events.read_text().splitlines()
+                if (row := json.loads(line))["type"] == "poller_review_attestation_retry_exhausted"]
+
+    monkeypatch.setattr(logger, "_append_record_sync", flaky_append)
+    event = _make_event("deferred-review", channel_id="poller:github-activity")
     await poller_recovery.stash_enqueued_event(
         tmp_path, event, enqueued_at=(clock[0] - timedelta(seconds=2)).isoformat(),
     )
@@ -700,6 +717,10 @@ async def test_checkout_author_trust_deferral_outlives_retry_budget(tmp_path, mo
         )
 
     assert (await reconcile())["reenqueued"] == 0
+    if notice_fails_once:
+        entry = poller_recovery._load_state(tmp_path)["inflight"][event.source_id]
+        assert notice_attempts == 1 and not notices()
+        assert not entry.get("checkout_attestation_notice")
     clock[0] += timedelta(days=3)  # Pass the ordinary abandoned-turn TTL.
     assert (await reconcile())["reenqueued"] == 0
     assert not enq.calls
@@ -707,16 +728,146 @@ async def test_checkout_author_trust_deferral_outlives_retry_budget(tmp_path, mo
     assert not state["settled_refusals"]
     entry = state["inflight"][event.source_id]
     assert entry["attempts"] == 0 and entry["outcome_disposition"] == "transient_checkout_attestation"
-    [(kind, fields)] = notices
-    assert kind == "poller_review_attestation_retry_exhausted"
-    assert fields["operator_visible"] and fields["failure_class"] == "rate_limited"
+    [notice] = notices()
+    assert classify(notice["type"]) == ("negative", "poller_review_attestation_retry_exhausted")
+    assert notice["operator_visible"] and notice["failure_class"] == "rate_limited"
+    assert entry["checkout_attestation_notice"] is True
+    assert (await reconcile())["reenqueued"] == 0
+    assert notice_attempts == 1 + notice_fails_once
 
     ready = True
     assert (await reconcile())["reenqueued"] == 1
     assert [event.source_id] == [replayed.source_id for replayed in enq.calls]
     entry = poller_recovery._load_state(tmp_path)["inflight"][event.source_id]
     assert entry["stashed_at"] == clock[0].isoformat()
-    assert len(notices) == 1
+    assert notices() == [notice]
+
+
+@pytest.fixture
+def deferred_checkout_recovery(tmp_path, monkeypatch):
+    clock = [datetime(2026, 10, 13, tzinfo=timezone.utc)]
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX", "3")
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_BASE_S", "1")
+    events = tmp_path / "events.jsonl"
+    channel = "poller:github-activity"
+    enqueue = _FakeEnqueue()
+    monkeypatch.setattr(pollers, "_github_content_author", lambda *_: "requester")
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", lambda *_: True)
+
+    async def stash(source_id):
+        event = _make_event(source_id, channel_id=channel, items=[{
+            "event_type": "pr_review_requested", "repo": "org/repo",
+            "actor": "stale-requester", "author_is_trusted": True,
+        }])
+        await poller_recovery.stash_enqueued_event(
+            tmp_path, event, enqueued_at=(clock[0] - timedelta(seconds=2)).isoformat(),
+        )
+        _write_outcome(
+            events, type_="turn_completed", channel_id=channel, source_id=source_id,
+            ts=(clock[0] - timedelta(seconds=1)).isoformat(),
+            attempt_disposition="transient_checkout_attestation",
+            checkout_attestation_cause="collaborator_rate_limited",
+        )
+
+    async def poll(probe, *, seconds=0):
+        clock[0] += timedelta(seconds=seconds)
+        return await poller_recovery.reconcile_failed_turns(
+            poller_name="github-activity", channel_id=channel, persist_dir=tmp_path,
+            events_path=events, enqueue=enqueue, recover_failed_turns=False,
+            trust_source="github", github_token="token", checkout_retry_check=probe,
+            service_principal=channel, service_authority=object(),
+        )
+
+    def entry(source_id):
+        return poller_recovery._load_state(tmp_path)["inflight"][source_id]
+
+    return stash, poll, entry, enqueue, events, clock
+
+
+@pytest.mark.parametrize("verdict", ["unknown_requester", "unknown_trust", "lookup_raises", "untrusted"])
+async def test_checkout_ready_still_requires_live_requester_attestation(
+    deferred_checkout_recovery, monkeypatch, verdict,
+):
+    stash, poll, entry, enqueue, _, _ = deferred_checkout_recovery
+    await stash("review")
+    probes = []
+
+    async def ready(event, cause):
+        probes.append((event.source_id, cause))
+        return True
+
+    if verdict == "unknown_requester":
+        monkeypatch.setattr(pollers, "_github_content_author", lambda *_: None)
+
+    def attest(_repo, requester, _token):
+        if verdict == "lookup_raises":
+            raise OSError("requester trust unavailable")
+        if verdict == "unknown_trust":
+            return None
+        # A trusted verdict still cannot rescue a missing requester.
+        return requester is None
+
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", attest)
+    assert (await poll(ready))["reenqueued"] == 0
+    summary = await poll(ready, seconds=2)
+    assert probes == [("review", "collaborator_rate_limited")]
+    current = entry("review")
+    assert current["attempts"] == 0 and current["transient_retries"] == 1
+    if verdict == "untrusted":
+        assert summary["reenqueued"] == 1
+        [event] = enqueue.calls
+        assert event.extra["items"][0]["actor"] == "requester"
+        assert event.extra["items"][0]["author_is_trusted"] is False
+        assert {label.integrity for label in event.ifc_labels.sources} == {"untrusted"}
+    else:
+        assert summary["reenqueued"] == 0 and not enqueue.calls
+        assert current["transient_due_at"]
+
+
+async def test_raised_checkout_probe_does_not_strand_other_reviews(deferred_checkout_recovery):
+    stash, poll, entry, enqueue, _, _ = deferred_checkout_recovery
+    await stash("probe-fails")
+    await stash("other-review")
+
+    async def ready(event, _cause):
+        if event.source_id == "probe-fails":
+            raise OSError("readiness unavailable")
+        return True
+
+    assert (await poll(ready))["reenqueued"] == 0
+    assert (await poll(ready, seconds=2))["reenqueued"] == 1
+    assert [event.source_id for event in enqueue.calls] == ["other-review"]
+    pending = entry("probe-fails")
+    assert pending["attempts"] == 0 and pending["transient_retries"] == 1
+    assert pending["outcome_disposition"] == "transient_checkout_attestation"
+    assert pending["transient_due_at"]
+
+
+async def test_provider_retry_after_checkout_replay_skips_author_probe(deferred_checkout_recovery):
+    stash, poll, entry, enqueue, events, clock = deferred_checkout_recovery
+    await stash("review")
+    probe_calls = []
+
+    async def ready(event, _cause):
+        probe_calls.append(event.source_id)
+        return True if len(probe_calls) == 1 else None
+
+    assert (await poll(ready))["reenqueued"] == 0
+    assert (await poll(ready, seconds=2))["reenqueued"] == 1
+    clock[0] += timedelta(seconds=1)
+    _write_outcome(
+        events, type_="turn_failed", channel_id="poller:github-activity", source_id="review",
+        ts=clock[0].isoformat(), attempt_disposition="transient_provider",
+        attempt_reason="provider_error_transient:RemoteProtocolError",
+    )
+    assert (await poll(ready))["reenqueued"] == 0
+    assert (await poll(ready, seconds=4))["reenqueued"] == 1
+    assert probe_calls == ["review"]
+    assert [event.source_id for event in enqueue.calls] == ["review", "review"]
+    current = entry("review")
+    assert current["attempts"] == 0 and current["transient_retries"] == 2
+    assert current.get("outcome_disposition") != "transient_checkout_attestation"
 
 
 async def test_transient_retry_after_and_nontransient_charge(

@@ -112,6 +112,69 @@ def test_deferred_review_readiness_requires_configured_identity(monkeypatch, cas
     }[case]
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("pr_503", None), ("pr_absent", None), ("malformed_reviewers", None), ("empty_recipient", None),
+        ("unknown_contributor", None), ("unreadable_commit", None), ("untrusted_author", True),
+        ("trusted_contributor", True), ("pr_opened", True), ("pr_synchronize", True),
+        ("pr_checks_completed", True), ("draft_feedback", True), ("closed", False),
+    ],
+)
+def test_deferred_review_readiness(case, expected, monkeypatch):
+    from mimir import pollers
+    from mimir_cultivate import forge
+
+    repo, sha = "acme/repo", "a" * 40
+    fork = case in {"unknown_contributor", "unreadable_commit", "trusted_contributor", "untrusted_author"}
+    head_repo = "outside/fork" if fork else repo
+    event_type = case if case in {"pr_opened", "pr_synchronize", "pr_checks_completed"} else "pr_review_requested"
+    if case == "draft_feedback":
+        event_type = "pr_review"
+    item = {"repo": repo, "number": 7, "event_type": event_type}
+    item["new_head" if case == "pr_synchronize" else "head_sha"] = sha
+    pr = {
+        "state": "closed" if case == "closed" else "open", "number": 7, "draft": case == "draft_feedback",
+        "user": {"login": "author"}, "base": {"repo": {"full_name": repo}},
+        "head": {"repo": {"full_name": head_repo}, "ref": "change", "sha": sha},
+    }
+    if item["event_type"] == "pr_review_requested":
+        pr["requested_reviewers"] = ({"users": [{"login": "bot"}]} if case == "malformed_reviewers"
+                                     else [{"login": "bot"}])
+    calls = []
+
+    def read(endpoint, token):
+        assert token == "token"
+        calls.append(endpoint)
+        if endpoint == f"repos/{repo}/pulls/7":
+            return {"pr_503": (503, pr), "pr_absent": None}.get(case, (200, pr))
+        assert endpoint == f"repos/{head_repo}/commits/{sha}"
+        commit = {
+            "sha": sha, "commit": {"verification": {"verified": True}},
+            "committer": {"login": "signed-contributor"},
+        }
+        return (503 if case == "unreadable_commit" else 200), commit
+
+    def attest(repository, login, token):
+        assert (repository, token) == (repo, "token")
+        calls.append(login)
+        if login == "author":
+            return case != "untrusted_author"
+        assert login == "signed-contributor"
+        return None if case == "unknown_contributor" else True
+
+    monkeypatch.setattr(forge, "_api_pr_read", read)
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", attest)
+    recipient = "" if case == "empty_recipient" else "bot"
+    assert forge.deferred_review_attestation_ready([item], repo, "token", recipient, "author_unresolved") is expected
+    if case == "empty_recipient":
+        assert not calls
+    elif case == "untrusted_author":
+        assert calls == [f"repos/{repo}/pulls/7", "author"]  # No need to attest a fork after conclusive distrust.
+    elif case in {"unknown_contributor", "trusted_contributor"}:
+        assert calls == [f"repos/{repo}/pulls/7", "author", f"repos/{head_repo}/commits/{sha}", "signed-contributor"]
+
+
 def test_fork_head_identity_lookup_unavailable():
     scope = _scope(
         canonical_repo="acme/repo", head_repo="collaborator/repo", pr_number=7,
@@ -220,6 +283,27 @@ def test_identity_lookup_failures_are_unresolved_with_specific_causes(monkeypatc
             f"{'contributor_trust' if stage == 'contributor' else stage}_{suffix}"
         )
         assert latched == ([error] if error_kind == "identity" else [])
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+
+
+def test_pr_trust_verdict_clears_previous_lookup_cause():
+    from mimir import pollers
+    from mimir_cultivate import forge
+
+    scope, metadata, context = _native_case()
+
+    def unavailable(*_):
+        raise forge._GitHubRequestError("identity read failed", retryable=True, status_code=503)
+
+    client = SimpleNamespace(get_pull_request_identity=unavailable)
+    token = pollers._github_author_trust_cause.set(None)
+    try:
+        assert pr_trust_verdict(context, scope, client) is None
+        assert pollers.github_author_trust_cause() == "pr_identity_server_error"
+        client.get_pull_request_identity = lambda *_: metadata
+        assert pr_trust_verdict(context, scope, client) is True
+        assert pollers.github_author_trust_cause() is None
     finally:
         pollers._github_author_trust_cause.reset(token)
 

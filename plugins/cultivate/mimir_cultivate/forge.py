@@ -5310,11 +5310,13 @@ def deferred_review_attestation_ready(
                 or _handoff_login(_pr_object(identity[1]).get("login")) != recipient.casefold()):
             return None
     configured = _remediation_repos(repositories)
+    review_types = GITHUB_PR_FEEDBACK_TYPES | {
+        "pr_review_requested", "pr_opened", "pr_synchronize", "pr_checks_completed",
+    }
     ready = False
     for item in items:
-        if not isinstance(item, dict) or item.get("event_type") not in {
-            "pr_review_requested", "pr_opened", "pr_synchronize", "pr_checks_completed",
-        }:
+        kind = item.get("event_type") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or kind not in review_types:
             continue
         repo, number = item.get("repo"), item.get("number")
         if (not isinstance(repo, str) or repo.casefold() not in configured
@@ -5327,11 +5329,11 @@ def deferred_review_attestation_ready(
         head = _provider_head(repo.casefold(), pr, allow_closed=True)
         if head is None or head.number != number:
             return None
-        if pr["state"] == "closed" or pr.get("draft") is True or head.head_sha != (
-            item.get("head_sha") or item.get("new_head")
-        ):
+        if (pr["state"] == "closed"
+                or (kind not in GITHUB_PR_FEEDBACK_TYPES and pr.get("draft") is True)
+                or head.head_sha != (item.get("head_sha") or item.get("new_head"))):
             return False
-        if item["event_type"] == "pr_review_requested":
+        if kind == "pr_review_requested":
             reviewers = pr.get("requested_reviewers")
             if not isinstance(reviewers, list):
                 return None

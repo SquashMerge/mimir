@@ -67,7 +67,7 @@ from .access_control import (
     HTTP_EVENT_INGRESS_EXTRA_KEY,
     POLLER_RECOVERY_REPLAY_EXTRA_KEY,
 )
-from .event_logger import log_event
+from .event_logger import log_durable_event_sync, log_event
 from .models import AgentEvent, InformationFlowLabels, SourceLabel
 from .poller_hooks import TrustAttestor
 from .poller_tracker import TRACKER_EXTRA_KEYS, safe_actor
@@ -242,14 +242,14 @@ def _load_state(persist_dir: Path) -> dict:
     }
 
 
-def _save_state(persist_dir: Path, state: dict) -> None:
+def _save_state(persist_dir: Path, state: dict) -> bool:
     unreadable_path = state.get("_unreadable_path")
     if unreadable_path:
         log.warning(
             "poller recovery: refusing to overwrite unreadable state at %s",
             unreadable_path,
         )
-        return
+        return False
     try:
         persist_dir.mkdir(parents=True, exist_ok=True)
         # Atomic write (#329): a crash mid-write must not corrupt
@@ -258,11 +258,13 @@ def _save_state(persist_dir: Path, state: dict) -> None:
         atomic_write_json(_state_path(persist_dir), state)
     except OSError as exc:  # best-effort — never break the poll cycle
         log.warning("poller recovery: state save failed for %s: %s", persist_dir, exc)
+        return False
+    return True
 
 
 def _event_to_stash(event: AgentEvent) -> dict[str, Any]:
     """Return a JSON-native event payload without stringifying IFC sets."""
-    payload = asdict(replace(event, continuation_auth_context=None))
+    payload = asdict(replace(event, continuation_auth_context=None, repo_pr_action_scope=None))
     # Authority is never persisted in the poller-writable recovery file. The
     # live scheduler reattaches its immutable manifest grant on re-enqueue.
     payload.pop("service_authority", None)
@@ -308,7 +310,8 @@ async def stash_enqueued_event(
     *,
     enqueued_at: str | None = None,
     pending_enqueue: bool = False,
-) -> None:
+    review_feedback_expires_at: int | None = None,
+) -> bool:
     """Record an enqueued poller ``AgentEvent`` as in-flight, keyed by its
     ``source_id``, so a later failed turn can re-enqueue it.
 
@@ -324,12 +327,13 @@ async def stash_enqueued_event(
 
     No-op when the event has no ``source_id`` — without it the outcome event
     can't be correlated back, so it isn't recoverable this way.
+    Returns whether the event was durably recorded.
     """
     if not event.source_id:
-        return
+        return False
     state = await asyncio.to_thread(_load_state, persist_dir)
     if pending_enqueue and event.source_id in state["inflight"]:
-        return
+        return True
     stashed_dt = _utc_now()
     stashed_at = stashed_dt.isoformat()
     state["inflight"][event.source_id] = {
@@ -351,13 +355,15 @@ async def stash_enqueued_event(
     state["inflight"][event.source_id]["event"]["extra"]["recovery_event_at"] = (
         enqueued_at or stashed_at
     )
+    if review_feedback_expires_at is not None:
+        state["inflight"][event.source_id]["review_feedback_expires_at"] = review_feedback_expires_at
     if pending_enqueue:
         state["inflight"][event.source_id]["pending_enqueue"] = True
         await _bound_pending_enqueue(
             state["inflight"], event.channel_id.removeprefix("poller:"),
             event.channel_id,
         )
-    await asyncio.to_thread(_save_state, persist_dir, state)
+    return await asyncio.to_thread(_save_state, persist_dir, state)
 
 
 async def _bound_pending_enqueue(
@@ -470,6 +476,11 @@ def _gc_expired_inflight(
         if not isinstance(entry, dict):
             del inflight[source_id]
             dropped += 1
+            continue
+        expires_at = entry.get("review_feedback_expires_at")
+        if type(expires_at) is int and now_dt.timestamp() >= expires_at:
+            del inflight[source_id]
+            expired += 1
             continue
         if (entry.get("pending_enqueue") is True or entry.get("quota_waiting") is True
                 or (entry.get("outcome_disposition") == "transient_checkout_attestation"
@@ -675,13 +686,19 @@ async def _restore_event(
 
         items = event.extra.get("items") if isinstance(event.extra, dict) else None
         trusted = isinstance(items, list) and bool(items)
-        checkout_deferred = entry.get("outcome_disposition") == "transient_checkout_attestation"
+        strict_attestation = (
+            entry.get("outcome_disposition") == "transient_checkout_attestation"
+            or "review_feedback_expires_at" in entry
+        )
         if trusted:
             for item in items:
                 item_trusted = False
                 if isinstance(item, dict):
                     repo = item.get("repo")
                     event_type = item.get("event_type")
+                    if not isinstance(event_type, str):
+                        trusted = False
+                        continue
                     try:
                         if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
                             item_trusted = await attest(
@@ -695,10 +712,10 @@ async def _restore_event(
                             author = await attest(
                                 _github_content_author, repo, item, github_token,
                             )
-                            verdict = None if checkout_deferred and author is None else await attest(
+                            verdict = None if strict_attestation and author is None else await attest(
                                 _github_author_is_trusted, repo, author, github_token,
                             )
-                            item_trusted = verdict if checkout_deferred else verdict is True
+                            item_trusted = verdict if strict_attestation else verdict is True
                             # Poller-writable actor and verdict claims are not authority.
                             item["actor"] = author
                             item["author_is_trusted"] = item_trusted is True
@@ -707,7 +724,7 @@ async def _restore_event(
                             "poller recovery: GitHub attestation failed (%s)",
                             type(exc).__name__,
                         )
-                        if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES or checkout_deferred:
+                        if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES or strict_attestation:
                             item_trusted = None
                     if item_trusted is None:
                         raise _AttestationUnavailable
@@ -844,8 +861,10 @@ async def _record_checkout_retry_unavailable(
         cause = bounded_github_author_cause(entry.get("checkout_attestation_cause"))
         failure_class = cause.removeprefix("collaborator_").removeprefix("membership_")
         try:
-            await log_event(
-                "poller_review_attestation_retry_exhausted",
+            # Best-effort telemetry swallows write errors; settlement needs
+            # to know whether the notice actually made it to the log.
+            await asyncio.to_thread(
+                log_durable_event_sync, "poller_review_attestation_retry_exhausted",
                 source_id=source_id, poller=poller_name, channel_id=channel_id,
                 operator_visible=True, failure_class=failure_class, cause=cause, retries=retries,
                 detail=f"GitHub review remains pending; author attestation unavailable ({cause})",
@@ -875,6 +894,7 @@ async def reconcile_failed_turns(
     recover_failed_turns: bool = True,
     relevance_check: RelevanceFn | None = None,
     checkout_retry_check: CheckoutRetryCheck | None = None,
+    rebind_review_feedback: Callable[[AgentEvent], Awaitable[AgentEvent | None]] | None = None,
     max_attempts: int = DEFAULT_MAX_RECOVERY_ATTEMPTS,
     stash_ttl_hours: float = DEFAULT_STASH_TTL_HOURS,
     max_defer_seconds: float = DEFAULT_MAX_DEFER_SECONDS,
@@ -927,6 +947,19 @@ async def reconcile_failed_turns(
         from .pollers import _GithubFireAttestation
 
         github_fire = _GithubFireAttestation()
+
+    async def restore(entry: dict) -> AgentEvent | None:
+        event = await _restore_event(
+            entry, poller_name=poller_name, channel_id=channel_id,
+            service_principal=service_principal, service_authority=service_authority,
+            trust_source=trust_source, github_token=github_token, github_self_login=github_self_login,
+            github_fire=github_fire, trust_attestor=trust_attestor,
+            attestor_env=attestor_env, attestation_redact=attestation_redact,
+        )
+        if event is not None and "review_feedback_expires_at" in entry:
+            return await rebind_review_feedback(event) if rebind_review_feedback is not None else None
+        return event
+
     summary = {
         "reenqueued": 0, "completed": 0, "gave_up": 0,
         "deferred": 0, "expired": 0, "dropped": 0,
@@ -1003,6 +1036,9 @@ async def reconcile_failed_turns(
         otype = rec.get("type")
         if isinstance(source_id, str) and source_id in inflight:
             entry = inflight[source_id]
+            live_state_delivery = (
+                _is_live_state_poller(poller_name) and "review_feedback_expires_at" not in entry
+            )
             if isinstance(ts, str):
                 entry["last_outcome_at"] = ts
             if rec.get("attempt_disposition") == "transient_checkout_attestation":
@@ -1031,7 +1067,7 @@ async def reconcile_failed_turns(
                     )
                     entry["attempt_reasons"] = [entry["outcome_reason"]]
                     entry["hard_refusals"] = rec.get("hard_refusals", [])
-                    if recover_failed_turns or not _is_live_state_poller(poller_name):
+                    if recover_failed_turns or not live_state_delivery:
                         del inflight[source_id]
                     elif await _record_live_refusal(
                         inflight, settled, source_id, entry, poller_name, channel_id,
@@ -1040,7 +1076,7 @@ async def reconcile_failed_turns(
                     if isinstance(ts, str):
                         watermark = max(watermark, ts)
                     continue
-                if not recover_failed_turns and _is_live_state_poller(poller_name):
+                if not recover_failed_turns and live_state_delivery:
                     # Live-state pollers decide success from the next external
                     # snapshot. If the requested state transition did not occur,
                     # a normal model completion is still a spent wedge attempt.
@@ -1064,7 +1100,7 @@ async def reconcile_failed_turns(
                     )
                     entry["attempt_reasons"] = [entry["outcome_reason"]]
                     entry["hard_refusals"] = rec.get("hard_refusals", [])
-                    if recover_failed_turns or not _is_live_state_poller(poller_name):
+                    if recover_failed_turns or not live_state_delivery:
                         del inflight[source_id]
                     elif await _record_live_refusal(
                         inflight, settled, source_id, entry, poller_name, channel_id,
@@ -1141,20 +1177,7 @@ async def reconcile_failed_turns(
                     continue
                 attempts = int(entry.get("attempts", 0)) + 1
                 try:
-                    event = await _restore_event(
-                        entry,
-                        poller_name=poller_name,
-                        channel_id=channel_id,
-                        service_principal=service_principal,
-                        service_authority=service_authority,
-                        trust_source=trust_source,
-                        github_token=github_token,
-                        github_self_login=github_self_login,
-                        github_fire=github_fire,
-                        trust_attestor=trust_attestor,
-                        attestor_env=attestor_env,
-                        attestation_redact=attestation_redact,
-                    )
+                    event = await restore(entry)
                 except _AttestationUnavailable:
                     summary["deferred"] += 1
                     break  # Leave this outcome before the recovery watermark.
@@ -1285,14 +1308,7 @@ async def reconcile_failed_turns(
                 )
                 continue
         try:
-            event = await _restore_event(
-                entry, poller_name=poller_name, channel_id=channel_id,
-                service_principal=service_principal, service_authority=service_authority,
-                trust_source=trust_source, github_token=github_token,
-                github_self_login=github_self_login, github_fire=github_fire,
-                trust_attestor=trust_attestor, attestor_env=attestor_env,
-                attestation_redact=attestation_redact,
-            )
+            event = await restore(entry)
         except _AttestationUnavailable:
             if checkout_deferred:
                 await _record_checkout_retry_unavailable(
@@ -1369,20 +1385,7 @@ async def reconcile_failed_turns(
                 continue
             attempts = int(entry.get("attempts", 0)) + 1
             try:
-                event = await _restore_event(
-                    entry,
-                    poller_name=poller_name,
-                    channel_id=channel_id,
-                    service_principal=service_principal,
-                    service_authority=service_authority,
-                    trust_source=trust_source,
-                    github_token=github_token,
-                    github_self_login=github_self_login,
-                    github_fire=github_fire,
-                    trust_attestor=trust_attestor,
-                    attestor_env=attestor_env,
-                    attestation_redact=attestation_redact,
-                )
+                event = await restore(entry)
             except _AttestationUnavailable:
                 summary["deferred"] += 1
                 break  # Pending entry and retry attempts are unchanged.

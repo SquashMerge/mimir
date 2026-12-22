@@ -3259,6 +3259,7 @@ async def run_poller(
     async def enqueue_recovered(event: AgentEvent) -> bool:
         items = event.extra.get("items")
         if (poller.name == "github-activity" and github_pr_review_issuer(poller.resolved_authority())
+                and event.repo_pr_action_scope is None
                 and isinstance(items, list)
                 and any(isinstance(item, dict) and item.get("pr_remediation_review") is True
                         for item in items)):
@@ -3453,6 +3454,58 @@ async def run_poller(
             env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip(), cause,
         )
 
+    async def rebind_review_feedback(event: AgentEvent) -> AgentEvent | None:
+        items = event.extra.get("items")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            return None
+        item = items[0]
+        kind = item.get("event_type")
+        version = item.get("source_version")
+        if (not isinstance(kind, str) or kind not in GITHUB_PR_FEEDBACK_TYPES
+                or item.get("author_is_trusted") is not True
+                or not isinstance(version, str) or not version):
+            return None
+        try:
+            verified = await run_in_pool(
+                _ATTESTATION_POOL, review_in_fire, pr_review_backend.bind_remediation_review,
+                Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
+                env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip(), item, item.get("actor"),
+            )
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            raise poller_recovery._AttestationUnavailable from exc
+        if verified is None:
+            raise poller_recovery._AttestationUnavailable
+        binding, presentation = verified
+        if binding.feedback_version is None:
+            raise poller_recovery._AttestationUnavailable
+        if (binding.feedback_version != version or binding.head.head_sha != item.get("head_sha")
+                or binding.head.head_ref != item.get("head_ref")
+                or binding.head.head_repo != item.get("head_repo")):
+            return None
+        if not binding.discovery_complete:
+            raise poller_recovery._AttestationUnavailable
+
+        # Build a new review-only delivery from the live binding. The generic
+        # replay marker remains on every event that lacks this live attestation.
+        return dataclasses.replace(
+            event,
+            content=_redact_poller_env_values(presentation, env, explicit_env_redact_keys)[:poller.prompt_chars],
+            extra=_redact_poller_payload({
+                "poller_name": poller.name, "prompt_chars": poller.prompt_chars,
+                "items": [{
+                    "event_type": binding.event_type, "repo": binding.head.repo,
+                    "number": binding.head.number, "head_sha": binding.head.head_sha,
+                    "head_repo": binding.head.head_repo, "head_ref": binding.head.head_ref,
+                    "base_sha": binding.base_sha, "base_ref": binding.base_ref,
+                    "url": binding.feedback_url, "state": binding.feedback_state,
+                    "actor": binding.actor, "author_is_trusted": True, "pr_remediation_review": True,
+                    "delivery_key": item.get("delivery_key"),
+                }],
+                **({"deliver": poller.deliver} if poller.deliver else {}),
+            }, env, explicit_env_redact_keys),
+            repo_pr_action_scope=(dataclasses.replace(binding, candidate_id=None),),
+        )
+
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
     # Share the assembled fire environment so attestation credentials obey
@@ -3482,6 +3535,7 @@ async def run_poller(
                 recover_failed_turns=poller.recover_failed_turns,
                 relevance_check=relevance_check,
                 checkout_retry_check=checkout_retry_check if pr_review_backend is not None else None,
+                rebind_review_feedback=rebind_review_feedback if pr_review_backend is not None else None,
             )
             if _rec["state_unreadable"]:
                 await log_event(
@@ -4437,6 +4491,21 @@ async def run_poller(
             await acknowledge_producer()
             continue
 
+        review_feedback_expires_at = None
+        if complete_discovery and not protected_delivery and len(review_bindings) == 1:
+            binding = review_bindings[0]
+            if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is not None:
+                extras = batch[0]["extras"]
+                extras["source_version"] = binding.feedback_version
+                hint_key = extras.get("triage_hint_key")
+                key = (hint_key if isinstance(hint_key, str) and re.fullmatch(
+                    r"github-pr-triage-hint:[0-9a-f]{64}", hint_key,
+                ) else extras.get("delivery_key"))
+                if (isinstance(key, str) and 0 < len(key) <= 512
+                        and await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file)):
+                    continue
+                review_feedback_expires_at = binding.expires_at
+
         content = _render_batch(poller.name, batch, batch_idx, len(batches))
         cuts = []
         if context_omitted := batch[0]["context_omitted"]:
@@ -4514,8 +4583,7 @@ async def run_poller(
                 persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
             )
             continue
-        # Stash the plain event here, not this live server carrier. Recovery
-        # replays cannot consume the carrier even on a different enqueue path.
+        # Only the queued delivery gets the live server carrier.
         delivery_event = dataclasses.replace(
             event, repo_pr_action_scope=tuple(review_bindings),
         ) if review_bindings else event
@@ -4537,6 +4605,14 @@ async def run_poller(
             event_count += 1
             if not review_bindings:
                 await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
+            elif review_feedback_expires_at is not None:
+                # A producer receipt retires discovery. Keep the provider
+                # locator/version until the turn passes checkout or can be replayed.
+                if not await poller_recovery.stash_enqueued_event(
+                    persist_dir, dataclasses.replace(event, content=""), enqueued_at=enqueued_at,
+                    review_feedback_expires_at=review_feedback_expires_at,
+                ):
+                    continue
             if remediation_receipt is not None:
                 try:
                     await asyncio.to_thread(
