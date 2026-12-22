@@ -58,7 +58,6 @@ from ..pollers import (
     validate_poller_overrides_text,
 )
 from ..models import AuthContext, Integrity, IntegrityEffect, TurnInteractivity
-from ..public_handoff import Action as PublicHandoffAction
 from ..scheduler import SchedulerJob
 from ..plugins.core import scoped_policy_call, selected_policy_registry
 
@@ -570,38 +569,6 @@ def approve_declassification(
     Use only when the admin explicitly asks to publish this turn's private context.
     """
     return "approve_declassification failed: missing live authorization middleware"
-
-
-@tool
-async def handoff_public_action(
-    action: PublicHandoffAction,
-    destination: str,
-    runtime: ToolRuntime[AuthContext],
-) -> str:
-    """Default for an admin Slack request to act on a public sink.
-
-    Run the action in a fresh turn without this turn's memory or conversation
-    history. A DM or private channel can release only the admin author's own
-    standalone request text. It re-reads what it needs, and the server posts the
-    handoff ID and outcome in the requesting thread. Use only the exact destination in
-    the original request: owner/repo#number, slack-C… (Slack channel mention),
-    or a canonical HTTP(S) URL. Do not pass a draft or extract anything from
-    memory. If the request arrived mid-turn, defer that message to its own turn.
-    Use approve_declassification only for an explicit admin request to
-    publish this turn's private context to a specific destination.
-    """
-    from .._context import get_current_turn
-    from ..access_control import live_admin_approval_refusal
-
-    turn = get_current_turn()
-    auth = runtime.context
-    refusal = live_admin_approval_refusal(auth, getattr(turn, "turn_id", None))
-    if refusal is not None:
-        raise ToolPolicyRefusal(f"handoff_public_action refused: {refusal}")
-    enqueue = getattr(turn, "enqueue_public_handoff", None)
-    if enqueue is None:
-        raise ToolPolicyRefusal("handoff_public_action refused: an originating Slack request is required")
-    return await enqueue(auth, action, destination)
 
 
 def _render_approval_metadata(value: object) -> str:
@@ -1173,6 +1140,13 @@ async def send_message(
                             for source in ctx.ifc_labels.sources
                         )
                         else "untrusted"
+                    ),
+                    slack_public_bridge=(
+                        ctx.auth_context.bridge_instance
+                        if ctx is not None and ctx.auth_context is not None
+                        and ctx.auth_context.slack_channel_type == "channel"
+                        and cid == ctx.auth_context.channel_id
+                        else None
                     ),
                 )
                 await _buf.append(msg)

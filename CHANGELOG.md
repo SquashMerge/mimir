@@ -8,6 +8,20 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc40] — 2026-12-21
+
+- Slack admins can ask for reviews, PR comments and posts, and the agent acts in the turn that asked instead of handing off to a separate one. Automatic memory recall is limited to what the conversation's audience may see (#2460).
+
+- Run focused tests for Worklink PR remediation in CI gate mode and leave full-suite validation to PR CI (#2470).
+
+- Worklink retires PR remediation checkouts containing worker-owned caches and keeps draining after a retirement failure, recording any captured candidate ref.
+
+- When a Worklink PR remediation builder's cleanup can't be verified, keep its checkout, free the slot and continue with other PRs. Recovery verifies the cleanup before rebuilding (#2472).
+
+- A transient failure reading Worklink's lock table during CI-slot admission no longer fails the run (#2473).
+
+- Update claude-agent-sdk to 0.2.199.
+
 ## [1.0.0rc39] — 2026-12-21
 
 - Let Worklink remediate outstanding changes requests using sampled live PR base tips when GitHub's recorded PR base SHA lags the branch (#2467).

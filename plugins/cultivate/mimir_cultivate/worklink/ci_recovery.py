@@ -678,6 +678,7 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
     from .orchestrator import WorklinkRunner, WorklinkRunResult, _log_event
     from .ci_budget import ci_rate_limit_until
     from .ci_gate import _TransientForgeReadError, _CIStateChanged, _RateLimited
+    from .claims import _LockTableUnavailable
 
     path = checkpoint_path(home, issue_id)
     try:
@@ -701,7 +702,7 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
             return WorklinkRunResult(issue_id, retained.attempt if retained else None, "ci_waiting",
                                      reason=str(_RateLimited(retry_at)))
         if (retained is not None and retained.handle_substrate == "controller"
-                and retained.phase == "ci_wait" and retained.ci_deadline_at is not None):
+                and retained.phase in {"ci_wait", "ci_slot_wait"} and retained.ci_deadline_at is not None):
             if process_is_alive(retained):
                 return WorklinkRunResult(issue_id, retained.attempt, "ci_waiting",
                     reason="CI controller still owns the wait")
@@ -719,7 +720,7 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
         result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
             state.issue_id,
         )
-    except (_TransientForgeReadError, _CIStateChanged) as exc:
+    except (_TransientForgeReadError, _CIStateChanged, _LockTableUnavailable) as exc:
         reason = f"{exc}; next reaper tick retries live CI"
         if isinstance(exc, _RateLimited):
             _log_event("worklink_ci_rate_limited", issue_id=issue_id, reset_at=exc.reset_at, retry_at=exc.retry_time)
@@ -749,7 +750,7 @@ async def resume_for_home(home: Path) -> None:
 
     issue_ids = set(leaf_ci_recoveries(home)) | set(bound_leaf_settlements(home))
     for state in list_run_states(home):
-        if (state.handle_substrate == "controller" and state.phase == "ci_wait"
+        if (state.handle_substrate == "controller" and state.phase in {"ci_wait", "ci_slot_wait"}
                 and state.ci_deadline_at is not None):
             issue_ids.add(state.issue_id)
     for path in sorted((home / "state" / "worklink" / "ci-starved").glob("*.json")):

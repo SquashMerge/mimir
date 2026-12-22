@@ -3192,6 +3192,8 @@ def test_owner_comment_on_retained_merge_is_exact_head_review_only_triage(
             return 200, [comment]
         if endpoint.startswith(f"repos/{repo_name}/pulls/7/comments?"):
             return 200, []
+        if endpoint == f"repos/{repo_name}/pulls/7/reviews?per_page=100&page=1":
+            return 200, []
         pytest.fail(f"unexpected GitHub HTTP endpoint: {endpoint}")
 
     monkeypatch.setattr(framework, "_github_api_attestation", http)

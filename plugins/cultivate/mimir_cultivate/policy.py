@@ -1468,7 +1468,6 @@ def register_tools(registrar: PolicyRegistrar) -> None:
         owner="cultivate", resolve_review=forge.resolve_review_state_for_context,
         revalidate_head=forge.revalidate_review_head_for_context,
         resolve_issue=forge.resolve_issue_comment_target,
-        repository_is_public=forge.public_handoff_repository,
         superseded_push=repository.was_superseded_by_own_push,
         verified_push=repository.was_verified_push,
         agent_push=repository.was_agent_push,

@@ -37,7 +37,7 @@ def set_memory_client(client: SagaStore | None) -> None:
 def _memory_source(
     auth_context: AuthContext | None, item: dict, *, atom: dict | None = None,
 ) -> SourceLabel:
-    """Label a SAGA result using only the client's per-atom IFC integrity."""
+    """Label a SAGA read without treating the reader grant as derivation proof."""
     from mimir.access_control import protected_result_source
 
     source = protected_result_source(
@@ -53,7 +53,10 @@ def _memory_source(
     # active-ingest default. Never infer trust from the domain or atom row.
     if integrity not in Integrity._value2member_map_:
         integrity = Integrity.UNTRUSTED
-    return replace(source, integrity=integrity)
+    return replace(
+        source, integrity=integrity,
+        author_release_eligible=item.get("author_release_eligible") is True,
+    )
 
 
 def _publish_memory_provenance(payload: dict, auth_context: AuthContext | None) -> None:
