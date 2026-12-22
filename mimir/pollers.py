@@ -766,12 +766,17 @@ _PR_TRIAGE_RECHECK_SECONDS = 24 * 60 * 60
 _PR_TRIAGE_PRESENTATION_LIMIT = 4096
 _pr_triage_presentations_lock = threading.Lock()
 _pr_triage_enqueuing: set[tuple[Path, str, str]] = set()
+# Queued and running turns end with the server process that accepted them.
+# The poller script reads the same records from its own process, so only the
+# controller may compare this token.
+_PR_TRIAGE_PROCESS = uuid4().hex
 
 
 class _PrTriagePresentation(NamedTuple):
     fingerprint: str
     timestamp: float  # Accepted enqueue time until a successful outcome supplies its completion time.
     pending_turn: str | None
+    process: str  # The server process that accepted the turn.
 
 
 def pr_triage_presentation_source(repo: str, number: int, kind: str, feedback_id: int | None = None) -> str:
@@ -780,7 +785,7 @@ def pr_triage_presentation_source(repo: str, number: int, kind: str, feedback_id
 
 def read_pr_triage_presentations(persist_dir: Path) -> dict[str, _PrTriagePresentation]:
     """Read the bounded advisory presentation cache, never delivery authority."""
-    limit = _PR_TRIAGE_PRESENTATION_LIMIT * 256
+    limit = _PR_TRIAGE_PRESENTATION_LIMIT * 512
     try:
         fd = os.open(
             persist_dir / _PR_TRIAGE_PRESENTATIONS_FILE,
@@ -799,7 +804,7 @@ def read_pr_triage_presentations(persist_dir: Path) -> dict[str, _PrTriagePresen
     return {
         key: _PrTriagePresentation(*row) for key, row in stored.items()
         if re.fullmatch(r"[0-9a-f]{64}", key)
-        and isinstance(row, list) and len(row) == 3
+        and isinstance(row, list) and len(row) == 4
         and isinstance(row[0], str) and re.fullmatch(r"[0-9a-f]{64}", row[0])
         and type(row[1]) in (int, float) and now - 2 * _PR_TRIAGE_RECHECK_SECONDS < row[1] <= now
         and (row[2] is None or isinstance(row[2], str) and len(row[2]) <= 128)
@@ -842,7 +847,14 @@ def _reconcile_pr_triage_presentations(
     if not pending or events_path is None:
         return records
     oldest = min(row.timestamp for row in records.values() if row.pending_turn is not None)
-    updates = {}
+    # A restart loses accepted turns without logging an outcome, and bound events
+    # are never stashed. Unless the log shows how it ended, a turn that an earlier
+    # process accepted has to be presented again. One that this process accepted
+    # is still queued or running.
+    updates: dict[str, _PrTriagePresentation | None] = {
+        key: None for keys in pending.values() for key in keys
+        if records[key].process != _PR_TRIAGE_PROCESS
+    }
     for outcome in poller_recovery._read_outcomes_since(
         events_path, channel_id, datetime.fromtimestamp(oldest, tz=timezone.utc).isoformat(),
         additional_types=("poller_delivery_stale_dropped",),
@@ -856,7 +868,7 @@ def _reconcile_pr_triage_presentations(
         )
         for key in keys:
             if finished is not None and completed:
-                updates[key] = _PrTriagePresentation(records[key].fingerprint, finished.timestamp(), None)
+                updates[key] = records[key]._replace(timestamp=finished.timestamp(), pending_turn=None)
             else:
                 updates[key] = None
     if updates:
@@ -4326,7 +4338,8 @@ async def run_poller(
             if review_only_batch and fingerprints:
                 # Reserve before the read: an overlapping fire can be between
                 # dispatcher acceptance and persistence. A daily recheck may
-                # also have waited until other batches were dispatched.
+                # also have waited until other batches were dispatched, and an
+                # earlier batch of this fire can hold another copy of the item.
                 current = await asyncio.to_thread(read_pr_triage_presentations, persist_dir)
                 if all(
                     (persist_dir, key, version) in busy
@@ -4335,13 +4348,12 @@ async def run_poller(
                 ):
                     return
             accepted = await enqueue_for_delivery(event)
-            if accepted and fingerprints and triage_presentations is not None:
+            if accepted and fingerprints:
                 updates = {
-                    key: _PrTriagePresentation(version, started, event.source_id)
+                    key: _PrTriagePresentation(version, started, event.source_id, _PR_TRIAGE_PROCESS)
                     for key, version in fingerprints.items()
                 }
                 await asyncio.to_thread(_update_pr_triage_presentations, persist_dir, updates)
-                triage_presentations.update(updates)
         except Exception as exc:  # noqa: BLE001
             if not bound:
                 await poller_recovery.stash_enqueued_event(
