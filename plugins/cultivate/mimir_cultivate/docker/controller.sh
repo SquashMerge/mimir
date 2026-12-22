@@ -34,7 +34,7 @@ test -f "$source/mimir/react_app/dist/index.html"
 core="$source"
 if [ -n "${MIMIR_EXTRAS:-}" ]; then core="$source[$MIMIR_EXTRAS]"; fi
 case ",${MIMIR_EXTRAS:-}," in
-    *,local-embeddings,*) pip install --no-cache-dir 'torch==2.15.0+cpu' --extra-index-url https://download.pytorch.org/whl/cpu ;;
+    *,local-embeddings,*) pip install --no-cache-dir 'torch==2.16.0+cpu' --extra-index-url https://download.pytorch.org/whl/cpu ;;
 esac
 pip install --no-cache-dir "$core" "$source/plugins/cultivate"
 python - "$source" <<'PY'
