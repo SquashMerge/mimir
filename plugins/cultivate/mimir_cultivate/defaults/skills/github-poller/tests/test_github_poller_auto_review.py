@@ -693,6 +693,36 @@ def test_only_ci_deferred_current_head_review_gets_lightweight_followup(monkeypa
     assert tick(90, check_state=None, status_state="success", reviews=[review]) == []
 
 
+@pytest.mark.parametrize("starved_min", [90, None], ids=["opted-in", "non-opted-in"])
+def test_ci_completion_after_requested_ci_pending_review(monkeypatch, tmp_path, capsys, starved_min):
+    pr = _pr(requested=True)
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, ci_failure=True)
+    previous = _submitted(at="2026-10-27T18:22:00Z")
+    requested_at = "2026-10-27T18:26:00+00:00"
+    pending = dict(check_state=None, status_state="pending", starved_min=starved_min,
+                   reviews=[previous], timeline=[_request(requested_at)])
+    assert tick(**pending) == []
+    offered, = tick(95, **pending)
+    assert offered["event_type"] == "pr_review_requested"
+    assert offered["review_request_at"] == requested_at
+    marker = poller._ci_pending_review_marker(REPO, 42, offered["head_sha"], BOT)
+    assert marker in offered["prompt"]
+
+    pr["requested_reviewers"] = []
+    submitted_at = "2026-10-27T20:06:00Z"
+    completion = dict(check_state=None, status_state="success", starved_min=starved_min,
+                      reviews=[previous, _submitted(at=submitted_at, body=marker)])
+    events = tick(110, **completion)
+    assert [event["event_type"] for event in events] == (
+        ["pr_checks_completed"] if starved_min is not None else []
+    )
+    if starved_min is not None:
+        [followup] = events
+        assert followup["head_sha"] == offered["head_sha"]
+        assert "CI is green; approve without a full re-review" in followup["prompt"]
+    assert tick(120, **completion) == []
+
+
 def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tmp_path, capsys):
     pr = _pr(requested=True)
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, ci_failure=True)
@@ -707,7 +737,8 @@ def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tm
     # COMMENT clears requested_reviewers, but must not settle this head's CI.
     pr["requested_reviewers"] = []
     reason = "CI job has not been queued for the required time"
-    at = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=96)).isoformat()
+    start = datetime.fromisoformat(FIRST_POLL)
+    at = (start + timedelta(minutes=96)).isoformat()
     review = _submitted(at=at, body=f"{reason}\n{marker}")
     assert tick(190, check_state="queued", starved_min=90, reviews=[review]) == []
     followup, = tick(191, check_state="queued", starved_min=90, reviews=[review])
@@ -722,10 +753,28 @@ def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tm
     _write_recovery(tmp_path, entries=[_recovery_entry(followup, at=at)])
     charged, pending, found, *_ = poller._review_recovery_state(REPO, "42", head_sha="new")
     assert not (charged or pending or found)
-    assert tick(285, check_state="queued", starved_min=90, reviews=[review]) == []
+    assert tick(192, check_state="queued", starved_min=90, reviews=[review]) == []
+
+    # A new request replaces the ordinary review entry on the same head.
+    pr["requested_reviewers"] = [{"login": BOT}]
+    requested_at = (start + timedelta(minutes=195)).isoformat()
+    rerequest = dict(check_state="queued", starved_min=90, reviews=[review],
+                     timeline=[_request(requested_at)])
+    assert tick(200, **rerequest) == []
+    offered, = tick(295, **rerequest)
+    assert offered["event_type"] == "pr_review_requested"
+    assert offered["head_sha"] == first["head_sha"]
+    assert offered["review_request_at"] == requested_at
+
+    # The new refusal is after the request and has aged a full extra wait.
+    pr["requested_reviewers"] = []
+    later_at = (start + timedelta(minutes=296)).isoformat()
+    reviews = [review, _submitted(at=later_at, body=f"{reason}\n{marker}")]
+    events = tick(391, check_state="queued", starved_min=90, reviews=reviews)
+    assert [event["event_type"] for event in events] == []
 
     # A later ordinary CI completion is still eligible after the extra offer.
-    completed, = tick(300, check_state="completed", starved_min=90, reviews=[review])
+    completed, = tick(400, check_state="completed", starved_min=90, reviews=reviews)
     assert completed["event_type"] == "pr_checks_completed"
 
 

@@ -237,6 +237,7 @@ async def test_starved_ci_guidance_is_scoped_to_opted_in_review_targets(tmp_path
     pytest.importorskip("mimir_cultivate")
     from mimir.plugins.manager import load_plugins
     from mimir_cultivate.policy import RepoPRAction, RepoPRActionScope, RepoPRScopeRegistry, RepoReviewState
+    from mimir_cultivate.worklink.ci_gate import QUEUED_JOB_TOO_YOUNG
 
     def repository(name):
         return {
@@ -283,19 +284,28 @@ async def test_starved_ci_guidance_is_scoped_to_opted_in_review_targets(tmp_path
     with policy_scope(load_plugins(enable="cultivate").policy):
         prompt, _ = await agent._build_turn_prompt(ctx, event, None)
 
+    brief = prompt.split("## GitHub activity brief\n\n", 1)[1].split("\n\n## ", 1)[0]
     assert (
         "- **Approval:** Approve only with complete, passing CI evidence on the exact "
         "reviewed head, including at least one check. Pending, absent or unavailable "
         "CI cannot establish that this commit passed. Comment if CI is the only "
         "outstanding question; request changes for blocking findings or completed red CI."
-    ) in prompt.split("## GitHub activity brief\n\n")[1].split("\n\n## ")[0]
+    ) in brief
+    bridge = (
+        "The default approval rule above and in the review playbook applies unless "
+        "a PR-specific approval exception below applies to the PR you are reviewing."
+    )
     _, heading, exception = prompt.partition("## Plugin: starved_ci_review_guidance\n\n")
     if case in {"opted-in", "batch"}:
         assert heading
+        assert bridge in brief
         guidance = exception.split("\n\n## ", 1)[0]
         assert "every completed check passed" in guidance
         assert "all unfinished checks on the exact reviewed head are queued, submit `APPROVE`" in guidance
         assert "If it refuses, submit a `COMMENT` review explaining the refusal reason." in guidance
+        assert (
+            f"For the queue-age refusal, include this exact reason on its own line: {QUEUED_JOB_TOO_YOUNG}\n"
+        ) in guidance
         assert guidance.split("PRs covered by this exception:\n", 1)[1] == "- `owner/opted-in#17`"
     else:
         assert not heading
