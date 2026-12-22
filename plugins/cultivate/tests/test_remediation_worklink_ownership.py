@@ -1321,7 +1321,7 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     # The drained builder session is told its own test failures are the fix (main's #458).
     [build] = case.builds
     assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
-    assert "the controller commits whatever is left" in build.spec.session_request.text
+    assert "The controller commits whatever is left" in build.spec.session_request.text
     published = case.provider.head()
     # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
     assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
@@ -1759,6 +1759,8 @@ _DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mi
 @pytest.mark.parametrize("committed", ["nothing", "part_of_the_fix", "only_the_base_merge"])
 async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case, committed):
     """The builder is asked for a patch: uncommitted edits, additions and deletions are its repair."""
+    from mimir_cultivate.worklink.orchestrator import _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE
+
     case = publish_case
     base = _advance_base(case, "app.py", "value = 7\n") if committed == "only_the_base_merge" else None
 
@@ -1773,6 +1775,8 @@ async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case
         (work / "app.py").write_text("value = 3\n")
         (work / "added.txt").write_text("new\n")
         (work / "notes.txt").unlink()
+        for name in (_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE):  # The ordinary build's own files.
+            (work / name).write_text("not for publication\n")
         return True
 
     case.builder.hook = build
@@ -1780,28 +1784,36 @@ async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case
     published = case.provider.head()
     assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
     assert _sh(case.origin, "ls-tree", "-r", "--name-only", published).split() == ["added.txt", "app.py"]
-    assert _sh(case.origin, "log", "-1", "--format=%s", published) == "Repair PR #31"
+    subject, trailer = _sh(case.origin, "log", "-1", "--format=%B", published).split("\n\n")
+    assert subject == "Repair PR #31" and trailer.startswith("Generated-By: Cultivate Worklink (opencode, ")
+    assert "unknown" not in trailer
     for parent in filter(None, (case.reviewed, base)):
         _sh(case.origin, "merge-base", "--is-ancestor", parent, published)
     assert len(case.builds) == 1 and (case.row()["launch_generation"], case.row()["charged"]) == (1, 0)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["secret", "too_many_files", "unreclaimable"])
+@pytest.mark.parametrize("problem", ["secret", "too_many_files", "unreclaimable", "still_dirty"])
 async def test_pr_remediation_publish_refuses_changes_it_cannot_commit(publish_case, monkeypatch, caplog, problem):
-    from mimir_cultivate.worklink import worker_client
+    from mimir_cultivate.worklink import orchestrator, worker_client
 
     case = publish_case
     token = "ghp_" + "A" * 36
     if problem == "too_many_files":
         (case.home / "worklink.yaml").write_text("defaults:\n  max_new_untracked_files: 1\n")
     elif problem == "unreclaimable":
-        monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", lambda self, fd, **kwargs: ["app.py"])
+        monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", lambda self, fd, **kwargs: ["private"])
+    elif problem == "still_dirty":
+        monkeypatch.setattr(orchestrator, "_commit_checkout_changes", lambda *args, **kwargs: None)
 
     def build(work, prepared):
         (work / "app.py").write_text(f"value = '{token}'\n" if problem == "secret" else "value = 3\n")
         for name in ("one.txt", "two.txt"):
             (work / name).write_text("new\n")
+        if problem == "unreclaimable":
+            # Git can't list files in a directory it can't open, so nothing else looks uncommitted.
+            _sh(work, "add", "-A")
+            _sh(work, "commit", "-qm", "Everything the controller can see")
         return True
 
     case.builder.hook = build

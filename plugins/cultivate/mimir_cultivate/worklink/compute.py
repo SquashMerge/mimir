@@ -770,8 +770,8 @@ def _pr_remediation_prompt(
     return (
         f"Remediate existing PR {order.repo_slug}#{order.pr_number} at reviewed head {order.head_oid}.\n"
         "Stay within the requested fix and any CI edit limit. Leave the finished changes in this checkout, "
-        "committed or not: the controller commits whatever is left and handles publication. "
-        "Do not stage the evidence directory, publish, push or open a PR.\n"
+        "committed or not; do not stage the evidence directory, publish, push or open a PR. "
+        "The controller commits whatever is left and handles publication.\n"
         f"{merge}{limit}"
         f"{testing}"
         "Use only the following configured steps from the checkout root. Run steps in order and wait for each job. "
