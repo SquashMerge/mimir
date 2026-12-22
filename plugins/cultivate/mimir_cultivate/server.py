@@ -252,8 +252,8 @@ def reattach_inflight_worklink_runs(
     from .worklink.execution_policy import execution_for_backend
     registry = BackendRegistry()
     for state in states:
-        if (state.handle_substrate == "controller" and state.phase == "ci_wait"
-                and state.ci_deadline_at is not None and process_is_alive(state)):
+        ci_waiter = state.handle_substrate == "controller" and state.phase in {"ci_wait", "ci_slot_wait"}
+        if ci_waiter and state.ci_deadline_at is not None and process_is_alive(state):
             continue  # A server restart need not have killed detached waiters.
         try:
             policy = execution_for_backend(registry.get(state.backend))
@@ -261,7 +261,7 @@ def reattach_inflight_worklink_runs(
             # Preserve extension-owned recovery. Its reattach handler still has
             # to prove liveness and resumability before admitting any work.
             policy = None
-        if policy is not None and not (state.handle_substrate == "controller" and state.phase == "ci_wait"):
+        if policy is not None and not ci_waiter:
             if policy.retained_state == "none":
                 continue
             if (policy.retained_state == "opencode_session" and state.opencode_session_id is None
@@ -323,7 +323,8 @@ async def reconcile_startup(home: Path, log_event: Any) -> None:
     try:
         health = await asyncio.to_thread(wait_for_daemon, dict(os.environ))
         if health.get("codex_error"):
-            await log_event("worklink_codex_reconcile_failed", reason="agent_codex_login_unavailable")
+            await log_event("worklink_codex_reconcile_failed",
+                            reason=health.get("codex_reason", "agent_codex_login_unavailable"))
     except (OSError, ValueError, RuntimeError):
         await log_event("worklink_codex_reconcile_failed", reason="daemon_unavailable")
     try:

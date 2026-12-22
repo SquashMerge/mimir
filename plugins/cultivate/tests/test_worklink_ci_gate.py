@@ -1099,6 +1099,74 @@ async def test_ci_recovers_during_slot_admission(tmp_path, monkeypatch, scenario
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+async def test_ci_repair_retries_lock_table_reads(tmp_path, monkeypatch, persistent):
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    acquire = orchestrator.acquire_ordinary_ci_slot
+    admissions = []
+
+    def acquire_slot(home, claims, record, *, cap):
+        tick = len(admissions)
+        # In order: reservation identity, capacity's remote claim lookup,
+        # and the final protected charge read.
+        fail_at_read = (2, 4, 5, 0)[tick]
+        deferred = persistent and fail_at_read != 0
+        failures = claims.contention_max_attempts if deferred else (0 if persistent else 2)
+        reads = 0
+        forge = claims.runner
+        events, backoffs = [], []
+        state = load_run_state(home, record.issue_id)
+        comments, labels, locks = forge.comments.copy(), forge.labels.copy(), forge.locks.copy()
+        key = str(record.issue_id)
+        ledger = read_pr_ledger(home)
+        assert key in ledger["remote_claims"]
+
+        def flaky_lock_table(args):
+            nonlocal reads
+            if args[1:3] == ["locks", "list"]:
+                reads += 1
+                if fail_at_read <= reads < fail_at_read + failures:
+                    error = "another git process seems to be running" if deferred and tick == 0 else "lock table busy"
+                    return subprocess.CompletedProcess(args, 1, "", error)
+            return forge(args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(claims, "runner", flaky_lock_table)
+            patch.setattr(claims, "sleeper", backoffs.append)
+            patch.setattr(claims, "event_logger", lambda event, **fields: events.append((event, fields)))
+            admitted = acquire(home, claims, record, cap=cap)
+        admissions.append(admitted)
+        contention = [fields["outcome"] for name, fields in events if name == "worklink_claim_contention"]
+        wait_events = [fields for name, fields in events if name == "worklink_ci_slot_lock_table_unavailable"]
+        assert admitted is not deferred
+        if deferred:
+            assert reads == fail_at_read + failures - 1
+            assert backoffs == [0.1 * 2**retry for retry in range(failures - 1)]
+            assert contention == ["retrying"] * (failures - 1) + ["exhausted"]
+            assert len(wait_events) == 1
+            assert (wait_events[0]["issue_id"], wait_events[0]["attempt"]) == (record.issue_id, record.attempt)
+            assert load_run_state(home, record.issue_id) == replace(state, phase="ci_slot_wait")
+            assert forge.labels == labels == {"worklink:in-progress"}
+            assert forge.locks == locks and forge.comments == comments
+            after = read_pr_ledger(home)
+            assert after["remote_claims"] == ledger["remote_claims"]
+            assert after["leaf_bindings"] == ledger["leaf_bindings"]
+            if tick:
+                assert after["issues"][key]["sequence"] == ledger["issues"][key]["sequence"]
+            else:
+                assert key in after["issues"]
+        elif not persistent:
+            assert backoffs == [0.1, 0.2]
+            assert contention == ["retrying", "retrying", "succeeded"] and not wait_events
+        return admitted
+
+    monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", acquire_slot)
+    await test_ci_publication_scenarios(tmp_path, monkeypatch, "repair")
+    assert admissions == ([False, False, False, True] if persistent else [True])
+
+
+@pytest.mark.asyncio
 async def test_repair_effect_live_verification_mutant(tmp_path, monkeypatch):
     import inspect
     import textwrap

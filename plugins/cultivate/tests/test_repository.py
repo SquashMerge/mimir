@@ -4355,6 +4355,8 @@ def _repo_test_lease_fixture(
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", _repo_test_lock_file(tmp_path))
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_TIMEOUT", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIER", raising=False)
+    monkeypatch.delenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", raising=False)
+    monkeypatch.delenv("MIMIR_HEAVY_MAIN_SLOTS", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIMEOUT_TOOL", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_GTIMEOUT", raising=False)
     return state
@@ -9292,7 +9294,7 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["queued", "running"])
+@pytest.mark.parametrize("phase", ["queued", "class-blocked", "running"])
 async def test_repo_test_async_cancel_reaps_heavy_helper_and_ticket(tmp_path, monkeypatch, phase):
     import signal
     import time
@@ -9308,6 +9310,12 @@ async def test_repo_test_async_cancel_reaps_heavy_helper_and_ticket(tmp_path, mo
         intent.mkdir()
         (intent / "owner").write_text('{"tier":"large"}')
         (intent / "heartbeat").write_text("1\n")
+    elif phase == "class-blocked":
+        monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
+        class_holder = tmp_path / "heavy.lock.lease"
+        class_holder.mkdir()
+        (class_holder / "owner").write_text('{"tier":"medium","exclusive_class":"rust-lib"}')
+        (class_holder / "heartbeat").write_text("1\n")
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     monkeypatch.setattr(repository, "_state", lambda *args: state)
@@ -9335,14 +9343,22 @@ async def test_repo_test_async_cancel_reaps_heavy_helper_and_ticket(tmp_path, mo
     queued = await repository.repo_test.coroutine(
         state.repo, state.pr_number, runtime=SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="cancel-repo-test")),
     )
-    marker = tmp_path / ("heavy.lock.queue" if phase == "queued" else "heavy.lock.lease")
-    await asyncio.to_thread(_wait, lambda: (
-        any(marker.glob("[0-9]*")) if phase == "queued" else (marker / "heartbeat").exists()
-    ))
+    if phase == "class-blocked":
+        await asyncio.to_thread(
+            _wait, lambda: any((tmp_path / "heavy.lock.queue").glob("*/wait_reason")), 5,
+        )
+        marker, = (tmp_path / "heavy.lock.queue").glob("*/wait_reason")
+        assert marker.read_text().strip() == "exclusive_class:rust-lib"
+        assert not (tmp_path / "heavy.lock.lease2").exists()
+    else:
+        marker = tmp_path / ("heavy.lock.queue" if phase == "queued" else "heavy.lock.lease")
+        await asyncio.to_thread(_wait, lambda: (
+            any(marker.glob("[0-9]*")) if phase == "queued" else (marker / "heartbeat").exists()
+        ))
     await registry.cancel(queued["job_id"])
     assert processes and processes[0].returncode is not None
     assert not list((tmp_path / "heavy.lock.queue").glob("[0-9]*"))
-    assert not (tmp_path / "heavy.lock.lease").exists()
+    assert (tmp_path / "heavy.lock.lease").exists() is (phase == "class-blocked")
     assert not (tmp_path / "heavy.lock.lease2").exists()
 
 
@@ -9431,18 +9447,21 @@ async def test_repo_test_retained_async_refuses_expired_effect_scope(tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapper,mode", [
-    ("checkout", "medium"),
-    ("deployment", "medium"),
-    ("deployment", "large"),
-    ("both", "medium"),
-    ("deployment", "no_lease"),
+@pytest.mark.parametrize("wrapper,mode,main_slots", [
+    ("checkout", "medium", "3"),
+    ("deployment", "medium", "3"),
+    ("deployment", "large", "3"),
+    ("both", "medium", None),
+    ("deployment", "no_lease", "3"),
 ])
 @pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
-async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, mode, selectors):
+async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, mode, main_slots, selectors):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=wrapper != "deployment")
+    monkeypatch.setenv("MIMIR_HEAVY_EXCLUSIVE_CLASS", "rust-lib")
+    if main_slots is not None:
+        monkeypatch.setenv("MIMIR_HEAVY_MAIN_SLOTS", main_slots)
     expected_wrapper = (
         "./scripts/heavy_run.sh" if wrapper == "checkout" else
         str(_copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT)))
@@ -9487,11 +9506,15 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, m
             assert argv[6:9] == ("python3", "-c", repository._LEASE_RUN_START)
             assert argv[10:] == ("/usr/bin/true", *paths)
             assert env["MIMIR_HEAVY_TIER"] == mode
+            assert env["MIMIR_HEAVY_EXCLUSIVE_CLASS"] == "rust-lib"
+            assert env.get("MIMIR_HEAVY_MAIN_SLOTS") == main_slots
             lease_timeout = 20000 if mode == "large" else 14400
             assert env["MIMIR_HEAVY_LOCK_TIMEOUT"] == str(lease_timeout)
             assert kwargs["timeout_s"] == float(argv[5][:-1]) + lease_timeout + 20
         else:
             assert argv == ("/usr/bin/true", *paths)
+            assert "MIMIR_HEAVY_EXCLUSIVE_CLASS" not in env
+            assert "MIMIR_HEAVY_MAIN_SLOTS" not in env
             if selectors:
                 assert 0 < kwargs["timeout_s"] <= 1800
             else:

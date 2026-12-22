@@ -106,9 +106,9 @@ requires a fresh deployment.
 
 The controller (`mimir` uid) reconciles before leaf builds and factory epic launches,
 at startup, and every 15 minutes (`MIMIR_WORKLINK_CODEX_RECONCILE_CRON`, default
-`*/15 * * * *`). Newest access-token JWT expiry wins when migrating legacy
-credentials. Daemon-newer tokens replace only the agent access/refresh/account
-fields and `last_refresh`, preserving `id_token`, `oauth_provenance`,
+`*/15 * * * *`). For the same account, newest access-token JWT expiry wins when
+migrating legacy credentials. Daemon-newer tokens replace only the agent
+access/refresh/account fields and `last_refresh`, preserving `id_token`, `oauth_provenance`,
 `login_owner_id` and all unknown keys. All daemon imports use `expires: 0`:
 OpenCode 2.5.1's no-refresh sentinel (reverified in the pinned native OAuth
 staleness predicate; see `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`).
@@ -116,6 +116,13 @@ Equal expiries still normalize legacy
 positive-expiry entries; an identical normalized bundle does not write.
 Reads, atomic mode-0600 write-back and daemon propagation hold the same exclusive
 `auth.json.lock` flock as codex-plus and re-read after acquiring it.
+
+After `codex login` changes the agent to a different account, run
+`mimir worklink codex-reconcile --adopt-agent-account` as the `mimir` controller
+in that deployment. Automatic reconciliation refuses and reports
+`agent_opencode_account_mismatch`. The operator command lists only account
+fingerprints and active status, then uses the credential API to remove the
+differing active credential and seed the agent's login.
 
 Only codex-plus performs refresh HTTP requests. The controller proactively calls
 its coordinated refresh API when the access JWT expires within 20 minutes, so

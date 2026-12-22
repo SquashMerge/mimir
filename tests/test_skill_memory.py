@@ -70,11 +70,12 @@ def store(tmp_path, monkeypatch):
     return SagaStore(db_path=tmp_path / "test.saga.db", embedding_dim=4)
 
 
-async def _add_learning(store, skill, kind, content):
+async def _add_learning(store, skill, kind, content, **ownership):
     return await store.store(
         content,
         source_type=SKILL_LEARNING_SOURCE_TYPE,
         metadata=build_metadata(skill, kind),
+        **ownership,
     )
 
 
@@ -407,7 +408,11 @@ class TestRenderAndAugment:
 
     @pytest.mark.asyncio
     async def test_augment_appends_learnings(self, store):
-        sl = await _add_learning(store, "cb", "failure-mode", "resets on reconnect")
+        sl = await _add_learning(
+            store, "cb", "failure-mode", "resets on reconnect", owner_principal="operator",
+            origin_domain="repository", origin_channel="owner/repo", visibility="public",
+            provenance={"created_by": "operator"},
+        )
         from mimir.skill_memory import augment_skill_body
 
         conn = store._ensure_conn()
@@ -422,8 +427,11 @@ class TestRenderAndAugment:
         assert ids == [sl["atom_id"]]
         assert ifc_sources == [{
             "resource_id": f"atom:{sl['atom_id']}",
-            "owner_principal": "legacy_admin",
+            "owner_principal": "operator",
             "integrity": "trusted",
+            "sensitivity": "public",
+            "authorized_principals": ["operator"],
+            "author_release_eligible": False,
         }]
 
     @pytest.mark.asyncio
@@ -468,7 +476,11 @@ class TestRunLockedRead:
 
     @pytest.mark.asyncio
     async def test_run_locked_read_matches_direct_augment(self, store):
-        sl = await _add_learning(store, "cb", "tip", "pass --foo")
+        sl = await _add_learning(
+            store, "cb", "tip", "pass --foo", owner_principal="operator",
+            origin_domain="repository", origin_channel="owner/repo", visibility="public",
+            provenance={"created_by": "operator"},
+        )
         from mimir import skill_memory
 
         direct = skill_memory.augment_skill_body(

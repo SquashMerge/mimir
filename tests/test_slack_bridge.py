@@ -846,6 +846,7 @@ async def test_on_message_enqueues_user_message(bridge_with_fake_app):
         {
             "user": "U05ALICE",
             "channel": "C01ENG",
+            "channel_type": "channel",
             "text": "hello mimir",
             "ts": "1234567890.000001",
             "thread_ts": None,
@@ -866,6 +867,7 @@ async def test_on_message_enqueues_user_message(bridge_with_fake_app):
     # EmailBridge cross-reference).
     assert e.extra["slack_email"] == "alice@example.com"
     assert e.extra["channel_conversation_type"] == "multi_user"
+    assert e.slack_channel_type == "channel"
     assert e.extra["channel_visibility"] == "public"
 
 
@@ -928,7 +930,8 @@ async def test_on_message_private_channel_not_dm(bridge_with_fake_app):
     e = enqueued[0]
     assert e.channel_id == "slack-G09PRIVCHAN"
     assert e.extra["channel_conversation_type"] == "multi_user"
-    assert e.extra["channel_visibility"] == "public"
+    assert e.slack_channel_type == "group"
+    assert e.extra["channel_visibility"] == "private"
 
 
 @pytest.mark.asyncio

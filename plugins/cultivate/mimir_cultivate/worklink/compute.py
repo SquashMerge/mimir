@@ -31,6 +31,7 @@ from ..contained_execution import (
     CollectedExecutionResult,
     base_worker_environment,
     execute_contained,
+    heavy_lock_environment,
     opencode_worker_environment,
 )
 from .backends.base import (
@@ -40,10 +41,11 @@ from .execution_policy import ExecutionPolicy, home_projection_documents
 from .lease_wait import BuilderLeaseCompute, BuilderTimeout
 
 if TYPE_CHECKING:
-    from ..repository import _ResolvedTestLeg
+    from ..repository import RepositoryConfig, _ResolvedTestLeg
     from .backends.base import WorkOrder
     from .backends.opencode import OpenCodeBackend
     from .checkout import ExactPRCheckout, PREvidenceProjection
+    from .jobs import ConfiguredJobStep, JobSelectorRouting
     from .worker_client import CheckoutCapability, WorkerClient
 
 
@@ -330,6 +332,7 @@ class PRRemediationSuite:
     name: str
     legs: tuple[_ResolvedTestLeg, ...]
     directives: tuple[_PRTestDirectives, ...] = field(repr=False)
+    selector_routing: JobSelectorRouting | None = None
 
 
 def _pr_test_directives(raw: str, leg: _ResolvedTestLeg) -> _PRTestDirectives:
@@ -350,15 +353,14 @@ def _pr_test_directives(raw: str, leg: _ResolvedTestLeg) -> _PRTestDirectives:
     return _PRTestDirectives(words[index], environment)
 
 
-def resolve_pr_remediation_suites(order: PRRemediationOrder, *, root: Path) -> tuple[PRRemediationSuite, ...]:
-    """Return the existing configured legs (argv, env, tier and timeout), never evidence commands."""
-    from ..repository import ProjectTestRefusal, RepositoryInventory, _configured_command, _ResolvedTestLeg
+def resolve_pr_remediation_suites(
+    order: PRRemediationOrder, *, root: Path, repository: RepositoryConfig | None,
+) -> tuple[PRRemediationSuite, ...]:
+    """Resolve configured legs and, in CI mode, the selector routes for the builder."""
+    from ..repository import ProjectTestRefusal, _configured_command, _ResolvedTestLeg
 
-    if not order.suite_ids:
-        return ()
-    home = os.environ.get("MIMIR_HOME", "").strip()
-    inventory = RepositoryInventory.load(Path(home) / "repositories.yaml") if home else RepositoryInventory()
-    repo = inventory.repository(order.repo_slug)
+    repo = repository
+    focused = repo is not None and repo.worklink_gate == "ci"
     suites = []
     for name in order.suite_ids:
         configured = next((suite for suite in repo.test_suites if suite.name == name), None) if repo else None
@@ -373,6 +375,10 @@ def resolve_pr_remediation_suites(order: PRRemediationOrder, *, root: Path) -> t
                 "test_suite_selection_refused", f"missing suite {name!r} in repository configuration",
                 execution_started=False,
             )
+        prefixes = configured.selector_prefixes if configured else ()
+        suffixes = configured.selector_suffixes if configured else ()
+        if focused and repo.test_suites and not (prefixes or suffixes):
+            continue  # With declared suites, lanes without a selector route belong to PR CI.
         command, env, source, selected, _ = _configured_command(order.repo_slug, suite=name, root=root)
         if command and isinstance(command[0], str):
             legs = (_ResolvedTestLeg(selected, command, tuple(env.items())),)
@@ -383,32 +389,16 @@ def resolve_pr_remediation_suites(order: PRRemediationOrder, *, root: Path) -> t
                 "test_config_invalid", "PR remediation suite no longer matches repository configuration",
                 execution_started=False,
             )
+        routing = {
+            "name": selected,
+            "selector_prefixes": prefixes,
+            "selector_suffixes": suffixes,
+        } if focused else None
         suites.append(PRRemediationSuite(
             selected, legs, tuple(_pr_test_directives(raw, leg) for raw, leg in zip(raw_commands, legs, strict=True)),
+            selector_routing=routing,
         ))
     return tuple(suites)
-
-
-def _pr_worker_test_environment(
-    suites: tuple[PRRemediationSuite, ...], ordinary: Mapping[str, str],
-) -> dict[str, str]:
-    from .lease_wait import AUTH_ENV, SOCKET_ENV
-
-    directives = [item.environment for suite in suites for item in suite.directives]
-    # These can be added after the initial environment projection, by the
-    # snapshot, session controller, lease relay or JobService itself.
-    runtime = {"GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY", "MIMIR_MODEL_SPEC",
-               SOCKET_ENV, AUTH_ENV, "MIMIR_HEAVY_TIER", "MIMIR_HEAVY_LOCK_HELD"}
-    additions = {}
-    for name in sorted({name for env in directives for name in env}):
-        current = ordinary.get(name)
-        values = {env.get(name, current) for env in directives}
-        if len(values) != 1 or name in runtime or (current is not None and values != {current}):
-            raise ValueError(f"configured PR suites require incompatible ordinary job environments for {name}")
-        value, = values
-        if value is not None and current is None:
-            additions[name] = value
-    return additions
 
 
 def _pr_runner_spellings(runner: str, resolved: str, *, root: Path, worker_path: str) -> Iterator[str]:
@@ -431,21 +421,69 @@ def _pr_runner_spellings(runner: str, resolved: str, *, root: Path, worker_path:
             continue
 
 
+def _pr_focused_test_argv(argv: list[str]) -> list[str]:
+    """Prepare the configured runner to receive file or node arguments."""
+    runner = Path(argv[0]).name
+    if runner == "npm" and argv[1:2] in (["run"], ["test"]):
+        return argv if "--" in argv else [*argv, "--"]
+
+    # Unlike default_paths, positional pytest targets written into the command
+    # would still run alongside the new selectors. Replace that selection, and
+    # keep focused runs serial even on repos with xdist in pytest's ini addopts.
+    pytest = {"pytest", "py.test"}
+    if runner in pytest:
+        index = 0
+    elif runner == "uv" and argv[1:2] == ["run"]:
+        index = next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
+    elif re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
+        index = 2
+    else:
+        return argv
+    if index is None:
+        return argv
+    focused = argv[:index + 1]
+    # Preserve common whitespace-separated option values. Other value-taking
+    # options use the --option=value spelling so they cannot be mistaken for paths.
+    options_with_value = {"-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
+                          "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
+                          "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture"}
+    options = iter(argv[index + 1:])
+    for arg in options:
+        if arg == "--":
+            break
+        if arg in {"-n", "--numprocesses", "--dist"}:
+            next(options, None)
+        elif arg.startswith("-") and not arg.startswith(("-n", "--numprocesses=", "--dist=")):
+            focused.append(arg)
+            if arg in options_with_value:
+                value = next(options, None)
+                if value is None:
+                    raise ValueError(f"configured PR pytest option {arg} requires a value")
+                focused.append(value)
+    return [*focused, "-o", "addopts=", "--"]
+
+
 def _pr_worker_test_commands(
-    suites: tuple[PRRemediationSuite, ...], *, allowlist: Sequence[str], root: Path, worker_path: str,
-) -> dict[str, list[dict[str, object]]]:
-    from .jobs import MAX_JOBS, command_allowed
+    suites: tuple[PRRemediationSuite, ...], *, allowlist: Sequence[str], root: Path,
+    ordinary: Mapping[str, str],
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, ConfiguredJobStep]]:
+    from .jobs import MAX_JOBS, command_allowed, validate_configured_job_environment
 
     if sum(len(suite.legs) for suite in suites) > MAX_JOBS:
         raise ValueError("configured PR suites exceed the ordinary leaf job count")
     policy = list(allowlist)
     commands: dict[str, list[dict[str, object]]] = {}
+    configured: dict[str, ConfiguredJobStep] = {}
     for suite in suites:
         steps = commands[suite.name] = []
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
+            validate_configured_job_environment(directives.environment, ordinary)
+            routing = suite.selector_routing if not leg.is_setup else None
             resolved, *args = leg.command
-            for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=worker_path):
+            for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]
+                if routing is not None:
+                    argv = _pr_focused_test_argv(argv)
                 if (len(argv) > 1024 or sum(len(arg.encode()) for arg in argv) > 32768
                         or any("\x00" in arg for arg in argv) or not command_allowed(policy, argv)):
                     continue
@@ -453,13 +491,28 @@ def _pr_worker_test_commands(
                 # the fixed-width token and the checkout cwd.
                 request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": leg.tier, "argv": argv}
                 if len(json.dumps(request)) <= 65536:
-                    steps.append({"name": leg.name, "argv": argv, "tier": leg.tier, "setup": leg.is_setup})
                     break
             else:
                 raise ValueError(
                     f"configured PR suite {suite.name!r} is outside the ordinary leaf shell allowlist or job limits"
                 )
-    return commands
+            step: dict[str, object] = {"name": leg.name, "tier": leg.tier, "setup": leg.is_setup}
+            if directives.environment or routing is not None:
+                # Keep env and argv together in the controller-to-worker request.
+                # The prompt only needs a reference; the job CLI cannot supply env.
+                step_id = str(len(configured) + 1)
+                job: ConfiguredJobStep = {"argv": argv, "tier": leg.tier, "environment": dict(directives.environment)}
+                if routing is not None:
+                    job["selector_routing"] = routing
+                    step["selectors"] = {
+                        "prefixes": routing["selector_prefixes"], "suffixes": routing["selector_suffixes"],
+                    }
+                configured[step_id] = job
+                step["step"] = step_id
+            else:
+                step["argv"] = argv
+            steps.append(step)
+    return commands, configured
 
 
 @dataclass(frozen=True)
@@ -538,8 +591,9 @@ def prepare_pr_remediation_leaf(
         _pr_oid(base_tip)
         if order.base_update is not None or merge_base:
             raise ValueError("only PR repair merges its verified live base")
+    from ..repository import RepositoryInventory
     from .backends.base import WorkOrder
-    from .backends.opencode import OpenCodeBackend, _prompt_for_order, validate_test_env
+    from .backends.opencode import OpenCodeBackend, _prompt_for_order
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
     from .daemon_sessions import session_environment
 
@@ -556,7 +610,9 @@ def prepare_pr_remediation_leaf(
             )):
         raise ValueError("PR remediation checkout does not match the bound order")
     checkout.verify()
-    suites = resolve_pr_remediation_suites(order, root=checkout.path)
+    repository = RepositoryInventory.load(home / "repositories.yaml").repository(order.repo_slug)
+    suites = resolve_pr_remediation_suites(order, root=checkout.path, repository=repository)
+    focused = repository is not None and repository.worklink_gate == "ci"
     files: dict[str, bytes] = {}
     ci = []
     for item in order.ci:
@@ -589,23 +645,10 @@ def prepare_pr_remediation_leaf(
     validation_home = Path("/var/lib/mimir-worklink/session-validation")
     pass_env = {name: spec.env[name] for name in spec.backend_config["pass_env"]}
     environment = session_environment(pass_env, home=validation_home, git_settings=(), credentials={})
-    additions = _pr_worker_test_environment(suites, environment)
-    if additions:
-        exports = backend.project_tool_env if backend.repository == order.repo_slug else {}
-        try:
-            validate_test_env(additions, exports)
-            environment = session_environment(
-                {**pass_env, **additions}, home=validation_home, git_settings=(), credentials={},
-            )
-        except (ValueError, ComputeLaunchError) as exc:
-            raise ValueError(f"configured PR suites cannot use the ordinary leaf test environment: {exc}") from exc
-        spec = with_worker_environment(spec, additions)
-        spec = replace(spec, backend_config={
-            **spec.backend_config, "test_env": {**pass_env, **additions},
-        })
-    commands = _pr_worker_test_commands(
-        suites, allowlist=request.shell_allowlist, root=checkout.path, worker_path=environment["PATH"],
+    commands, configured = _pr_worker_test_commands(
+        suites, allowlist=request.shell_allowlist, root=checkout.path, ordinary=environment,
     )
+    request = replace(request, configured_job_steps=configured)
     spec = replace(spec, builder_lease_credit=True, pr_remediation_checkout=checkout)
 
     wire_limit = _pr_admission_wire_limit()
@@ -622,7 +665,7 @@ def prepare_pr_remediation_leaf(
                     record.pop("excerpt_truncated", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
                 order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
-                base_tip=base_tip,
+                base_tip=base_tip, focused=focused,
             ))
             text = _prompt_for_order(work_order, request.shell_allowlist)
             if len(text.encode()) > 1024 * 1024:
@@ -696,6 +739,7 @@ _PR_TEST_REPAIR_GUIDANCE = (
 def _pr_remediation_prompt(
     order: PRRemediationOrder, commands: object, evidence: object, edit_limit: str,
     *, merge_oid: str | None = None, merge_base: bool = False, base_tip: str | None = None,
+    focused: bool = False,
 ) -> str:
     limit = f"{edit_limit}\n\n" if edit_limit else ""
     merge = (
@@ -715,14 +759,25 @@ def _pr_remediation_prompt(
         f"cleanly. First run `git merge --no-ff {merge_oid}`, resolve every conflict keeping both "
         "sides' intent, and commit the merge; then make sure the requested change still holds.\n"
     ) if merge_oid else ""
+    testing = (
+        "Run focused tests for the code you changed and the tests requested by the reviewer. "
+        "Choose only the relevant configured suites and run their setup and test steps in order. "
+        "PR CI is the full-suite gate after publication.\n"
+        "For a record with `selectors`, use `worklink-job start-step <step> -- <selector> ...`. "
+        "Pass one or more checkout-relative test files or node IDs, matching a listed prefix or suffix "
+        "when rules are listed. A test step without selectors is refused.\n"
+    ) if focused else ""
     return (
         f"Remediate existing PR {order.repo_slug}#{order.pr_number} at reviewed head {order.head_oid}.\n"
         "Stay within the requested fix and any CI edit limit. Leave a patch in this checkout; "
         "do not stage the evidence directory, publish, push or open a PR. The controller handles publication.\n"
         f"{merge}{limit}"
-        "Use only the following configured tests from the checkout root. Run steps in order with "
-        "`worklink-job start --tier <tier> -- <argv>` and wait for each job before starting the next. "
-        "The ordinary shell allowlist and job environment still apply. "
+        f"{testing}"
+        "Use only the following configured steps from the checkout root. Run steps in order and wait for each job. "
+        "For a record with `step` and no `selectors`, use `worklink-job start-step <step>`. "
+        "The worker supplies each bound step's command, tier and environment. "
+        "For a record with `argv`, use `worklink-job start --tier <tier> -- <argv>`. "
+        "The ordinary shell allowlist still applies. "
         "An empty mapping of suites does not authorize an ad hoc command.\n"
         f"{_pr_prompt_json(commands)}\n"
         f"{_PR_TEST_REPAIR_GUIDANCE}\n"
@@ -1193,8 +1248,18 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
         self._quiescent.add(handle.identifier)
 
     async def _cleanup(self, handle: LaunchHandle) -> None:
+        from .session_diagnostics import SessionOperationError
+
         try:
-            await self._client.session_release(handle)
+            try:
+                await self._client.session_release(handle)
+            except SessionOperationError as exc:
+                if exc.operation != "session_release" or exc.error_type not in {"TimeoutExpired", "TimeoutError"}:
+                    raise
+                # Release is idempotent: the next helper accepts a durable
+                # retirement witness if only the first reply was lost.
+                await asyncio.sleep(1)
+                await self._client.session_release(handle)
         except (OSError, RuntimeError, ValueError) as exc:
             raise ComputeCleanupError(handle, str(exc)) from exc
         self._deadlines.pop(handle.identifier, None)
@@ -1278,8 +1343,7 @@ class _DirectCapture:
 
 
 def _heavy_lock_environment() -> dict[str, str]:
-    from ..contained_execution import heavy_lock_environment
-
+    """Forward the validated operator lease settings, including tier and class."""
     try:
         return heavy_lock_environment()
     except ValueError as exc:
