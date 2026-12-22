@@ -9156,8 +9156,9 @@ def _commit_checkout_changes(
     max_new_untracked_files: int = 200,
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
+    reclaimed: bool = False,
 ) -> None:
-    if publication is not None:
+    if publication is not None and not reclaimed:
         failed = publication.reclaim_checkout()
         if failed:
             raise WorklinkError("checkout reclaim failed: " + ", ".join(failed))

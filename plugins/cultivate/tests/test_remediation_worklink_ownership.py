@@ -1844,6 +1844,89 @@ async def test_pr_remediation_publish_retries_when_the_executor_cannot_reclaim(p
 
 
 @pytest.mark.asyncio
+async def test_pr_remediation_publish_reclaims_a_finished_checkout_once(publish_case, monkeypatch):
+    """The commit uses the first reclaim, so an executor that disappears after it changes nothing."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+    calls = []
+
+    def answer_once(self, fd, **kwargs):
+        calls.append(kwargs)
+        if len(calls) > 1:
+            raise ConnectionResetError("the executor went away")
+        return reclaim(self, fd, **kwargs)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", answer_once)
+    assert await case.drain() == "parked_ci"
+    assert len(calls) == 1 and len(case.builds) == 1
+    assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_and_retirement(
+    publish_case, monkeypatch, caplog,
+):
+    """The executor both reclaims and removes worker-owned directories: its outage settles nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down, asked = True, []
+
+    def reclaim_when_up(self, fd, **kwargs):
+        asked.append("reclaim")
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_when_up(self, **kwargs):
+        asked.append("retire")
+        raise ConnectionRefusedError("no executor")
+
+    def rmtree_after_reclaim(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_when_up)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_after_reclaim)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    assert asked == ["reclaim", "retire"]
+    [built] = case.builds
+    retained = built.spec.local_checkout
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and case.provider.posted == []
+
+    # Still down: the order waits with its checkout instead of starting another builder.
+    assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified" and case.builds == [built]
+    assert (retained / "app.py").read_text() == "value = 3\n"
+
+    down = False
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert not retained.exists() and "builder_cleanup" not in row["result"]
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
     "rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "gate_failed", "edit_limit",
     "builder_incomplete", "no_change", "evidence_committed", "evidence_tampered", "no_destination",
