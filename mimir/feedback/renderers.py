@@ -853,9 +853,6 @@ def _render_event_line(rule_kind: str, ev: dict) -> str:
             f"poller circuit-breaker open: {name} ({failures} consecutive"
             f" failures — runs suppressed)"
         )
-    if rule_kind == "poller_review_attestation_retry_exhausted":
-        cause = _sanitize_field(ev.get("cause") or "author_unresolved")
-        return f"GitHub review pending: author attestation unavailable ({cause}); will retry automatically"
     if rule_kind == "bash_async_refused":
         # chainlink #193: wait-on-pending guard refused a respawn.
         # Include running job id + intent prefix for operator audit

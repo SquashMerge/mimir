@@ -10,7 +10,7 @@ import shlex
 import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -688,7 +688,6 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
         records={}, timeline=[], collaborators={"collaborator", "assigner"},
         sample_latency=0, samples_available=True, pr_available=True,
         after_collaborator=None, after_files=None, after_checks=None, checks=[], total_checks=None,
-        collaborator_status={},
         unavailable=set(), compare_status=200, compare_file_count=1, workflows=[], total_workflows=None,
         patch="@@ -1 +1 @@\n-base\n+reviewed exact content\n",
         home=home, persist=(tmp_path / "poller" if cold else home / "state" / "pollers" / "github-activity"),
@@ -734,8 +733,6 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             return (200, api.records[endpoint]) if api.records[endpoint] is not None else (404, None)
         if "/collaborators/" in endpoint:
             login = endpoint.rsplit("/", 1)[-1]
-            if login in api.collaborator_status:
-                return api.collaborator_status[login], None
             if login in api.unavailable:
                 return 503, None
             status = 204 if login in api.collaborators else 404
@@ -790,15 +787,6 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     client = forge.GitHubForgeClient(token=token)
 
     def request(method, endpoint, **kwargs):
-        if method == "POST" and endpoint == f"/repos/{REPO}/pulls/372/reviews" and hasattr(api, "submitted_reviews"):
-            body = kwargs["body"]
-            assert body["commit_id"] == pr["head"]["sha"]
-            assert pr["requested_reviewers"] == [{"login": BOT}]
-            review = dict(_feedback("pr_review", BOT), commit_id=body["commit_id"],
-                          body=body["body"], submitted_at=stamp(api.now))
-            api.submitted_reviews.append(review)
-            pr["requested_reviewers"] = []
-            return review
         if method == "POST" and endpoint == f"/repos/{REPO}/issues/372/comments":
             body = kwargs["body"]["body"]
             api.posted.append(body)
@@ -813,9 +801,7 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
         assert method == "GET"
         status, payload = http(endpoint.lstrip("/"), token, **kwargs)
         if status >= 400:
-            raise forge._GitHubRequestError(
-                "fixture provider read refused", retryable=status == 429 or status >= 500, status_code=status,
-            )
+            raise forge._GitHubRequestError("fixture provider read refused", retryable=False, status_code=status)
         return payload
 
     monkeypatch.setattr(client, "_request", request)
@@ -918,9 +904,7 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
         monkeypatch.setattr(new_client, "_request", request)
         monkeypatch.setattr(new_client, "is_pull_request_queued", MethodType(_READ_MERGE_QUEUE, new_client))
         monkeypatch.setattr(forge, "_client_for_repository", lambda _: new_client)
-        events_path = event_logger.get_events_path()
-        assert events_path is not None
-        monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(events_path, "restarted"))
+        monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(tmp_path / "events.jsonl", "restarted"))
 
     api.restart_controller = restart_controller
     api.source = source
@@ -928,583 +912,6 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     api.control = home / ".mimir/cultivate/pr-control"
     api.leases = leases
     return api
-
-
-def _requested_review(api):
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    api.pr["requested_reviewers"] = [{"login": BOT}]
-    api.submitted_reviews = []
-    requested_at = api.stamp(api.now - 1)
-    api.timeline.append({
-        "id": 77, "event": "review_requested", "created_at": requested_at,
-        "actor": {"login": "collaborator", "type": "User"}, "requested_reviewer": {"login": BOT},
-    })
-    return {
-        "prompt": "Review the requested PR.", "url": PR_URL, "repo": REPO, "number": 372,
-        "event_type": "pr_review_requested", "requested_reviewer": BOT, "review_request_at": requested_at,
-        "head_sha": api.head, "recovery_key": "requested-review",
-        "expected_tool_call": {"tool_names": ["pr_submit_review"], "signal_on_missing": "poller_review_missed_submission"},
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "cause"),
-    [
-        ("collaborator_429", "collaborator_rate_limited"),
-        ("pr_read_503", "pr_identity_server_error"),
-        ("author_503", "contributor_trust_server_error"),
-        ("hard_refusal_then_429", "collaborator_rate_limited"),
-    ],
-)
-async def test_requested_review_first_checkout_defers(fork_review, tmp_path, monkeypatch, failure, cause):
-    from mimir.tools.budget_gate import _emit_hard_boundary_denied
-    from mimir_cultivate import forge
-    from tests.test_agent import _build_agent, _FakeAgent, _read_events
-
-    api = fork_review
-    item = _requested_review(api)
-    checkout_results = []
-
-    def unavailable_author(repo, author):
-        assert (repo, author) == (REPO, "outside-author")
-        raise forge._GitHubRequestError("fixture author lookup unavailable", retryable=True, status_code=503)
-
-    class ReviewModel(_FakeAgent):
-        async def astream(self, *args, context=None, **kwargs):
-            if failure == "hard_refusal_then_429":
-                _emit_hard_boundary_denied(tool="repo_push", boundary="test", reason="unrelated_refusal")
-            with monkeypatch.context() as patch:
-                if failure == "pr_read_503":
-                    patch.setattr(api, "pr_available", False)
-                elif failure == "author_503":
-                    patch.setattr(forge._client_for_repository(REPO), "author_is_trusted", unavailable_author)
-                else:
-                    patch.setitem(api.collaborator_status, "outside-author", 429)
-                result, _ = await _review_tool(api, context, "repo_checkout", {
-                    "repository": REPO, "pull_request": 372,
-                })
-            checkout_results.append(result)
-            yield {"messages": [result]}
-
-    agent = _build_agent(tmp_path, fake_agent=ReviewModel([]))
-    agent._config = replace(agent._config, access_control_enforced=True, plugin_manager=SimpleNamespace(
-        policy=api.policy, plugins=(), turn_preflight=None,
-    ))
-    event, _ = await api.fire(item)
-    with policy_scope(api.policy):
-        await agent.run_turn(event)
-
-    [checkout] = checkout_results
-    assert checkout.status == "error"
-    rows = _read_events(tmp_path)
-    [outcome] = [row for row in rows if row["type"] in {"turn_completed", "turn_failed"}]
-    assert outcome["source_id"] == event.source_id
-    assert outcome["attempt_disposition"] == "transient_checkout_attestation"
-    assert outcome["checkout_attestation_cause"] == cause
-    if failure == "hard_refusal_then_429":
-        assert {"tool": "repo_push", "boundary": "test", "reason": "unrelated_refusal"} in outcome["hard_refusals"]
-    assert not api.submitted_reviews and not list(api.leases.iterdir())
-    assert not any(row["type"] == "poller_review_missed_submission" for row in rows)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["recovers", "exhausts", "removed", "moved", "draft"])
-async def test_requested_review_author_trust_recovers_on_later_poll(
-    fork_review, tmp_path, monkeypatch, scenario,
-):
-    from mimir import agent as agent_module, event_logger, poller_recovery
-    from mimir._context import get_current_turn
-    from mimir_cultivate import forge
-    from tests.test_agent import _build_agent, _FakeAgent, _read_events
-
-    api = fork_review
-    item = _requested_review(api)
-    # Make poll ticks deterministic without bypassing the recovery scheduler.
-    clock = [poller_recovery._utc_now()]
-    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
-    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX", "1")
-    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_BASE_S", "1")
-    monkeypatch.setattr(forge, "confirm_github_identity", lambda login, _: login)
-    monkeypatch.setattr(agent_module, "_gh_review_submitted_for_marker", lambda _: bool(api.submitted_reviews))
-
-    checkout_calls = 0
-    model_resumed = False
-    blocked_results = []
-    blocked_checkouts = []
-
-    class ReviewModel(_FakeAgent):
-        async def astream(self, *args, context=None, **kwargs):
-            nonlocal checkout_calls, model_resumed
-            target = {"repository": REPO, "pull_request": 372}
-            result, _ = await _review_tool(api, context, "repo_checkout", target)
-            checkout_calls += 1
-            if checkout_calls == 1:
-                assert result.status == "success", result.content
-                # The author is already known and the pinned lease is live.
-                # The next checkout boundary observation loses attestation.
-                active = get_current_turn().auth_with_plugin_state()
-                state = active.server_discovered_pr_states.resolve(REPO, 372)
-                lease = state.checkout_lease
-                assert state.action_scope.pinned_review and lease.is_active
-                lookup = f"repos/{REPO}/collaborators/outside-author"
-                before = api.calls.count(lookup)
-                api.collaborator_status["outside-author"] = 418
-                result, _ = await _review_tool(api, active, "repo_status", target)
-                blocked_results.append(result)
-                blocked_checkouts.append((state.pinned_checkout_refused, lease.is_active))
-                if scenario != "exhausts":
-                    del api.collaborator_status["outside-author"]
-                assert api.calls.count(lookup) == before + 1
-                yield {"messages": [result]}
-                model_resumed = True
-                return
-            elif result.status == "success":
-                result, _ = await _review_tool(api, context, "pr_submit_review", {
-                    **target, "verdict": "comment", "body": "Reviewed the requested head.",
-                })
-                assert result.status == "success", result.content
-            else:
-                blocked_results.append(result)
-            yield {"messages": [result]}
-
-    agent = _build_agent(tmp_path, fake_agent=ReviewModel([]))
-    agent._config = replace(agent._config, access_control_enforced=True, plugin_manager=SimpleNamespace(
-        policy=api.policy, plugins=(), turn_preflight=None,
-    ))
-
-    async def run(event):
-        with policy_scope(api.policy):
-            await agent.run_turn(event)
-
-    def assert_deferred():
-        rows = _read_events(tmp_path)
-        [outcome] = [row for row in rows if row.get("type") in {"turn_completed", "turn_failed"}]
-        assert outcome["attempt_disposition"] == "transient_checkout_attestation"
-        assert outcome["attempt_reason"] == "lease_attestation_deferred:author_trust_unavailable"
-        assert outcome["checkout_attestation_cause"] == "collaborator_unexpected_status"
-        assert not outcome["result_is_error"]
-        assert not any(row["type"] == "poller_review_missed_submission" for row in rows)
-        assert not api.submitted_reviews and api.pr["requested_reviewers"] == [{"login": BOT}]
-
-    first, _ = await api.fire(item)
-    await run(first)
-    assert_deferred()
-    [blocked] = blocked_results
-    assert blocked.status == "error" and str(api.leases) not in blocked.content
-    assert blocked_checkouts == [(False, False)]  # Neither refused nor usable.
-    assert not model_resumed
-    await asyncio.to_thread(event_logger.get_logger().flush_sync)
-    assert not any(
-        row["type"] == "pr_checkout_lease_attestation_refused" for row in _read_events(tmp_path)
-    )
-
-    async def next_poll(seconds=0):
-        clock[0] += timedelta(seconds=seconds)
-        event, _ = await api.fire()
-        assert not poller_recovery._load_state(api.persist)["settled_refusals"]
-        return event
-
-    assert await next_poll() is None  # Back off before the first replay.
-    if scenario == "moved":
-        api.pr["head"]["sha"] = api.alternate
-    elif scenario == "removed":
-        api.pr["requested_reviewers"] = []
-    elif scenario == "draft":
-        api.pr["draft"] = True
-    if scenario in {"removed", "moved", "draft"}:
-        assert await next_poll(2) is None
-        assert not poller_recovery._load_state(api.persist)["inflight"]
-        assert not api.submitted_reviews
-        return
-    if scenario == "exhausts":
-        assert await next_poll(2) is None  # The retry finds the lookup still unavailable.
-        assert await next_poll(2) is None
-        entry = poller_recovery._load_state(api.persist)["inflight"][first.source_id]
-        assert (entry["attempts"], entry["transient_retries"]) == (0, 1)
-        [notice] = [row for row in _read_events(tmp_path) if row.get("operator_visible")]
-        assert notice["type"] == "poller_review_attestation_retry_exhausted"
-        assert notice["failure_class"] == "unexpected_status"
-        assert notice["cause"] == "collaborator_unexpected_status"
-        del api.collaborator_status["outside-author"]
-    replay = await next_poll(2)
-    assert replay.source_id == first.source_id
-    await run(replay)
-    assert [review["commit_id"] for review in api.submitted_reviews] == [api.head]
-    assert not api.pr["requested_reviewers"]
-    assert len(api.timeline) == 1  # No human re-request.
-    assert not api.posted
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["pr_review", "pr_review_comment"])
-@pytest.mark.parametrize("scenario", ["recovers", "pre_model_crash", "pr_unreadable", "edited", "reviewer_distrusted"])
-async def test_receipted_review_feedback_recovers_after_precheckout_outage(
-    fork_review, tmp_path, monkeypatch, kind, scenario,
-):
-    from mimir import poller_recovery
-    from mimir._context import get_current_turn
-    from mimir.poller_hooks import resolve_poller_hooks
-    from mimir.pollers import _delivery_receipt_path
-    from tests.test_agent import _build_agent, _FakeAgent, _read_events
-
-    api = fork_review
-    api.config = replace(api.config, hooks=resolve_poller_hooks(
-        "github", poller.POLLER_MANIFEST, policy=api.policy, plugin_owner="cultivate",
-    ))
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    monkeypatch.delenv("WORKLINK_REPO", raising=False)
-    monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
-    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_BASE_S", "1")
-    item, endpoint = api.feedback(kind)
-    item.update(delivery_key="producer-feedback", triage_hint_key=f"github-pr-triage-hint:{'a' * 64}")
-    model_checkouts = []
-
-    class ReviewModel(_FakeAgent):
-        async def astream(self, *args, context=None, **kwargs):
-            state = context.repo_review_state
-            assert state.action_scope.pinned_review and state.checkout_lease.is_active
-            assert RepoPRAction.WRITE not in state.action_scope.allowed_operations
-            model_checkouts.append(state.checkout_lease.head_sha)
-            async for chunk in super().astream(*args, context=context, **kwargs):
-                yield chunk
-
-    model = ReviewModel([])
-    agent = _build_agent(tmp_path, fake_agent=model)
-    agent._config = replace(agent._config, access_control_enforced=True, plugin_manager=SimpleNamespace(
-        policy=api.policy, plugins=(), turn_preflight=None,
-    ))
-
-    event, auth = await api.fire(item)
-    binding = auth.repo_review_state.dispatch_binding
-    assert binding.discovery_complete and binding.candidate_id is None and binding.head.pr_author != BOT
-    assert all(_delivery_receipt_path(api.persist, item[key]).is_file()
-               for key in ("delivery_key", "triage_hint_key"))
-
-    api.collaborator_status["outside-author"] = 429
-
-    async def fail_after_checkout():
-        assert get_current_turn().pr_checkout_attestation_deferred == "collaborator_rate_limited"
-        raise RuntimeError("pre-model crash after checkout deferral")
-
-    with policy_scope(api.policy), monkeypatch.context() as patch:
-        if scenario == "pre_model_crash":
-            patch.setattr(agent, "_snapshot_wiki_mtimes_async", fail_after_checkout)
-            with pytest.raises(RuntimeError, match="pre-model crash after checkout deferral"):
-                await agent.run_turn(event)
-        else:
-            await agent.run_turn(event)
-    [deferred] = [row for row in _read_events(tmp_path) if row.get("source_id") == event.source_id
-                  and row["type"] in {"turn_failed", "turn_completed"}]
-    assert deferred["attempt_disposition"] == "transient_checkout_attestation"
-    assert deferred["checkout_attestation_cause"] == "collaborator_rate_limited"
-    assert deferred["type"] == ("turn_failed" if scenario == "pre_model_crash" else "turn_completed")
-    assert not model.invocations and not list(api.leases.iterdir())
-
-    assert await api.fire() == (None, None)  # Observe the outcome and schedule the retry.
-    entry = poller_recovery._load_state(api.persist)["inflight"][event.source_id]
-    assert not entry["event"].get("repo_pr_action_scope")
-    assert entry["event"]["content"] == ""
-    assert entry["attempts"] == 0
-    due = datetime.fromisoformat(entry["transient_due_at"])
-    del api.collaborator_status["outside-author"]
-    # The receipt still covers feedback that waits here for its retry.
-    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: due - timedelta(seconds=1))
-    assert await api.fire(item, expected=0) == (None, None)
-    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: due)
-    api.restart_controller()
-    agent._config.plugin_manager.policy = api.policy
-    if scenario == "pr_unreadable":
-        # The readiness check passes, then the PR cannot be read for the new binding.
-        def lose_pr(login):
-            if login == "collaborator":
-                api.pr_available = False
-
-        api.after_collaborator = lose_pr
-        assert await api.fire() == (None, None)
-        assert not api.pr_available
-        api.after_collaborator, api.pr_available = None, True
-        entry = poller_recovery._load_state(api.persist)["inflight"][event.source_id]
-        due = datetime.fromisoformat(entry["transient_due_at"])
-    api.calls.clear()
-    if scenario == "edited":
-        api.records[endpoint]["body"] = "A new version of the feedback"
-    elif scenario == "reviewer_distrusted":
-        api.collaborators.remove("collaborator")
-    replay, fresh_auth = await api.fire()
-    assert f"repos/{REPO}/collaborators/collaborator" in api.calls
-    if scenario in {"edited", "reviewer_distrusted"}:
-        assert replay is None and fresh_auth is None
-        assert not poller_recovery._load_state(api.persist)["inflight"]
-        assert not model.invocations
-        return
-
-    assert replay.source_id == event.source_id
-    assert fresh_auth.repo_review_state.dispatch_binding is not binding
-    assert fresh_auth.repo_review_state.dispatch_binding.candidate_id is None
-    with policy_scope(api.policy):
-        await agent.run_turn(replay)
-    assert model_checkouts == [api.head]
-    [completed] = [row for row in _read_events(tmp_path) if row["type"] == "turn_completed"
-                   and row.get("source_id") == event.source_id
-                   and row["attempt_disposition"] != "transient_checkout_attestation"]
-    assert not completed["result_is_error"]
-    assert await api.fire() == (None, None)
-    assert await api.fire(item, expected=0) == (None, None)  # Even if the producer offers it again.
-    assert not poller_recovery._load_state(api.persist)["inflight"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [True, False])
-async def test_review_feedback_receipt_requires_a_saved_copy(fork_review, monkeypatch, saved):
-    from mimir import poller_recovery
-    from mimir.pollers import _delivery_receipt_path
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    monkeypatch.delenv("WORKLINK_REPO", raising=False)
-    monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
-    item, _ = api.feedback("pr_review")
-    item.update(delivery_key="producer-feedback", triage_hint_key=f"github-pr-triage-hint:{'a' * 64}")
-    if not saved:
-        monkeypatch.setattr(poller_recovery, "_save_state", lambda *_: False)
-    event, _ = await api.fire(item)
-    assert event is not None
-    for key in ("delivery_key", "triage_hint_key"):
-        assert _delivery_receipt_path(api.persist, item[key]).is_file() is saved
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("check", ["lease_check", "checkout_observation"])
-async def test_poller_precheckout_defers_during_host_observation(fork_review, tmp_path, monkeypatch, check):
-    import threading
-
-    from mimir import event_logger
-    from tests.test_agent import _build_agent, _FakeAgent, _read_events
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    model = _FakeAgent([])
-    agent = _build_agent(tmp_path, fake_agent=model)
-    agent._config = replace(agent._config, access_control_enforced=True, plugin_manager=SimpleNamespace(
-        policy=api.policy, plugins=(), turn_preflight=None,
-    ))
-    event, auth = await api.fire(api.feedback()[0])
-    assert auth.repo_review_state.action_scope.pinned_review
-    method = ("pr_checkout_lease_attestation" if check == "lease_check"
-              else "observe_scoped_pr_checkout")
-    observe = getattr(access_control, method)
-    host_thread = threading.current_thread()
-
-    def lose_attestation(context, scope, lease_or_state, *args, **kwargs):
-        if threading.current_thread() is host_thread:
-            assert lease_or_state is not None
-            assert context.ifc_state.pr_checkout_author_trust[scope.scope_id] is True
-            api.collaborator_status["outside-author"] = 429
-        return observe(context, scope, lease_or_state, *args, **kwargs)
-
-    monkeypatch.setattr(access_control, method, lose_attestation)
-    with policy_scope(api.policy):
-        await agent.run_turn(event)
-    await asyncio.to_thread(event_logger.get_logger().flush_sync)
-    rows = _read_events(tmp_path)
-    [outcome] = [row for row in rows if row["type"] in {"turn_completed", "turn_failed"}]
-    assert outcome["attempt_disposition"] == "transient_checkout_attestation"
-    assert outcome["checkout_attestation_cause"] == "collaborator_rate_limited"
-    assert not outcome["hard_refusals"] and not model.invocations
-    assert not any(row["type"] == "pr_checkout_lease_attestation_refused" for row in rows)
-    assert list(api.leases.iterdir()) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [404, 429], ids=["noncollaborator", "rate_limited"])
-@pytest.mark.parametrize("target", ["pr_author", "fork_committer"])
-async def test_pinned_review_checkout_author_trust_refuses_only_conclusive_verdict(fork_review, status, target):
-    from mimir_cultivate import repository
-
-    api = fork_review
-    api.collaborators.add("outside-author")
-    if target == "pr_author":
-        api.pr["head"]["repo"]["full_name"] = REPO
-        login = "outside-author"
-    else:
-        login = "verified-committer"
-        head_repo = api.pr["head"]["repo"]["full_name"]
-        api.records[f"repos/{head_repo}/commits/{api.head}"] = {
-            "sha": api.head, "commit": {"verification": {"verified": True}},
-            "committer": {"login": login},
-        }
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    assert state.action_scope.pinned_review
-    api.calls.clear()
-    api.collaborator_status[login] = status
-    with policy_scope(api.policy):
-        result = repository.checkout_scoped_pr(REPO, 372, SimpleNamespace(context=auth, pre_turn_checkout=True))
-    if status == 404:
-        assert result == {"status": "attestation_refused", "reason": "no_author_trust"}
-        assert state.pinned_checkout_refused
-        assert not state.pinned_checkout_deferred
-        assert f"orgs/owner/memberships/{login}" in api.calls
-    else:
-        assert result == {"status": "attestation_deferred", "cause": "collaborator_rate_limited"}
-        assert not state.pinned_checkout_refused
-        del api.collaborator_status[login]
-        with policy_scope(api.policy):
-            assert repository.checkout_scoped_pr(
-                REPO, 372, SimpleNamespace(context=auth, pre_turn_checkout=True),
-            ) == result  # Only a fresh turn can acquire after a deferral.
-    assert f"repos/{REPO}/collaborators/{login}" in api.calls
-    if target == "fork_committer":
-        assert api.calls.index(f"repos/{REPO}/collaborators/outside-author") < api.calls.index(
-            f"repos/{REPO}/collaborators/{login}"
-        )
-    assert state.checkout_lease is None
-    assert list(api.leases.iterdir()) == []
-    assert all("/compare/" not in endpoint for endpoint in api.calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["transport", "identity", "server"])
-async def test_pinned_review_checkout_defers_unavailable_identity(fork_review, monkeypatch, failure):
-    from mimir_cultivate import forge, repository
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    client = forge._client_for_repository(REPO)
-    error, cause = {
-        "transport": (forge._GitHubRequestError("private response", retryable=True), "pr_identity_transport_failed"),
-        "identity": (forge.GitHubIdentityVerificationError("private response"), "github_identity_verification_failed"),
-        "server": (
-            forge._GitHubRequestError("private response", retryable=True, status_code=503), "pr_identity_server_error",
-        ),
-    }[failure]
-    degraded = []
-
-    def no_identity(*_):
-        raise error
-
-    monkeypatch.setattr(client, "get_pull_request_identity", no_identity)
-    monkeypatch.setattr(forge, "_latch_github_identity_degraded", degraded.append)
-    with policy_scope(api.policy):
-        result = repository.checkout_scoped_pr(REPO, 372, SimpleNamespace(context=auth, pre_turn_checkout=True))
-    assert result == {"status": "attestation_deferred", "cause": cause}
-    assert not state.pinned_checkout_refused and state.checkout_lease is None
-    assert degraded == ([error] if failure == "identity" else [])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("coordinate", ["head_sha", "author", "repo", "head_repo", "head_ref", "state"])
-async def test_pinned_review_checkout_author_trust_requires_live_identity(fork_review, coordinate):
-    from mimir_cultivate import repository
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    owner, field, wrong_value = {
-        "head_sha": (api.pr["head"], "sha", api.alternate),
-        "author": (api.pr["user"], "login", "assigner"),
-        "repo": (api.pr["base"]["repo"], "full_name", "other/repo"),
-        "head_repo": (api.pr["head"]["repo"], "full_name", "other/repo"),
-        "head_ref": (api.pr["head"], "ref", "another-branch"),
-        "state": (api.pr, "state", "closed"),
-    }[coordinate]
-    owner[field] = wrong_value
-    api.calls.clear()
-    with policy_scope(api.policy):
-        result = repository.checkout_scoped_pr(REPO, 372, SimpleNamespace(context=auth, pre_turn_checkout=True))
-    assert result == {"status": "attestation_refused", "reason": "no_author_trust"}
-    assert state.pinned_checkout_refused and not state.pinned_checkout_deferred
-    assert state.checkout_lease is None
-    assert api.calls == [f"repos/{REPO}/pulls/372"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("verdict", [None, False], ids=["unknown", "untrusted"])
-@pytest.mark.parametrize("observation", [1, 2], ids=["before_clone", "before_publication"])
-async def test_pinned_review_checkout_author_trust_requires_both_observations(fork_review, observation, verdict):
-    from mimir_cultivate import repository
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    scope = state.action_scope
-    calls = 0
-
-    def validate():
-        nonlocal calls
-        calls += 1
-        return verdict if calls == observation else True
-
-    expected = repository.LeaseAttestationDeferred if verdict is None else repository.LeaseAttestationRefusal
-    with policy_scope(api.policy), pytest.raises(expected):
-        repository.acquire_pr_checkout_lease(
-            scope, owner=scope.principal, review_state=state, review_validator=validate,
-        )
-    assert calls == observation
-    assert state.checkout_lease is None
-    assert list(api.leases.iterdir()) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["unknown", "untrusted", "validator_missing"])
-async def test_pinned_review_liveness_requires_author_trust(fork_review, unavailable):
-    from mimir_cultivate import repository
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    scope = state.action_scope
-    verdict = True
-    with policy_scope(api.policy):
-        lease, _ = repository.acquire_pr_checkout_lease(
-            scope, owner=scope.principal, review_state=state,
-            review_validator=lambda: verdict, review_invalidator=state.refuse_pinned_checkout,
-        )
-        if unavailable == "validator_missing":
-            assert not replace(lease, review_validator=None, review_invalidator=None).is_active
-        else:
-            verdict = None if unavailable == "unknown" else False
-            assert not lease.is_active
-            assert state.pinned_checkout_refused is (verdict is False)
-        repository.cleanup_deferred_pr_checkouts(auth)
-
-
-@pytest.mark.asyncio
-async def test_pinned_review_deferral_detaches_its_checkout(fork_review):
-    from mimir_cultivate import repository
-
-    api = fork_review
-    api.pr["head"]["repo"]["full_name"] = REPO
-    api.collaborators.add("outside-author")
-    _, auth = await api.fire(api.feedback()[0])
-    state = auth.repo_review_state
-    scope = state.action_scope
-    with policy_scope(api.policy):
-        with pytest.raises(repository.LeaseAttestationRefusal, match="no_author_trust"):
-            repository.acquire_pr_checkout_lease(scope, owner=scope.principal, review_state=state)
-        lease, _ = repository.acquire_pr_checkout_lease(
-            scope, owner=scope.principal, review_state=state, review_validator=lambda: True,
-        )
-        assert state.checkout_lease is lease and lease.is_active
-        state.defer_pinned_checkout("author_unresolved")
-        assert state.checkout_lease is None and not lease.is_active
-        assert not state.pinned_checkout_refused
-        repository.cleanup_deferred_pr_checkouts(auth)
-    assert list(api.leases.iterdir()) == []
 
 
 @pytest.fixture
@@ -5775,7 +5182,7 @@ async def test_pr_remediation_review_reports_incomplete_comparison(fork_review, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["fresh", "cached", "typed_git", "test", "exec"])
-@pytest.mark.parametrize("change", ["moved", "revoked", "unavailable"])
+@pytest.mark.parametrize("change", ["moved", "revoked"])
 async def test_pr_remediation_review_final_attestation_withholds_results(fork_review, monkeypatch, mode, change):
     from langchain.tools import ToolRuntime
     from mimir_cultivate import repository
@@ -5809,8 +5216,6 @@ async def test_pr_remediation_review_final_attestation_withholds_results(fork_re
         detached.append(state.checkout_lease)
         if change == "moved":
             api.pr["head"]["sha"] = api.alternate
-        elif change == "unavailable":
-            api.collaborator_status["collaborator"] = 429
         else:
             api.collaborators.remove("collaborator")
         publish(runtime, state, **kwargs)
@@ -5819,8 +5224,7 @@ async def test_pr_remediation_review_final_attestation_withholds_results(fork_re
     runtime = ToolRuntime(state={}, context=auth, config={}, stream_writer=lambda _: None,
                           tool_call_id=name, store=None)
     tool = getattr(repository, name)
-    error_type = repository.LeaseAttestationDeferred if change == "unavailable" else repository.LeaseAttestationRefusal
-    with policy_scope(api.policy), pytest.raises(error_type) as refused:
+    with policy_scope(api.policy), pytest.raises(repository.LeaseAttestationRefusal) as refused:
         if tool.coroutine is None:
             tool.func(**args, runtime=runtime)
         else:
@@ -5828,7 +5232,6 @@ async def test_pr_remediation_review_final_attestation_withholds_results(fork_re
     [lease] = detached
     assert str(lease.path) not in str(refused.value) and "test bytes" not in str(refused.value)
     assert lease.revoked and auth.repo_review_state.checkout_lease is None
-    assert auth.repo_review_state.pinned_checkout_refused is (change != "unavailable")
     assert not auth.ifc_state.has_untrusted_active_ingest()
     with policy_scope(api.policy):
         repository.cleanup_deferred_pr_checkouts(auth)
@@ -5870,7 +5273,6 @@ _UID_NUMBERED_GROUP = os.geteuid() == 0 or os.getuid() in {os.getegid(), *os.get
     ("repo_test", "unchanged"),
     ("repo_test", "moved"),
     ("repo_test", "revoked"),
-    ("repo_test", "author_unavailable"),
     ("repo_test", "moved_during_cleanup"),
     ("repo_test", "moved_during_authority"),
     ("repo_test", "closed_during_authority"),
@@ -6027,8 +5429,6 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
             api.pr["head"]["sha"] = api.alternate
         elif outcome == "revoked":
             api.collaborators.remove("collaborator")
-        elif outcome == "author_unavailable":
-            api.collaborator_status["collaborator"] = 429
         changes_during_authority = outcome in {
             "moved_during_authority", "closed_during_authority", "closing_read_unavailable",
         }
@@ -6055,9 +5455,6 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
         assert completion.extra["_repo_test_completion"].binding is None
         assert access_control.remint_repo_test_grants(completion, auth) is None
         observed = completed["result"]
-        if outcome == "author_unavailable":
-            assert state.pinned_checkout_deferred == "handoff_attestation_unavailable"
-            assert not state.pinned_checkout_refused
         current = outcome in {"unchanged", "background_failed"}
         assert observed["evidence"] is current
         assert completion.extra["_repo_test_completion"].evidence is current
@@ -6205,17 +5602,9 @@ async def test_pr_remediation_review_revalidates_retained_proof(fork_review, cha
             api.now = proof.expires_at
         else:
             api.records[endpoint] = {}  # Inconclusive provider response, not deletion.
-        state = auth.repo_review_state
-        if change == "inconclusive":
-            with pytest.raises(repository.LeaseAttestationDeferred) as deferred:
-                repository.checkout_scoped_pr(REPO, 372, runtime)
-            assert deferred.value.cause == "handoff_attestation_unavailable"
-            assert not state.pinned_checkout_refused
-        else:
-            with pytest.raises(repository.LeaseAttestationRefusal):
-                repository.checkout_scoped_pr(REPO, 372, runtime)
-            assert state.pinned_checkout_refused
-        assert lease.revoked and state.checkout_lease is None
+        with pytest.raises(repository.LeaseAttestationRefusal):
+            repository.checkout_scoped_pr(REPO, 372, runtime)
+        assert lease.revoked and auth.repo_review_state.checkout_lease is None
         assert scope.scope_id not in auth.ifc_state.framework_pr_checkouts
 
     if change in {"expired", "inconclusive"}:

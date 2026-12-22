@@ -2453,7 +2453,6 @@ class Agent:
             )
 
         async def report_early_failure(exc: Exception, ctx: Any, failed_turn_id: str) -> None:
-            checkout_deferred = getattr(ctx, "pr_checkout_attestation_deferred", None)
             if not getattr(ctx, "outcome_emitted", False):
                 try:
                     transient_reason, retry_after_s = _transient_provider_failure(exc)
@@ -2489,22 +2488,19 @@ class Agent:
                             tool_call_count=0,
                             attempt_disposition=(
                                 "exempt_synthesis" if event.trigger == "saga_session_end" else
-                                "transient_checkout_attestation" if checkout_deferred else
                                 "transient_provider" if transient_reason else "charge"
                             ),
                             attempt_reason=(
                                 "saga_session_end" if event.trigger == "saga_session_end" else
-                                "lease_attestation_deferred:author_trust_unavailable" if checkout_deferred else
                                 transient_reason or f"{type(exc).__name__}: {exc}"[:240]
                             ),
-                            **({"checkout_attestation_cause": checkout_deferred} if checkout_deferred else {}),
                             **({"provider_limit": True} if provider_limit else {}),
                             **({"retry_after_s": retry_after_s} if retry_after_s else {}),
                             **_turn_outcome_identity(event),
                         )
                 except Exception:  # noqa: BLE001 — never mask the original
                     log.exception("early-phase turn_failed emit failed")
-            if not getattr(ctx, "outcome_emitted", False) and not checkout_deferred:
+            if not getattr(ctx, "outcome_emitted", False):
                 try:
                     await self._notify_chat_skill_failure(
                         event, f"{type(exc).__name__}: {exc}", ctx, phase="early_exception",
@@ -2952,11 +2948,6 @@ class Agent:
                         hook, scope.canonical_repo, scope.pr_number,
                         SimpleNamespace(context=auth_ctx, pre_turn_checkout=True),
                     )
-                    if result.get("status") == "attestation_deferred":
-                        from .pollers import bounded_github_author_cause
-
-                        ctx.pr_checkout_attestation_deferred = bounded_github_author_cause(result.get("cause"))
-                        break
                     if result.get("status") == "attestation_refused":
                         reason = LeaseAttestationReason(result["reason"])
                         if reason is LeaseAttestationReason.OK:
@@ -3014,8 +3005,6 @@ class Agent:
                             raise RuntimeError("repository checkout rejected: refreshed PR scope has no checkout grant")
                     live = protocol.live_lease(scope, state) if protocol.live_lease is not None else None
                     attestation = pr_checkout_lease_attestation(auth_ctx, scope, live)
-                    if ctx.pr_checkout_attestation_deferred:
-                        break
                     if not attestation.ok:
                         reason = LeaseAttestationReason(attestation.reason)
                         if reason is LeaseAttestationReason.OK:
@@ -3035,8 +3024,6 @@ class Agent:
                     if not observe_scoped_pr_checkout(
                         auth_ctx, scope, state, token, scope.owner, protocol,
                     ):
-                        if ctx.pr_checkout_attestation_deferred:
-                            break
                         raise RuntimeError("repository checkout rejected: lease attestation refused")
                     if live is None or auth_ctx.ifc_state is None:
                         raise RuntimeError("repository checkout rejected: lease attestation refused")
@@ -3957,34 +3944,30 @@ class Agent:
                 # anthropic, openai). LangGraph yields (mode, payload) tuples
                 # when stream_mode is a list; the fallback keeps working if a
                 # backend ignores the list and yields bare snapshots.
-                if not ctx.pr_checkout_attestation_deferred:
-                    async with contextlib.aclosing(agent.astream(
-                        {"messages": [turn_message]},
-                        config=invoke_config,
-                        context=ctx.auth_with_plugin_state(),
-                        stream_mode=["values", "messages"],
-                    )) as stream:
-                        async for item in stream:
-                            if isinstance(item, tuple) and len(item) == 2:
-                                mode, payload = item
-                            else:
-                                mode, payload = "values", item
-                            if mode == "values" and isinstance(payload, dict):
-                                messages = list(payload.get("messages", []))
-                                if active_trace is not None:
-                                    for message in messages:
-                                        if isinstance(message, AIMessage):
-                                            values = _trace_usage(message)
-                                            if values is not None:
-                                                state_usage[message.id or id(message)] = values
-                                # Animate mid-turn; no-op when the bus is unwired.
-                                emitter.blocks_from_messages(messages)
-                            elif mode == "messages" and isinstance(payload, tuple) and payload:
-                                emitter.token_chunk(payload[0])
-                            if ctx.pr_checkout_attestation_deferred:
-                                # The server withheld the result. End the turn
-                                # before the model can act on the failed check.
-                                break
+                async for item in agent.astream(
+                    {"messages": [turn_message]},
+                    config=invoke_config,
+                    context=ctx.auth_with_plugin_state(),
+                    stream_mode=["values", "messages"],
+                ):
+                    if isinstance(item, tuple) and len(item) == 2:
+                        mode, payload = item
+                    else:
+                        mode, payload = "values", item
+                    if mode == "values" and isinstance(payload, dict):
+                        messages = list(payload.get("messages", []))
+                        if active_trace is not None:
+                            for message in messages:
+                                if isinstance(message, AIMessage):
+                                    values = _trace_usage(message)
+                                    if values is not None:
+                                        state_usage[message.id or id(message)] = values
+                        # Block-level brackets (slice 1): animate mid-turn,
+                        # no-op when the bus is unwired; never raises.
+                        emitter.blocks_from_messages(messages)
+                    elif mode == "messages" and isinstance(payload, tuple) and payload:
+                        # payload is (message_chunk, metadata); stream token deltas.
+                        emitter.token_chunk(payload[0])
                 events, output = extract_turn_events(messages)
                 # Forgot-to-send recovery (opt-in, MIMIR_RESEND_NUDGE_CHANNELS):
                 # an interactive turn that produced text but never delivered gets
@@ -4146,7 +4129,6 @@ class Agent:
             item for item in getattr(ctx, "prechecked_pr_stops", ()) if "review_id" in item
         ]
         remediation_effects = list(getattr(ctx, "remediation_effects", []) or [])
-        checkout_deferred = ctx.pr_checkout_attestation_deferred
         outcome_is_error = bool(error or result_fields["result_is_error"])
         deferred_without_effect = bool(deferred_reviews and not remediation_effects)
         # A completed no-work checkout refusal does not spend the poller's
@@ -4171,13 +4153,11 @@ class Agent:
             # inferred from model text or a tool error message.
             "attempt_disposition": (
                 "exempt_synthesis" if event.trigger == "saga_session_end" else
-                "transient_checkout_attestation" if checkout_deferred else
                 "exempt_hard_refusal" if deferred_without_effect or refusal_is_exempt else
                 "transient_provider" if transient_reason else "charge"
             ),
             "attempt_reason": (
                 "saga_session_end" if event.trigger == "saga_session_end" else
-                "lease_attestation_deferred:author_trust_unavailable" if checkout_deferred else
                 "checkout_busy" if deferred_without_effect else
                 ", ".join(
                     sorted({
@@ -4191,7 +4171,6 @@ class Agent:
             ),
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
-            **({"checkout_attestation_cause": checkout_deferred} if checkout_deferred else {}),
             **({"deferred_reviews": deferred_reviews} if deferred_reviews else {}),
             **({"provider_limit": True} if provider_limit else {}),
         }
@@ -4224,7 +4203,7 @@ class Agent:
                 ),
                 **_turn_outcome_identity(event),
             )
-            if error and not checkout_deferred:
+            if error:
                 await self._notify_chat_skill_failure(
                     event, error, ctx, phase="model_loop",
                 )
@@ -4232,9 +4211,9 @@ class Agent:
             # channel couldn't surface its own result — post the mechanical
             # failure notice there. (Mirrored in the outer early-failure guard
             # for crashes before the model loop; disjoint via outcome_emitted.)
-            if not checkout_deferred and (error or any(hook(event) for hook in _selected_turn_hooks(
+            if error or any(hook(event) for hook in _selected_turn_hooks(
                 self._config.plugin_manager.policy, "failure_intervention",
-            ))):
+            )):
                 failure_detail = (
                     error
                     or str(result_fields["result_subtype"] or result_fields["stop_reason"])
@@ -4352,7 +4331,7 @@ class Agent:
         # Only checked on a SUCCEEDED turn (#308 / finding #22): a failed or
         # timed-out turn already emits ``turn_failed``, so re-flagging the
         # un-submitted review would be redundant noise.
-        sub_markers = [] if error or checkout_deferred else _expected_submission_markers(event.extra or {})
+        sub_markers = [] if error else _expected_submission_markers(event.extra or {})
         if sub_markers:
             signal_type = sub_markers[0].get("signal_on_missing")
             # Per-item: each marker is satisfied independently by its own

@@ -3492,8 +3492,6 @@ def test_github_author_transport_unavailability(monkeypatch, failure, stage):
         ("wrapped_timeout", "timeout"),
         ("budget", "budget"),
         ("unexpected_status", "unexpected_status"),
-        ("rate_limited", "rate_limited"),
-        ("server_error", "server_error"),
         ("malformed_payload", "malformed_payload"),
     ],
 )
@@ -3536,11 +3534,10 @@ def test_github_author_unavailable_diagnostic_mutation(
             raise TimeoutError(secret)
         if failure == "wrapped_timeout":
             raise pollers.urllib.error.URLError(TimeoutError(secret))
-        status = {"unexpected_status": 418, "rate_limited": 429, "server_error": 503}.get(failure)
-        if status is not None:
+        if failure == "unexpected_status":
             import io
             raise pollers.urllib.error.HTTPError(
-                request.full_url, status, secret, {}, io.BytesIO(secret.encode()),
+                request.full_url, 503, secret, {}, io.BytesIO(secret.encode()),
             )
         assert failure == "malformed_payload"
         response.status = 200
@@ -3649,7 +3646,7 @@ def test_github_author_unavailable_mock_reason_is_reset(
         ((200, {"state": "active"}), True, None),
         ((200, []), None, "malformed_payload"),
         ((200, None), None, "malformed_payload"),
-        ((503, []), None, "server_error"),
+        ((503, []), None, "unexpected_status"),
     ],
 )
 def test_github_author_membership_diagnostic_preserves_verdict(

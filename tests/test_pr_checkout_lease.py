@@ -135,22 +135,13 @@ def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
     assert state.checkout_lease is None and not list(root.iterdir())
 
     _git(remote, "update-ref", ref, seed.observed_head_sha)
-    author_trust: bool | None = True
-    invalidations: list[bool] = []
     lease, candidates = acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=root, review_state=state,
-        review_validator=lambda: author_trust,
-        review_invalidator=lambda: invalidations.append(True),
+        review_validator=lambda: True,
     )
     assert candidates == () and lease.is_active
-    author_trust = None
-    assert not lease.is_active
-    assert not invalidations
-    author_trust = True
-    assert lease.is_active
     (lease.path / "file.txt").write_text("disposable edit\n")
     assert not lease.is_active
-    assert invalidations == [True]
     if disposal == "turn":
         assert cleanup_pr_checkout_lease(lease, review_state=state)
     else:

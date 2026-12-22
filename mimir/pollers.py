@@ -982,7 +982,6 @@ def _log_pr_remediation_refusal(
 
 GITHUB_AUTHOR_FAILURE_CLASSES = frozenset({
     "budget", "timeout", "transport", "malformed_payload", "unexpected_status",
-    "rate_limited", "server_error",
 })
 GITHUB_AUTHOR_UNAVAILABLE_CAUSES = frozenset({
     "budget_exhausted", "deadline_exceeded", "author_unresolved",
@@ -991,8 +990,7 @@ GITHUB_AUTHOR_UNAVAILABLE_CAUSES = frozenset({
     "ifc_state_missing", "pr_identity_reader_missing", "head_identity_reader_missing",
     "pr_number_mismatch", "pr_head_sha_mismatch", "pr_author_mismatch",
     "pr_repository_mismatch", "pr_head_repository_mismatch",
-    "head_committer_unavailable", "head_identity_unavailable", "pr_identity_unavailable",
-    "github_identity_verification_failed", "handoff_attestation_unavailable",
+    "head_committer_unavailable", "github_identity_verification_failed",
     "scope_binding_mismatch",
 }) | frozenset(
     f"{request}_{failure}" for request in ("collaborator", "membership")
@@ -1126,11 +1124,6 @@ def _github_author_is_trusted(
             # Diagnostics must not change a trust verdict or trigger a retry.
             pass
 
-    def unexpected_status(status: int) -> str:
-        if status == 429:
-            return "rate_limited"
-        return "server_error" if status >= 500 else "unexpected_status"
-
     escaped_repo = "/".join(urllib.parse.quote(value, safe="") for value in parts)
     escaped_author = urllib.parse.quote(author, safe="")
     # The permission endpoint reports ``read`` for any user on a public repo,
@@ -1149,7 +1142,7 @@ def _github_author_is_trusted(
     if collaborator[0] == 204:
         return True
     if collaborator[0] != 404:
-        unavailable("collaborator", unexpected_status(collaborator[0]))
+        unavailable("collaborator", "unexpected_status")
         return None
 
     _github_attestation_failure.set(None)
@@ -1165,7 +1158,7 @@ def _github_author_is_trusted(
     if membership[0] != 200 or not isinstance(membership[1], dict):
         unavailable(
             "membership",
-            unexpected_status(membership[0]) if membership[0] != 200 else "malformed_payload",
+            "unexpected_status" if membership[0] != 200 else "malformed_payload",
         )
         return None
     return membership[1].get("state") == "active"
@@ -3393,7 +3386,6 @@ async def run_poller(
     async def enqueue_recovered(event: AgentEvent) -> bool:
         items = event.extra.get("items")
         if (poller.name == "github-activity" and github_pr_review_issuer(poller.resolved_authority())
-                and event.repo_pr_action_scope is None
                 and isinstance(items, list)
                 and any(isinstance(item, dict) and item.get("pr_remediation_review") is True
                         for item in items)):
@@ -3583,66 +3575,6 @@ async def run_poller(
         with policy_scope(policy):
             return _github_attest_in_fire(fire, function, *args)
 
-    async def checkout_retry_check(event: AgentEvent, cause: str) -> bool | None:
-        # This check gives no scope or label to the eventual replay.
-        return await run_in_pool(
-            _ATTESTATION_POOL, review_in_fire, pr_review_backend.deferred_review_attestation_ready,
-            event.extra.get("items"), env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
-            env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip(), cause,
-        )
-
-    async def rebind_review_feedback(event: AgentEvent) -> AgentEvent | None:
-        items = event.extra.get("items")
-        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-            return None
-        item = items[0]
-        kind = item.get("event_type")
-        version = item.get("source_version")
-        if (not isinstance(kind, str) or kind not in GITHUB_PR_FEEDBACK_TYPES
-                or item.get("author_is_trusted") is not True
-                or not isinstance(version, str) or not version):
-            return None
-        try:
-            verified = await run_in_pool(
-                _ATTESTATION_POOL, review_in_fire, pr_review_backend.bind_remediation_review,
-                Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
-                env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip(), item, item.get("actor"),
-            )
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            raise poller_recovery._AttestationUnavailable from exc
-        if verified is None:
-            raise poller_recovery._AttestationUnavailable
-        binding, presentation = verified
-        if binding.feedback_version is None:
-            raise poller_recovery._AttestationUnavailable
-        if (binding.feedback_version != version or binding.head.head_sha != item.get("head_sha")
-                or binding.head.head_ref != item.get("head_ref")
-                or binding.head.head_repo != item.get("head_repo")):
-            return None
-        if not binding.discovery_complete:
-            raise poller_recovery._AttestationUnavailable
-
-        # Build a new review-only delivery from the live binding. The generic
-        # replay marker remains on every event that lacks this live attestation.
-        return dataclasses.replace(
-            event,
-            content=_redact_poller_env_values(presentation, env, explicit_env_redact_keys)[:poller.prompt_chars],
-            extra=_redact_poller_payload({
-                "poller_name": poller.name, "prompt_chars": poller.prompt_chars,
-                "items": [{
-                    "event_type": binding.event_type, "repo": binding.head.repo,
-                    "number": binding.head.number, "head_sha": binding.head.head_sha,
-                    "head_repo": binding.head.head_repo, "head_ref": binding.head.head_ref,
-                    "base_sha": binding.base_sha, "base_ref": binding.base_ref,
-                    "url": binding.feedback_url, "state": binding.feedback_state,
-                    "actor": binding.actor, "author_is_trusted": True, "pr_remediation_review": True,
-                    "delivery_key": item.get("delivery_key"),
-                }],
-                **({"deliver": poller.deliver} if poller.deliver else {}),
-            }, env, explicit_env_redact_keys),
-            repo_pr_action_scope=(dataclasses.replace(binding, candidate_id=None),),
-        )
-
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
     # Share the assembled fire environment so attestation credentials obey
@@ -3671,8 +3603,6 @@ async def run_poller(
                 ),
                 recover_failed_turns=poller.recover_failed_turns,
                 relevance_check=relevance_check,
-                checkout_retry_check=checkout_retry_check if pr_review_backend is not None else None,
-                rebind_review_feedback=rebind_review_feedback if pr_review_backend is not None else None,
             )
             if _rec["state_unreadable"]:
                 await log_event(
@@ -4406,7 +4336,6 @@ async def run_poller(
         event: AgentEvent, enqueued_at: str, batch_idx: int,
         remediation_receipt: tuple[str, str] | None, producer_keys: list[object],
         fingerprints: dict[str, str], review_only_batch: bool,
-        review_feedback_expires_at: int | None,
     ) -> None:
         nonlocal event_count, rejected_count
         bound = bool(event.repo_pr_action_scope)
@@ -4452,14 +4381,6 @@ async def run_poller(
             event_count += 1
             if not bound:
                 await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
-            elif review_feedback_expires_at is not None:
-                # A producer receipt retires discovery. Keep the provider
-                # locator/version until the turn passes checkout or can be replayed.
-                if not await poller_recovery.stash_enqueued_event(
-                    persist_dir, dataclasses.replace(event, content=""), enqueued_at=enqueued_at,
-                    review_feedback_expires_at=review_feedback_expires_at,
-                ):
-                    return
         else:
             rejected_count += 1
         if remediation_receipt is not None:
@@ -4760,21 +4681,6 @@ async def run_poller(
         review_bindings = tuple(item["review_binding"] for item in batch if "review_binding" in item)
         review_presentations = [item["review_presentation"] for item in batch if "review_presentation" in item]
 
-        review_feedback_expires_at = None
-        if complete_discovery and not protected_delivery and len(review_bindings) == 1:
-            binding = review_bindings[0]
-            if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is not None:
-                extras = batch[0]["extras"]
-                extras["source_version"] = binding.feedback_version
-                hint_key = extras.get("triage_hint_key")
-                key = (hint_key if isinstance(hint_key, str) and re.fullmatch(
-                    r"github-pr-triage-hint:[0-9a-f]{64}", hint_key,
-                ) else extras.get("delivery_key"))
-                if (isinstance(key, str) and 0 < len(key) <= 512
-                        and await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file)):
-                    continue
-                review_feedback_expires_at = binding.expires_at
-
         content = _render_batch(poller.name, batch, batch_idx, len(batches))
         cuts = []
         if context_omitted := batch[0]["context_omitted"]:
@@ -4857,12 +4763,11 @@ async def run_poller(
                 persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
             )
             continue
-        # Only the queued delivery gets the live server carrier.
+        # Only unbound events may be stashed for recovery.
         delivery_event = dataclasses.replace(event, repo_pr_action_scope=review_bindings) if review_bindings else event
         dispatch = (
             delivery_event, enqueued_at, batch_idx,
             remediation_receipt, producer_keys, fingerprints, len(fingerprints) == len(batch),
-            review_feedback_expires_at,
         )
         if recheck_count == len(batch):
             review_rechecks.append(dispatch)
