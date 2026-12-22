@@ -2531,6 +2531,7 @@ _REMEDIATION_SOURCES = "triage-sources-v1.json"
 _HANDOFF_LIFETIME = 24 * 60 * 60
 _TRIAGE_RETRY_INTERVAL = 5 * 60
 _TRIAGE_ATTEMPTS = 3
+_TRIAGE_LOST_OFFERS = 3
 _TRIAGE_RECORD_LIMIT = 1024
 _HANDOFF_KINDS = frozenset({"assigned", "issue_comment", "pr_review_comment"})
 _FRESH_HANDOFF = "exact PR review refused; fresh feedback or collaborator handoff required"
@@ -2658,7 +2659,7 @@ def _source_key(head: GithubPRHead, kind: str, provider_id: int | None, version:
 
 
 def claim_remediation_delivery(
-    binding: GithubPRReviewBinding, retry_source: str | None,
+    binding: GithubPRReviewBinding, retry_source: str | None, transport: str, process: str,
 ) -> tuple[int, tuple[str, str] | None] | None:
     """Persist exact re-attestation hints before emitting a dispatch candidate."""
     from .policy import pr_remediation_repo_target
@@ -2671,8 +2672,6 @@ def claim_remediation_delivery(
     if expiry is None or expiry <= now or binding.delivery_id is None:
         return None
     source = _triage_source(binding)
-    if retry_source is not None and source != retry_source:
-        return None
     head = binding.head
     locator = binding.feedback_url or f"https://github.com/{head.repo}/pull/{head.number}"
     item = dict(
@@ -2682,25 +2681,32 @@ def claim_remediation_delivery(
         author=head.pr_author, base_ref=binding.base_ref, base_sha=binding.base_sha,
         source_version=binding.feedback_version or binding.derived_version,
     )
-    transport = f"github-pr-triage:{uuid4().hex}"
     proof = binding.handoff.version_digest if binding.handoff else None
+    ci_jobs = [asdict(job) for job in binding.ci_jobs]
     with protected_pr_lock(Path(binding.home)) as files:
         records = _control_records(files, _REMEDIATION_DELIVERIES)
         with locked_pr_ledger(files) as ledger:
             if binding.delivery_id in ledger["deliveries"]:
                 return (expiry, None) if retry_source is None else None
             records = {key: record for key, record in records.items() if record["delivery"] not in ledger["deliveries"]}
-        previous = records.get(source)
+        previous = records.get(retry_source if retry_source is not None else source)
+        if retry_source is None and previous is None and binding.feedback_version is None:
+            # A producer can discover the new base while the older offer is
+            # still live. Let the protected retry carry its budget forward.
+            previous = next((record for record in records.values()
+                             if _same_remediation_at_new_base(record, item, binding.source_proof, ci_jobs)), None)
         if previous is not None:
             if retry_source is None:
                 return previous["expires"], None
-            # Feedback retry bindings retain the original offered base as
-            # their ancestry anchor after separately verifying the live tip.
-            if (previous["item"] != item or previous["delivery"] != binding.delivery_id
+            same_offer = previous["item"] == item and previous["delivery"] == binding.delivery_id
+            refreshed = _same_remediation_at_new_base(previous, item, binding.source_proof, ci_jobs)
+            if ((not same_offer and not refreshed)
+                    or (source != retry_source and source in records)
                     or previous["proof"] != proof or previous.get("source_proof") != binding.source_proof
-                    or previous.get("ci_jobs", []) != [asdict(job) for job in binding.ci_jobs]
+                    or previous.get("ci_jobs", []) != ci_jobs
                     or previous.get("actor") != binding.actor or previous.get("recipient") != binding.recipient
                     or previous["expires"] <= now or previous["attempts"] >= _TRIAGE_ATTEMPTS
+                    or previous.get("lost", 0) >= _TRIAGE_LOST_OFFERS
                     or previous["transport"] is not None
                     or previous["last_offer"] + _TRIAGE_RETRY_INTERVAL > now):
                 return None
@@ -2720,14 +2726,18 @@ def claim_remediation_delivery(
                 source_expiry = (binding.feedback_at or now) + _HANDOFF_LIFETIME
                 sources[source] = {"head": asdict(head), "expires": source_expiry}
                 files.replace_json(_REMEDIATION_SOURCES, {"version": 1, "records": sources})
+        if retry_source is not None:
+            del records[retry_source]
         records[source] = {
             "item": item, "delivery": binding.delivery_id, "last_offer": now,
             "last_read": now,
             "expires": fixed_expiry, "proof": proof,
             "source_proof": binding.source_proof,
-            "ci_jobs": [asdict(job) for job in binding.ci_jobs],
+            "ci_jobs": ci_jobs,
             "actor": binding.actor, "recipient": binding.recipient,
             "attempts": previous["attempts"] if previous else 0, "transport": transport,
+            "offer_process": process, "started": False,
+            "lost": previous.get("lost", 0) if previous else 0,
             "indeterminate": previous.get("indeterminate", 0) if previous else 0,
             "noticed": False,
         }
@@ -2737,7 +2747,22 @@ def claim_remediation_delivery(
     return fixed_expiry, (source, transport)
 
 
-def acknowledge_remediation_delivery(home: Path, receipt: tuple[str, str], *, accepted: bool = True) -> None:
+def _same_remediation_at_new_base(record: dict, item: dict, source_proof: str | None, ci_jobs: list) -> bool:
+    old = record["item"]
+    if (old["base_sha"] == item["base_sha"] or record.get("source_proof") != source_proof
+            or record.get("ci_jobs", []) != ci_jobs):
+        return False
+    if item["event_type"] in GITHUB_PR_FEEDBACK_TYPES and not record.get("refresh_base"):
+        return False  # Only a refused queued offer may change the feedback ancestry anchor.
+    old = {**old, "base_sha": item["base_sha"]}
+    if item["event_type"] in {"pr_mergeability_rebase", "pr_mergeability_conflicting"}:
+        # The live comparison is part of the source version for these two kinds.
+        old["source_version"] = item["source_version"]
+    return old == item
+
+
+def reject_remediation_delivery(home: Path, receipt: tuple[str, str]) -> None:
+    """Record a definite enqueue rejection without consuming a turn attempt."""
     from .worklink.pr_ownership import protected_pr_lock
 
     source, transport = receipt
@@ -2746,33 +2771,62 @@ def acknowledge_remediation_delivery(home: Path, receipt: tuple[str, str], *, ac
             return
         records = _control_records(files, _REMEDIATION_DELIVERIES)
         record = records.get(source)
-        if record is not None and record["transport"] == transport:
-            record.update(attempts=record["attempts"] + int(accepted), transport=None, last_offer=int(_clock.time()))
-            if accepted and record["item"]["event_type"] in GITHUB_PR_FEEDBACK_TYPES:
-                record["accepted_transport"] = transport
+        if record is not None and record["transport"] == transport and not record["started"]:
+            record.update(transport=None, lost=record["lost"] + 1, last_offer=int(_clock.time()))
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
 
-def _release_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
-    transport = binding.delivery_transport
+def _current_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
     record = records.get(_triage_source(binding))
-    if transport is None or record is None or record["delivery"] != binding.delivery_id:
+    if (record is not None and record["delivery"] == binding.delivery_id
+            and binding.delivery_transport is not None and record["transport"] == binding.delivery_transport
+            and record["expires"] > _clock.time() and not record.get("refunded")):
+        return record
+    return None
+
+
+def start_remediation_delivery(binding: GithubPRReviewBinding, token: str, process: str) -> bool:
+    """Commit one charge at dequeue, before granting the turn dispatch authority."""
+    from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
+
+    live_base = _remediation_base_tip(binding.head.repo, binding.base_ref, token)
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        if files is None:
+            return False
+        with locked_pr_ledger(files) as ledger:
+            if binding.delivery_id in ledger["deliveries"]:
+                return False
+        records = _control_records(files, _REMEDIATION_DELIVERIES)
+        record = _current_remediation_offer(records, binding)
+        if record is None or record.get("started") or record.get("offer_process") != process:
+            return False
+        moved = live_base is not None and live_base != (binding.offer_base_sha or binding.base_sha)
+        if moved:
+            # Refuse this turn before it starts. A retry must still prove the
+            # head, source and new base, including ancestry for actor feedback.
+            record.update(transport=None, refresh_base=True)
+        else:
+            record.update(started=True, attempts=record["attempts"] + 1)
+        record["last_offer"] = int(_clock.time())
+        files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+    return not moved
+
+
+def _refund_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
+    record = _current_remediation_offer(records, binding)
+    if record is None or not record.get("started"):
         return None
-    if record["transport"] != transport:
-        # Refusals can happen on either side of the enqueue ACK. Never
-        # refund a different offer or refund the same offer twice.
-        if record.get("accepted_transport") != transport:
-            return None
-        record["attempts"] -= 1
-    record.pop("accepted_transport", None)
-    record["transport"] = None
+    # Retain the transport until the turn leaves the dispatcher.
+    record.update(attempts=record["attempts"] - 1, refunded=True)
     return record
 
 
 def refund_remediation_base_attempt(binding: GithubPRReviewBinding) -> None:
-    """Release the exact offer whose feedback base ancestry could not be established."""
+    """Refund the exact offer refused because of its base."""
     from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
 
+    if binding.delivery_transport is None:
+        return
     with protected_pr_lock(Path(binding.home), create=False) as files:
         if files is None:
             return
@@ -2780,14 +2834,14 @@ def refund_remediation_base_attempt(binding: GithubPRReviewBinding) -> None:
             if binding.delivery_id in ledger["deliveries"]:
                 return
         records = _control_records(files, _REMEDIATION_DELIVERIES)
-        if _release_remediation_offer(records, binding) is not None:
+        if _refund_remediation_offer(records, binding) is not None:
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
 
 def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | None) -> bool:
     """Return this checkout-busy offer to the protected delivery queue, uncharged."""
     from mimir.repo_test_jobs import get_registry
-    from .worklink.pr_ownership import protected_pr_lock
+    from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
 
     if (binding.event_type != "pr_review" or binding.feedback_state != "CHANGES_REQUESTED"
             or binding.feedback_id is None or binding.delivery_transport is None):
@@ -2795,8 +2849,11 @@ def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | No
     with protected_pr_lock(Path(binding.home), create=False) as files:
         if files is None:
             return False
+        with locked_pr_ledger(files) as ledger:
+            if binding.delivery_id in ledger["deliveries"]:
+                return False
         records = _control_records(files, _REMEDIATION_DELIVERIES)
-        record = _release_remediation_offer(records, binding)
+        record = _refund_remediation_offer(records, binding)
         if record is None:
             return False
         # The next poll can offer it immediately once there is no lease holder.
@@ -2813,7 +2870,9 @@ def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | No
     return True
 
 
-def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
+def pending_remediation_deliveries(
+    home: Path, process: str, offer_is_live: Callable[[str], bool],
+) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
     """Return only due hints; the caller must attest each as a new ingress."""
     from mimir.repo_test_jobs import get_registry
     from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
@@ -2832,22 +2891,35 @@ def pending_remediation_deliveries(home: Path) -> tuple[list[tuple[str, dict]], 
                 settled = record["delivery"] in ledger["deliveries"]
                 expired = record["expires"] <= now
                 due_at = max(record["last_offer"], record["last_read"]) + _TRIAGE_RETRY_INTERVAL
-                if not settled and record["transport"] is not None and (expired or due_at <= now):
-                    # A crash can occur between enqueue and its ACK. Charge the
-                    # exact unresolved offer once before replacing its transport.
-                    record["attempts"] += 1
-                    record["indeterminate"] = record.get("indeterminate", 0) + 1
+                if not settled and (transport := record["transport"]) is not None:
+                    owner = record.get("offer_process")
+                    if not expired and (due_at > now or (owner == process and offer_is_live(transport))):
+                        continue
+                    if owner is None:
+                        # Pre-upgrade offers had no durable start marker: keep
+                        # the old conservative charge, exactly once.
+                        record["attempts"] += 1
+                        record["indeterminate"] = record.get("indeterminate", 0) + 1
+                    elif record.get("started"):
+                        if owner != process and not record.get("refunded"):
+                            record["indeterminate"] = record.get("indeterminate", 0) + 1
+                        # The durable start already charged this transport.
+                    elif not expired:
+                        record["lost"] += 1
                     record["transport"] = None
                     changed = True
                 exhausted = record["attempts"] >= _TRIAGE_ATTEMPTS
+                lost_limit = record.get("lost", 0) >= _TRIAGE_LOST_OFFERS
                 if settled or (expired and record["noticed"]):
                     del records[source]
                     changed = True
-                elif not record["noticed"] and (expired or (exhausted and due_at <= now)):
+                elif not record["noticed"] and (expired or ((exhausted or lost_limit) and due_at <= now)):
                     notices.append((source, dict(repo=item["repo"], number=item["number"],
                                                  source_type=item["event_type"], delivery=record["delivery"],
-                                                 reason="attempt_limit" if exhausted else "expired",
-                                                 attempts=record["attempts"],
+                                                  reason=("attempt_limit" if exhausted else
+                                                          "lost_offer_limit" if lost_limit else "expired"),
+                                                  attempts=record["attempts"],
+                                                  lost=record.get("lost", 0),
                                                  indeterminate=record.get("indeterminate", 0))))
                 elif not record["noticed"] and due_at <= now and len(due) < 8:
                     deferral = record.get("checkout_deferral")
@@ -2890,7 +2962,8 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
 
     with protected_pr_lock(home, create=False) as files:
         record = _control_records(files, _REMEDIATION_DELIVERIES).get(source) if files is not None else None
-    if record is None or record["expires"] <= _clock.time() or not record.get("recipient"):
+    if (record is None or record["transport"] is not None
+            or record["expires"] <= _clock.time() or not record.get("recipient")):
         return
     item = record["item"]
     head = GithubPRHead(item["repo"], item["number"], item["author"], item["head_repo"], item["head_ref"], item["head_sha"])
@@ -2904,8 +2977,7 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
         )
         mergeable = _dispatch_mergeability(kind, pr)
         deferral = record.get("checkout_deferral")
-        stale = (pr["state"] == "closed" or actual != head or live_ref != base_ref
-                 or not feedback and kind != "pr_changes_requested_stale" and oid != base_sha)
+        stale = pr["state"] == "closed" or actual != head or live_ref != base_ref
         if not stale:
             try:
                 if feedback:
@@ -2924,7 +2996,9 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                     current = _derived_remediation_source(
                         home, kind, head, base_ref, oid, record["recipient"], pr, token, _client_for_repository(head.repo),
                     )
-                    stale = current.version != version or current.proof != record.get("source_proof")
+                    compare_version = oid == base_sha or kind == "pr_changes_requested_stale"
+                    stale = (compare_version and current.version != version
+                             or current.proof != record.get("source_proof"))
             except _StaleRemediationSource:
                 stale = True
             if record["proof"]:
@@ -4245,16 +4319,17 @@ def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPR
         return binding
     item = record["item"]
     try:
-        _, _, descends = _observed_feedback_target(binding.head, item["base_ref"], item["base_sha"], token)
+        _, tip, descends = _observed_feedback_target(binding.head, item["base_ref"], item["base_sha"], token)
     except ForgeError:
         descends = None
     if descends is not True:
         return replace(binding, candidate_id=None)
-    return replace(binding, base_sha=item["base_sha"])
+    return replace(binding, base_sha=tip if record.get("refresh_base") else item["base_sha"], offer_base_sha=tip)
 
 
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
+    retrying_new_base: bool = False,
 ) -> tuple[GithubPRReviewBinding, str] | None:
     """Bind already-attested feedback to an independently observed open PR."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
@@ -4390,6 +4465,8 @@ def bind_remediation_review(
             hinted = item.get("source_version")
             actionable = hinted == derived.version or (
                 kind == "pr_ci_failure" and hinted == derived.ci_listing_version
+            ) or (
+                retrying_new_base and kind in {"pr_mergeability_rebase", "pr_mergeability_conflicting"}
             )
             if kind == "pr_ci_failure" and not actionable:
                 derived = None
@@ -4419,6 +4496,8 @@ def bind_remediation_review(
     )
     if binding.candidate_id is not None and kind in GITHUB_PR_FEEDBACK_TYPES:
         binding = _bind_feedback_retry(binding, token)
+        if binding.candidate_id is not None and not owned and binding.offer_base_sha is None:
+            binding = replace(binding, offer_base_sha=_remediation_base_tip(repo, base_ref, token))
     goal = {
         "pr_ci_failure": "Inspect the current failing checks and report whether they concern this PR.",
         "pr_changes_requested_stale": "Check whether the current reviews still need a reply.",
@@ -4464,6 +4543,7 @@ def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> tupl
     if (observed, ref, pr["state"]) != (head, binding.base_ref, "open"):
         raise _StaleRemediationSource(_FRESH_HANDOFF)
     if sha != binding.base_sha:
+        refund_remediation_base_attempt(binding)
         if binding.event_type == "pr_changes_requested_stale":
             raise PRRemediationDeferred("the base moved; re-establish the published PR diff before triage")
         raise _StaleRemediationSource("the bound PR base moved")
@@ -4724,6 +4804,7 @@ def prepare_pr_remediation_delivery(
 
     binding, scope = state.dispatch_binding, state.action_scope
     assert binding is not None and binding.delivery_id is not None
+    _require_started_remediation_offer(binding)
     ci_only = binding.event_type == "pr_ci_failure"
     if reason == "insufficient_evidence":
         raise PRRemediationDeferred("report the evidence limitation and leave remediation pending")
@@ -4748,6 +4829,7 @@ def prepare_pr_remediation_delivery(
             _, _, base_oid = _dispatch_live_review(
                 context, state, client, reason=reason, before_close=lambda: revalidate_unrelated_ci(current_ci()),
             )
+        _require_started_remediation_offer(binding)
         return None, base_oid
     if not requested_changes:
         raise ForgeError("PR remediation requires current change feedback and verified ownership")
@@ -4802,7 +4884,18 @@ def prepare_pr_remediation_delivery(
     )
     if latest_base_oid != base_oid:
         order = replace(order, base_oid=latest_base_oid)
+    _require_started_remediation_offer(binding)
     return order, latest_base_oid
+
+
+def _require_started_remediation_offer(binding: GithubPRReviewBinding) -> None:
+    from .worklink.pr_ownership import protected_pr_lock
+
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        records = _control_records(files, _REMEDIATION_DELIVERIES) if files is not None else {}
+        record = _current_remediation_offer(records, binding)
+        if record is None or not record.get("started"):
+            raise _StaleRemediationSource("the PR remediation offer is no longer current")
 
 
 def _live_handoff(

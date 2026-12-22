@@ -865,16 +865,25 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             event, enforce=True, policy=api.policy, ifc_labels=_initialize_ifc_labels(event, policy=api.policy),
         )
 
+    queued = {}
+
     async def fire(item=None, *, expected=None, accepted=True, enqueue_error=None, program=None, settings=None,
-                   during_enqueue=None):
+                   during_enqueue=None, hold=False, enqueue_event=None):
         captured = []
 
-        async def enqueue(event, **_):
+        async def enqueue(event, *, relevance_check=None):
             captured.append(event)
             if during_enqueue is not None:
                 await during_enqueue()
             if enqueue_error is not None:
                 raise enqueue_error
+            if enqueue_event is not None:
+                return await enqueue_event(event, relevance_check=relevance_check)
+            if accepted and relevance_check is not None:
+                if hold:
+                    queued[event.source_id] = relevance_check
+                else:
+                    await relevance_check(event)
             return accepted
 
         items = item if isinstance(item, list) else [item] if item else []
@@ -895,8 +904,10 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     api.authorize = authorize
     api.policy = selected
     api.config = cfg
+    api.queued_offers = queued
 
     def restart_controller():
+        queued.clear()
         monkeypatch.setattr(framework, "_PR_TRIAGE_PROCESS", uuid4().hex)
         api.policy = load_plugins(enable="cultivate").policy
         api.config = replace(api.config)
@@ -2829,7 +2840,7 @@ async def test_pr_remediation_dispatch_retries_refunded_feedback_after_base_move
     assert result.status == "error" and "verified descendant" in result.content
     pending = api.control / "triage-deliveries-v1.json"
     [refunded] = json.loads(pending.read_text())["records"].values()
-    assert refunded["attempts"] == 0 and refunded["transport"] is None
+    assert refunded["attempts"] == 0 and refunded["refunded"] is True
 
     api.now += 301
     await api.fire(expected=0)
@@ -2864,6 +2875,7 @@ async def test_pr_remediation_dispatch_retries_refunded_feedback_after_base_move
 @pytest.mark.asyncio
 @pytest.mark.parametrize("move", ["fast_forward", "inconclusive", "rewrite"])
 async def test_pr_remediation_retry_retires_feedback_only_for_verified_rewrite(fork_review, monkeypatch, move):
+    from mimir import pollers
     from mimir_cultivate import forge
     from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
@@ -2876,6 +2888,8 @@ async def test_pr_remediation_retry_retires_feedback_only_for_verified_rewrite(f
     assert binding.candidate_id
     source = forge._triage_source(binding)
     pending = api.control / "triage-deliveries-v1.json"
+    api.now += 301
+    forge.pending_remediation_deliveries(api.home, pollers._PR_TRIAGE_PROCESS, lambda _: False)
     before = pending.read_bytes()
     offered = json.loads(before)["records"][source]
     assert offered["delivery"] == binding.delivery_id
@@ -2938,18 +2952,16 @@ async def test_pr_remediation_dispatch_replays_attachment_after_base_advance(for
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("offer_state", ["before_ack", "acknowledged", "settled"])
+@pytest.mark.parametrize("offer_state", ["queued", "started", "settled"])
 async def test_pr_remediation_dispatch_refunds_exact_base_attempt(fork_review, monkeypatch, offer_state):
+    from mimir import pollers
     from mimir_cultivate import forge
 
     api = fork_review
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
     monkeypatch.setenv("WORKLINK_REPO", str(api.source))
-    with monkeypatch.context() as patch:
-        if offer_state == "before_ack":
-            patch.setattr(forge, "acknowledge_remediation_delivery", lambda *_: None)
-        event, auth = await api.fire(api.feedback("pr_review_comment")[0])
+    event, auth = await api.fire(api.feedback("pr_review_comment")[0], hold=offer_state == "queued")
     binding = auth.repo_review_state.dispatch_binding
     assert binding.candidate_id and binding.delivery_transport
     if offer_state == "settled":
@@ -2962,15 +2974,21 @@ async def test_pr_remediation_dispatch_refunds_exact_base_attempt(fork_review, m
     forge.refund_remediation_base_attempt(replace(binding, delivery_transport="another-offer"))
     forge.refund_remediation_base_attempt(replace(binding, delivery_transport=None))
     assert pending.read_bytes() == before
+    if offer_state == "queued":
+        forge.refund_remediation_base_attempt(binding)
+        assert pending.read_bytes() == before
 
     api.base_tip = "e" * 40
     api.records[f"repos/{REPO}/compare/{binding.base_sha}...{api.base_tip}?per_page=1&page=2"] = None
+    if offer_state == "queued":
+        assert not await api.queued_offers.pop(event.source_id)(event)
     result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix README")
-    assert result.status == "error" and "verified descendant" in result.content
+    assert result.status == "error"
+    assert ("no longer current" if offer_state == "queued" else "verified descendant") in result.content
     after = pending.read_bytes()
     [refunded] = json.loads(after)["records"].values()
-    assert refunded["attempts"] == int(offer_state == "settled") and refunded["transport"] is None
-    forge.acknowledge_remediation_delivery(api.home, (forge._triage_source(binding), binding.delivery_transport))
+    assert refunded["attempts"] == int(offer_state == "settled")
+    assert not forge.start_remediation_delivery(binding, "offline-provider-token", pollers._PR_TRIAGE_PROCESS)
     forge.refund_remediation_base_attempt(binding)
     assert pending.read_bytes() == after
 
@@ -3704,12 +3722,7 @@ async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch
     pending = api.control / "triage-deliveries-v1.json"
 
     try:
-        # Exercise the enqueue ACK on both sides of the preflight refusal.
-        acknowledge = forge.acknowledge_remediation_delivery
-        with monkeypatch.context() as patch:
-            if outcome == "worker_error":
-                patch.setattr(forge, "acknowledge_remediation_delivery", lambda *_: None)
-            _, auth = await api.fire(items, expected=3)
+        _, auth = await api.fire(items, expected=3)
         binding = auth.repo_review_state.dispatch_binding
         if outcome == "fail":
             before = pending.read_bytes()
@@ -3723,8 +3736,6 @@ async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch
         for event in api.last_deliveries:
             with policy_scope(api.policy):
                 await agent.run_turn(event)
-        if outcome == "worker_error":
-            acknowledge(api.home, (forge._triage_source(binding), binding.delivery_transport))
         assert len(model.invocations) == 3
         for call in model.invocations:
             assert "framework deferred review" in str(call["state"])
@@ -3810,12 +3821,11 @@ async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    "rejected", "failed", "ack_interrupted", "inconclusive", "partial_version", "stale",
+    "rejected", "failed", "enqueue_error", "inconclusive", "partial_version", "stale",
     "partial_inline_commit", "partial_inline_location", "partial_review_commit", "partial_closing_base",
 ])
 async def test_pr_remediation_dispatch_protected_retry_lifecycle(fork_review, monkeypatch, outcome):
     from mimir.event_logger import get_logger
-    from mimir_cultivate import forge
     from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     api = fork_review
@@ -3824,13 +3834,10 @@ async def test_pr_remediation_dispatch_protected_retry_lifecycle(fork_review, mo
     monkeypatch.setenv("WORKLINK_REPO", str(api.source))
     api.config = replace(api.config, recover_failed_turns=True)
     item, endpoint = api.feedback("pr_review_comment" if outcome.startswith("partial_inline") else "pr_review")
-    with monkeypatch.context() as patch:
-        if outcome == "ack_interrupted":
-            def fail_ack(*_):
-                raise OSError("fixture interruption before protected acknowledgement")
-
-            patch.setattr(forge, "acknowledge_remediation_delivery", fail_ack)
-        first, auth = await api.fire(item, accepted=outcome != "rejected", expected=int(outcome != "rejected"))
+    first, auth = await api.fire(
+        item, accepted=outcome != "rejected", expected=int(outcome not in {"rejected", "enqueue_error"}),
+        enqueue_error=OSError("fixture interruption during enqueue") if outcome == "enqueue_error" else None,
+    )
     if outcome == "failed":
         get_logger().log_durable_sync("turn_failed", channel_id=first.channel_id, source_id=first.source_id,
                                       attempt_disposition="charge", reason="fixture turn failure")
@@ -3866,7 +3873,7 @@ async def test_pr_remediation_dispatch_protected_retry_lifecycle(fork_review, mo
     await api.fire()
     pending = api.control / "triage-deliveries-v1.json"
     [record] = json.loads(pending.read_text())["records"].values()
-    assert record["attempts"] == (0 if outcome in {"ack_interrupted", "rejected"} else 1)
+    assert record["attempts"] == (0 if outcome in {"enqueue_error", "rejected"} else 1)
     api.now += 1
     if outcome == "stale":
         api.records[endpoint]["body"] = "Replaced the original change request"
@@ -4182,10 +4189,274 @@ module.main()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupt", [False, True])
-async def test_pr_remediation_dispatch_receipt_is_not_settlement(fork_review, monkeypatch, interrupt):
-    from mimir.event_logger import EventLogger
+async def test_pr_remediation_delivery_waits_for_dispatcher_turn(fork_review, monkeypatch):
+    from mimir.config import Config
+    from mimir.dispatcher import Dispatcher
+    from mimir.models import AgentEvent
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+    from tests.timing import HANG_GUARD_SECONDS
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    blocker_entered, run_offer, offer_entered, finish_turn = (asyncio.Event() for _ in range(4))
+    result = asyncio.get_running_loop().create_future()
+
+    async def run_turn(event):
+        if event.source_id == "blocker":
+            blocker_entered.set()
+            await run_offer.wait()
+            return
+        offer_entered.set()
+        await finish_turn.wait()
+        if not result.done():
+            result.set_result(await _dispatch_tool(
+                api, api.authorize(event), "code_change", requested_changes="Fix file",
+            ))
+
+    dispatcher = Dispatcher(replace(Config.from_env(), home=api.home), run_turn=run_turn)
+    channel = api.config.channel_id()
+    assert await dispatcher.enqueue(AgentEvent(
+        trigger="poller", channel_id=channel, content="slow turn", source="poller", source_id="blocker",
+    ))
+    try:
+        await asyncio.wait_for(blocker_entered.wait(), HANG_GUARD_SECONDS)
+        item, _ = api.feedback("pr_review")
+        _, auth = await api.fire(item, enqueue_event=dispatcher.enqueue)
+        binding = auth.repo_review_state.dispatch_binding
+        pending = api.control / "triage-deliveries-v1.json"
+        for _ in range(3):
+            api.now += 15 * 60
+            await api.fire(expected=0, enqueue_event=dispatcher.enqueue)
+            assert not api.last_deliveries
+            [record] = json.loads(pending.read_text())["records"].values()
+            assert record["attempts"] == 0 and record["transport"] == binding.delivery_transport
+        assert not read_pr_ledger(api.home)["deliveries"]
+        events = api.home.parent / "events.jsonl"
+        assert "pr_remediation_delivery_gave_up" not in events.read_text()
+
+        run_offer.set()
+        await asyncio.wait_for(offer_entered.wait(), HANG_GUARD_SECONDS)
+        api.now += 15 * 60
+        await api.fire(expected=0, enqueue_event=dispatcher.enqueue)
+        assert not api.last_deliveries
+        [record] = json.loads(pending.read_text())["records"].values()
+        assert record["attempts"] == 1
+        finish_turn.set()
+        response, _ = await asyncio.wait_for(result, HANG_GUARD_SECONDS)
+        assert response.status == "success", response.content
+        assert read_pr_ledger(api.home)["deliveries"][binding.delivery_id]["status"] == "queued"
+    finally:
+        run_offer.set()
+        finish_turn.set()
+        await dispatcher.drain(timeout=HANG_GUARD_SECONDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["restart", "dropped", "rejected", "start_write_failed"])
+async def test_pr_remediation_delivery_recovers_lost_offers(fork_review, monkeypatch, loss):
+    from mimir import pollers
     from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    hold = loss != "rejected"
+    item, _ = api.feedback("pr_review")
+    first_event, first_auth = await api.fire(item, hold=hold, accepted=hold, expected=int(hold))
+    del first_event  # The harness can drop the event independently of its dequeue callback.
+    first_binding = first_auth.repo_review_state.dispatch_binding
+    binding = first_binding
+    if loss == "rejected":
+        assert not forge.start_remediation_delivery(
+            replace(binding, delivery_transport=None), "offline-provider-token", pollers._PR_TRIAGE_PROCESS,
+        )
+    for lost in range(1, 4):
+        if loss == "restart":
+            api.restart_controller()
+        elif loss == "dropped":
+            api.last_deliveries = ()
+        elif loss == "start_write_failed":
+            with monkeypatch.context() as patch:
+                def fail_start(*_):
+                    raise OSError("fixture protected start write failed")
+
+                patch.setattr(forge, "start_remediation_delivery", fail_start)
+                [event] = api.last_deliveries
+                assert not await api.queued_offers.pop(event.source_id)(event)
+        api.now += 301
+        retry_event, auth = await api.fire(hold=hold, accepted=hold, expected=int(hold and lost < 3))
+        del retry_event
+        if lost < 3:
+            binding = auth.repo_review_state.dispatch_binding
+            assert binding.delivery_id == first_binding.delivery_id
+            assert binding.delivery_transport != first_binding.delivery_transport
+            assert binding.expires_at == first_binding.expires_at
+            pending = api.control / "triage-deliveries-v1.json"
+            [record] = json.loads(pending.read_text())["records"].values()
+            assert record["attempts"] == 0
+            # A binding from an offer that has been replaced cannot act.
+            result, _ = await _dispatch_tool(api, first_auth, "code_change", requested_changes="Fix file")
+            assert result.status == "error" and not read_pr_ledger(api.home)["deliveries"]
+    assert read_pr_ledger(api.home)["deliveries"][binding.delivery_id]["status"] == "unsettled"
+    notices = [row for row in map(json.loads, (api.home.parent / "events.jsonl").read_text().splitlines())
+               if row["type"] == "pr_remediation_delivery_gave_up"]
+    [notice] = notices
+    assert (notice["reason"], notice["attempts"], notice["lost"]) == ("lost_offer_limit", 0, 3)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_delivery_replaces_completed_offer(fork_review, monkeypatch):
+    from mimir import pollers
+    from mimir.event_logger import get_logger
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    event, old = await api.fire(api.feedback("pr_review")[0], hold=True)
+    binding = old.repo_review_state.dispatch_binding
+    pending = api.control / "triage-deliveries-v1.json"
+    before = pending.read_bytes()
+    for foreign in (
+        replace(binding, delivery_transport="wrong"),
+        replace(binding, delivery_transport=None),
+        replace(binding, delivery_id="wrong"),
+    ):
+        assert not forge.start_remediation_delivery(foreign, "offline-provider-token", pollers._PR_TRIAGE_PROCESS)
+    assert not forge.start_remediation_delivery(binding, "offline-provider-token", "retired-process")
+    forge.reject_remediation_delivery(api.home, (forge._triage_source(binding), "wrong"))
+    queued, _ = await _dispatch_tool(api, old, "code_change", requested_changes="Fix file")
+    assert queued.status == "error" and pending.read_bytes() == before
+    assert await api.queued_offers[event.source_id](event)
+    assert not await api.queued_offers[event.source_id](event)  # A duplicate dequeue does not charge twice.
+    forge.reject_remediation_delivery(api.home, (forge._triage_source(binding), binding.delivery_transport))
+    get_logger().log_durable_sync("turn_completed", channel_id=event.channel_id, source_id="not-this-offer")
+    api.now += 301
+    await api.fire(expected=0)
+    [record] = json.loads(pending.read_text())["records"].values()
+    assert record["attempts"] == 1
+
+    # The worker can still own its dequeue callback after it finished the turn.
+    get_logger().log_durable_sync("turn_completed", channel_id=event.channel_id, source_id=event.source_id)
+    _, current = await api.fire(expected=1)
+    late, _ = await _dispatch_tool(api, old, "code_change", requested_changes="Fix file")
+    assert late.status == "error" and not read_pr_ledger(api.home)["deliveries"]
+    accepted, _ = await _dispatch_tool(api, current, "code_change", requested_changes="Fix file")
+    assert accepted.status == "success", accepted.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["settled", "expired"])
+async def test_pr_remediation_delivery_late_turn_refused(fork_review, monkeypatch, retire):
+    from mimir_cultivate.worklink.pr_ownership import admit_or_attach, read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    item, _ = api.feedback("pr_review")
+    event, auth = await api.fire(item, hold=True)
+    binding = auth.repo_review_state.dispatch_binding
+    if retire == "settled":
+        admit_or_attach(
+            api.home, REPO, 372, head_repo=REPO, head_ref=auth.repo_pr_action_scope.destination_ref,
+            delivery_id=binding.delivery_id, expires=binding.expires_at, order={}, mode="no_job", submission="settled",
+        )
+    else:
+        api.now = binding.expires_at
+        assert not await api.queued_offers[event.source_id](event)
+        await api.fire(expected=0)
+        notices = [row for row in map(json.loads, (api.home.parent / "events.jsonl").read_text().splitlines())
+                   if row["type"] == "pr_remediation_delivery_gave_up"]
+        [notice] = notices
+        assert (notice["reason"], notice["attempts"]) == ("expired", 0)
+    before = read_pr_ledger(api.home)
+    assert not await api.queued_offers.pop(event.source_id)(event)
+    result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix file")
+    assert result.status == "error"
+    assert read_pr_ledger(api.home) == before and not before["prs"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pr_review", "pr_changes_requested_stale", "pr_mergeability_conflicting"])
+async def test_pr_remediation_delivery_refreshes_base_after_queued_refusal(fork_review, monkeypatch, kind):
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    await api.fire()  # Sample the review's base before and after submission.
+    api.now += 10
+    feedback, endpoint = api.feedback("pr_review")
+    current_base = "e" * 40
+    api.records[f"repos/{REPO}/compare/{api.alternate}...{current_base}?per_page=1&page=2"] = {
+        "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": api.alternate},
+    }
+    discovery = None
+    if kind == "pr_review":
+        item = feedback
+    else:
+        if kind == "pr_changes_requested_stale":
+            api.review_rows = [api.records[endpoint]]
+            api.review_rows[0]["state"] = "CHANGES_REQUESTED"
+            source_version = forge.remediation_review_version(api.review_rows)
+            for tip in (api.alternate, current_base):
+                api.records[f"repos/{REPO}/compare/{tip}...{api.head}"] = {
+                    "base_commit": {"sha": tip}, "merge_base_commit": {"sha": api.alternate},
+                }
+            _diff_tree(api, api.alternate, "5" * 40, {"file.txt": "1" * 40})
+            _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
+        else:
+            api.review_rows = []
+            api.pr["mergeable"] = False
+            api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {"behind_by": 2}
+            api.records[f"repos/{REPO}/compare/{current_base}...{api.head}"] = {"behind_by": 3}
+            source_version = forge.remediation_mergeability_version(False, 2, "conflict")
+        item = dict(
+            feedback, event_type=kind, url=PR_URL, author=BOT, head_remote="origin",
+            base_ref="main", base_sha=api.alternate, source_version=source_version,
+        )
+        discovery = dict(item, base_sha=current_base)
+        if kind == "pr_mergeability_conflicting":
+            discovery["source_version"] = forge.remediation_mergeability_version(False, 3, "conflict")
+    await api.fire(item)  # One started turn uses a real attempt without settling.
+    api.now += 301
+    event, auth = await api.fire(expected=1, hold=True)
+    first = auth.repo_review_state.dispatch_binding
+    assert first.candidate_id is not None
+    # GitHub's PR projection still reports the old base.
+    api.base_tip = current_base
+    api.now += 15 * 60
+    await api.fire(discovery, expected=0)
+    assert not await api.queued_offers.pop(event.source_id)(event)
+    pending = api.control / "triage-deliveries-v1.json"
+    [record] = json.loads(pending.read_text())["records"].values()
+    assert record["attempts"] == 1
+    api.now += 301
+    _, retry = await api.fire(expected=1)
+    binding = retry.repo_review_state.dispatch_binding
+    assert binding.base_sha == current_base and binding.expires_at == first.expires_at
+    assert binding.delivery_transport != first.delivery_transport
+    [record] = json.loads(pending.read_text())["records"].values()
+    assert record["attempts"] == 2
+    result, _ = await _dispatch_tool(api, retry, "code_change", requested_changes="Fix file")
+    assert result.status == "success", result.content
+    delivery = read_pr_ledger(api.home)["deliveries"][binding.delivery_id]
+    assert delivery["order"]["base_oid"] == current_base
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash_after_start", [False, True])
+async def test_pr_remediation_delivery_attempt_limit(fork_review, monkeypatch, crash_after_start):
+    from mimir.event_logger import EventLogger
     from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     api = fork_review
@@ -4195,22 +4466,19 @@ async def test_pr_remediation_dispatch_receipt_is_not_settlement(fork_review, mo
     await api.fire()
     api.now += 10
     item, _ = api.feedback()
-    if interrupt:
-        def fail_ack(*_, **__):
-            raise OSError("fixture interruption after enqueue")
-
-        monkeypatch.setattr(forge, "acknowledge_remediation_delivery", fail_ack)
     first, auth = await api.fire(item)
     binding = auth.repo_review_state.dispatch_binding
     assert binding.candidate_id in first.content
     assert not read_pr_ledger(api.home)["deliveries"]
     api.now += 299
-    api.restart_controller()
+    if crash_after_start:
+        api.restart_controller()
     await api.fire()
     api.now += 1
     repeated, second_auth = await api.fire(expected=1)
     api.now += 300
-    api.restart_controller()
+    if crash_after_start:
+        api.restart_controller()
     last, last_auth = await api.fire(expected=1)
     assert last.extra["items"][0]["delivery_key"] != repeated.extra["items"][0]["delivery_key"]
     for auth in (second_auth, last_auth):
@@ -4218,6 +4486,8 @@ async def test_pr_remediation_dispatch_receipt_is_not_settlement(fork_review, mo
         assert same.delivery_id == binding.delivery_id and same.expires_at == binding.expires_at
         assert same.candidate_id != binding.candidate_id
     api.now += 300
+    if crash_after_start:
+        api.restart_controller()
     with monkeypatch.context() as patch:
         log_durable = EventLogger.log_durable_sync
 
@@ -4231,7 +4501,7 @@ async def test_pr_remediation_dispatch_receipt_is_not_settlement(fork_review, mo
     pending = api.control / "triage-deliveries-v1.json"
     [record] = json.loads(pending.read_text())["records"].values()
     assert record["attempts"] == 3 and not record["noticed"]
-    assert record.get("indeterminate", 0) == (3 if interrupt else 0)
+    assert record.get("indeterminate", 0) == (3 if crash_after_start else 0)
     api.restart_controller()
     await api.fire()
     ledger = read_pr_ledger(api.home)
@@ -4244,6 +4514,29 @@ async def test_pr_remediation_dispatch_receipt_is_not_settlement(fork_review, mo
     assert notices[0]["reason"] == "attempt_limit"
     assert notices[0]["attempts"] == 3
     assert "Fix README" not in json.dumps(notices)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_delivery_reconciles_legacy_indeterminate_offer_once(fork_review, monkeypatch):
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    _, auth = await api.fire(api.feedback("pr_review")[0], hold=True)
+    pending = api.control / "triage-deliveries-v1.json"
+    legacy = json.loads(pending.read_text())
+    [record] = legacy["records"].values()
+    for field in ("offer_process", "started", "lost"):
+        del record[field]
+    pending.write_text(json.dumps(legacy))
+    api.restart_controller()
+    api.now += 301
+    _, retry = await api.fire(expected=1, hold=True)
+    assert retry.repo_review_state.dispatch_binding.delivery_id == auth.repo_review_state.dispatch_binding.delivery_id
+    api.now += 301
+    await api.fire(expected=0)
+    [record] = json.loads(pending.read_text())["records"].values()
+    assert (record["attempts"], record["indeterminate"], record["lost"]) == (1, 1, 0)
 
 
 @pytest.mark.asyncio
