@@ -4712,21 +4712,6 @@ async def run_poller(
             await acknowledge_producer(producer_keys)
             continue
 
-        review_feedback_expires_at = None
-        if complete_discovery and not protected_delivery and len(review_bindings) == 1:
-            binding = review_bindings[0]
-            if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is not None:
-                extras = batch[0]["extras"]
-                extras["source_version"] = binding.feedback_version
-                hint_key = extras.get("triage_hint_key")
-                key = (hint_key if isinstance(hint_key, str) and re.fullmatch(
-                    r"github-pr-triage-hint:[0-9a-f]{64}", hint_key,
-                ) else extras.get("delivery_key"))
-                if (isinstance(key, str) and 0 < len(key) <= 512
-                        and await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file)):
-                    continue
-                review_feedback_expires_at = binding.expires_at
-
         fingerprints = {}
         recheck_count = 0
         retained = []
@@ -4770,6 +4755,21 @@ async def run_poller(
         batch = retained
         review_bindings = tuple(item["review_binding"] for item in batch if "review_binding" in item)
         review_presentations = [item["review_presentation"] for item in batch if "review_presentation" in item]
+
+        review_feedback_expires_at = None
+        if complete_discovery and not protected_delivery and len(review_bindings) == 1:
+            binding = review_bindings[0]
+            if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is not None:
+                extras = batch[0]["extras"]
+                extras["source_version"] = binding.feedback_version
+                hint_key = extras.get("triage_hint_key")
+                key = (hint_key if isinstance(hint_key, str) and re.fullmatch(
+                    r"github-pr-triage-hint:[0-9a-f]{64}", hint_key,
+                ) else extras.get("delivery_key"))
+                if (isinstance(key, str) and 0 < len(key) <= 512
+                        and await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file)):
+                    continue
+                review_feedback_expires_at = binding.expires_at
 
         content = _render_batch(poller.name, batch, batch_idx, len(batches))
         cuts = []
