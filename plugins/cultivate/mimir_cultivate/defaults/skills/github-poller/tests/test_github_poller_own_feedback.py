@@ -3723,6 +3723,104 @@ async def test_pr_remediation_pressure_deferral_preserves_attempts(fork_review, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pr_ci_failure", "pr_changes_requested_stale"])
+async def test_pr_remediation_pressure_refunds_acknowledged_non_feedback_offer(fork_review, monkeypatch, kind):
+    from mimir import github_identity
+    from mimir.billing import Severity
+    from mimir.budget import FireDecision
+    from mimir.tools import registry
+    from mimir_cultivate import ci, forge, repository
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    if kind == "pr_ci_failure":
+        api.checks = [_ci_job(api)]
+        monkeypatch.setattr(github_identity, "confirm_github_identity", lambda *_: BOT)
+        monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (_pytest_job_log("file.txt"), ""))
+        source_version = forge.remediation_check_version(api.checks)
+    else:
+        await api.fire()  # Sample the head and base on both sides of the blocking review.
+        api.review_rows = [dict(
+            _feedback("pr_review"), state="CHANGES_REQUESTED", commit_id=api.head,
+            submitted_at=api.stamp(api.now + 10),
+        )]
+        api.now += 20
+        await api.fire()
+        api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {
+            "base_commit": {"sha": api.alternate}, "merge_base_commit": {"sha": api.alternate},
+        }
+        _diff_tree(api, api.alternate, "5" * 40, {"file.txt": "1" * 40})
+        _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
+        source_version = forge.remediation_review_version(api.review_rows)
+    item = dict(
+        event_type=kind, repo=REPO, number=372, url=PR_URL, author=BOT,
+        prompt="The owned PR still needs work", head_sha=api.head, head_repo=REPO, head_remote="origin",
+        head_ref=api.pr["head"]["ref"], base_ref="main", base_sha=api.alternate,
+        source_version=source_version,
+    )
+    pending = api.control / forge._REMEDIATION_DELIVERIES
+    attempts_before_ack = None
+
+    async def capture_before_ack():
+        nonlocal attempts_before_ack
+        [record] = json.loads(pending.read_text())["records"].values()
+        attempts_before_ack = record["attempts"]
+
+    event, auth = await api.fire(item, during_enqueue=capture_before_ack)
+    assert attempts_before_ack == 0
+    [acked] = json.loads(pending.read_text())["records"].values()
+    assert acked["attempts"] == attempts_before_ack + 1
+
+    def should_fire(*, priority, **_):
+        return FireDecision(False, "fixture pressure", Severity.TIGHT, priority)
+
+    monkeypatch.setitem(registry._STATE, "arbiter", SimpleNamespace(should_fire=should_fire))
+    try:
+        if kind == "pr_ci_failure":
+            await _establish_ci_failure_relevance(api, auth)
+        with _review_turn(auth, event.autonomous_priority):
+            result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+    finally:
+        with policy_scope(api.policy):
+            repository.cleanup_deferred_pr_checkouts(auth)
+    [deferred] = json.loads(pending.read_text())["records"].values()
+    assert deferred["attempts"] == attempts_before_ack
+    assert deferred["pressure_deferral"] == {"priority": event.autonomous_priority, "since": int(api.now)}
+    assert result.status == "error" and "worklink_run shed: resource pressure" in result.content
+
+    # Poll past the original deadline while pressure persists so a lost deferral would give up.
+    api.now = acked["expires"] + 1
+    await api.fire()
+    assert "pr_remediation_delivery_gave_up" not in (api.home.parent / "events.jsonl").read_text()
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_retry_claim_rejects_offer_deferred_after_selection(fork_review, monkeypatch):
+    from mimir_cultivate import forge
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    _, auth = await api.fire(api.feedback("pr_review")[0])
+    binding = auth.repo_review_state.dispatch_binding
+
+    api.now += forge._TRIAGE_RETRY_INTERVAL
+    due, notices = forge.pending_remediation_deliveries(api.home)
+    assert not notices
+    [(retry_source, _)] = due
+
+    assert forge.defer_remediation_pressure(binding, "normal")
+    pending = api.control / forge._REMEDIATION_DELIVERIES
+    deferred = pending.read_bytes()
+    assert json.loads(deferred)["records"][retry_source]["pressure_deferral"]["priority"] == "normal"
+    assert forge.claim_remediation_delivery(binding, retry_source=retry_source) is None
+    assert pending.read_bytes() == deferred
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("expiry", [False, True], ids=["attempt-limit", "expired"])
 async def test_pr_remediation_non_pressure_refusal_still_charges(fork_review, monkeypatch, expiry):
     from mimir_cultivate import forge
@@ -4858,12 +4956,16 @@ def _external_check_row(api, check_id=77, *, conclusion="success", **changes):
     ) | changes
 
 
-async def _admit_ci_failure(api, auth, failing_test="file.txt"):
+async def _establish_ci_failure_relevance(api, auth, failing_test="file.txt"):
     args = {"repository": REPO, "pull_request": 372}
     checkout, _ = await _review_tool(api, auth, "repo_checkout", args)
     assert checkout.status == "success", checkout.content
     diff, _ = await _review_tool(api, auth, "repo_diff", {**args, "mode": "base", "failing_test": failing_test})
     assert "ci_failure_related" in diff.content, diff.content
+
+
+async def _admit_ci_failure(api, auth, failing_test="file.txt"):
+    await _establish_ci_failure_relevance(api, auth, failing_test)
     result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix the failing test")
     assert result.status == "success", result.content
 
