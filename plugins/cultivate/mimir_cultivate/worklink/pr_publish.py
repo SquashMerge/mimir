@@ -88,7 +88,7 @@ log = logging.getLogger(__name__)
 
 
 class PRPublishDeferred(RuntimeError):
-    """Proof is missing; nothing was settled and the owner may be retried."""
+    """Proof is missing; the owner may be retried. Use only log-safe reason text."""
 
 
 class _EffectRefused(PRPublishDeferred):
@@ -450,6 +450,15 @@ class _Generation:
         return self.order.pr_number
 
     @property
+    def owner_id(self) -> str:
+        return self.row["owner_id"]
+
+    @property
+    def owner_digest(self) -> str:
+        # Delivery IDs are unique across orders but need not be valid Git ref components.
+        return hashlib.sha256(self.owner_id.encode()).hexdigest()
+
+    @property
     def generation(self) -> int:
         return self.row["launch_generation"]
 
@@ -460,7 +469,7 @@ class _Generation:
         return self.generation * _SEQUENCE_STRIDE + self.sequence
 
     def update(self, phase: str, **updates: Any) -> None:
-        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.row["owner_id"],
+        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
                         generation=self.generation, phase=phase, **updates)
 
 
@@ -709,7 +718,7 @@ async def _build(
             checkout = create_pr_remediation_checkout(
                 gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
                 reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-                extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
+                extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid), owner_id=gen.owner_id,
             )
             prepared = prepare_pr_remediation_leaf(
                 order, checkout, backend=runtime.backend, home=runtime.home,
@@ -748,8 +757,12 @@ async def _build(
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
-            target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
-            publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
+            target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
+            # An empty expected value makes the push create-only, even for a fast-forward.
+            pushed = publication.run("push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+                                     str(gen.mirror), f"{candidate}:{target}")
+            if pushed.returncode != 0:
+                raise PRPublishDeferred("controller git push failed while retaining the builder candidate")
             gen.candidate_ref = target
     finally:
         if checkout is not None and safe_to_retire:
@@ -797,8 +810,9 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
         if merged.returncode:
             return None
         head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
-        _git(work, "push", "--quiet", "--no-verify", str(gen.mirror),
-             f"{head}:refs/worklink/pr/{gen.number}/merged-{gen.generation}-{gen.merges}")
+        target = f"refs/worklink/pr/{gen.number}/merged-{gen.owner_digest}-{gen.generation}-{gen.merges}"
+        _git(work, "push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+             str(gen.mirror), f"{head}:{target}")
     for parent in (start, other):
         if not _is_ancestor(gen.mirror, parent, head):
             raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
@@ -841,7 +855,7 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
     sequence = gen.next_sequence()
     checkout = create_pr_gate_checkout(
         gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
-        candidate_oid=candidate, candidate_tree=tree,
+        candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id,
     )
     try:
         # The allocator proved the exact candidate tree before any execution.
@@ -935,7 +949,8 @@ def _publish(
     destination, credential = target
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
+                                       owner_id=gen.owner_id)
     try:
         fd = checkout.open()
         try:
@@ -1188,7 +1203,8 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     candidate = _resolve(gen.mirror, cas["candidate"])
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
+                                       owner_id=gen.owner_id)
     try:
         fd = checkout.open()
         try:
@@ -1360,6 +1376,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
     except PRPublishDeferred as exc:
         # A system failure (an unavailable or unproven read, a provider error)
         # retries next cycle without spending the budget; a refused effect does.
+        log.warning("PR remediation deferred for %s (generation %d): %s", key, gen.generation, exc)
         with contextlib.suppress(PRControlError):
             _readmit(runtime, key, row, charge=isinstance(exc, _EffectRefused))
         return "deferred"
