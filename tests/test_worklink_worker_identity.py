@@ -734,6 +734,6 @@ def test_pypi_scripts_install_configured_extras_in_both_venvs(tmp_path, extras) 
         assert any(f"{wheels / agent}[{extras}]" in line and str(wheels / cultivate) in line
                    for line in installs)
     assert any('uv==0.11.12' in line for line in lines)
-    assert any('torch==2.15.0+cpu' in line for line in lines) == ('local-embeddings' in extras)
+    assert any('torch==2.16.0+cpu' in line for line in lines) == ('local-embeddings' in extras)
     assert (controller / "controller-install-identity.json").is_file()
     assert (tmp_path / "worklink/executor-install-identity.json").is_file()
