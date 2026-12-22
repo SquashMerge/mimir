@@ -1891,6 +1891,31 @@ still advance. The PR's draft/ready state, body, and branch are left unchanged.
 After capacity recovers, the operator can rerun CI on the existing PR and decide
 how to resume review or rearm the leaf.
 
+### Transient GitHub reads during hosted CI
+
+Worklink backs off and re-queries inconclusive GitHub reads within the current
+head's CI wait. If the wait expires or the consecutive transient-read limit is
+reached, the same attempt parks as `worklink:ci-waiting` (or retains its
+runner-starvation hold). The scheduled reaper rechecks live CI on the published
+PR; parking starts no new attempt.
+
+If an older controller left a leaf `worklink:blocked` with a reason ending in
+`operator action required: restore forge access and retry CI`, run on that
+controller's Worklink home after upgrading:
+
+```bash
+mimir worklink reconcile-ci-checkpoint <issue-id> --home "$MIMIR_HOME" \
+  --recover-transient-block "$WORKLINK_REPO"
+```
+
+Use the Worklink base repository for the affected PR. The command verifies the
+latest quiescent attempt, the recorded transient block, and the protected
+PR/head binding before restoring `worklink:ci-waiting`. The next reaper tick
+rechecks that PR; omit `--recover-transient-block` to request an immediate
+recheck. Recovery does not grant a new attempt or reopen the PR. The retired
+controller's private publication capture and Actions rerun allowance are not
+recreated; if checks fail, investigate or rerun them on the existing PR.
+
 ## 8. Configuration (`<home>/worklink.yaml`)
 
 ### Deploying the 0.7 migration to an existing home
