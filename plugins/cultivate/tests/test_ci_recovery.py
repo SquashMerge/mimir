@@ -397,7 +397,7 @@ def test_reconcile_ci_checkpoint_cli_same_checks(terminal_rig, capsys, outcome):
 
 
 @pytest.fixture
-def retired_transient_block(recovery_rig, monkeypatch):
+def retired_transient_block(recovery_rig, monkeypatch, request):
     from mimir_cultivate.worklink import pr_ownership
 
     home, claim, state, evidence, forge, _ = recovery_rig
@@ -412,8 +412,9 @@ def retired_transient_block(recovery_rig, monkeypatch):
     pr_ownership.finish_leaf_publication(home, claim.issue_id, claim.attempt, PR)
     ci_recovery.checkpoint_path(home, claim.issue_id).unlink()
     pr_ownership.retire_leaf_ci(home, claim.issue_id, claim.attempt, PR)
+    forge_error = getattr(request, "param", "CI forge read timed out")
     reason = (f"CI was not observed for {PR} at head {A}: 1 consecutive transient forge read failures: "
-              "CI forge read timed out; operator action required: restore forge access and retry CI")
+              f"{forge_error}; operator action required: restore forge access and retry CI")
     blocked = replace(evidence, status="blocked", failure_reason=reason, blocked_reason=reason)
     evidence_path = orchestrator._write_evidence(home, blocked, review_ready=False)
     forge.labels = {"worklink:blocked"}
@@ -435,9 +436,28 @@ def retired_transient_block(recovery_rig, monkeypatch):
                            forge=forge, calls=calls, owner=f"{claim.issue_id}/{claim.attempt}")
 
 
-def test_reconcile_cli_restores_retired_transient_block_and_reaper_rechecks(retired_transient_block, capsys):
+def _dispatch_transient_recovery(rig):
     import argparse
     from mimir_cultivate import commands
+
+    parser = argparse.ArgumentParser()
+    commands.add_argparse(parser.add_subparsers())
+    args = parser.parse_args([
+        "worklink", "reconcile-ci-checkpoint", str(rig.claim.issue_id), "--home", str(rig.home),
+        "--recover-transient-block", str(rig.home),
+    ])
+    return commands.dispatch(args, parser)
+
+
+@pytest.mark.parametrize("retired_transient_block", [
+    pytest.param("CI forge read timed out", id="timeout"),
+    pytest.param(
+        "CI forge read failed: error connecting to api.github.com\n"
+        "check your internet connection or https://githubstatus.com\n",
+        id="multiline-stderr",
+    ),
+], indirect=True)
+def test_reconcile_cli_restores_retired_transient_block_and_reaper_rechecks(retired_transient_block, capsys):
     from mimir_cultivate.worklink.claims import ChainlinkClaims, claim_records_from_comments
     from mimir_cultivate.worklink.pr_ownership import leaf_ci_recoveries
 
@@ -445,13 +465,10 @@ def test_reconcile_cli_restores_retired_transient_block_and_reaper_rechecks(reti
     issue = rig.claim.issue_id
     claims = ChainlinkClaims(agent_id=rig.claim.agent_id)
     budget = claims.attempt_budget(rig.forge.comments)
-    parser = argparse.ArgumentParser()
-    commands.add_argparse(parser.add_subparsers())
-    args = parser.parse_args([
-        "worklink", "reconcile-ci-checkpoint", str(issue), "--home", str(rig.home),
-        "--recover-transient-block", str(rig.home),
-    ])
-    assert commands.dispatch(args, parser) == 0, capsys.readouterr().out
+    assert _dispatch_transient_recovery(rig) == 0, capsys.readouterr().out
+    recovered = json.loads(rig.evidence_path.read_text())
+    assert recovered["status"] == "ci_waiting"
+    assert recovered["blocked_reason"] is None
     assert rig.forge.labels == {"worklink:ci-waiting"}
     assert not rig.forge.locks and rig.forge.ready_calls == 0
     path = ci_recovery.checkpoint_path(rig.home, issue)
@@ -475,6 +492,17 @@ def test_reconcile_cli_restores_retired_transient_block_and_reaper_rechecks(reti
     assert claims.attempt_budget(rig.forge.comments) == budget
     assert all(row.attempt == claim.attempt for row in claim_records_from_comments(rig.forge.comments))
     assert A == json.loads(rig.evidence_path.read_text())["head_sha"]
+
+
+def test_reconcile_cli_refuses_transient_recovery_without_a_claim(retired_transient_block, capsys):
+    rig = retired_transient_block
+    rig.forge.comments.remove(rig.claim.to_comment())
+
+    assert _dispatch_transient_recovery(rig) == 1
+    output = capsys.readouterr()
+    assert f"worklink #{rig.claim.issue_id}: refused: CI recovery requires the latest claim" in output.out
+    assert "Traceback" not in output.out + output.err
+    assert rig.forge.labels == {"worklink:blocked"}
 
 
 @pytest.mark.parametrize("retry_case", ["unchanged", "other_checkpoint", "terminal_decision"])
@@ -596,7 +624,10 @@ def test_recover_transient_block_requires_confirmed_labels(retired_transient_blo
     ("different_error", "or re.fullmatch(", "or False and re.fullmatch("),
     ("superseded_block", 'latest_block != f"WORKLINK_BLOCKED {reason}"', "False"),
     ("different_repo", " or repo_slug.casefold() != match[1].casefold()", ""),
-    ("ready_label", 'if labels.intersection({"worklink:ready"', 'if False and labels.intersection({"worklink:ready"'),
+    *((label, f'"{label}"', '""') for label in [
+        "worklink:ready", "worklink:review", "worklink:failed",
+        "worklink:in-progress", "worklink:ci-runner-starved",
+    ]),
     ("different_pr", "_bound_leaf(ledger, issue_id, claim.attempt, evidence.pr_url)",
      'ledger["prs"][ledger["leaf_bindings"][owner]["key"]]'),
     ("different_branch", 'or row["head_ref"] != f"refs/heads/{evidence.branch}"', ""),
@@ -651,8 +682,8 @@ def test_recover_transient_block_requires_exact_quiescent_publication(
             return run(args, **kwargs)
 
         monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: other_repo)
-    elif case == "ready_label":
-        rig.forge.labels.add("worklink:ready")
+    elif case.startswith("worklink:"):
+        rig.forge.labels.add(case)
     elif case == "released":
         with pr_ownership.pr_ledger_transaction(rig.home) as ledger:
             pr_ownership.commit_publication_release(ledger, {

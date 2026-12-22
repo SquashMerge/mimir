@@ -1726,7 +1726,7 @@ def rate_clock(monkeypatch):
 
 
 @pytest.mark.parametrize("status,headers", [
-    (403, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1004\r\n"),
+    (403, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1005\r\n"),
     (403, "Retry-After: 4\r\n"),
     (429, "Retry-After: 4\r\n"),
 ])
@@ -1737,11 +1737,18 @@ async def test_must_keep_rate_limit_backoff_and_recovery(tmp_path, monkeypatch, 
     forge.ready = read == "/timeline?"
     monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"fixture failure", ""))
+    # Put a transient failure on each side of the rate limit. The second must
+    # back off as the first failure in a new streak.
+    transient_hits = []
     hits = []
     events = []
 
     def run(args, **kwargs):
-        if (is_pr_query(args) if read == "pr" else read in args[-1]):
+        pr_query = is_pr_query(args)
+        if pr_query and (not transient_hits or (hits and len(transient_hits) == 1)):
+            transient_hits.append(rate_clock[0])
+            return subprocess.CompletedProcess(args, 1, "", "HTTP 503")
+        if (pr_query if read == "pr" else read in args[-1]):
             hits.append(rate_clock[0])
             assert "--include" in args
             if len(hits) == 1:
@@ -1750,14 +1757,15 @@ async def test_must_keep_rate_limit_backoff_and_recovery(tmp_path, monkeypatch, 
 
     session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
     result = await ci_gate.wait_for_ci(session, "acme/widget", PR, A,
-        timeout_s=10, stopped=lambda: False,
+        timeout_s=10, poll_s=1, stopped=lambda: False,
         event_logger=lambda event, **fields: events.append((event, fields)))
     assert result.outcome == ("red" if read == "/actions/jobs/" else "green")
-    assert hits[0] == 1000 and all(at == 1004.5 for at in hits[1:])
-    assert len(hits) >= 2 and rate_clock[0] == 1004.5
+    assert transient_hits == [1000, 1005.5]
+    assert hits[0] == 1001 and all(at == 1006.5 for at in hits[1:])
+    assert len(hits) >= 2 and rate_clock[0] == 1006.5
     assert events == [("worklink_ci_rate_limited", {
-        "reset_at": datetime.fromtimestamp(1004, UTC).isoformat(),
-        "retry_at": datetime.fromtimestamp(1004.5, UTC).isoformat(),
+        "reset_at": datetime.fromtimestamp(1005, UTC).isoformat(),
+        "retry_at": datetime.fromtimestamp(1005.5, UTC).isoformat(),
     })]
 
 
@@ -2555,6 +2563,30 @@ async def test_transient_read_that_crosses_deadline_parks_as_timeout(monkeypatch
     assert "timed out" in result.reason
 
 
+@pytest.mark.parametrize("boundary", ["deadline", "retry_exhaustion"])
+@pytest.mark.asyncio
+async def test_stop_during_final_transient_read_takes_precedence(boundary, propagation_clock) -> None:
+    final_read = 1 if boundary == "deadline" else 10
+    reads = 0
+    stop_requested = False
+
+    def run(args, **kwargs):
+        nonlocal reads, stop_requested
+        reads += 1
+        if reads == final_read:
+            if boundary == "deadline":
+                propagation_clock[0] += kwargs["timeout"] + 1
+            stop_requested = True
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    result = await ci_gate.wait_for_ci(
+        run, "acme/widget", PR, A, timeout_s=5, poll_s=0, stopped=lambda: stop_requested,
+    )
+    assert reads == final_read
+    assert result.outcome == "stopped"
+    assert result.reason == "stopped by operator"
+
+
 @pytest.mark.asyncio
 async def test_transient_deadline_parks_with_last_observed_runner_starvation(monkeypatch, propagation_clock) -> None:
     starved = ci_gate.StarvedCheck("macOS", 12, 34, 180)
@@ -2599,10 +2631,8 @@ async def test_transient_park_to_error_mutation_fails(tmp_path, monkeypatch, pro
     from test_ci_live_guards import mutate
 
     mutate(monkeypatch, ci_gate, "wait_for_ci",
-           "if transient_failures >= _MAX_TRANSIENT_FAILURES or remaining <= 0:\n"
-           "                return timed_out()",
-           "if transient_failures >= _MAX_TRANSIENT_FAILURES or remaining <= 0:\n"
-           "                return CIResult('error', reason, latest.checks)")
+           "                return timed_out()\n            no_checks_since = None",
+           "                return CIResult('error', reason, latest.checks)\n            no_checks_since = None")
     with pytest.raises(AssertionError):
         await test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch, propagation_clock, scenario)
 

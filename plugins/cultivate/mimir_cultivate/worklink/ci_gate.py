@@ -786,6 +786,8 @@ async def wait_for_ci(
             latest = CIResult("pending", reason, latest.checks, starved=latest.starved)
             remaining = deadline - time.monotonic()
             if transient_failures >= _MAX_TRANSIENT_FAILURES or remaining <= 0:
+                if stopped():
+                    return CIResult("stopped", "stopped by operator", latest.checks)
                 return timed_out()
             no_checks_since = None
             # Keep ownership while backing off; neither retries nor individual
