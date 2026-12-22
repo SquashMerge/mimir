@@ -17,6 +17,7 @@ from ..execution_policy import ExecutionPolicy
 
 if TYPE_CHECKING:
     from ..checkout import ExactPRCheckout, PREvidenceProjection
+    from ..jobs import ConfiguredJobStep
 
 
 class SessionTransportLostError(RuntimeError):
@@ -60,6 +61,7 @@ class SessionRequest:
     shell_allowlist: tuple[str, ...] = ()
     spawn_depth: int = 1
     agent: str | None = None
+    configured_job_steps: dict[str, ConfiguredJobStep] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.kind not in {"leaf", "spawn", "epic"}:

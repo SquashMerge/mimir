@@ -60,6 +60,8 @@ class Message:
     source: str | None = None
     # Server-derived integrity at persistence time. Legacy records fail closed.
     integrity: str | None = None
+    # A Slack bridge attested that this message was visible in a public channel.
+    slack_public_bridge: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -73,6 +75,7 @@ class Message:
             "thread_id": self.thread_id,
             "source": self.source,
             "integrity": self.integrity,
+            "slack_public_bridge": self.slack_public_bridge,
         }
 
     @classmethod
@@ -88,6 +91,7 @@ class Message:
             thread_id=data.get("thread_id"),
             source=data.get("source"),
             integrity=data.get("integrity"),
+            slack_public_bridge=data.get("slack_public_bridge"),
         )
 
 
@@ -339,6 +343,7 @@ class MessageBuffer:
         ts: str | None = None,
         source: str | None = None,
         integrity: str | None = None,
+        slack_public_bridge: str | None = None,
     ) -> Message:
         return Message(
             ts=ts or _utc_now_iso(),
@@ -351,6 +356,7 @@ class MessageBuffer:
             thread_id=thread_id,
             source=source,
             integrity=integrity,
+            slack_public_bridge=slack_public_bridge,
         )
 
     # ---- read paths --------------------------------------------------------

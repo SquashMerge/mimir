@@ -283,7 +283,6 @@ class CIJobLog:
 class ForgeClient(Protocol):
     """Narrow adapter contract; every target comes from an immutable scope."""
 
-    def repository_is_public(self, repository: str) -> bool: ...
 
     def get_pull_request_snapshot(
         self, repository: str, number: int,
@@ -563,17 +562,6 @@ class GitHubForgeClient:
         if token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
         return headers
-
-    def repository_is_public(self, repository: str) -> bool:
-        """Check the live visibility and identity without exposing metadata to the model."""
-        if _REPOSITORY.fullmatch(repository) is None:
-            return False
-        data = self._request("GET", f"/repos/{repository}")
-        return (
-            isinstance(data, Mapping)
-            and str(data.get("full_name", "")).lower() == repository.lower()
-            and data.get("private") is False and data.get("visibility") == "public"
-        )
 
     def verify_identity(self, declared_login: str) -> str:
         """Resolve and process-cache the token owner, refusing any mismatch."""
@@ -3240,7 +3228,8 @@ def sample_remediation_pr_heads(home: Path, repos: str, token: str) -> None:
                     tip = _remediation_base_tip(repo, ref, token)
                     tips[ref] = tip, _clock.time()
                 tip, checked_at = tips.get(ref, (None, finished))
-                if tip is not None and base.get("sha") == tip and checked_at >= finished:
+                # The pulls API's base.sha can lag the separately observed live ref.
+                if tip is not None and checked_at >= finished:
                     sample["review_base"] = {"ref": ref, "sha": tip, "checked_at": checked_at}
             samples.append((head.number, sample))
         try:
@@ -4137,6 +4126,9 @@ def _reviewed_diff_proof(
     _remediation_proof(current, "the live PR diff could not be verified")
     if original != current:
         raise _ChangedReviewedDiff("the published diff changed since the newest blocking review")
+    # Equal diffs can survive a base rewrite; require the sampled tip in the live base's history.
+    if _remediation_base_descends(head.repo, reviewed_base, base_sha, token) is not True:
+        raise PRRemediationDeferred("the original review base could not be verified")
     return hashlib.sha256(json.dumps((reviewed_ref, reviewed_base, reviewed, original), sort_keys=True).encode()).hexdigest()
 
 
@@ -4806,7 +4798,7 @@ def prepare_pr_remediation_delivery(
         # Worklink brings the PR current with the verified base tip above.
         base_update=PR_BASE_UPDATES.get(binding.event_type),
     )
-    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root))
+    resolve_pr_remediation_suites(order, root=Path(scope.canonical_root), repository=record)
 
     def recheck_ci() -> None:
         frozen_limit = order.ci_limit
@@ -5229,18 +5221,6 @@ def resolve_issue_comment_target(repository: str, issue: int) -> IssueTarget:
             ToolPolicyRefusal,
         )
     return _call(lambda: _client_for_repository(repo).get_open_issue_target(repo, number))
-
-
-def public_handoff_repository(repository: str) -> bool:
-    """Fail closed unless the configured forge provider attests this exact repo."""
-    from mimir.access_control import is_configured_github_repo
-
-    if not is_configured_github_repo(repository):
-        return False
-    try:
-        return _client_for_repository(repository).repository_is_public(repository)
-    except ForgeError:
-        return False
 
 
 def _path(value: str) -> str:

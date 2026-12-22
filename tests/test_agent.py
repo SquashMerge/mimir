@@ -439,7 +439,24 @@ class _FakeSaga:
                 "context": context,
             },
         )
-        return {"atoms": self._hits, "triples": self._triples}
+        triples = [{"id": str(index), **triple} for index, triple in enumerate(self._triples)]
+        resources = {
+            f"atom:{atom.get('id') or atom.get('atom_id')}" for atom in self._hits
+            if atom.get("id") or atom.get("atom_id")
+        }
+        resources.update(f"triple:{triple['id']}" for triple in triples)
+        resources.update(
+            f"atom:{triple['source_atom_id']}" for triple in triples if triple.get("source_atom_id")
+        )
+        return {
+            "atoms": self._hits,
+            "triples": triples,
+            "_ifc_sources": [
+                {"resource_id": resource, "owner_principal": "fixture-owner", "integrity": "trusted",
+                 "sensitivity": "public", "authorized_principals": ["fixture-owner"]}
+                for resource in sorted(resources)
+            ],
+        }
 
     async def get_atoms(self, ids: list[str], **_ignored: object):
         self.get_atoms_calls.append(list(ids))

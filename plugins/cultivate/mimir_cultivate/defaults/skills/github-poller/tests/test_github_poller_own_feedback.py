@@ -1401,9 +1401,11 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     api.pr["head"]["repo"]["full_name"] = REPO
     api.pr["mergeable"] = kind != "pr_mergeability_conflicting"
     api.checks = [_ci_job(api, 99)]
+    review_at = api.now + 10
     review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
-                  submitted_at=api.stamp(api.now + 10), commit_id=api.head, body="")
+                  submitted_at=api.stamp(review_at), commit_id=api.head, body="")
     if kind == "pr_changes_requested_stale":
+        api.pr["base"]["sha"], api.base_tip = "e" * 40, api.alternate
         await api.fire()
         api.now += 20
         await api.fire()
@@ -1463,6 +1465,13 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     item = json.loads(line)
     assert item["event_type"] == kind
     event, auth = await api.fire(item)
+    if kind == "pr_changes_requested_stale":
+        assert auth.repo_review_state.dispatch_binding.candidate_id is not None, event.content
+        samples = json.loads((api.control / "head-samples-v1.json").read_text())["records"][f"{REPO}#372"]
+        before, after = samples[:2]
+        for sample in (before, after):
+            assert sample["review_base"] == {"ref": "main", "sha": api.alternate, "checked_at": sample["finished_at"]}
+        assert before["review_base"]["checked_at"] < review_at < after["started_at"]
     assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}, event.content
     assert "Review-only triage" in event.content
     scope = auth.repo_pr_action_scope
@@ -1528,6 +1537,72 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
                    and len(row["excerpt"].encode()) == 4096 for row in excerpts)
     with policy_scope(api.policy):
         repository.cleanup_deferred_pr_checkouts(auth)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["tip_changed", "tip_read_failed"])
+async def test_stale_review_base_needs_consistent_observations(fork_review, monkeypatch, case):
+    from mimir import pollers as framework
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    tip_endpoint = f"repos/{REPO}/git/ref/heads/main"
+    tip_read_failed = False
+
+    def provider(endpoint, token, **kwargs):
+        if endpoint == tip_endpoint and tip_read_failed:
+            return 503, None
+        return api.http(endpoint, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    await api.fire()  # An earlier good sample must not hide the missing or different nearest sample.
+    api.now += 10
+    reviewed_tip = "e" * 40 if case == "tip_changed" else api.alternate
+    api.pr["base"]["sha"], api.base_tip = reviewed_tip, reviewed_tip
+    tip_read_failed = case == "tip_read_failed"
+    await api.fire()
+    review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
+                  submitted_at=api.stamp(api.now + 10), commit_id=api.head)
+    api.now += 20
+    tip_read_failed = False
+    api.pr["base"]["sha"], api.base_tip = api.alternate, api.alternate
+    api.review_rows = [review]
+
+    # Both diffs would match if the bracketing guard used the earlier tip.
+    for tip in (reviewed_tip, api.alternate):
+        api.records[f"repos/{REPO}/compare/{tip}...{api.head}"] = {
+            "base_commit": {"sha": tip}, "merge_base_commit": {"sha": reviewed_tip},
+        }
+    if reviewed_tip != api.alternate:
+        api.records[f"repos/{REPO}/compare/{reviewed_tip}...{api.alternate}?per_page=1&page=2"] = {
+            "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": reviewed_tip},
+        }
+    _diff_tree(api, reviewed_tip, "5" * 40, {"file.txt": "1" * 40})
+    _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
+    item = dict(
+        event_type="pr_changes_requested_stale", repo=REPO, number=372, url=PR_URL, author=BOT,
+        prompt="A review is still blocking", head_sha=api.head, head_repo=REPO,
+        head_ref=api.pr["head"]["ref"], head_remote="origin", base_ref="main", base_sha=api.alternate,
+        source_version=forge.remediation_review_version(api.review_rows),
+    )
+    event, auth = await api.fire(item)
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id is None
+    assert binding.delivery_transport is None
+    assert "evidence could not be verified" in event.content
+    assert not (api.control / "triage-deliveries-v1.json").exists()
+    assert not read_pr_ledger(api.home)["deliveries"]
+
+    earlier, before, after = json.loads((api.control / "head-samples-v1.json").read_text())["records"][f"{REPO}#372"]
+    assert earlier["review_base"]["sha"] == after["review_base"]["sha"] == api.alternate
+    if case == "tip_changed":
+        assert before["review_base"]["sha"] == reviewed_tip
+    else:
+        assert "review_base" not in before
 
 
 @pytest.mark.asyncio
@@ -1639,6 +1714,7 @@ async def test_pr_remediation_factory_published_mergeability_reaches_worklink(
     "code_change", "attach_only", "missing_review_proof_at_revalidation", "unchanged_rebase",
     "different_preimage", "shared_change_disappears", "missing_reviewed_base", "truncated_tree",
     "same_head_shrink", "upstream_only_merge", "rewind_removes_reviewed_change", "partial_secondary_review",
+    "missing_ancestry_at_dispatch", "non_descendant_at_dispatch",
 ])
 async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review, monkeypatch, capsys, case):
     from mimir_cultivate import forge
@@ -1698,6 +1774,10 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
                                     files=[dict(filename="upstream.txt", status="added")])
     old_compare = f"repos/{REPO}/compare/{old_base}...{reviewed}"
     live_compare = f"repos/{REPO}/compare/{api.alternate}...{api.head}"
+    ancestry_compare = f"repos/{REPO}/compare/{old_base}...{api.alternate}?per_page=1&page=2"
+    api.records[ancestry_compare] = {
+        "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": old_base},
+    }
     api.records[old_compare] = dict(base_commit={"sha": old_base}, merge_base_commit={"sha": old_base},
                                     files=[changed_file] + ([dict(filename="shared.txt", status="added")]
                                                             if case == "shared_change_disappears" else []))
@@ -1755,8 +1835,13 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     assert binding.derived_version == version and binding.candidate_id is not None
     before = ownership.read_pr_ledger(api.home)
     api.calls.clear()
+    ancestry_lost = case in {"missing_ancestry_at_dispatch", "non_descendant_at_dispatch"}
     if case == "missing_review_proof_at_revalidation":
         api.records[old_compare] = None
+    elif ancestry_lost:
+        api.records[ancestry_compare] = None if case == "missing_ancestry_at_dispatch" else {
+            "status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": common},
+        }
     elif case == "partial_secondary_review":
         second_review.pop("commit_id")
     elif case not in {"unchanged_rebase", "upstream_only_merge"}:
@@ -1778,7 +1863,7 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     assert ledger == before
     assert result.status == "error", result.content
     assert not api.posted
-    if case in {"missing_review_proof_at_revalidation", "partial_secondary_review"}:
+    if ancestry_lost or case in {"missing_review_proof_at_revalidation", "partial_secondary_review"}:
         assert "worklink_run deferred" in result.content
         api.now += 301
         await api.fire()
