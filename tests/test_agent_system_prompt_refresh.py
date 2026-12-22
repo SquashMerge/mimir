@@ -84,6 +84,37 @@ async def test_build_agent_reuses_graph_when_prompt_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_slack_graph_does_not_receive_the_deployment_system_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.models import AgentEvent
+
+    monkeypatch.delenv("MIMIR_SYSTEM_PROMPT_OVERRIDE", raising=False)
+    agent = _make_agent(tmp_path, monkeypatch)
+    capture = _stub_deepagent_build(monkeypatch)
+    ordinary = await agent._build_agent_if_needed()
+    assert "INITIAL CORE BODY" in capture.prompts[-1]
+
+    event = AgentEvent("user_message", "slack-C1", source="slack", slack_channel_type="channel")
+    token = set_current_turn(types.SimpleNamespace(
+        turn_id="slack-prompt-test", auth_context=create_auth_context(event),
+    ))
+    try:
+        slack = await agent._build_agent_if_needed()
+        assert slack is not ordinary
+        assert "INITIAL CORE BODY" not in capture.prompts[-1]
+        assert "## Memory index" not in capture.prompts[-1]
+        assert await agent._build_agent_if_needed() is slack
+    finally:
+        reset_current_turn(token)
+
+    await agent._build_agent_if_needed()
+    assert "INITIAL CORE BODY" in capture.prompts[-1]
+
+
+@pytest.mark.asyncio
 async def test_build_agent_renders_system_prompt_off_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

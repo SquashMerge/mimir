@@ -67,6 +67,7 @@ class CollectedExecutionResult:
 HEAVY_LOCK_ENV = "MIMIR_HEAVY_LOCK_FILE"
 HEAVY_LOCK_TIMEOUT_ENV = "MIMIR_HEAVY_LOCK_TIMEOUT"
 HEAVY_LOCK_TIER_ENV = "MIMIR_HEAVY_TIER"
+HEAVY_MAIN_SLOTS_ENV = "MIMIR_HEAVY_MAIN_SLOTS"
 HEAVY_LOCK_TIERS = ("medium", "large")
 _HEAVY_LOCK_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,1023}\Z")
 _CONTROLLER_HOME = "/home/mimir"
@@ -84,9 +85,20 @@ def validate_heavy_lock_timeout(value: str) -> str:
 
 
 def validate_heavy_lock_tier(value: str) -> str:
-    """Validate the lease tier: medium shares the host with one other medium job."""
+    """Validate the lease tier: medium takes one main slot, large takes all."""
     if value not in HEAVY_LOCK_TIERS:
         raise ValueError(f"{HEAVY_LOCK_TIER_ENV} must be medium or large")
+    return value
+
+
+def validate_heavy_main_slots(value: str) -> str:
+    """Use the lease helper's integer parsing and preserve the configured value."""
+    try:
+        slots = int(value or "2")  # The helper treats an empty value as default.
+    except ValueError:
+        slots = 0
+    if not 2 <= slots <= 8:
+        raise ValueError(f"{HEAVY_MAIN_SLOTS_ENV} must be an integer from 2 to 8")
     return value
 
 
@@ -95,10 +107,10 @@ def heavy_lock_environment(environ: Mapping[str, str] | None = None) -> dict[str
 
     scripts/heavy_run.sh serializes heavy commands across the host and its
     containers through a directory both can write. The controller's lease path
-    and optional timeout, tier and class are not credentials. Without the path,
-    builders and gates cannot join the operator's lease and no settings are
-    forwarded. Invalid settings for a configured lease fail closed. An unset
-    tier means the helper's default, medium (one of two main slots).
+    and optional timeout, tier, class and main slot count are not credentials.
+    Without the path, builders and gates cannot join the operator's lease and no
+    settings are forwarded. Invalid settings for a configured lease fail closed.
+    Unset settings keep the helper's defaults.
     """
     from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_class
 
@@ -117,6 +129,8 @@ def heavy_lock_environment(environ: Mapping[str, str] | None = None) -> dict[str
         result[HEAVY_LOCK_TIER_ENV] = validate_heavy_lock_tier(environ[HEAVY_LOCK_TIER_ENV])
     if EXCLUSIVE_CLASS_ENV in environ:
         result[EXCLUSIVE_CLASS_ENV] = validate_exclusive_class(environ[EXCLUSIVE_CLASS_ENV])
+    if HEAVY_MAIN_SLOTS_ENV in environ:
+        result[HEAVY_MAIN_SLOTS_ENV] = validate_heavy_main_slots(environ[HEAVY_MAIN_SLOTS_ENV])
     return result
 
 

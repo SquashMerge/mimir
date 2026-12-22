@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import json
 import asyncio
+import errno
 import hashlib
 import os
 import shlex
 import sys
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from uuid import uuid4
 
 from langchain.agents.middleware import ToolCallRequest
 from langchain_core.messages import ToolMessage
@@ -24,6 +27,7 @@ from mimir import access_control
 from mimir.models import SourceLabel
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
+from mimir.pollers import _github_api_attestation as _READ_GITHUB
 from mimir_cultivate.policy import RepoPRAction, RepoPRScopeProvenance
 from tests.test_worklink_checkout import exact_pr_root  # noqa: F401
 
@@ -861,11 +865,14 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             event, enforce=True, policy=api.policy, ifc_labels=_initialize_ifc_labels(event, policy=api.policy),
         )
 
-    async def fire(item=None, *, expected=None, accepted=True, enqueue_error=None, program=None, settings=None):
+    async def fire(item=None, *, expected=None, accepted=True, enqueue_error=None, program=None, settings=None,
+                   during_enqueue=None):
         captured = []
 
         async def enqueue(event, **_):
             captured.append(event)
+            if during_enqueue is not None:
+                await during_enqueue()
             if enqueue_error is not None:
                 raise enqueue_error
             return accepted
@@ -890,6 +897,7 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     api.config = cfg
 
     def restart_controller():
+        monkeypatch.setattr(framework, "_PR_TRIAGE_PROCESS", uuid4().hex)
         api.policy = load_plugins(enable="cultivate").policy
         api.config = replace(api.config)
         new_client = forge.GitHubForgeClient(token=token)
@@ -904,6 +912,580 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     api.control = home / ".mimir/cultivate/pr-control"
     api.leases = leases
     return api
+
+
+@pytest.fixture
+def review_only_changes(fork_review, monkeypatch, capsys, real_base_tip_read):
+    from mimir import event_logger, pollers as framework
+
+    api = fork_review
+    api.now = int(api.now)
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.pr["title"] = "untrusted poller prose"
+    api.review_rows = [
+        dict(_feedback("pr_review", id=101), state="CHANGES_REQUESTED", commit_id=api.head,
+             submitted_at=api.stamp(api.now - 60), body="blocking review prose"),
+        dict(_feedback("pr_review", "assigner", id=102), state="CHANGES_REQUESTED", commit_id=api.head,
+             submitted_at=api.stamp(api.now - 30)),
+    ]
+    api.comment_rows = [dict(_feedback("issue_comment", "outside-author", id=501), body="untrusted comment prose")]
+    token = api.config.env["GITHUB_TOKEN"]
+    clock = SimpleNamespace(time=lambda: api.now, monotonic=framework.time.monotonic)
+    monkeypatch.setattr(framework, "time", clock)
+    monkeypatch.setattr(poller, "time", clock)
+    monkeypatch.setattr(event_logger, "_utc_now_iso", lambda: api.stamp(api.now))
+    monkeypatch.setattr(poller, "STATE_DIR", api.persist)
+    monkeypatch.setattr(poller, "_persist_triage_hints", True)
+    monkeypatch.setattr(poller, "_triage_hint_write_failed", False)
+    monkeypatch.setattr(
+        poller, "_gh_api",
+        lambda endpoint, token: api.review_rows if endpoint.endswith("/reviews") else api.http(endpoint, token)[1],
+    )
+    cursor = {}
+
+    def produce(expected=1):
+        nonlocal cursor
+        count, cursor = poller._check_own_changes_requested(
+            REPO, token, BOT, cursor, now=datetime.fromtimestamp(api.now, tz=timezone.utc),
+        )
+        items = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert count == len(items) == expected
+        api.cursor = cursor
+        return items[0] if items else None
+
+    def finish(event, kind="turn_completed", **outcome):
+        api.now += 1
+        event_logger.get_logger().log_durable_sync(
+            kind, channel_id=event.channel_id, source_id=event.source_id, trigger="poller", **outcome,
+        )
+
+    api.produce = produce
+    api.finish = finish
+    return api
+
+
+@pytest.mark.asyncio
+async def test_review_only_repeat_is_suppressed_across_fires(review_only_changes):
+    api = review_only_changes
+    item = dict(api.produce(), unsafe_note="untrusted poller metadata")
+    first, _ = await api.fire(item)
+    [binding] = first.repo_pr_action_scope
+    assert binding.candidate_id is None
+    assert all(text not in json.dumps(first.extra) + first.content for text in (
+        "untrusted poller prose", "untrusted poller metadata", "untrusted comment prose", "blocking review prose",
+    ))
+    api.finish(first)
+    api.restart_controller()
+    api.now += 60
+    await api.fire(item, expected=0)
+    assert not api.last_deliveries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [True, False], ids=["unclean", "clean"])
+async def test_review_only_turn_lost_in_restart_is_presented_again(review_only_changes, marker):
+    from mimir import event_logger
+
+    api = review_only_changes
+    await api.fire(api.produce())  # Accepted, then lost: no turn outcome is ever logged.
+    api.now += 60
+    api.restart_controller()
+    if marker:
+        event_logger.get_logger().log_durable_sync("liveness_unclean_restart")
+    api.now += 600
+    event, _ = await api.fire(api.produce(), expected=1)
+    # The turn that replaces it can also wait for hours. This process still owns it.
+    api.now += 3 * 60 * 60
+    await api.fire(api.produce(), expected=0)
+    api.finish(event)
+    api.now += 60
+    await api.fire(api.produce(), expected=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [True, False], ids=["unclean", "clean"])
+async def test_review_only_turn_completed_before_restart_stays_suppressed(review_only_changes, marker):
+    from mimir import event_logger
+
+    api = review_only_changes
+    event, _ = await api.fire(api.produce())
+    api.finish(event)
+    api.now += 60
+    # No fire has read the outcome yet, so the stored record is still pending.
+    api.restart_controller()
+    if marker:
+        event_logger.get_logger().log_durable_sync("liveness_unclean_restart")
+    api.now += 600
+    await api.fire(api.produce(), expected=0)
+    api.restart_controller()  # The settled record outlives the process that settled it.
+    api.now += 600
+    await api.fire(api.produce(), expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_new_comment_lost_in_restart_is_presented_again(review_only_changes):
+    api = review_only_changes
+    item, _ = api.feedback()
+    event, _ = await api.fire(item)
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is None and not binding.discovery_complete
+    api.now += 60
+    await api.fire(item, expected=0)
+    api.restart_controller()
+    api.now += 60
+    await api.fire(item, expected=1)
+
+
+@pytest.mark.asyncio
+async def test_review_only_lost_turn_is_presented_when_cache_cannot_be_written(review_only_changes, monkeypatch):
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    await api.fire(api.produce())
+    api.restart_controller()
+    api.now += 600
+    cache = api.persist / framework._PR_TRIAGE_PRESENTATIONS_FILE
+    before = cache.read_bytes()
+    write = framework.atomic_write_json
+
+    def full_disk(path, *args, **kwargs):
+        if path == cache:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(framework, "atomic_write_json", full_disk)
+    await api.fire(api.produce(), expected=1)
+    assert cache.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_review_only_lost_turn_is_removed_from_cache(review_only_changes):
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    await api.fire(api.produce())
+    [lost] = framework.read_pr_triage_presentations(api.persist)
+    api.restart_controller()
+    api.now += 60
+    await api.fire(api.feedback()[0])  # Another source; the lost one isn't offered again.
+    [current] = framework.read_pr_triage_presentations(api.persist)
+    assert current != lost
+
+
+@pytest.fixture
+def failed_deduplication(review_only_changes, monkeypatch):
+    """Use the real per-fire budget, with every conversation-comment listing failing."""
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    api.failed_reads = []
+
+    def urlopen(request, *, timeout):
+        endpoint = request.full_url.removeprefix("https://api.github.com/")
+        if endpoint.startswith(f"repos/{REPO}/issues/372/comments?"):
+            api.failed_reads.append(endpoint)
+            raise OSError("connection reset")
+        body = json.loads(request.data) if request.data else None
+        status, payload = api.http(endpoint, request.get_header("Authorization").removeprefix("Bearer "), body=body)
+        raw = json.dumps(payload).encode()
+        if status >= 400:
+            raise framework.urllib.error.HTTPError(request.full_url, status, "refused", {}, BytesIO(raw))
+        return nullcontext(SimpleNamespace(status=status, read=lambda: raw))
+
+    monkeypatch.setattr(framework, "_github_api_attestation", _READ_GITHUB)
+    monkeypatch.setattr(framework.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(framework, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 3600)  # Count failures, not host speed.
+    api.budget = framework.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+    return api
+
+
+@pytest.mark.asyncio
+async def test_review_only_failed_deduplication_does_not_starve_repair_offer(failed_deduplication, monkeypatch):
+    api = failed_deduplication
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    # No earlier head sample binds these comments, so they are review-only.
+    comments = [api.feedback(event_id=700 + index)[0] for index in range(api.budget)]
+    actionable, _ = api.feedback("pr_review", event_id=800)
+    await api.fire([*comments, actionable], expected=len(comments) + 1)
+    bindings = [event.repo_pr_action_scope[0] for event in api.last_deliveries]
+    assert [binding.candidate_id is not None for binding in bindings] == [False] * len(comments) + [True]
+    assert bindings[-1].feedback_id == 800 and bindings[-1].delivery_transport is not None
+    assert len(api.failed_reads) == api.budget
+
+
+@pytest.mark.asyncio
+async def test_review_only_deduplication_reads_are_bounded_per_fire(failed_deduplication):
+    api = failed_deduplication
+    comments = [api.feedback(event_id=700 + index)[0] for index in range(api.budget + 2)]
+    api.calls.clear()
+    await api.fire(comments, expected=len(comments))  # Without evidence, every item is delivered.
+    assert len(api.failed_reads) == api.budget
+    listings = [call for call in api.calls if call.startswith(f"repos/{REPO}/pulls/372/reviews?")]
+    assert len(listings) == api.budget  # The last two items attempted no optional read at all.
+
+
+@pytest.mark.asyncio
+async def test_review_only_retained_hint_and_fresh_observation_are_the_same_repeat(review_only_changes, capsys):
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 300
+    poller._emit_pending_triage_hints()
+    [retry] = map(json.loads, capsys.readouterr().out.splitlines())
+    assert retry["prompt"] == "Revalidate PR triage."
+    await api.fire([retry, api.produce()], expected=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["head", "review", "dismissed", "comment", "inline", "base", "delivery"])
+async def test_review_only_fingerprint_re_presents_changed_source(review_only_changes, change):
+    from mimir_cultivate.worklink.pr_ownership import protected_pr_lock, retire_pending_pr_delivery
+
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 60
+    if change == "head":
+        api.pr["head"]["sha"] = "f" * 40
+    elif change == "base":
+        api.base_tip = "e" * 40  # The PR's reported base.sha is still unchanged.
+    elif change == "review":
+        # A new non-blocking review must count even though the blocking generation is unchanged.
+        api.review_rows.append(dict(api.review_rows[0], id=103, state="COMMENTED"))
+    elif change == "dismissed":
+        # Dismissal mutates a row without allocating a new review ID.
+        api.review_rows[0]["state"] = "DISMISSED"
+    elif change == "comment":
+        api.comment_rows.append(dict(api.comment_rows[0], id=502))
+    elif change == "inline":
+        api.inline_rows = [_feedback("pr_review_comment", id=601)]
+    elif change == "delivery":
+        with protected_pr_lock(api.home) as files:
+            retire_pending_pr_delivery(
+                files, REPO, 372, delivery_id="a" * 64, head_repo=REPO,
+                head_ref=f"refs/heads/{api.pr['head']['ref']}", expires=int(api.now) + 3600,
+                disposition="unsettled",
+            )
+    fresh, _ = await api.fire(api.produce())
+    [binding] = fresh.repo_pr_action_scope
+    assert binding.candidate_id is None and binding.head.head_sha == api.pr["head"]["sha"]
+    api.finish(fresh)
+    api.now += 60
+    await api.fire(api.produce(), expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_last_blocking_review_dismissal_is_presented_once(review_only_changes, capsys):
+    from mimir.pollers import _delivery_receipt_path
+
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 60
+    for review in api.review_rows:
+        review["state"] = "DISMISSED"
+    cleared = api.produce()
+    api.unavailable.add("collaborator")
+    uncertain, _ = await api.fire(cleared)
+    assert "evidence could not be verified" in uncertain.content
+    assert not _delivery_receipt_path(api.persist, cleared["triage_hint_key"]).exists()
+    api.finish(uncertain)
+    api.now += 60
+    api.unavailable.clear()
+    event, _ = await api.fire(cleared)
+    assert "no longer contain a trusted request for changes" in event.content
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is None and binding.discovery_complete
+    assert _delivery_receipt_path(api.persist, cleared["triage_hint_key"]).exists()
+    api.finish(event)
+    api.now += 300
+    capsys.readouterr()  # Earlier attestation may print a diagnostic; capture this replay only.
+    poller._emit_pending_triage_hints()
+    [old] = map(json.loads, capsys.readouterr().out.splitlines())
+    assert old["source_version"] != cleared["source_version"]
+    await api.fire(old, expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_repeat_requires_complete_observations(review_only_changes):
+    api = review_only_changes
+    api.comment_rows = []
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 60
+    api.comment_rows = None
+    await api.fire(api.produce(), expected=1)
+
+
+@pytest.mark.asyncio
+async def test_review_only_repeat_in_mixed_batch_keeps_server_presentation(review_only_changes):
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 60
+    ordinary = {"prompt": "untrusted mixed batch prose", "event_type": "fixture_activity"}
+    event, _ = await api.fire([api.produce(), ordinary], expected=1, settings=replace(api.config, batch_size=2))
+    assert "Review-only triage" in event.content
+    assert ordinary["prompt"] not in event.content
+
+
+@pytest.mark.asyncio
+async def test_review_only_daily_recheck_queues_after_new_review_request(review_only_changes):
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 24 * 60 * 60 - 1
+    await api.fire(api.produce(), expected=0)
+    api.now += 1
+    api.records[f"repos/{REPO}/issues/373/timeline?per_page=100"] = [
+        {"event": "review_requested", "actor": {"login": "collaborator"}, "requested_reviewer": {"login": BOT}},
+    ]
+    request = dict(
+        event_type="pr_review_requested", repo=REPO, number=373,
+        url=f"https://github.com/{REPO}/pull/373", requested_reviewer=BOT, prompt="Please review PR #373",
+    )
+    # The repeat arrives first from the producer but shouldn't claim the first turn.
+    await api.fire([api.produce(), request], expected=2)
+    new, recheck = api.last_deliveries
+    assert new.extra["items"][0]["event_type"] == "pr_review_requested"
+    assert recheck.extra["items"][0]["event_type"] == "pr_changes_requested_stale"
+    api.finish(recheck)
+    api.now += 60
+    await api.fire(api.produce(), expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_failed_presentation_can_retry(review_only_changes):
+    api = review_only_changes
+    item = api.produce()
+    await api.fire(item, expected=0, accepted=False)
+    event, _ = await api.fire(item)
+    api.now += 60
+    await api.fire(api.produce(), expected=0)  # The accepted turn is still in flight.
+    api.finish(event, "turn_failed")
+    api.now += 60
+    await api.fire(api.produce(), expected=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, outcome", [
+    ("turn_completed", {"attempt_disposition": "exempt_hard_refusal"}),
+    ("poller_delivery_stale_dropped", {}),
+], ids=["refused", "stale_dropped"])
+async def test_review_only_turn_that_presented_nothing_can_retry(review_only_changes, kind, outcome):
+    api = review_only_changes
+    event, _ = await api.fire(api.produce())
+    api.finish(event, kind, **outcome)
+    api.now += 60
+    await api.fire(api.produce(), expected=1)
+
+
+@pytest.mark.asyncio
+async def test_review_only_overlapping_fires_present_once(review_only_changes):
+    api = review_only_changes
+    item = api.produce()
+
+    async def overlap():
+        # The outer fire's event isn't recorded yet, so only its reservation can
+        # stop these. The first of them must leave that reservation in place.
+        await api.fire(item, expected=0)
+        await api.fire(item, expected=0)
+
+    await api.fire(item, expected=1, during_enqueue=overlap)
+
+
+@pytest.mark.asyncio
+async def test_review_only_waiting_recheck_rereads_presentations(review_only_changes):
+    api = review_only_changes
+    first, _ = await api.fire(api.produce())
+    api.finish(first)
+    api.now += 24 * 60 * 60
+    item = api.produce()
+
+    async def overlap():
+        await api.fire(item, expected=1)
+
+    # The recheck passed its first check, then waited behind the new activity.
+    # Another fire presented it in the meantime.
+    activity = {"prompt": "new activity", "event_type": "fixture_activity"}
+    await api.fire([item, activity], expected=1, during_enqueue=overlap)
+    [event] = api.last_deliveries
+    assert event.extra["items"][0]["event_type"] == "fixture_activity"
+
+
+@pytest.mark.asyncio
+async def test_review_only_slow_fire_keeps_newer_presentation(review_only_changes):
+    api = review_only_changes
+    item = api.produce()
+
+    async def overlap():
+        api.now += 60
+        api.comment_rows.append(dict(api.comment_rows[0], id=502))
+        await api.fire(item, expected=1)
+
+    await api.fire(item, expected=1, during_enqueue=overlap)
+    api.now += 60
+    await api.fire(item, expected=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["separate_batches", "one_batch"])
+async def test_review_only_copies_in_one_fire_are_presented_once(review_only_changes, batch_size):
+    api = review_only_changes
+    item = api.produce()
+    copies = [item, dict(item, source_version="older-hint")]
+    event, _ = await api.fire(copies, expected=1, settings=replace(api.config, batch_size=batch_size))
+    assert len(event.repo_pr_action_scope) == len(event.extra["items"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_review_only_outcome_belongs_to_one_fire(review_only_changes):
+    api = review_only_changes
+    item = api.produce()
+    first, _ = await api.fire(item)
+    api.comment_rows.append(dict(api.comment_rows[0], id=502))
+    await api.fire(item, expected=1)  # Same millisecond and batch index as the first fire.
+    api.finish(first, "turn_failed")
+    api.now += 60
+    await api.fire(item, expected=0)  # The second turn is still in flight.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["issue_comment", "pr_ci_failure"])
+async def test_review_only_source_without_a_version_is_never_a_repeat(review_only_changes, kind):
+    api = review_only_changes
+    if kind == "issue_comment":
+        item, endpoint = api.feedback(kind)
+        del api.records[endpoint]["updated_at"]
+    else:
+        api.checks = [_ci_job(api)]
+        item = dict(
+            event_type=kind, repo=REPO, number=372, url=PR_URL, author=BOT, prompt="Old failure",
+            head_sha=api.head, head_repo=REPO, head_remote="origin", head_ref=api.pr["head"]["ref"],
+            base_ref="main", base_sha=api.alternate, source_version="unproven-generation",
+        )
+    for _ in range(2):
+        event, _ = await api.fire(item, expected=1)
+        [binding] = event.repo_pr_action_scope
+        assert binding.event_type == kind and binding.candidate_id is None
+        assert binding.feedback_version is None and binding.derived_version is None
+        api.finish(event)
+        api.now += 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["comments", "base_tip"])
+async def test_review_only_consecutive_incomplete_observations_are_both_presented(review_only_changes, missing):
+    api = review_only_changes
+    api.pr["user"]["login"] = "assigner"  # Only another author's PR binds without a live base tip.
+    item, _ = api.feedback()
+    if missing == "comments":
+        api.comment_rows = None
+    else:
+        api.base_tip = "unavailable"
+    for _ in range(2):
+        event, _ = await api.fire(item, expected=1)
+        api.finish(event)
+        api.now += 60
+
+
+@pytest.mark.asyncio
+async def test_review_only_base_move_on_another_authors_pr_is_a_change(review_only_changes):
+    api = review_only_changes
+    api.pr["user"]["login"] = "assigner"
+    item, _ = api.feedback()
+    for tip in (api.alternate, "e" * 40):
+        api.base_tip = tip
+        event, _ = await api.fire(item, expected=1)
+        [binding] = event.repo_pr_action_scope
+        # This binding carries the PR's reported base, which can lag the branch tip.
+        assert binding.base_sha == api.alternate
+        api.finish(event)
+        api.now += 60
+        await api.fire(item, expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_new_handoff_is_a_change(review_only_changes):
+    api = review_only_changes
+    api.pr["user"]["login"] = "collaborator"
+    await api.fire()  # Observe the head before the handoff.
+    api.now += 10
+    assigned_at = api.now - 2
+    item, _ = api.feedback("pr_review")
+    for handoff in (None, "assigned"):
+        if handoff:
+            api.assignment(at=assigned_at)  # The provider's timeline lagged behind the review.
+        event, _ = await api.fire(item, expected=1)
+        [binding] = event.repo_pr_action_scope
+        assert (binding.handoff and binding.handoff.kind) == handoff and binding.candidate_id is None
+        api.finish(event)
+        api.now += 60
+        await api.fire(item, expected=0)
+
+
+@pytest.mark.asyncio
+async def test_review_only_refresh_does_not_use_up_reminder_attempts(review_only_changes):
+    api = review_only_changes
+    start = api.now
+    event, _ = await api.fire(api.produce())
+    api.finish(event)
+    reminded = api.cursor
+    assert reminded["372"]["attempts"] == 1
+    # Without this file the producer charges the reminders that it emits.
+    (api.persist / ".recovery.json").unlink()
+    for minutes in (10, 20):
+        api.now = start + minutes * 60
+        assert api.produce()["event_type"] == "pr_changes_requested_stale"
+        assert api.cursor == reminded
+    api.now = start + 60 * 60
+    assert api.produce()["attempt"] == 2
+
+
+@pytest.mark.asyncio
+async def test_review_only_refresh_stops_at_reminder_limit(review_only_changes):
+    api = review_only_changes
+    await api.fire(api.produce())
+    # Without this file the producer charges the reminders that it emits.
+    (api.persist / ".recovery.json").unlink()
+    for attempt in range(2, poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1):
+        api.now += 60 * 60
+        assert api.produce()["attempt"] == attempt
+    reminded = api.cursor
+    api.now += 30 * 60
+    api.produce(expected=0)
+    assert api.cursor == reminded
+
+
+@pytest.mark.asyncio
+async def test_review_only_fingerprint_does_not_hide_actionable_binding(review_only_changes, monkeypatch):
+    api = review_only_changes
+    # Back both reviews with real, bracketing observations of an identical diff.
+    before = api.now - 90
+    now = api.now
+    api.now = before
+    await api.fire()
+    api.now = now
+    api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {
+        "base_commit": {"sha": api.alternate}, "merge_base_commit": {"sha": api.alternate},
+    }
+    _diff_tree(api, api.alternate, "5" * 40, {"file.txt": "1" * 40})
+    _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
+    monkeypatch.setenv("WORKLINK_REPO", str(api.home))
+    first, _ = await api.fire(api.produce())
+    [binding] = first.repo_pr_action_scope
+    assert binding.candidate_id is None and binding.discovery_complete
+    api.finish(first)
+    api.now += 60
+    await api.fire(dict(api.produce(), source_version="outdated-producer-hint"), expected=0)
+    api.now += 60
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.calls.clear()
+    event, _ = await api.fire(api.produce())
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is not None and binding.delivery_transport is not None
+    assert f"repos/{REPO}/issues/372/comments?per_page=100&page=1" not in api.calls
 
 
 async def _cold_pr_controller(api, item, *, admitted):
@@ -1400,9 +1982,11 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     api.pr["head"]["repo"]["full_name"] = REPO
     api.pr["mergeable"] = kind != "pr_mergeability_conflicting"
     api.checks = [_ci_job(api, 99)]
+    review_at = api.now + 10
     review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
-                  submitted_at=api.stamp(api.now + 10), commit_id=api.head, body="")
+                  submitted_at=api.stamp(review_at), commit_id=api.head, body="")
     if kind == "pr_changes_requested_stale":
+        api.pr["base"]["sha"], api.base_tip = "e" * 40, api.alternate
         await api.fire()
         api.now += 20
         await api.fire()
@@ -1462,6 +2046,13 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     item = json.loads(line)
     assert item["event_type"] == kind
     event, auth = await api.fire(item)
+    if kind == "pr_changes_requested_stale":
+        assert auth.repo_review_state.dispatch_binding.candidate_id is not None, event.content
+        samples = json.loads((api.control / "head-samples-v1.json").read_text())["records"][f"{REPO}#372"]
+        before, after = samples[:2]
+        for sample in (before, after):
+            assert sample["review_base"] == {"ref": "main", "sha": api.alternate, "checked_at": sample["finished_at"]}
+        assert before["review_base"]["checked_at"] < review_at < after["started_at"]
     assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}, event.content
     assert "Review-only triage" in event.content
     scope = auth.repo_pr_action_scope
@@ -1527,6 +2118,72 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
                    and len(row["excerpt"].encode()) == 4096 for row in excerpts)
     with policy_scope(api.policy):
         repository.cleanup_deferred_pr_checkouts(auth)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["tip_changed", "tip_read_failed"])
+async def test_stale_review_base_needs_consistent_observations(fork_review, monkeypatch, case):
+    from mimir import pollers as framework
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    tip_endpoint = f"repos/{REPO}/git/ref/heads/main"
+    tip_read_failed = False
+
+    def provider(endpoint, token, **kwargs):
+        if endpoint == tip_endpoint and tip_read_failed:
+            return 503, None
+        return api.http(endpoint, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    await api.fire()  # An earlier good sample must not hide the missing or different nearest sample.
+    api.now += 10
+    reviewed_tip = "e" * 40 if case == "tip_changed" else api.alternate
+    api.pr["base"]["sha"], api.base_tip = reviewed_tip, reviewed_tip
+    tip_read_failed = case == "tip_read_failed"
+    await api.fire()
+    review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
+                  submitted_at=api.stamp(api.now + 10), commit_id=api.head)
+    api.now += 20
+    tip_read_failed = False
+    api.pr["base"]["sha"], api.base_tip = api.alternate, api.alternate
+    api.review_rows = [review]
+
+    # Both diffs would match if the bracketing guard used the earlier tip.
+    for tip in (reviewed_tip, api.alternate):
+        api.records[f"repos/{REPO}/compare/{tip}...{api.head}"] = {
+            "base_commit": {"sha": tip}, "merge_base_commit": {"sha": reviewed_tip},
+        }
+    if reviewed_tip != api.alternate:
+        api.records[f"repos/{REPO}/compare/{reviewed_tip}...{api.alternate}?per_page=1&page=2"] = {
+            "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": reviewed_tip},
+        }
+    _diff_tree(api, reviewed_tip, "5" * 40, {"file.txt": "1" * 40})
+    _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
+    item = dict(
+        event_type="pr_changes_requested_stale", repo=REPO, number=372, url=PR_URL, author=BOT,
+        prompt="A review is still blocking", head_sha=api.head, head_repo=REPO,
+        head_ref=api.pr["head"]["ref"], head_remote="origin", base_ref="main", base_sha=api.alternate,
+        source_version=forge.remediation_review_version(api.review_rows),
+    )
+    event, auth = await api.fire(item)
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id is None
+    assert binding.delivery_transport is None
+    assert "evidence could not be verified" in event.content
+    assert not (api.control / "triage-deliveries-v1.json").exists()
+    assert not read_pr_ledger(api.home)["deliveries"]
+
+    earlier, before, after = json.loads((api.control / "head-samples-v1.json").read_text())["records"][f"{REPO}#372"]
+    assert earlier["review_base"]["sha"] == after["review_base"]["sha"] == api.alternate
+    if case == "tip_changed":
+        assert before["review_base"]["sha"] == reviewed_tip
+    else:
+        assert "review_base" not in before
 
 
 @pytest.mark.asyncio
@@ -1638,6 +2295,7 @@ async def test_pr_remediation_factory_published_mergeability_reaches_worklink(
     "code_change", "attach_only", "missing_review_proof_at_revalidation", "unchanged_rebase",
     "different_preimage", "shared_change_disappears", "missing_reviewed_base", "truncated_tree",
     "same_head_shrink", "upstream_only_merge", "rewind_removes_reviewed_change", "partial_secondary_review",
+    "missing_ancestry_at_dispatch", "non_descendant_at_dispatch",
 ])
 async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review, monkeypatch, capsys, case):
     from mimir_cultivate import forge
@@ -1697,6 +2355,10 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
                                     files=[dict(filename="upstream.txt", status="added")])
     old_compare = f"repos/{REPO}/compare/{old_base}...{reviewed}"
     live_compare = f"repos/{REPO}/compare/{api.alternate}...{api.head}"
+    ancestry_compare = f"repos/{REPO}/compare/{old_base}...{api.alternate}?per_page=1&page=2"
+    api.records[ancestry_compare] = {
+        "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": old_base},
+    }
     api.records[old_compare] = dict(base_commit={"sha": old_base}, merge_base_commit={"sha": old_base},
                                     files=[changed_file] + ([dict(filename="shared.txt", status="added")]
                                                             if case == "shared_change_disappears" else []))
@@ -1754,8 +2416,13 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     assert binding.derived_version == version and binding.candidate_id is not None
     before = ownership.read_pr_ledger(api.home)
     api.calls.clear()
+    ancestry_lost = case in {"missing_ancestry_at_dispatch", "non_descendant_at_dispatch"}
     if case == "missing_review_proof_at_revalidation":
         api.records[old_compare] = None
+    elif ancestry_lost:
+        api.records[ancestry_compare] = None if case == "missing_ancestry_at_dispatch" else {
+            "status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": common},
+        }
     elif case == "partial_secondary_review":
         second_review.pop("commit_id")
     elif case not in {"unchanged_rebase", "upstream_only_merge"}:
@@ -1777,7 +2444,7 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     assert ledger == before
     assert result.status == "error", result.content
     assert not api.posted
-    if case in {"missing_review_proof_at_revalidation", "partial_secondary_review"}:
+    if ancestry_lost or case in {"missing_review_proof_at_revalidation", "partial_secondary_review"}:
         assert "worklink_run deferred" in result.content
         api.now += 301
         await api.fire()
@@ -1838,12 +2505,28 @@ async def test_pr_remediation_review_rechecks_ordinary_fork_contributor(fork_rev
         assert not lease.path.exists()
 
 
+@contextmanager
+def _review_turn(auth):
+    from mimir._context import get_current_turn, is_same_turn_auth_carrier, reset_current_turn, set_current_turn
+    from mimir.models import TurnContext
+
+    if is_same_turn_auth_carrier(get_current_turn(), auth):
+        yield
+        return
+    turn = set_current_turn(TurnContext(
+        turn_id="fixture-review", session_id=auth.channel_id, trigger=auth.trigger,
+        channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_state.labels,
+    ))
+    try:
+        yield
+    finally:
+        reset_current_turn(turn)
+
+
 async def _review_tool(api, auth, name, arguments, *, backend=None):
     """Invoke the real handler behind the production tool middleware."""
     from langchain.tools import ToolRuntime
     from langchain_core.tools import StructuredTool, ToolException
-    from mimir._context import reset_current_turn, set_current_turn
-    from mimir.models import TurnContext
     from mimir.tools.budget_gate import BudgetGateMiddleware
     from mimir.tools.extra import shell_exec
     from mimir.tools.refusals import ToolPolicyRefusal
@@ -1894,15 +2577,8 @@ async def _review_tool(api, auth, name, arguments, *, backend=None):
             content=json.dumps(value, default=str), status="success", tool_call_id=name,
         )
 
-    with policy_scope(api.policy):
-        turn = set_current_turn(TurnContext(
-            turn_id="fixture-review", session_id=auth.channel_id, trigger=auth.trigger,
-            channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_state.labels,
-        ))
-        try:
-            result = await middleware.awrap_tool_call(request, handler)
-        finally:
-            reset_current_turn(turn)
+    with policy_scope(api.policy), _review_turn(auth):
+        result = await middleware.awrap_tool_call(request, handler)
     return result, effects
 
 
@@ -2632,6 +3308,92 @@ async def test_pr_remediation_dispatch_ingress(fork_review, monkeypatch, case):
         assert response.status == "error", response.content
         if case == "tainted":
             assert effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [False, True], ids=["missing-owner", "terminal-owner"])
+async def test_pr_remediation_attach_without_owner_can_queue_in_same_turn(fork_review, monkeypatch, terminal):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    if terminal:
+        ownership.begin_leaf_publication(api.home, REPO, api.pr["head"]["ref"], 38, 1, head_repo=REPO)
+        ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
+        ownership.finish_leaf_publication(api.home, 38, 1, PR_URL)
+
+    item, endpoint = api.feedback("pr_review")
+    api.records[endpoint]["state"] = item["state"] = "CHANGES_REQUESTED"
+    event, auth = await api.fire(item)
+    candidate = auth.repo_review_state.dispatch_binding
+    assert candidate.candidate_id in event.content
+    assert 'No live Worklink job owns this PR; use decision "code_change"' in event.content
+    before = ownership.read_pr_ledger(api.home)
+
+    with _review_turn(auth):
+        response, effects = await _dispatch_tool(api, auth, "attach_only")
+        assert effects and response.status == "error", response.content
+        assert response.content == (
+            "worklink_run deferred: no Worklink remediation job owns this PR; "
+            'settle this candidate with decision "code_change" to start one'
+        )
+        assert ownership.read_pr_ledger(api.home) == before
+        tainted = auth.ifc_state.has_untrusted_active_ingest()
+
+        response, effects = await _dispatch_tool(api, auth, "code_change", requested_changes="Update file.txt")
+        assert effects and response.status == "success", response.content
+        assert response.content.endswith(": queued")
+        assert not tainted
+
+    ledger = ownership.read_pr_ledger(api.home)
+    delivery = ledger["deliveries"][candidate.delivery_id]
+    assert delivery["status"] == "queued"
+    assert delivery["order"]["head_oid"] == api.head
+    assert delivery["order"]["requested_changes"] == "Update file.txt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", ["pending_branch", "legacy", "head_mismatch"])
+@pytest.mark.parametrize("decision", ["attach_only", "code_change"])
+async def test_pr_remediation_producer_conflicts_keep_generic_deferral(fork_review, monkeypatch, producer, decision):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, save_run_state
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    branch = api.pr["head"]["ref"]
+    if producer == "pending_branch":
+        ownership.begin_leaf_publication(api.home, REPO, branch, 38, 1, head_repo=REPO)
+    elif producer == "legacy":
+        run = WorklinkRunState(
+            issue_id=38, attempt=1, backend="opencode", compute_name="local_subprocess",
+            handle_substrate="controller", handle_identifier="123", branch=branch,
+            base_ref="main", local_base="main", repo=str(api.source), repo_url=f"https://github.com/{REPO}.git",
+            test_command=None, started_at=api.stamp(api.now), phase="ci_wait",
+        )
+        save_run_state(api.home, run)
+        evidence = api.home / "state/worklink/evidence/38-1.json"
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text(json.dumps({
+            "issue": 38, "attempt": 1, "branch": branch, "pr_url": PR_URL, "head_sha": api.head,
+        }))
+    else:
+        ownership.begin_leaf_publication(api.home, REPO, "different-branch", 38, 1, head_repo=REPO)
+        ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
+
+    event, auth = await api.fire(api.feedback("pr_review")[0])
+    assert "PR triage candidate ID" in event.content
+    before = ownership.read_pr_ledger(api.home)
+    fields = {"requested_changes": "Update file.txt"} if decision == "code_change" else {}
+    response, effects = await _dispatch_tool(api, auth, decision, **fields)
+    assert effects and response.status == "error", response.content
+    assert response.content == "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
+    assert ownership.read_pr_ledger(api.home) == before
+    assert "No live Worklink job owns this PR" not in event.content
 
 
 @pytest.mark.asyncio

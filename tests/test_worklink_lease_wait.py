@@ -174,6 +174,34 @@ async def test_builder_relay_honors_exclusive_class(tmp_path, monkeypatch, lease
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("main_slots", [None, "3"], ids=["helper-default", "agent-setting"])
+async def test_builder_relay_uses_agent_main_slots(tmp_path, monkeypatch, main_slots):
+    key = "MIMIR_HEAVY_MAIN_SLOTS"
+    lock = tmp_path / "heavy.lock"
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(lock))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "60")
+    if main_slots is not None:
+        monkeypatch.setenv(key, main_slots)
+
+    # A large request exposes the relay helper's slot count while it holds the lease.
+    builder = RealBuilder()
+    builder.environment = {"MIMIR_HEAVY_LOCK_FILE": str(lock), "MIMIR_HEAVY_TIER": "large"}
+    builder.payload = (
+        f"from pathlib import Path; print(len(list(Path({str(tmp_path)!r}).glob('heavy.lock.lease*'))))"
+    )
+    work = replace(spec(tmp_path), timeout_s=8)
+    handle = await builder.launch(work)
+    try:
+        relay, _ = builder._lease_relays[handle.identifier]
+        assert relay.environment.get(key) == main_slots
+        result = await builder.wait(handle, work.timeout_s)
+        assert result.exit_code == 0, result.stderr
+        assert result.stdout == f"{main_slots or '2'}\n"
+    finally:
+        await builder.cleanup(handle)
+
+
+@pytest.mark.asyncio
 async def test_extension_cap_stops_a_real_queued_builder(tmp_path, monkeypatch, lease_environment):
     environment = dict(lease_environment)
     monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment",
