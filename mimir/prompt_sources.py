@@ -23,8 +23,9 @@ def prompt_source_label(
     source_kind: str = "protected_prompt",
     self_authored: bool,
     owner_attestation: OwnerAttestation | None = None,
+    sensitivity: str = "private",
 ) -> SourceLabel:
-    """Create a private, informational prompt source with explicit provenance."""
+    """Create an informational prompt source with explicit provenance."""
     target_channel = channel_id
     if self_authored and source_kind != "agent_self" and not target_channel:
         target_channel = auth_context.resource_id or auth_context.channel_id
@@ -33,7 +34,7 @@ def prompt_source_label(
         domain=domain,
         resource_id=target_channel or resource,
         bridge_instance=bridge_instance,
-        sensitivity="private",
+        sensitivity=sensitivity,
         authorized_principals=authorized_principals,
         source_kind=source_kind,
         integrity=Integrity.TRUSTED if self_authored else Integrity.UNTRUSTED,

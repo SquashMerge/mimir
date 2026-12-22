@@ -1533,6 +1533,64 @@ async def test_external_read_taints_the_same_retained_turn_and_blocks_every_effe
 
 
 @pytest.mark.real_worklink_identities
+def test_pr_remediation_retire_removes_real_worker_bytecode(monkeypatch):
+    from tempfile import TemporaryDirectory
+
+    from mimir_cultivate.worklink import checkout, worker_client
+
+    identities = _system_identities()
+    with TemporaryDirectory(prefix="mimir-pr-retire-", dir="/tmp") as temporary:
+        workspace = Path(temporary)
+        workspace.chmod(0o755)
+        repo = workspace / "source"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.name", "PR bot")
+        _git(repo, "config", "user.email", "bot@example.invalid")
+        (repo / "app.py").write_text("value = 3\n")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "Build candidate")
+        monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(workspace / "checkouts"))
+        lease = checkout.create_pr_remediation_checkout(
+            repo, repo_slug="owner/repo", pr_number=31, launch_sequence=11,
+            reviewed_head=_git(repo, "rev-parse", "HEAD"), head_ref="refs/heads/repair",
+        )
+        os.chown(lease.path.parent, identities.mimir_uid, identities.mimir_gid)
+
+        subprocess.run(
+            [sys.executable, "-I", "-m", "py_compile", "app.py"], cwd=lease.path, umask=0o022,
+            user=identities.worklink_uid, group=identities.worklink_gid, extra_groups=[], check=True,
+        )
+        cache = lease.path / "__pycache__"
+        info = cache.stat()
+        assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (
+            identities.worklink_uid, identities.worklink_gid, 0o2755,
+        )
+        (cache / "outside").symlink_to(repo, target_is_directory=True)
+
+        socket_path = workspace / "executor.sock"
+        monkeypatch.setattr(worker_client, "DEFAULT_EXECUTOR_SOCKET", socket_path)
+        with _ExecutorServer(socket_path, controller_uid=identities.mimir_uid) as executor:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setgroups([identities.worklink_gid])
+                    os.setresgid(identities.mimir_gid, identities.mimir_gid, identities.mimir_gid)
+                    os.setresuid(identities.mimir_uid, identities.mimir_uid, identities.mimir_uid)
+                    assert not os.access(cache, os.W_OK)
+                    lease.retire()
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+        assert executor.connections == 1
+        assert not lease.path.exists()
+        assert (repo / "app.py").read_text() == "value = 3\n"
+
+
+@pytest.mark.real_worklink_identities
 def test_leaf_checkout_lets_the_worklink_uid_run_real_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

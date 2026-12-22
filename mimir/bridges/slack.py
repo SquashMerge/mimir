@@ -45,7 +45,7 @@ except ImportError as _exc:  # pragma: no cover - optional dep
 
 from ..background_tasks import spawn_background
 from ..identities import IdentityResolver
-from ..models import AgentEvent, SlackHandoffOrigin
+from ..models import AgentEvent
 from ..redaction import redact_text
 from ._attachments import _SLACK_CDN_HOSTS, build_inbound_path, download_to_path
 from ._chunking import chunk_message
@@ -114,25 +114,6 @@ def _channel_id_to_slack(channel_id: str) -> str | None:
         if channel_id.startswith(prefix):
             return channel_id[len(prefix):]
     return None
-
-
-def _handoff_origin(
-    event: dict[str, Any], channel: str, channel_type: str | None, author: str, text: str,
-) -> SlackHandoffOrigin:
-    # Slack renders file shares, forwarded messages, and message unfurls as
-    # attachments. Check the raw envelope, even when nothing was downloaded
-    # or included in the conversational prompt.
-    if event.get("bot_id") or event.get("bot_profile") or event.get("app_id"):
-        refusal = "only a human Slack author can request a public handoff"
-    elif event.get("subtype") == "file_share" or any(
-        event.get(field) for field in (
-            "files", "attachments", "message", "forwarded_message", "shared_message", "unfurls",
-        )
-    ):
-        refusal = "send a standalone Slack text request without files, shared messages, or previews"
-    else:
-        refusal = None
-    return SlackHandoffOrigin(channel_type, channel, author, text, refusal)
 
 
 def _is_dm_channel(channel: str, channel_type: str | None = None) -> bool:
@@ -864,6 +845,16 @@ class SlackBridge(Bridge):
         channel_type = event.get("channel_type")
         channel_id = _slack_channel_to_id(slack_channel, channel_type)
         is_dm = _is_dm_channel(slack_channel, channel_type)
+        # A channel identifier alone cannot distinguish a public channel from
+        # a private one. A missing or inconsistent Slack type proves neither.
+        channel_prefixes = {
+            "channel": ("C",), "group": ("C", "G"), "im": ("D",), "mpim": ("G",),
+        }
+        if (
+            not isinstance(channel_type, str)
+            or not slack_channel.startswith(channel_prefixes.get(channel_type, ()))
+        ):
+            channel_type = "unknown"
         mentioned = bool(
             self._bot_user_id and f"<@{self._bot_user_id}>" in (event.get("text") or "")
         )
@@ -931,13 +922,13 @@ class SlackBridge(Bridge):
             author_id=user_id,
             source_id=event.get("ts"),
             source="slack",
-            slack_handoff_origin=_handoff_origin(event, slack_channel, channel_type, author_key, text),
+            slack_channel_type=channel_type,
             extra={
                 "bridge_instance": self.bridge_instance or (
                     "slack:" + hashlib.sha256(self.bot_token.encode()).hexdigest()[:16]
                 ),
                 "channel_conversation_type": "dm" if is_dm else "multi_user",
-                "channel_visibility": "private" if is_dm else "public",
+                "channel_visibility": "public" if channel_type == "channel" else "private",
                 "thread_ts": event.get("thread_ts"),
                 "slack_email": slack_email,
             },
@@ -1002,21 +993,6 @@ class SlackBridge(Bridge):
             self._inbound_claims.discard(source_id)
             if not accepted:
                 self._seen_ids.discard(source_id)
-
-    async def is_public_channel(self, channel_id: str) -> bool:
-        """Resolve an exact Slack destination; prefixes also cover private channels."""
-        channel = _channel_id_to_slack(channel_id)
-        if self._app is None or channel is None:
-            return False
-        try:
-            response = await self._app.client.conversations_info(channel=channel)
-        except SlackApiError:
-            return False
-        info = response.get("channel") or {}
-        return (
-            info.get("id") == channel
-            and info.get("is_channel") is True and info.get("is_private") is False
-        )
 
     def _release_inbound_claim(self, source_id: str | None) -> None:
         if source_id and source_id in self._inbound_claims:

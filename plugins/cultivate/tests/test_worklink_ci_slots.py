@@ -13,7 +13,7 @@ import textwrap
 
 import pytest
 
-from mimir_cultivate.worklink.autonomy import check_concurrency
+from mimir_cultivate.worklink.autonomy import acquire_ordinary_ci_slot, check_concurrency, claim_ordinary_issue
 from mimir_cultivate.worklink.ci_recovery import save_checkpoint
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.control import worklink_status
@@ -84,7 +84,7 @@ def slots(tmp_path, monkeypatch):
     tracker = Tracker()
     now = datetime.now(UTC)
     claims = ChainlinkClaims(
-        agent_id="controller", home_path=tmp_path, runner=tracker, clock=lambda: now,
+        agent_id="controller", home_path=tmp_path, runner=tracker, clock=lambda: now, sleeper=lambda _: None,
     )
     return claims, tracker
 
@@ -176,11 +176,12 @@ def test_ci_wait_slot_status(tmp_path, slots, phase, classification):
     assert row.state == state and row.label_in_progress and row.disagreement is None
 
 
-def test_crashed_ci_wait_slot_retains_claim_and_ttl_recovery(tmp_path, slots):
+@pytest.mark.parametrize("phase", ["ci_wait", "ci_slot_wait"])
+def test_crashed_ci_wait_slot_retains_claim_and_ttl_recovery(tmp_path, slots, phase):
     claims, tracker = slots
     claim, state = waiting(tmp_path, claims)
     park(tmp_path, claims, claim, state)
-    save_run_state(tmp_path, replace(state, handle_identifier="999999999"))
+    save_run_state(tmp_path, replace(state, handle_identifier="999999999", phase=phase))
     recovered = ChainlinkClaims(
         agent_id="reaper", home_path=tmp_path, runner=tracker,
         clock=lambda: claim.claimed_at + timedelta(seconds=61),
@@ -250,7 +251,7 @@ def test_ci_slot_admission_fails_closed_on_lost_ownership(tmp_path, slots, bad):
     assert current is None or current.phase == state.phase or bad == "phase"
 
 
-@pytest.mark.parametrize("command", [["locks", "list"], ["issue", "list"], ["issue", "show"]])
+@pytest.mark.parametrize("command", [["issue", "list"], ["issue", "show"]])
 def test_ci_slot_admission_fails_closed_on_tracker_error(tmp_path, slots, command):
     claims, tracker = slots
     claim, _ = waiting(tmp_path, claims)
@@ -260,23 +261,81 @@ def test_ci_slot_admission_fails_closed_on_tracker_error(tmp_path, slots, comman
     assert load_run_state(tmp_path, 10).phase != "ci_repair"
 
 
+def test_ci_slot_admission_waits_if_issue_lock_cannot_be_read(tmp_path, slots, caplog):
+    claims, tracker = slots
+    claim, state = waiting(tmp_path, claims)
+    tracker.fail = ["locks", "list"]
+    assert not claims.try_acquire_ci_slot(claim, cap=1)
+    assert load_run_state(tmp_path, 10) == replace(state, phase="ci_slot_wait")
+    assert tracker.labels[10] == {"worklink:in-progress"}
+    assert "worklink_ci_slot_lock_table_unavailable" in caplog.text
+
+
+def test_ci_slot_admission_raises_on_malformed_reconciliation_lock_table(tmp_path, slots):
+    claims, tracker = slots
+    claim, state = waiting(tmp_path, claims)
+    park(tmp_path, claims, claim, state)
+    lock_reads = 0
+
+    def malformed_read(args):
+        nonlocal lock_reads
+        if args[1:3] == ["locks", "list"]:
+            lock_reads += 1
+            if lock_reads == 2:
+                return subprocess.CompletedProcess(args, 0, "{", "")
+        return tracker(args)
+
+    claims.runner = malformed_read
+    with pytest.raises(json.JSONDecodeError):
+        acquire_ordinary_ci_slot(tmp_path, claims, claim, cap=1)
+    assert lock_reads == 2  # Successful commands with corrupt data are not retried.
+    assert load_run_state(tmp_path, 10) == state
+
+
 def test_ci_slot_fresh_admission_releases_reservation_on_queue_read_error(tmp_path, slots):
     claims, tracker = slots
     waiting(tmp_path, claims, phase="ci_slot_wait")
     lock_reads = 0
 
-    def fail_second_read(args):
+    def fail_queue_read(args):
         nonlocal lock_reads
         if args[1:3] == ["locks", "list"]:
             lock_reads += 1
-            if lock_reads == 2:
+            if lock_reads >= 2:
                 return subprocess.CompletedProcess(args, 1, "", "queue read unavailable")
         return tracker(args)
 
-    claims.runner = fail_second_read
+    claims.runner = fail_queue_read
     with pytest.raises(RuntimeError, match="queue read unavailable"):
         claims.claim_issue(20, max_active_locks=1, exclude_active_label="worklink:epic")
     assert set(tracker.locks) == {10}
+
+
+def test_ci_slot_admission_rejects_another_issues_run_state(tmp_path, slots):
+    claims, _ = slots
+    claim, state = waiting(tmp_path, claims)
+    corrupt = replace(state, issue_id=99)
+    run_state_path(tmp_path, 10).write_text(json.dumps(corrupt.to_json()))
+    with pytest.raises(RuntimeError, match="lost its exact claim or wait state"):
+        acquire_ordinary_ci_slot(tmp_path, claims, claim, cap=1)
+    assert load_run_state(tmp_path, 10) == corrupt
+
+
+def test_lock_table_git_contention_keeps_preclaim_deferral(tmp_path, slots):
+    claims, tracker = slots
+
+    def contended_read(args):
+        if args[1:3] == ["locks", "list"]:
+            return subprocess.CompletedProcess(args, 1, "", "another git process seems to be running")
+        return tracker(args)
+
+    claims.runner = contended_read
+    result = claim_ordinary_issue(
+        tmp_path, claims, 10, [], labels=["worklink:ready"], issue_title="leaf", cap=1,
+        before_claim=lambda: pytest.fail("a failed capacity read must not prepare the claim"),
+    )
+    assert not result.claimed and result.reason == "claim_contention_deferred"
+    assert not tracker.locks and not tracker.comments
 
 
 def test_ci_wait_slot_does_not_change_factory_concurrency(tmp_path, slots):

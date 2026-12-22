@@ -269,7 +269,6 @@ _CORE_DESCRIPTOR_DECLARATIONS: Mapping[str, ToolDescriptor] = MappingProxyType({
     "execute": _D(SinkCategory.SHELL_PROCESS, _generic_target, "shell_process"),
     "fetch_channel_history": _D(sink_target_extractor=_channel_target),
     "fetch_url": _D(SinkCategory.NETWORK, _url_target, "network", FetchAuthorizationKind.FETCH_URL, _N, sink_payload_extractor=_argument_payload("url")),
-    "handoff_public_action": _D(result_origin=_N),
     "hands_edit": _D(SinkCategory.EXTERNAL_MCP, _generic_target, "client_provider", sink_payload_extractor=_string_leaf_payload),
     "hands_python": _D(SinkCategory.SHELL_PROCESS, _generic_target, "shell_process"),
     "hands_request_scope": _D(result_origin=_N),

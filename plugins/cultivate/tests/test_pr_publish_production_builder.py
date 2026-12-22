@@ -9,6 +9,11 @@ import pytest
 from mimir_cultivate import server
 from mimir_cultivate.worklink import compute, pr_publish
 from mimir_cultivate.worklink.backends.base import LaunchHandle, SessionOutcome, WorkOrder
+from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+from mimir_cultivate.worklink.worker_client import WorkerClient
+
+
+_COMPLETE = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["repair"], "pending_work": []}'
 
 
 @pytest.fixture
@@ -47,14 +52,17 @@ def production_builder(tmp_path, monkeypatch, prepared):
         server, "controller_identity_now", lambda: {"mode": "source", "source_commit": "a" * 40},
     )
 
-    def wire_builder(*wait_outcomes):
+    def wire_builder(*wait_outcomes, release_outcomes=()):
         outcomes = iter(wait_outcomes)
+        releases = iter(release_outcomes)
         # Record the backends used for builds; the registry also creates an unused one.
         builds = []
 
-        class RecordingDaemonCompute:
+        class RecordingDaemonCompute(compute.OpenCodeDaemonComputeBackend):
             def __init__(self, *, report_home=None):
-                self.handle = LaunchHandle("opencode_daemon", "builder")
+                super().__init__(report_home=report_home)
+                self.handle = LaunchHandle("opencode_daemon", "ses_builder", opencode_session_id="ses_builder",
+                                           launch_generation="daemon-generation")
                 self.calls = []
 
             async def launch(self, spec):
@@ -69,9 +77,18 @@ def production_builder(tmp_path, monkeypatch, prepared):
                     raise outcome
                 return outcome
 
-            async def cleanup(self, handle):
-                self.calls.append(("cleanup", handle))
+        async def release(client, operation, payload):
+            # Stub just the RPC; the builder still runs real cleanup and parses its diagnostic.
+            build = builds[-1]
+            assert client is build._client
+            assert operation == "session_release"
+            build.calls.append((operation, payload["opencode_session_id"]))
+            outcome = next(releases, {"released": True})
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
+        monkeypatch.setattr(WorkerClient, "_session_rpc", release)
         monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", RecordingDaemonCompute)
         runtime, _, _, _ = pr_publish.production_runtime(tmp_path / "home", repo)
         return runtime.builder, builds
@@ -81,11 +98,10 @@ def production_builder(tmp_path, monkeypatch, prepared):
 
 @pytest.mark.asyncio
 async def test_production_builder_interprets_completion_with_fresh_compute(production_builder, prepared):
-    signal = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["repair"], "pending_work": []}'
     # Both sessions succeeded; only one reported builder completion.
     builder, builds = production_builder(
         compute.ComputeResult(
-            0, signal, "", session_outcome=SessionOutcome("ses_complete", "succeeded", stdout=signal),
+            0, _COMPLETE, "", session_outcome=SessionOutcome("ses_complete", "succeeded", stdout=_COMPLETE),
         ),
         compute.ComputeResult(0, "", "", session_outcome=SessionOutcome("ses_incomplete", "succeeded")),
     )
@@ -99,7 +115,7 @@ async def test_production_builder_interprets_completion_with_fresh_compute(produ
         assert build.calls == [
             ("launch", prepared.spec),
             ("wait", build.handle, prepared.spec.timeout_s),
-            ("cleanup", build.handle),
+            ("session_release", build.handle.identifier),
         ]
 
 
@@ -116,5 +132,31 @@ async def test_production_builder_cleans_up_when_wait_raises(production_builder,
     assert build.calls == [
         ("launch", prepared.spec),
         ("wait", build.handle, prepared.spec.timeout_s),
-        ("cleanup", build.handle),
+        ("session_release", build.handle.identifier),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["timeout_once", "timeout_twice", "unexpected_cleanup_error"])
+async def test_production_builder_handles_session_release_failure(production_builder, prepared, fault):
+    timeout = SessionOperationError("session_release", "TimeoutExpired", "executor helper timed out")
+    releases = {
+        "timeout_once": ({"session_failure": timeout.evidence()}, {"released": True}),
+        "timeout_twice": ({"session_failure": timeout.evidence()},) * 2,
+        "unexpected_cleanup_error": (TypeError("unexpected release failure"),),
+    }
+    builder, builds = production_builder(
+        compute.ComputeResult(
+            0, _COMPLETE, "", session_outcome=SessionOutcome("ses_builder", "succeeded", stdout=_COMPLETE),
+        ),
+        release_outcomes=releases[fault],
+    )
+
+    if fault == "timeout_once":
+        assert await builder(prepared) is True
+    else:
+        with pytest.raises(compute.ComputeCleanupError) as raised:
+            await builder(prepared)
+        assert raised.value.handle == builds[0].handle
+    [build] = builds
+    assert build.calls[2:] == [("session_release", build.handle.identifier)] * len(releases[fault])
