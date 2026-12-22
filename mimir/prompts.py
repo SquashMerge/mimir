@@ -428,9 +428,9 @@ def build_turn_prompt(
         (stable_sections if stable else sections).append(rendered)
         section_sizes[label] = len(rendered)
 
-    def _add_plugins(section: str) -> None:
+    def _add_plugins(section: str, *, stable: bool = False) -> None:
         for name, body in (plugin_blocks or {}).get(section, ()):
-            _add_labeled(f"Plugin: {name}", body)
+            _add_labeled(f"Plugin: {name}", body, stable=stable)
 
     if turn_scratch_path:
         _add_labeled(
@@ -665,6 +665,11 @@ def build_turn_prompt(
     # truncation cannot cut them. The poller emits the event-specific brief.
     if uses_github_activity_brief(event):
         brief = _GITHUB_ACTIVITY_BRIEF
+        if (plugin_blocks or {}).get("github_review_exceptions"):
+            brief += (
+                "\n\nThe default approval rule above and in the review playbook applies unless "
+                "a PR-specific approval exception below applies to the PR you are reviewing."
+            )
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
@@ -694,6 +699,7 @@ def build_turn_prompt(
                 "test legs must pass at the exact merge commit before pushing."
             )
         _add_labeled("GitHub activity brief", brief, stable=True)
+        _add_plugins("github_review_exceptions", stable=True)
     elif auto_skill_block:
         skill_name, skill_body = auto_skill_block
         _add_labeled(f"Skill: {skill_name}", skill_body, stable=True)

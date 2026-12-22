@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1358,6 +1359,139 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     assert await case.drain() is None and len(case.provider.posted) == 2
 
 
+def _queue_replacement_repair(case):
+    second = replace(case.order, order_id="delivery-2", head_oid=case.provider.head(),
+                     base_oid=case.provider.base_tip(_SLUG, case.order.base_ref))
+    assert ownership.admit_or_attach(
+        case.home, _SLUG, second.pr_number, head_repo=_SLUG, head_ref=second.head_ref,
+        delivery_id=second.order_id, order=asdict(second), expires=int(time.time()) + 3600,
+    ) == "queued"
+
+
+def _mirror_refs(mirror, kind):
+    return dict(line.split() for line in _sh(
+        mirror, "for-each-ref", "--format=%(refname) %(objectname)", f"refs/worklink/pr/31/{kind}-*",
+    ).splitlines())
+
+
+def _keep_first_candidate_only_under_legacy_ref(case):
+    from mimir_cultivate.worklink.pr_publish import mirror_path
+
+    mirror = mirror_path(case.home, _SLUG)
+    [(ref, candidate)] = _mirror_refs(mirror, "candidate").items()
+    assert candidate == case.row()["cas"]["candidate"]
+    _sh(mirror, "update-ref", "refs/worklink/pr/31/candidate-11", candidate)
+    _sh(mirror, "update-ref", "-d", ref, candidate)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_second_order_merges_on_first_launch(publish_case):
+    from mimir_cultivate.worklink.pr_publish import mirror_path
+
+    case = publish_case
+    first_base = _advance_base(case)
+    case.builder.hook = lambda *_: False  # Settle the first order after its clean merge.
+    assert await case.drain() == "refused:builder_incomplete"
+    assert (case.row()["phase"], case.row()["launch_generation"]) == ("terminal", 1)
+    mirror = mirror_path(case.home, _SLUG)
+    first_refs = _mirror_refs(mirror, "merged")
+    [(first_ref, first_merge)] = first_refs.items()
+    assert _sh(mirror, "show", "-s", "--format=%P", first_merge).split() == [case.reviewed, first_base]
+
+    second_base = _advance_base(case, "later.txt")
+    _queue_replacement_repair(case)
+    assert await case.drain() == "refused:builder_incomplete"
+    assert case.row()["launch_generation"] == 1
+    [first, second] = case.builds
+    assert first.spec.attempt == second.spec.attempt == 11
+    assert first.spec.local_checkout != second.spec.local_checkout
+    refs = _mirror_refs(mirror, "merged")
+    assert refs.pop(first_ref) == first_merge
+    [second_merge] = refs.values()
+    assert _sh(mirror, "show", "-s", "--format=%P", second_merge).split() == [case.reviewed, second_base]
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_second_order_retains_finished_candidate(publish_case):
+    from mimir_cultivate.worklink.pr_publish import mirror_path
+
+    case = publish_case
+    config = case.home / "repositories.yaml"
+    passing = config.read_text()
+    config.write_text(passing.replace("git rev-parse HEAD", "git rev-parse --verify refs/heads/missing"))
+    assert await case.drain() == "refused:gate_failed"
+    assert (case.row()["phase"], case.row()["launch_generation"]) == ("terminal", 1)
+    mirror = mirror_path(case.home, _SLUG)
+    [(first_ref, first_candidate)] = _mirror_refs(mirror, "candidate").items()
+
+    def build_second(work, prepared):
+        (work / "app.py").write_text("value = 4\n")
+        _sh(work, "commit", "-qam", "Set value to 4")
+        return True
+
+    config.write_text(passing)
+    case.builder.hook = build_second
+    _queue_replacement_repair(case)
+    assert await case.drain() == "parked_ci"
+    assert case.row()["launch_generation"] == 1
+    assert len(case.builds) == 2 and all(build.spec.attempt == 11 for build in case.builds)
+    [first_gate, second_gate] = case.gate.commands
+    assert first_gate[2] == second_gate[2] == 12 and first_gate[0] != second_gate[0]
+    refs = _mirror_refs(mirror, "candidate")
+    assert refs.pop(first_ref) == first_candidate
+    [second_candidate] = refs.values()
+    assert second_candidate == case.provider.head()
+    assert _sh(mirror, "rev-parse", f"{second_candidate}^") == case.reviewed
+    assert _sh(mirror, "show", f"{second_candidate}:app.py") == "value = 4"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_leaves_legacy_refs_intact(publish_case):
+    from mimir_cultivate.worklink.pr_publish import ensure_mirror
+
+    case = publish_case
+    mirror = ensure_mirror(case.runtime, case.order)
+    _sh(case.source, "commit", "--allow-empty", "-qm", "Unpublished work from an earlier order")
+    legacy_commit = _sh(case.source, "rev-parse", "HEAD")
+    legacy_refs = ("refs/worklink/pr/31/merged-1-1", "refs/worklink/pr/31/candidate-11")
+    _sh(case.source, "push", "-q", str(mirror), *(f"{legacy_commit}:{ref}" for ref in legacy_refs))
+    _advance_base(case)
+
+    assert await case.drain() == "parked_ci"
+    assert case.row()["launch_generation"] == 1 and len(case.builds) == 1
+    assert all(_sh(mirror, "rev-parse", ref) == legacy_commit for ref in legacy_refs)
+    assert set(_mirror_refs(mirror, "candidate").values()) == {legacy_commit, case.provider.head()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ref_suffix", "reason"), [
+    ("merged", "controller git push failed"),
+    ("candidate", "controller git push failed while retaining the builder candidate"),
+], ids=["merge", "candidate"])
+async def test_pr_remediation_publish_mirror_refs_are_create_only_and_log_deferral(
+    publish_case, caplog, ref_suffix, reason,
+):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    if ref_suffix == "merged":
+        _advance_base(case)
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    owner_digest = hashlib.sha256(case.row()["owner_id"].encode()).hexdigest()
+    sequence = "1-1" if ref_suffix == "merged" else "11"
+    existing = f"refs/worklink/pr/31/{ref_suffix}-{owner_digest}-{sequence}"
+    # A plain push would accept this fast-forward and replace the existing ref.
+    _sh(case.source, "push", "-q", str(mirror), f"{case.reviewed}:{existing}")
+    with caplog.at_level("WARNING", logger=pr_publish.log.name):
+        outcome = await case.drain()
+    assert _sh(mirror, "rev-parse", existing) == case.reviewed
+    assert outcome == "deferred"
+    assert (case.row()["phase"], case.row()["launch_generation"], case.row()["charged"]) == ("queued", 1, 0)
+    [record] = [record for record in caplog.records if record.name == pr_publish.log.name]
+    assert record.getMessage() == f"PR remediation deferred for {_SLUG}#31 (generation 1): {reason}"
+    assert record.exc_info is None
+
+
 def _queue_second_pr(case, monkeypatch):
     second = replace(case.order, order_id="delivery-2", pr_number=32, head_ref="refs/heads/fix/second")
     _sh(case.origin, "update-ref", second.head_ref, second.head_oid)
@@ -1410,8 +1544,12 @@ async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, 
     denied = []
 
     def unlink_as_actor(name, *, dir_fd=None):
+        nonlocal cache
         if (cache is not None and dir_fd is not None and name.endswith(".pyc")
                 and threading.get_ident() == controller and os.path.samestat(os.fstat(dir_fd), cache)):
+            # The published checkout has this directory too, and may reuse the
+            # builder's inode once the executor has removed it.
+            cache = None
             denied.append(name)
             raise PermissionError("the controller cannot unlink inside a worker's 2755 directory")
         unlink(name, dir_fd=dir_fd)
@@ -1668,15 +1806,14 @@ async def test_pr_remediation_drain_continues_after_retire_failure(publish_case,
 
     assert await case.drain() == "refused:builder_incomplete"
     assert [built.work_order.issue_id for built in case.builds] == [case.order.pr_number, second.pr_number]
+    row = case.row()
     expected = {"refused": "checkout_retire_failed"}
     if captured:
-        checkout = case.builds[0].spec.pr_remediation_checkout
-        ref = f"refs/worklink/pr/{checkout.issue_id}/candidate-{checkout.attempt}"
+        ref = row["result"]["candidate_ref"]
         mirror = mirror_path(case.home, _SLUG)
         assert _sh(mirror, "show", f"{ref}:app.py") == "value = 3"
         assert any(ref in comment for comment in case.provider.posted)
         expected["candidate_ref"] = ref
-    row = case.row()
     assert (row["phase"], row["slot"], row["result"]) == ("terminal", False, expected)
     ledger = ownership.read_pr_ledger(case.home)
     assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
@@ -1733,9 +1870,10 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
 
         monkeypatch.setattr(ExactPRCheckout, "retire", fail_rebuild_retire)
         assert await case.drain() == "refused:checkout_retire_failed"
-        first, _rebuild = case.builds
-        ref = f"refs/worklink/pr/{case.order.pr_number}/candidate-{first.spec.pr_remediation_checkout.attempt}"
-        assert case.row()["result"] == {"refused": "checkout_retire_failed", "candidate_ref": ref}
+        assert len(case.builds) == 2
+        result = case.row()["result"]
+        ref = result["candidate_ref"]
+        assert result["refused"] == "checkout_retire_failed"
         assert _sh(mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 3"
         assert not case.pushes
         return
@@ -3431,6 +3569,8 @@ async def test_pr_remediation_publish_resend_is_a_compare_and_swap(publish_case,
 
         monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
     assert await case.drain() == "publishing"
+    if kind == "push":
+        _keep_first_candidate_only_under_legacy_ref(case)
     case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
     assert await case.drain() is None  # The resend is refused by the CAS: still unresolved here.
     assert case.row()["phase"] == "publishing"
@@ -3506,6 +3646,8 @@ async def test_pr_remediation_publish_resend_revalidates_a_moved_base(publish_ca
         github = _UpdateBranch(case, monkeypatch, "unknown" if order_type == "update_branch_unknown" else "late")
     sends = _unknown_first_push(case, monkeypatch)
     assert await case.drain() == "publishing"
+    if order_type == "repair":
+        _keep_first_candidate_only_under_legacy_ref(case)
     gated = case.row()["cas"]
     if github is not None:
         github.mode = "apply"  # Any further request would be applied, merging GitHub's current base.
@@ -3561,6 +3703,7 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
     }.get(when, safe_git.ExistingPRPushCode.PUSH_FAILED if when.startswith("after_an_unknown") else None)
     sends = _unknown_first_push(case, monkeypatch, resend_code=later)
     assert await case.drain() == "publishing"
+    _keep_first_candidate_only_under_legacy_ref(case)
     record = case.row()["cas"]
     stale = record["candidate"]
     tip = _advance_base(case, "later.txt", "later\n")
@@ -3672,9 +3815,9 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_c
     assert await case.drain() == "refused:checkout_retire_failed"
     row = case.row()
     assert (row["phase"], row["ci"]["head"], row["result"]["published"]) == ("parked_ci", prior, prior)
-    checkout = case.builds[-1].spec.pr_remediation_checkout
-    ref = f"refs/worklink/pr/{checkout.issue_id}/candidate-{checkout.attempt}"
-    assert row["cas"]["checkout_retirement"] == {"refused": "checkout_retire_failed", "candidate_ref": ref}
+    retirement = row["cas"]["checkout_retirement"]
+    ref = retirement["candidate_ref"]
+    assert retirement["refused"] == "checkout_retire_failed"
     assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 5"
     assert sends == [prior]
 
@@ -4333,3 +4476,37 @@ def test_pr_remediation_publish_provider_reads_the_live_base_tip(monkeypatch):
     assert provider.base_tip(_SLUG, "refs/heads/tag-like") is None
     assert provider.base_tip(_SLUG, "refs/heads/missing") is None
     assert provider.base_tip(_SLUG, "main") is None and len(calls) == 3
+
+
+def _leave_legacy_gate_checkouts(case, *sequences):
+    """Checkouts an order from before the owner-scoped paths never retired."""
+    from mimir_cultivate.worklink.checkout import create_pr_gate_checkout
+
+    tree = _sh(case.source, "rev-parse", f"{case.reviewed}^{{tree}}")
+    return [create_pr_gate_checkout(case.source, repo_slug=_SLUG, pr_number=31, gate_sequence=sequence,
+                                    candidate_oid=case.reviewed, candidate_tree=tree) for sequence in sequences]
+
+
+@pytest.mark.asyncio
+async def test_publish_ignores_legacy_checkouts(publish_case):
+    case = publish_case
+    legacy = _leave_legacy_gate_checkouts(case, 11, 12, 13)
+    assert await case.drain() == "parked_ci"
+    assert (case.row()["launch_generation"], case.row()["charged"], len(case.builds)) == (1, 0, 1)
+    for checkout in legacy:
+        checkout.verify()
+
+
+@pytest.mark.asyncio
+async def test_resend_ignores_legacy_checkouts(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    legacy = _leave_legacy_gate_checkouts(case, 11, 12, 13)
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None
+    assert case.row()["phase"] == "parked_ci" and len(sends) == 2 and len(case.builds) == 1
+    for checkout in legacy:
+        checkout.verify()

@@ -209,6 +209,9 @@ def add_argparse(
         ),
     )
     run_p.add_argument(
+        "--reconcile-admission-timeout", action="store_true", help=argparse.SUPPRESS,
+    )
+    run_p.add_argument(
         "--autonomous",
         action="store_true",
         help=(
@@ -404,12 +407,13 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         # deterministic Chainlink/git state transition.
         pass
     try:
-        if args.reattach:
+        if args.reattach or args.reconcile_admission_timeout:
             result = run_worklink_reattach(
                 home=home,
                 repo=repo,
                 issue_id=args.issue_id,
                 autonomous=args.autonomous,
+                admission_timeout_only=args.reconcile_admission_timeout,
             )
         else:
             result = run_worklink(
