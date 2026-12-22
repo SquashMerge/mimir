@@ -27,6 +27,15 @@ CORE_COMMANDS = frozenset({
 })
 
 
+def test_top_level_help_describes_deepagents_runtime(monkeypatch, capsys):
+    monkeypatch.delenv("MIMIR_PLUGINS", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Memory-centric agent harness built on deepagents (LangGraph)." in help_text
+
+
 def test_closed_core_parser_dispatch_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every core parser has its own handler and no core dispatch chain remains."""
     from mimir.plugins.cli_registry import CommandRegistry

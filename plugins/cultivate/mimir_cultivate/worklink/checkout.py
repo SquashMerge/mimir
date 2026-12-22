@@ -130,21 +130,7 @@ class ExactPRCheckout(CheckoutLease):
             return self._open_at(parent)
 
     def _open_at(self, parent: int) -> int:
-        identities = get_identities()
-        fd = os.open(self.path.name, _DIRECTORY_FLAGS, dir_fd=parent)
-        try:
-            observed = os.fstat(fd)
-            if (
-                (observed.st_dev, observed.st_ino) != (self.device, self.inode)
-                or (observed.st_uid, observed.st_gid) != (identities.mimir_uid, identities.worklink_gid)
-                or stat.S_IMODE(observed.st_mode) != 0o2770
-            ):
-                raise RuntimeError("exact PR checkout identity, ownership or mode changed")
-            _assert_pr_worker_access(fd, required=0o7)
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
+        return _open_pr_allocation(parent, self.path.name, (self.device, self.inode))
 
     def verify(self, *, projection: PREvidenceProjection | None = None) -> None:
         """Compare with the clean, exact tree sealed before granting worker access.
@@ -169,8 +155,27 @@ class ExactPRCheckout(CheckoutLease):
             fd = self._open_at(parent)
             try:
                 _pr_rmtree(parent, self.path.name)
+            except PermissionError:
+                if not self.remediation:
+                    raise
+                # The controller cannot unlink inside worker-private directories.
+                # Keep the original parent and checkout pinned for the executor.
+                from .worker_client import WorkerClient
+
+                WorkerClient.for_path_checkout(
+                    self.path, issue_id=self.issue_id, attempt=self.attempt, run_uid=get_identities().worklink_uid,
+                ).delete_attempt(exact_pr_fds=(parent, fd))
             finally:
                 os.close(fd)
+
+    def retired(self) -> bool:
+        """Whether nothing is left at this path, observed under its original parent."""
+        with _pr_parent(self.path, expected=self.boundary) as (parent, _):
+            try:
+                os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            return False
 
     def remove_evidence(self, projection: PREvidenceProjection | None) -> None:
         if not self.remediation:
@@ -294,6 +299,24 @@ def _pr_parent(
         yield fd, tuple(chain)
     finally:
         os.close(fd)
+
+
+def _open_pr_allocation(parent: int, name: str, expected: tuple[int, int]) -> int:
+    identities = get_identities()
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+    try:
+        observed = os.fstat(fd)
+        if (
+            (observed.st_dev, observed.st_ino) != expected
+            or (observed.st_uid, observed.st_gid) != (identities.mimir_uid, identities.worklink_gid)
+            or stat.S_IMODE(observed.st_mode) != 0o2770
+        ):
+            raise RuntimeError("exact PR checkout identity, ownership or mode changed")
+        _assert_pr_worker_access(fd, required=0o7)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _pr_rmtree(parent: int, name: str) -> None:

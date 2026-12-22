@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import errno
 import importlib.util
 import json
@@ -285,8 +286,8 @@ def _acquire_slot1(module, lease: Path, stale: float = 600, interval: float = 1)
     return held.held.pop(lease.absolute())
 
 
-def _helper():
-    spec = importlib.util.spec_from_file_location("heavy_run_under_test", SCRIPT.with_suffix(".py"))
+def _helper(path: Path = SCRIPT.with_suffix(".py")):
+    spec = importlib.util.spec_from_file_location("heavy_run_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1305,9 +1306,9 @@ def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, sta
     assert done.exists() and not ticket.exists()
 
 
-def _legacy_lease(path: Path, tier: str, role: str) -> None:
+def _legacy_lease(path: Path, tier: str, role: str, **metadata: str | int) -> None:
     path.mkdir()
-    (path / "owner").write_text(json.dumps({"tier": tier, "role": role}))
+    (path / "owner").write_text(json.dumps({"tier": tier, "role": role, **metadata}))
     (path / "heartbeat").write_text("1\n")
 
 
@@ -1382,9 +1383,12 @@ def test_a_large_waiter_gives_back_its_reservation_when_a_ticket_lands_ahead(tmp
         rounds.append(seconds)
         if len(rounds) == 5:
             assert slot2.is_dir()
+            ticket, = _tickets(queue)
+            assert (ticket / "wait_reason").read_text().strip() == "large_capturing:1/2"
             _legacy_lease(inserted, "large", "ticket")  # Published late, below ours.
         if len(rounds) == 10:
             assert not slot2.exists(), "a non-head waiter kept its reserved slot"
+            assert not list(queue.glob("*/wait_reason"))
         if len(rounds) == 15:
             shutil.rmtree(inserted)
             shutil.rmtree(slot1)
@@ -1448,6 +1452,351 @@ def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
 
 def _tickets(queue: Path) -> list[Path]:
     return sorted(path for path in queue.glob("*") if path.name.isdigit())
+
+
+def test_host_memory_wait_keeps_small_fifo_position_and_heartbeat(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 24.9)
+    queue = _slot(tmp_path, "small.queue")
+    first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
+    second_in = tmp_path / "second-in"
+    options = dict(MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25", MIMIR_HEAVY_SMALL_SLOTS="1")
+    first = start(sys.executable, "-c", _marking_payload(first_in, first_go),
+                  script=SMALL_SCRIPT, **options)
+    head = queue / "000000000001"
+    reason = head / "wait_reason"
+    _wait(lambda: reason.exists() or first_in.exists())
+    assert not first_in.exists() and reason.read_text().strip() == "host_memory"
+    assert not _slot(tmp_path, "small.lease").exists()
+
+    second = start("touch", str(second_in), script=SMALL_SCRIPT, **options)
+    _wait(lambda: len(_tickets(queue)) == 2 or second_in.exists())
+    assert _tickets(queue)[0] == head and len(_tickets(queue)) == 2
+    follower = _tickets(queue)[1]
+    follower_beat = follower / "heartbeat"
+    head_beat = head / "heartbeat"
+    beat = int(head_beat.read_text())
+    _wait(lambda: follower_beat.exists() and int(follower_beat.read_text()) > 0
+          and int(head_beat.read_text()) > beat)
+    assert not (follower / "wait_reason").exists()
+    assert not first_in.exists() and not second_in.exists()
+
+    module._write_host_memory(snapshot, 25)  # Exactly at the floor admits.
+    _wait(lambda: first_in.exists() or second_in.exists())
+    assert first_in.exists() and not second_in.exists()
+    assert not head.exists()
+    first_go.touch()
+    assert first.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert second.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert second_in.exists() and not _tickets(queue)
+    records = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
+    by_cmd = {record["cmd"]: record for record in records}
+    memory_waiter = by_cmd[Path(sys.executable).name]
+    assert memory_waiter["wait_reason"] == "host_memory" and memory_waiter["wait_s"] > 0
+    assert memory_waiter["cap_killed"] is False
+    assert "wait_reason" not in by_cmd["touch"]
+
+
+def test_host_memory_reason_clears_when_only_the_slot_is_blocking(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 25)
+    options = dict(MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25", MIMIR_HEAVY_SMALL_SLOTS="1")
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go),
+                   script=SMALL_SCRIPT, **options)
+    _wait(held_in.exists)
+    module._write_host_memory(snapshot, 20)
+    waited_in = tmp_path / "waited-in"
+    waiter = start("touch", str(waited_in), script=SMALL_SCRIPT, **options)
+    reason = _slot(tmp_path, "small.queue") / "000000000001" / "wait_reason"
+    _wait(reason.exists)
+
+    module._write_host_memory(snapshot, 26)
+    _wait(lambda: not reason.exists())
+    assert reason.parent.is_dir() and not waited_in.exists()
+    held_go.touch()
+    assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert waiter.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert waited_in.exists()
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale", "unreadable"])
+def test_host_memory_snapshot_failure_admits_a_small_job(tmp_path: Path, fault: str) -> None:
+    snapshot = _slot(tmp_path, "hostmem")
+    if fault == "stale":
+        snapshot.write_text(json.dumps({"time": time.time() - 61, "free_gib": 1,
+                                        "source": "macos-memory-pressure"}))
+    elif fault == "unreadable":
+        snapshot.write_text("{")
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="3")
+    assert result.returncode == 0, result.stderr
+    assert f"host memory snapshot {fault}" in result.stderr
+    assert "wait_reason" not in json.loads(_slot(tmp_path, "metrics").read_text())
+
+
+def test_host_memory_snapshot_failure_is_logged_once_per_job(tmp_path: Path, capsys) -> None:
+    gate = _helper().SmallMemoryGate(str(tmp_path / "heavy.lock"), 25)
+    assert not gate.blocked()
+    assert not gate.blocked()
+    assert capsys.readouterr().err.count("host memory snapshot missing") == 1
+    assert not gate.waited
+
+
+@pytest.mark.parametrize("free_gib, blocked", [(24.9, True), (25, False)])
+def test_host_memory_gate_blocks_strictly_below_the_floor(tmp_path: Path, free_gib, blocked) -> None:
+    module = _helper()
+    gate = module.SmallMemoryGate(str(tmp_path / "heavy.lock"), 25)
+    module._write_host_memory(gate.path, free_gib)
+    assert gate.blocked() is blocked
+    assert gate.waited is blocked
+
+
+def test_host_memory_wait_reason_write_failure_does_not_abort_acquisition(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    gate = module.SmallMemoryGate(base, 25)
+    module._write_host_memory(gate.path, 1)
+    real_write = module._write
+
+    def write(fd, name, value):
+        if name == "wait_reason":
+            raise PermissionError("cannot publish reason")
+        real_write(fd, name, value)
+
+    def recover(_seconds):
+        module._write_host_memory(gate.path, 25)
+
+    monkeypatch.setattr(module, "_write", write)
+    _patch_lease_clock(module, monkeypatch, recover)
+    hb = module.Heartbeat()
+    try:
+        assert module._acquire_small(base, 1, 600, 0.03, hb, gate)
+        assert gate.waited and list(hb.held) == [_slot(tmp_path, "small.lease")]
+    finally:
+        for path, fd in hb.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("threshold", [None, "0"])
+@pytest.mark.parametrize("has_snapshot", [False, True])
+def test_host_memory_gate_is_off_at_zero_or_unset(tmp_path: Path, threshold, has_snapshot) -> None:
+    if has_snapshot:
+        _helper()._write_host_memory(_slot(tmp_path, "hostmem"), 0)
+    options = {} if threshold is None else {"MIMIR_HEAVY_SMALL_MIN_FREE_GIB": threshold}
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_TIMEOUT="3", **options)
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    assert "wait_reason" not in json.loads(_slot(tmp_path, "metrics").read_text())
+
+
+def test_host_memory_gate_is_ignored_without_a_lease(tmp_path: Path) -> None:
+    result = _run(tmp_path, "true", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_FILE="",
+                  MIMIR_HEAVY_SMALL_MIN_FREE_GIB="not-used")
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("tier", ["medium", "large"])
+def test_host_memory_gate_does_not_apply_to_main_lanes(tmp_path: Path, tier: str) -> None:
+    _helper()._write_host_memory(_slot(tmp_path, "hostmem"), 1)
+    result = _run(tmp_path, "true", MIMIR_HEAVY_TIER=tier, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="3")
+    assert result.returncode == 0 and "host memory" not in result.stderr, result
+    record = json.loads(_slot(tmp_path, "metrics").read_text())
+    assert record["tier"] == tier and "wait_reason" not in record
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({}, (1, "")),
+    ({"time": 940}, (1, "")),  # Exactly 60 seconds old.
+    ({"time": 939.9}, (None, "stale or clock-skewed")),
+    ({"time": 1005}, (1, "")),
+    ({"time": 1005.1}, (None, "stale or clock-skewed")),
+    ({"time": True}, (None, "invalid")),
+    ({"time": float("nan")}, (None, "stale or clock-skewed")),
+    ({"time": 10 ** 310}, (None, "unreadable")),
+    ({"free_gib": True}, (None, "invalid")),
+    ({"free_gib": "1"}, (None, "invalid")),
+    ({"free_gib": -0.1}, (None, "invalid")),
+    ({"free_gib": float("inf")}, (None, "invalid")),
+    ({"source": "vm"}, (None, "invalid")),
+])
+def test_host_memory_snapshot_requires_a_valid_fresh_reading(
+    tmp_path: Path, monkeypatch, changes: dict, expected: tuple,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 1000.0))
+    snapshot = _slot(tmp_path, "hostmem")
+    snapshot.write_text(json.dumps({"time": 1000, "free_gib": 1,
+                                    "source": "macos-memory-pressure", **changes}))
+    assert module._read_host_memory(snapshot) == expected
+
+
+@pytest.mark.parametrize("size, expected", [(1024, (1, "")), (1025, (None, "unreadable"))])
+def test_host_memory_snapshot_caps_even_valid_json(tmp_path: Path, size: int, expected: tuple) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 1)
+    snapshot.write_bytes(snapshot.read_bytes().ljust(size))
+    assert module._read_host_memory(snapshot) == expected
+
+
+def test_host_memory_snapshot_does_not_follow_a_symlink(tmp_path: Path) -> None:
+    module = _helper()
+    target = tmp_path / "other"
+    module._write_host_memory(target, 1)
+    snapshot = _slot(tmp_path, "hostmem")
+    snapshot.symlink_to(target)
+    assert module._read_host_memory(snapshot) == (None, "unreadable")
+
+
+def test_host_memory_snapshot_never_waits_on_or_reads_a_fifo(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    record = tmp_path / "record"
+    module._write_host_memory(record, 1)
+    os.mkfifo(snapshot)
+    # Leave a valid reading buffered so accepting a non-regular file is visible.
+    reader = os.open(snapshot, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        snapshot.write_bytes(record.read_bytes())
+        real_open = os.open
+
+        def nonblocking_open(path, flags):
+            assert flags & os.O_NONBLOCK
+            return real_open(path, flags)
+
+        monkeypatch.setattr(module.os, "open", nonblocking_open)
+        assert module._read_host_memory(snapshot) == (None, "unreadable")
+    finally:
+        os.close(reader)
+
+
+@pytest.mark.parametrize("replace_fails", [False, True])
+def test_host_memory_snapshot_is_atomically_replaced(tmp_path: Path, monkeypatch, replace_fails) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 26)
+    old = snapshot.read_bytes()
+    real_replace = os.replace
+    staged_paths = []
+
+    def inspect_staging(source, target):
+        staged = Path(source)
+        staged_paths.append(staged)
+        assert staged != snapshot and staged.parent == snapshot.parent
+        assert target == snapshot and snapshot.read_bytes() == old
+        assert json.loads(staged.read_text())["free_gib"] == 9.5
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o644
+        if replace_fails:
+            raise PermissionError("replacement denied")
+        real_replace(source, target)
+
+    monkeypatch.setattr(module.os, "replace", inspect_staging)
+    previous = os.umask(0o077)
+    try:
+        if replace_fails:
+            with pytest.raises(PermissionError):
+                module._write_host_memory(snapshot, 9.5)
+            assert snapshot.read_bytes() == old
+        else:
+            module._write_host_memory(snapshot, 9.5)
+            assert module._read_host_memory(snapshot) == (9.5, "")
+    finally:
+        os.umask(previous)
+    assert len(staged_paths) == 1 and not staged_paths[0].exists()
+
+
+@pytest.mark.parametrize("total, pressure, expected", [
+    (b"68719476736\n", b"System-wide memory free percentage: 50%\n", 32),
+    (b"68719476736\n", b"System-wide memory free percentage: 100%\n", 64),
+    (b"68719476736\n", b"System-wide memory free percentage: 101%\n", None),
+    (b"68719476736\n", b"unexpected output", None),
+    (b"0\n", b"System-wide memory free percentage: 50%\n", None),
+])
+def test_host_memory_publisher_measures_macos_free_gib(monkeypatch, total, pressure, expected) -> None:
+    module = _helper()
+    commands = {("/usr/sbin/sysctl", "-n", "hw.memsize"): total,
+                ("/usr/bin/memory_pressure",): pressure}
+
+    def output(command, *, stderr, timeout):
+        assert timeout == 2
+        return commands.pop(tuple(command))
+
+    monkeypatch.setattr(module.subprocess, "check_output", output)
+    if expected is None:
+        with pytest.raises(ValueError, match="invalid macOS memory reading"):
+            module._macos_free_gib()
+    else:
+        assert module._macos_free_gib() == expected
+    assert not commands
+
+
+def test_host_memory_publisher_retries_without_overwriting_last_sample(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    snapshot = _slot(tmp_path, "hostmem")
+    readings = iter([10, None, None, 30, None])
+    observed = []
+
+    def sample():
+        reading = next(readings)
+        if reading is None:
+            raise subprocess.TimeoutExpired("memory_pressure", 2)
+        return reading
+
+    def sleep(seconds):
+        assert seconds == 5
+        observed.append(json.loads(snapshot.read_text())["free_gib"])
+
+    monkeypatch.setattr(module, "_macos_free_gib", sample)
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, sleep=sleep))
+    with pytest.raises(StopIteration):
+        module._publish_host_memory()
+    assert observed == [10, 10, 10, 30, 30]
+    assert capsys.readouterr().err.count("cannot refresh host memory snapshot") == 2
+
+
+@pytest.mark.parametrize("platform, base, error", [
+    ("linux", "/would-be-a-lock", "requires the macOS host"),
+    ("darwin", "", "requires MIMIR_HEAVY_LOCK_FILE"),
+])
+def test_host_memory_publisher_requires_macos_and_a_shared_base(
+    monkeypatch, platform, base, error,
+) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", base)
+    monkeypatch.setattr(module, "_macos_free_gib", lambda: pytest.fail("tried to sample memory"))
+    with pytest.raises(ValueError, match=error):
+        module._publish_host_memory()
+
+
+def test_host_memory_publisher_entry_point_needs_no_lease(tmp_path: Path) -> None:
+    result = _run(tmp_path, "--publish-host-memory", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_LOCK_FILE="", MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 1, result
+    assert "host memory publisher requires" in result.stderr
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+def test_host_memory_publisher_does_not_run_under_the_lease_timeout(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\n[ "$2" = --publish-host-memory ]\n')
+    python.chmod(0o755)
+    result = _run(tmp_path, "--publish-host-memory", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_PYTHON=str(python), MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 0, result
+    assert not _slot(tmp_path, "small.queue").exists()
 
 
 def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
@@ -1778,6 +2127,7 @@ def test_small_non_pytest_job_can_run_with_ambient_xdist_defaults(tmp_path: Path
 @pytest.mark.parametrize("name,value", [
     ("MIMIR_HEAVY_SMALL_SLOTS", "0"), ("MIMIR_HEAVY_SMALL_MAX_S", "nan"),
     ("MIMIR_HEAVY_SMALL_MAX_S", "0"), ("MIMIR_HEAVY_SMALL_GRACE_S", "inf"),
+    ("MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "-1"), ("MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "1.5"),
 ])
 def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: str) -> None:
     result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')", script=SMALL_SCRIPT,
@@ -1790,7 +2140,7 @@ def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypat
     module = _helper()
     monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
-    monkeypatch.setattr(module, "_relay_run", lambda command: pytest.fail("relayed a small job"))
+    monkeypatch.setattr(module, "_relay_run", lambda *args: pytest.fail("relayed a small job"))
     with pytest.raises(ValueError, match="relay does not support the small lane"):
         module.run(["true"])
 
@@ -2176,6 +2526,603 @@ def _published_tier(directory: Path) -> str | None:
         return None
 
 
+def _class_ticket(tmp_path: Path, label: str) -> Path:
+    for ticket in _tickets(_slot(tmp_path, "queue")):
+        try:
+            if json.loads((ticket / "owner").read_text()).get("label") == label:
+                return ticket
+        except FileNotFoundError:
+            continue
+    raise AssertionError(f"no live ticket for {label}")
+
+
+def _class_wait_reported(tmp_path: Path, label: str) -> bool:
+    try:
+        return (_class_ticket(tmp_path, label) / "wait_reason").read_text().strip() == "exclusive_class:rust-lib"
+    except (AssertionError, FileNotFoundError):
+        return False
+
+
+def test_exclusive_class_waits_then_runs_and_reports_wait(tmp_path: Path, start) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    holder, holder_in, holder_go = _hold_job(start, tmp_path, "holder", **tagged, MIMIR_HEAVY_LABEL="holder")
+    _wait(holder_in.exists)
+    owner = json.loads((_lease(tmp_path) / "owner").read_text())
+    assert (owner["tier"], owner["label"], owner["exclusive_class"]) == ("medium", "holder", "rust-lib")
+    waiter, waiter_in, waiter_go = _hold_job(start, tmp_path, "waiter", **tagged, MIMIR_HEAVY_LABEL="waiter")
+    _wait(lambda: _class_wait_reported(tmp_path, "waiter"), seconds=5)
+    ticket = _class_ticket(tmp_path, "waiter")
+    owner = json.loads((ticket / "owner").read_text())
+    assert (owner["tier"], owner["label"], owner["exclusive_class"]) == ("medium", "waiter", "rust-lib")
+    heartbeat = ticket / "heartbeat"
+    seen = int(heartbeat.read_text())
+    _wait(lambda: int(heartbeat.read_text()) > seen)
+    assert not waiter_in.exists() and not _slot(tmp_path, "lease2").exists()
+
+    holder_go.touch()
+    _wait(waiter_in.exists)
+    waiter_go.touch()
+    for child in (holder, waiter):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    metrics = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
+    reasons = {record["label"]: record.get("wait_reason") for record in metrics}
+    assert reasons == {"holder": None, "waiter": "exclusive_class:rust-lib"}
+
+
+@pytest.mark.parametrize("later_class", ["", "rust-other"], ids=["untagged", "different-class"])
+def test_exclusive_class_bypass_preserves_eligible_fifo(tmp_path: Path, start, later_class: str) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", **tagged)
+    _wait(active_in.exists)
+    blocked, blocked_in, blocked_go = _hold_job(start, tmp_path, "blocked", **tagged, MIMIR_HEAVY_LABEL="blocked")
+    _wait(lambda: _class_wait_reported(tmp_path, "blocked"), seconds=5)
+    first_ticket = _class_ticket(tmp_path, "blocked")
+    same, same_in, same_go = _hold_job(start, tmp_path, "same", **tagged, MIMIR_HEAVY_LABEL="same")
+    _wait(lambda: _class_wait_reported(tmp_path, "same"), seconds=5)
+    bypass, bypass_in, bypass_go = _hold_job(
+        start, tmp_path, "bypass", MIMIR_HEAVY_EXCLUSIVE_CLASS=later_class,
+    )
+    _wait(bypass_in.exists, seconds=5)  # Runs beside the active class holder.
+    other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
+    if later_class:
+        assert other_owner["exclusive_class"] == later_class
+    else:
+        assert "exclusive_class" not in other_owner
+    assert not blocked_in.exists()
+    assert _class_ticket(tmp_path, "blocked") == first_ticket
+
+    queue = _slot(tmp_path, "queue")
+    later = _hold_job(start, tmp_path, "later")
+    _wait(lambda: len(_tickets(queue)) == 3)
+    last = _hold_job(start, tmp_path, "last")
+    _wait(lambda: len(_tickets(queue)) == 4)
+    assert _tickets(queue)[0] == first_ticket
+    active_go.touch()
+    _wait(blocked_in.exists, seconds=5)
+    assert not same_in.exists() and not later[1].exists() and not last[1].exists()
+    bypass_go.touch()
+    _wait(later[1].exists, seconds=5)
+    assert not last[1].exists()
+    later[2].touch()
+    _wait(last[1].exists, seconds=5)
+    blocked_go.touch()
+    _wait(same_in.exists, seconds=5)
+    same_go.touch()
+    last[2].touch()
+    for child in (active, blocked, same, bypass, later[0], last[0]):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def _seed_main_ticket(tmp_path: Path, number: int, tier: str, **metadata: str | int) -> Path:
+    queue = _slot(tmp_path, "queue")
+    queue.mkdir(exist_ok=True)
+    ticket = queue / f"{number:012d}"
+    _legacy_lease(ticket, tier, "ticket", **metadata)
+    return ticket
+
+
+@contextmanager
+def _admit_main(module, tmp_path: Path, monkeypatch, tier: str, *,
+                slots: int = 2, exclusive_class: str | None = None, on_wait=None):
+    """Run the real admission loop with explicit events at each wait."""
+    held = module.Heartbeat()
+    now = 0.0
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+        assert on_wait is not None, f"{tier} waited with a slot available"
+        on_wait()
+
+    try:
+        with monkeypatch.context() as patch:
+            _patch_lease_clock(module, patch, sleep, monotonic=lambda: now)
+            module._acquire(str(tmp_path / "heavy.lock"), tier, 600, 1, held,
+                            slots, exclusive_class=exclusive_class)
+        yield held
+    finally:
+        for path, fd in reversed(held.held.items()):
+            module._release(path, fd)
+            os.close(fd)
+
+
+def test_backfill_replays_the_class_blocked_host_snapshot(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    _legacy_lease(slot1, "medium", "slot1", exclusive_class="rust-lib")
+    blocked = [_seed_main_ticket(tmp_path, n, "medium", exclusive_class="rust-lib")
+               for n in range(1, 6)]
+    large = _seed_main_ticket(tmp_path, 6, "large")
+
+    def sleep(_):
+        pytest.fail("slot 2 sat idle behind the class-blocked waiters and the non-head large")
+
+    _patch_lease_clock(module, monkeypatch, sleep, monotonic=lambda: 0)
+    # run() owns these handlers in production; keep pytest's handlers here.
+    monkeypatch.setattr(module.signal, "signal", lambda *args: None)
+    for name, value in _env(tmp_path, MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_EXCLUSIVE_CLASS="",
+                            MIMIR_HEAVY_MAIN_SLOTS="2", MIMIR_HEAVY_REPORT_FD="").items():
+        monkeypatch.setenv(name, value)
+    payload = ("from pathlib import Path; "
+               f"assert Path({str(slot1)!r}).is_dir() and Path({str(slot2)!r}).is_dir()")
+    assert module.run([sys.executable, "-c", payload]) == 0
+    assert _tickets(_slot(tmp_path, "queue")) == [*blocked, large]
+    metric = json.loads(_slot(tmp_path, "metrics").read_text())
+    assert metric["backfill"] == [ticket.name for ticket in [*blocked, large]]
+
+
+@pytest.mark.parametrize("head_metadata", [{"main_slots": 2}, {}], ids=["two-slot", "legacy"])
+def test_mixed_slots_backfill_respects_each_waiters_capacity(
+    tmp_path: Path, monkeypatch, head_metadata: dict[str, int],
+) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", **head_metadata)
+
+    def two_slot_waits():
+        assert not slot3.exists()
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=two_slot_waits):
+            pytest.fail("a two-slot follower ran without a free slot in its range")
+
+    with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3) as medium:
+        assert list(medium.held) == [slot3]
+        assert medium.backfill == [head.name]
+        assert _tickets(head.parent) == [head]
+        assert json.loads((slot3 / "owner").read_text())["main_slots"] == 3
+
+
+def test_mixed_slots_recheck_counts_reserved_slot_for_earlier_waiters(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1", exclusive_class="rust-lib")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", main_slots=2)
+    earlier = _seed_main_ticket(tmp_path, 2, "medium", main_slots=3, exclusive_class="rust-lib")
+    try_take = module.Lease.try_take
+    class_freed = False
+
+    def take(lease):
+        nonlocal class_freed
+        fd = try_take(lease)
+        if fd is not None and lease.path == slot3 and not class_freed:
+            # The prior class holder finishes, but slot 1 is occupied again.
+            shutil.rmtree(slot1)
+            _legacy_lease(slot1, "medium", "slot1")
+            class_freed = True
+        return fd
+
+    def earlier_runs():
+        assert class_freed and not slot3.exists()
+        with monkeypatch.context() as patch:
+            patch.setattr(module.Queue, "enqueue",
+                          lambda _: (earlier, os.open(earlier, module._DIRECTORY_FLAGS)))
+            with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3,
+                             exclusive_class="rust-lib") as medium:
+                assert list(medium.held) == [slot3]
+                assert medium.backfill == [head.name]
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3, on_wait=earlier_runs) as later:
+        assert list(later.held) == [slot3]
+        assert _tickets(head.parent) == [head]
+
+
+def test_mixed_slots_recheck_releases_higher_slot_when_large_takes_lower_slots(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    module = _helper()
+    slot1, slot2, slot3 = _lease(tmp_path), _slot(tmp_path, "lease2"), _slot(tmp_path, "lease3")
+    _legacy_lease(slot1, "medium", "slot1", exclusive_class="rust-lib")
+    _legacy_lease(slot2, "medium", "slot2")
+    head = _seed_main_ticket(tmp_path, 1, "medium", exclusive_class="rust-lib")
+    large_ticket = _seed_main_ticket(tmp_path, 2, "large")
+    try_take = module.Lease.try_take
+    large_context = ExitStack()
+    large_acquired = False
+
+    def take(lease):
+        nonlocal large_acquired
+        if lease.path == slot3 and not large_acquired:
+            # The medium just saw both lower slots held by mediums. Let the
+            # running mediums and formerly blocked head finish before it claims slot 3.
+            for path in (slot1, slot2, head):
+                shutil.rmtree(path)
+            with monkeypatch.context() as patch:
+                patch.setattr(module.Queue, "enqueue",
+                              lambda _: (large_ticket, os.open(large_ticket, module._DIRECTORY_FLAGS)))
+                large = large_context.enter_context(_admit_main(module, tmp_path, monkeypatch, "large"))
+                large_acquired = True
+            assert set(large.held) == {slot1, slot2}
+            assert not large_ticket.exists()
+        return try_take(lease)
+
+    def wait_for_large():
+        assert large_acquired and not slot3.exists()
+        assert _published_tier(slot1) == _published_tier(slot2) == "large"
+        ticket, = _tickets(head.parent)
+        assert json.loads((ticket / "owner").read_text())["main_slots"] == 3
+        raise module.Interrupted(signal.SIGTERM)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    with large_context:
+        with pytest.raises(module.Interrupted):
+            with _admit_main(module, tmp_path, monkeypatch, "medium", slots=3, on_wait=wait_for_large):
+                pytest.fail("a three-slot medium ran beside an admitted two-slot large")
+
+
+def test_head_large_captures_freed_slots_before_later_mediums(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    _legacy_lease(slot1, "medium", "slot1")
+    _legacy_lease(slot2, "medium", "slot2")
+    capture_reasons = []
+    polls = 0
+
+    def stop_follower():
+        raise module.Interrupted(signal.SIGTERM)
+
+    def poll_large():
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            # Neither running job was pre-empted. Slot 2 becomes free first.
+            assert _published_tier(slot1) == _published_tier(slot2) == "medium"
+            shutil.rmtree(slot2)
+            return
+        assert polls == 2 and _published_tier(slot2) == "large"
+        ticket, = _tickets(_slot(tmp_path, "queue"))
+        reason = ticket / "wait_reason"
+        capture_reasons.append(reason.read_text().strip() if reason.exists() else None)
+        shutil.rmtree(slot1)
+        # Let the medium poll before the head large can capture this second slot.
+        with pytest.raises(module.Interrupted):
+            with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=stop_follower):
+                pytest.fail("a later medium took a slot reserved for the head large")
+        assert not slot1.exists() and _published_tier(slot2) == "large"
+
+    with _admit_main(module, tmp_path, monkeypatch, "large", on_wait=poll_large) as large:
+        assert set(large.held) == {slot1, slot2}
+        assert capture_reasons == ["large_capturing:1/2"]
+        with pytest.raises(module.Interrupted):
+            with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=stop_follower):
+                pytest.fail("a medium ran beside the admitted large")
+    with _admit_main(module, tmp_path, monkeypatch, "medium") as medium:
+        assert list(medium.held) == [slot1]
+
+
+def test_backfill_passes_a_non_head_large_but_not_an_earlier_runnable_medium(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    _legacy_lease(_lease(tmp_path), "medium", "slot1", exclusive_class="rust-lib")
+    blocked = _seed_main_ticket(tmp_path, 1, "medium", exclusive_class="rust-lib")
+    large = _seed_main_ticket(tmp_path, 2, "large")
+    slot2 = _slot(tmp_path, "lease2")
+
+    def non_head_large_waits():
+        assert not slot2.exists(), "a large captured a slot before it reached the head"
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "large", on_wait=non_head_large_waits):
+            pytest.fail("a non-head large ran")
+    earlier = _seed_main_ticket(tmp_path, 3, "medium", exclusive_class="rust-other")
+
+    def earlier_runs():
+        assert not slot2.exists()
+        # Give the earlier medium its own already-published ticket.
+        with monkeypatch.context() as patch:
+            patch.setattr(module.Queue, "enqueue",
+                          lambda _: (earlier, os.open(earlier, module._DIRECTORY_FLAGS)))
+            with _admit_main(module, tmp_path, monkeypatch, "medium", exclusive_class="rust-other") as medium:
+                assert list(medium.held) == [slot2]
+
+    with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=earlier_runs) as medium:
+        assert list(medium.held) == [slot2]
+        assert _tickets(_slot(tmp_path, "queue")) == [blocked, large]
+
+
+def test_exclusive_class_backfill_never_admits_a_same_class_waiter(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    _legacy_lease(_lease(tmp_path), "medium", "slot1", exclusive_class="rust-lib")
+    slot2 = _slot(tmp_path, "lease2")
+
+    def same_class_waits():
+        assert not slot2.exists()
+        blocked, = _tickets(_slot(tmp_path, "queue"))
+        assert (blocked / "wait_reason").read_text().strip() == "exclusive_class:rust-lib"
+        _seed_main_ticket(tmp_path, 2, "large")
+        with _admit_main(module, tmp_path, monkeypatch, "medium", exclusive_class="rust-other") as medium:
+            assert list(medium.held) == [slot2]
+            assert blocked.is_dir()
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "medium",
+                         exclusive_class="rust-lib", on_wait=same_class_waits):
+            pytest.fail("a second rust-lib job acquired a slot while the class was held")
+
+
+@pytest.mark.parametrize("later_tier", ["medium", "large"])
+def test_head_large_starts_with_both_slots_free_even_if_a_later_waiter_polls_first(
+    tmp_path: Path, monkeypatch, later_tier: str,
+) -> None:
+    module = _helper()
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    try_take = module.Lease.try_take
+    delayed = None
+
+    def take(lease):
+        nonlocal delayed
+        if delayed is None and lease.path == slot1:
+            # A delayed enqueuer publishes its earlier ticket between the
+            # later job's queue check and slot claim.
+            delayed = _seed_main_ticket(tmp_path, 0, "large")
+        return try_take(lease)
+
+    def head_runs():
+        assert delayed is not None and not slot1.exists() and not slot2.exists()
+        with monkeypatch.context() as patch:
+            patch.setattr(module.Queue, "enqueue",
+                          lambda _: (delayed, os.open(delayed, module._DIRECTORY_FLAGS)))
+            with _admit_main(module, tmp_path, monkeypatch, "large") as large:
+                assert set(large.held) == {slot1, slot2}
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    with _admit_main(module, tmp_path, monkeypatch, later_tier, on_wait=head_runs) as later:
+        assert set(later.held) == ({slot1} if later_tier == "medium" else {slot1, slot2})
+        assert delayed is not None and not delayed.exists(), "later job ran before the head large"
+
+
+@pytest.mark.parametrize("slot", ["lease", "lease3"])
+def test_exclusive_class_recovers_stale_holder(tmp_path: Path, slot: str) -> None:
+    stale = _slot(tmp_path, slot)
+    stale.mkdir()
+    (stale / "heartbeat").write_text("1\n")
+    (stale / "owner").write_text(json.dumps({"tier": "medium", "exclusive_class": "rust-lib"}))
+    result = _run(tmp_path, "true", MIMIR_HEAVY_EXCLUSIVE_CLASS="rust-lib",
+                  MIMIR_HEAVY_STALE_SECONDS="0.3", MIMIR_HEAVY_LOCK_TIMEOUT="4")
+    assert result.returncode == 0, result
+    assert f"retired stale lease {stale}" in result.stderr
+    assert not stale.exists()
+    metric = json.loads(_slot(tmp_path, "metrics").read_text())
+    assert metric["wait_reason"] == "exclusive_class:rust-lib"
+
+
+def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    leases = [module.Lease(_slot(tmp_path, slot), 600) for slot in ("lease", "lease2")]
+    fds = [lease.try_take() for lease in leases]
+    module._hold(fds[0], "medium", "slot1", exclusive_class="rust-lib")
+    module._hold(fds[1], "medium", "slot2")
+    queue = _slot(tmp_path, "queue")
+    observed = []
+
+    def sleep(_):
+        ticket, = _tickets(queue)
+        observed.append((ticket, json.loads((ticket / "owner").read_text())["token"]))
+        assert observed[-1] == observed[0]
+        marker = ticket / "wait_reason"
+        if len(observed) <= 2:
+            assert marker.read_text().strip() == "exclusive_class:rust-lib"
+            if len(observed) == 1:
+                return  # Keep the class blocked for another poll of this ticket.
+            # Simulate a legacy participant taking the holder's slot as it frees.
+            module._release(leases[0].path, fds[0])
+            os.close(fds[0])
+            fds[0] = leases[0].try_take()
+            module._hold(fds[0], "medium", "slot1")
+        else:
+            assert len(observed) == 3 and not marker.exists()
+            module._release(leases[0].path, fds[0])
+            os.close(fds[0])
+            fds[0] = None
+
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert len(observed) == 3
+        assert held.wait_reason == "exclusive_class:rust-lib"
+    finally:
+        remaining = list(held.held.items())
+        remaining.extend((lease.path, fd) for lease, fd in zip(leases, fds) if fd is not None)
+        for path, fd in remaining:
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("helper_path", [
+    SCRIPT.with_suffix(".py"),
+    SCRIPT.parent.parent / "mimir" / "heavy_run" / "heavy_run.py",
+], ids=["script", "packaged"])
+def test_exclusive_class_waiter_does_not_attempt_slots(
+    tmp_path: Path, monkeypatch, helper_path: Path,
+) -> None:
+    module = _helper(helper_path)
+    base = str(tmp_path / "heavy.lock")
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    holder_fd = module.Lease(slot1, 600).try_take()
+    assert holder_fd is not None
+    module._hold(holder_fd, "medium", "slot1", exclusive_class="rust-lib")
+    assert not slot2.exists()
+    queue = _slot(tmp_path, "queue")
+    blocked_attempts: list[Path] = []
+    polls = 0
+    try_take = module.Lease.try_take
+
+    def take(lease):
+        # A failed attempt can create and drop a slot before the next poll.
+        if holder_fd is not None:
+            blocked_attempts.append(lease.path)
+        return try_take(lease)
+
+    def sleep(_):
+        nonlocal polls, holder_fd
+        polls += 1
+        assert polls <= 3, "waiter did not acquire the lease after the holder released it"
+        ticket, = _tickets(queue)
+        assert (ticket / "wait_reason").read_text().strip() == "exclusive_class:rust-lib"
+        if polls == 3:
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+            holder_fd = None
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert polls == 3
+        assert list(held.held) == [slot1]
+        assert not blocked_attempts, f"slot takes attempted while class was held: {blocked_attempts}"
+    finally:
+        if holder_fd is not None:
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+        for path, fd in held.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["initializing", "same-class"])
+def test_exclusive_class_rechecks_other_slots_after_reserving(tmp_path: Path, monkeypatch, published: bool) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    slot1, slot2 = _lease(tmp_path), _slot(tmp_path, "lease2")
+    try_take = module.Lease.try_take
+    injected = False
+
+    def take(lease):
+        nonlocal injected
+        fd = try_take(lease)
+        if lease.path == slot1 and not injected:
+            injected = True
+            # The other job won a slot after the first class probe. Its
+            # reservation is already visible when this job goes to publish.
+            other = try_take(module.Lease(slot2, 600))
+            if published:
+                module._hold(other, "medium", "slot2", exclusive_class="rust-lib")
+            os.close(other)
+        return fd
+
+    def sleep(_):
+        assert not slot1.exists()
+        shutil.rmtree(slot2)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
+        assert list(held.held) == [slot1]
+        assert not slot2.exists()
+        assert held.wait_reason == ("exclusive_class:rust-lib" if published else None)
+    finally:
+        for path, fd in held.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+def test_exclusive_class_bypass_rechecks_priority_after_reserving(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    queue = module.Queue(base, 600)
+    earlier, earlier_fd = queue.enqueue()
+    module._hold(earlier_fd, "medium", "ticket", exclusive_class="rust-lib")
+    slot1 = _lease(tmp_path)
+    holder_fd = module.Lease(slot1, 600).try_take()
+    module._hold(holder_fd, "medium", "slot1", exclusive_class="rust-lib")
+    try_take = module.Lease.try_take
+
+    def take(lease):
+        nonlocal holder_fd
+        if lease.path == slot1 and holder_fd is not None:
+            # The class clears between the bypass check and taking the same slot.
+            module._release(slot1, holder_fd)
+            os.close(holder_fd)
+            holder_fd = None
+        return try_take(lease)
+
+    def sleep(_):
+        assert not slot1.exists() and not _slot(tmp_path, "lease2").exists()
+        module._release(earlier, earlier_fd)
+
+    monkeypatch.setattr(module.Lease, "try_take", take)
+    _patch_lease_clock(module, monkeypatch, sleep)
+    held = module.Heartbeat()
+    try:
+        module._acquire(base, "medium", 600, 1, held)
+        assert not earlier.exists() and holder_fd is None
+    finally:
+        os.close(earlier_fd)
+        if holder_fd is not None:
+            os.close(holder_fd)
+        for path, fd in held.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
+def test_small_lane_ignores_exclusive_class(tmp_path: Path, start) -> None:
+    tagged = {"MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib"}
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", **tagged)
+    _wait(medium_in.exists)
+    small = [_hold_job(start, tmp_path, f"small-{i}", MIMIR_HEAVY_TIER="small", **tagged) for i in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in small), seconds=5)
+    for slot in ("small.lease", "small.lease2"):
+        assert "exclusive_class" not in json.loads((_slot(tmp_path, slot) / "owner").read_text())
+    for child, _, release in [(medium, medium_in, medium_go), *small]:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+@pytest.mark.parametrize("value", ["Rust-lib", "-rust", "rust_lib", "rust\n", "x" * 33])
+def test_exclusive_class_validation_fails_closed(tmp_path: Path, value: str) -> None:
+    marker = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(marker), MIMIR_HEAVY_EXCLUSIVE_CLASS=value)
+    assert result.returncode != 0
+    assert "cannot use configured lease: MIMIR_HEAVY_EXCLUSIVE_CLASS" in result.stderr
+    assert not marker.exists() and not _slot(tmp_path, "queue").exists()
+
+
+@pytest.mark.parametrize("value, extra", [
+    ("x" * 32, {}),
+    ("not valid", {"MIMIR_HEAVY_LOCK_FILE": ""}),
+    ("not valid", {"MIMIR_HEAVY_LOCK_FILE": "", "MIMIR_HEAVY_TIER": "small"}),
+])
+def test_exclusive_class_validation_limits(tmp_path: Path, value: str, extra: dict) -> None:
+    assert _run(tmp_path, "true", MIMIR_HEAVY_EXCLUSIVE_CLASS=value, **extra).returncode == 0
+
+
+def test_exclusive_class_ignores_malformed_owner_metadata() -> None:
+    module = _helper()
+    assert module._medium_class({"tier": "medium", "exclusive_class": 1}) is None
+
+
 def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
     jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
             for i in range(4)]
@@ -2263,8 +3210,12 @@ def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
                                           MIMIR_HEAVY_MAIN_SLOTS="3")
     _wait(lambda: _published_tier(_slot(tmp_path, "lease3")) == "large")
-    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
+    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3",
+                 MIMIR_HEAVY_EXCLUSIVE_CLASS="rust-lib")
     _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
+    ticket = _tickets(_slot(tmp_path, "queue"))[1] / "owner"
+    _wait(ticket.exists)
+    assert "exclusive_class" not in json.loads(ticket.read_text())
     for child, _, release in mediums:
         release.touch()
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -329,15 +330,22 @@ def test_pr_remediation_ledger_atomic_abort_and_invalid_identity(tmp_path):
     assert decoy.read_bytes() == before
 
 
-def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path):
+@pytest.mark.parametrize("terminal", [False, True], ids=["missing-owner", "terminal-owner"])
+def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path, terminal):
     def settle(target=7, **kwargs):
         return ownership.admit_or_attach(
             tmp_path, "owner/repo", target, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
             delivery_id="provider-version", order={}, expires=int(time.time()) + 60, **kwargs,
         )
 
-    assert settle(mode="attach_only", submission="a") == "deferred"
-    assert ownership.read_pr_ledger(tmp_path)["deliveries"] == {}
+    if terminal:
+        pr_url = "https://github.com/owner/repo/pull/7"
+        ownership.begin_leaf_publication(tmp_path, "owner/repo", "worklink/7", 38, 1, head_repo="owner/repo")
+        ownership.bind_leaf_publication(tmp_path, 38, 1, pr_url)
+        ownership.finish_leaf_publication(tmp_path, 38, 1, pr_url)
+    before = ownership.read_pr_ledger(tmp_path)
+    assert settle(mode="attach_only", submission="a") == "no_live_owner"
+    assert ownership.read_pr_ledger(tmp_path) == before
     assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
     assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
     with pytest.raises(ownership.PRControlError, match="identity changed"):
@@ -345,7 +353,7 @@ def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(
     with pytest.raises(ownership.PRControlError, match="identity changed"):
         settle(mode="code_change", submission="c")
     ledger = ownership.read_pr_ledger(tmp_path)
-    assert not ledger["prs"]
+    assert ledger["prs"] == before["prs"]
     assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 7, "provider-version") == "no_job"
     assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 8, "provider-version") is None
 
@@ -354,7 +362,7 @@ def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(
         delivery_id="stale-version", order={}, expires=int(time.time()) + 60,
         submission="d", stale=True,
     ) == "refused_stale"
-    assert ownership.read_pr_ledger(tmp_path)["prs"] == {}
+    assert ownership.read_pr_ledger(tmp_path)["prs"] == before["prs"]
 
 
 def test_pr_remediation_concurrent_sidecar_initialization(tmp_path, monkeypatch):
@@ -1206,7 +1214,7 @@ class _GateCompute:
 
 @pytest.fixture
 def publish_case(tmp_path, monkeypatch, exact_pr_root):
-    from mimir_cultivate.worklink import identities, pr_publish
+    from mimir_cultivate.worklink import identities, pr_publish, publication_checkout, worker_client
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
     from mimir_cultivate.worklink.compute import PRRemediationOrder
 
@@ -1216,6 +1224,7 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setattr(identities, "get_identities", lambda: exact_pr_root.identities)
+    monkeypatch.setattr(publication_checkout, "get_identities", lambda: exact_pr_root.identities)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -1254,6 +1263,15 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     provider = _Provider(origin)
     builds = []
 
+    def reclaim(self, fd, *, issue, attempt):
+        # The executor's own validation and repair, without its socket.
+        observed = os.fstat(fd)
+        request = {"issue": issue, "attempt": attempt, "device": observed.st_dev, "inode": observed.st_ino}
+        assert publication_checkout.validate_reclaim_checkout(fd, request) is False
+        return publication_checkout.reclaim_directory(fd)
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
+
     async def builder(prepared):
         builds.append(prepared)
         work = prepared.spec.local_checkout
@@ -1286,8 +1304,8 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     )
     claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
 
-    async def drain():
-        return await pr_publish.drain(runtime, claims=claims, cap=2, controller_identity={"pid": 1})
+    async def drain(*, cap=2):
+        return await pr_publish.drain(runtime, claims=claims, cap=cap, controller_identity={"pid": 1})
 
     return SimpleNamespace(home=home, origin=origin, source=source, reviewed=reviewed, order=order, provider=provider,
                            builder=builder, builds=builds, pushes=pushes, gate=gate, runtime=runtime, drain=drain,
@@ -1303,6 +1321,7 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     # The drained builder session is told its own test failures are the fix (main's #458).
     [build] = case.builds
     assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
+    assert "The controller commits whatever is left" in build.spec.session_request.text
     published = case.provider.head()
     # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
     assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
@@ -1339,9 +1358,335 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     assert await case.drain() is None and len(case.provider.posted) == 2
 
 
+def _queue_second_pr(case, monkeypatch):
+    second = replace(case.order, order_id="delivery-2", pr_number=32, head_ref="refs/heads/fix/second")
+    _sh(case.origin, "update-ref", second.head_ref, second.head_oid)
+    assert ownership.admit_or_attach(
+        case.home, _SLUG, second.pr_number, head_repo=_SLUG, head_ref=second.head_ref,
+        delivery_id=second.order_id, order=asdict(second), expires=int(time.time()) + 3600,
+    ) == "queued"
+    live_pr = case.provider.live_pr
+
+    def read_pr(repo, number):
+        live = live_pr(repo, number)
+        if number == second.pr_number:
+            live["head_ref"] = second.head_ref
+        return live
+
+    monkeypatch.setattr(case.provider, "live_pr", read_pr)
+    return second
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflict", [False, True])
-async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, conflict):
+async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, monkeypatch):
+    import os
+    import socket
+    import stat
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mimir_cultivate.worklink import worker_exec
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    case = publish_case
+    cache = None
+
+    def build(work, prepared):
+        nonlocal cache
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Set value to 3")
+        subprocess.run([sys.executable, "-m", "py_compile", "app.py"], cwd=work, umask=0o022, check=True)
+        directory = work / "__pycache__"
+        (directory / "outside").symlink_to(case.source, target_is_directory=True)
+        cache = directory.stat()
+        assert stat.S_IMODE(cache.st_mode) == 0o2755
+        return True
+
+    case.builder.hook = build
+    # This lane has one UID. Inject the controller's actual unlink error and
+    # exercise the real FD transfer and no-follow walker in the executor.
+    unlink = os.unlink
+    controller = threading.get_ident()
+    denied = []
+
+    def unlink_as_actor(name, *, dir_fd=None):
+        if (cache is not None and dir_fd is not None and name.endswith(".pyc")
+                and threading.get_ident() == controller and os.path.samestat(os.fstat(dir_fd), cache)):
+            denied.append(name)
+            raise PermissionError("the controller cannot unlink inside a worker's 2755 directory")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", unlink_as_actor)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        requests = []
+
+        def connect(_client, timeout):
+            local, remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            local.settimeout(timeout)
+            requests.append(executor.submit(worker_exec.handle_connection, remote))
+            return local
+
+        monkeypatch.setattr(WorkerClient, "_connect", connect)
+        assert await case.drain() == "parked_ci"
+        [request] = requests
+        request.result(timeout=5)
+    [built] = case.builds
+    assert len(denied) == 1
+    assert not built.spec.local_checkout.exists()
+    assert (case.source / "app.py").read_text() == "value = 2\n"
+    assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("quick_command", "verdict"), [
+    (None, "parked_ci"), ("git status --short", "parked_ci"),
+    ("git rev-parse --verify HEAD:missing-quick-gate-file", "refused:gate_failed"),
+    ("git status --short", "deferred"),
+])
+async def test_pr_remediation_ci_gate_runs_only_configured_quick_gate(publish_case, monkeypatch, quick_command, verdict):
+    from mimir_cultivate.worklink import evidence
+
+    case = publish_case
+    inventory = case.home / "repositories.yaml"
+    # This full command would refuse publication under local gating.
+    quick_gate = f"  quick_gate_command: {quick_command}\n" if quick_command else ""
+    inventory.write_text(inventory.read_text().replace(
+        "  test_suites:\n  - name: focused\n    command: git rev-parse HEAD\n",
+        f"  worklink_gate: ci\n{quick_gate}"
+        "  test_suites:\n  - name: focused\n    selector_suffixes: [.py]\n"
+        "    setup:\n    - name: prepare\n      command: git rev-parse HEAD\n"
+        "    command: git rev-parse --verify HEAD:absent\n",
+    ))
+    if verdict == "deferred":
+        observe_evidence = evidence.observe_evidence
+
+        async def incomplete_evidence(**kwargs):
+            validation = await observe_evidence(**kwargs)
+            # Exit zero without a valid gate proof is not sufficient.
+            assert validation.evidence.tests.exit_code == 0
+            return replace(validation, status="failed")
+
+        monkeypatch.setattr(evidence, "observe_evidence", incomplete_evidence)
+
+    outcome = await case.drain()
+    [build] = case.builds
+    assert "PR CI is the full-suite gate after publication" in build.work_order.prompt
+    [step] = build.spec.session_request.configured_job_steps.values()
+    assert step["selector_routing"]["selector_suffixes"] == (".py",) and not step["environment"]
+    assert [argv[-1] for _, _, _, argv in case.gate.commands] == ([quick_command] if quick_command else [])
+    assert outcome == verdict
+    if verdict != "parked_ci":
+        assert not case.pushes
+        assert case.provider.head() == case.reviewed
+        return
+
+    published = case.provider.head()
+    row = case.row()
+    assert published != case.reviewed
+    assert row["ci"]["head"] == published
+    gate = row["result"]["gate"]
+    assert (gate["mode"], gate["command"], gate["suites"]) == ("ci", quick_command, [])
+    assert gate["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+    [report] = case.provider.posted
+    assert ("Quick gate:" in report) == (quick_command is not None)
+    assert "pending and is the full-suite gate" in report
+
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    assert case.row()["ci"]["outcome"] == "green"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["allocation", "preparation"])
+async def test_pr_remediation_drain_continues_after_prepare_failure(publish_case, monkeypatch, stage):
+    from mimir_cultivate.worklink import checkout, compute
+
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
+    create = checkout.create_pr_remediation_checkout
+    prepare = compute.prepare_pr_remediation_leaf
+
+    def create_checkout(source, **kwargs):
+        if kwargs["pr_number"] == case.order.pr_number:
+            raise FileExistsError("previous checkout is still present")
+        return create(source, **kwargs)
+
+    def prepare_leaf(order, checkout, **kwargs):
+        if order.pr_number == case.order.pr_number:
+            raise ValueError("bad configuration for the first PR")
+        return prepare(order, checkout, **kwargs)
+
+    if stage == "allocation":
+        monkeypatch.setattr(checkout, "create_pr_remediation_checkout", create_checkout)
+    else:
+        monkeypatch.setattr(compute, "prepare_pr_remediation_leaf", prepare_leaf)
+    case.builder.hook = lambda *_: False
+
+    assert await case.drain() == "refused:builder_incomplete"
+    [built] = case.builds
+    assert built.work_order.issue_id == second.pr_number
+    row = case.row()
+    assert (row["phase"], row["slot"], row["result"]) == ("terminal", False, {"refused": "builder_preparation_failed"})
+    ledger = ownership.read_pr_ledger(case.home)
+    assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
+    assert ledger["prs"][f"{_SLUG}#32"]["result"] == {"refused": "builder_incomplete"}
+    assert not case.pushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_checkout", [False, True])
+async def test_pr_remediation_drain_rebuilds_only_after_retained_session_recovery(
+    publish_case, monkeypatch, replaced_checkout,
+):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    case = publish_case
+    handle = _unreleased_builder(case)
+    assert await case.drain() == "builder_cleanup_unverified"
+    [original] = case.builds
+    retained = original.spec.local_checkout
+    retained_commit = _sh(retained, "rev-parse", "HEAD")
+    assert case.row()["phase"] == "builder_cleanup_unverified" and not case.pushes
+
+    releases = []
+    quiescent = False
+
+    async def release(client, operation, payload):
+        releases.append((operation, payload, client.path_checkout, client.issue_id, client.attempt))
+        if not quiescent:
+            return {"session_failure": {"operation": "session_cancel", "error_type": "CancellationUnverified",
+                                        "message": "worker tree is still active"}}
+        return {"released": True}
+
+    monkeypatch.setattr(WorkerClient, "_session_rpc", release)
+    case.builder.hook = None
+    key = f"{_SLUG}#31"
+    with pr_publish.owner_lock(case.home, key) as held:
+        assert held
+        assert await case.drain() is None
+        assert not releases
+    if replaced_checkout:
+        displaced = retained.rename(retained.with_name("displaced"))
+        retained.mkdir()
+
+    # A second drain may have scanned this owner while its builder was still
+    # running, then acquired the lock after the cleanup failure was recorded.
+    read_ledger = pr_publish.read_pr_ledger
+    stale = read_ledger(case.home)
+    stale["prs"][key].update(phase="running", slot=True, result=None)
+    snapshots = iter([stale])
+
+    def read_stale_once(home):
+        return next(snapshots, None) or read_ledger(home)
+
+    with monkeypatch.context() as overlap:
+        overlap.setattr(pr_publish, "read_pr_ledger", read_stale_once)
+        assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified"
+    assert case.builds == [original] and not case.pushes and retained.is_dir()
+    release_call = ("session_release", {"generation": handle.launch_generation,
+                                        "opencode_session_id": handle.opencode_session_id},
+                    retained, case.order.pr_number, original.spec.attempt)
+    assert releases == ([] if replaced_checkout else [release_call])
+    if replaced_checkout:
+        retained.rmdir()
+        displaced.rename(retained)
+    assert _sh(retained, "rev-parse", "HEAD") == retained_commit
+
+    quiescent = True
+    assert await case.drain() == "parked_ci"
+    assert releases[-1] == release_call
+    _, rebuilt = case.builds
+    assert rebuilt.spec.local_checkout != retained and not retained.exists()
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+    assert len(case.pushes) == len(case.gate.commands) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_drain_continues_after_builder_cleanup_failure(publish_case, monkeypatch, caplog):
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
+    _unreleased_builder(case)
+
+    assert await case.drain(cap=1) == "refused:builder_incomplete"
+    first_build, second_build = case.builds
+    assert (first_build.spec.issue_id, second_build.spec.issue_id) == (case.order.pr_number, second.pr_number)
+    retained = first_build.spec.local_checkout
+    assert _sh(retained, "show", "HEAD:app.py") == "value = 30"
+    assert not second_build.spec.local_checkout.exists()
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and "builder_cleanup_unverified" in caplog.text
+    assert case.pushes == [] and case.gate.commands == []
+
+
+def _unreleased_builder(case):
+    from mimir_cultivate.worklink.compute import ComputeCleanupError, LaunchHandle
+
+    handle = LaunchHandle("opencode_daemon", "ses_retained", opencode_session_id="ses_retained",
+                          launch_generation="daemon-generation")
+
+    def build(work, prepared):
+        if prepared.spec.issue_id != case.order.pr_number:
+            return False
+        (work / "app.py").write_text("value = 30\n")
+        _sh(work, "commit", "-qam", "Retained repair")
+        raise ComputeCleanupError(handle, "session release timed out")
+
+    case.builder.hook = build
+    return handle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("captured", [False, True])
+async def test_pr_remediation_drain_continues_after_retire_failure(publish_case, monkeypatch, captured):
+    from mimir_cultivate.worklink.checkout import ExactPRCheckout
+    from mimir_cultivate.worklink.pr_publish import mirror_path
+
+    case = publish_case
+    second = _queue_second_pr(case, monkeypatch)
+    retire = ExactPRCheckout.retire
+
+    def fail_first_retire(checkout):
+        if checkout.remediation and checkout.issue_id == case.order.pr_number:
+            raise PermissionError("checkout retirement failed")
+        retire(checkout)
+
+    def build(work, prepared):
+        if not captured or prepared.work_order.issue_id != case.order.pr_number:
+            return False
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Set value to 3")
+        return True
+
+    monkeypatch.setattr(ExactPRCheckout, "retire", fail_first_retire)
+    case.builder.hook = build
+
+    assert await case.drain() == "refused:builder_incomplete"
+    assert [built.work_order.issue_id for built in case.builds] == [case.order.pr_number, second.pr_number]
+    expected = {"refused": "checkout_retire_failed"}
+    if captured:
+        checkout = case.builds[0].spec.pr_remediation_checkout
+        ref = f"refs/worklink/pr/{checkout.issue_id}/candidate-{checkout.attempt}"
+        mirror = mirror_path(case.home, _SLUG)
+        assert _sh(mirror, "show", f"{ref}:app.py") == "value = 3"
+        assert any(ref in comment for comment in case.provider.posted)
+        expected["candidate_ref"] = ref
+    row = case.row()
+    assert (row["phase"], row["slot"], row["result"]) == ("terminal", False, expected)
+    ledger = ownership.read_pr_ledger(case.home)
+    assert ledger["deliveries"][case.order.order_id]["status"] == "stale"
+    assert ledger["prs"][f"{_SLUG}#{second.pr_number}"]["result"] == {"refused": "builder_incomplete"}
+    assert not case.gate.commands and not case.pushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("conflict", "retire_failed"), [(False, False), (True, False), (True, True)])
+async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, monkeypatch, conflict, retire_failed):
     case = publish_case
     upstream = case.source
 
@@ -1359,6 +1704,8 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
 
     def resolve(work, prepared):
         assert f"git merge --no-ff {case.moved}" in prepared.work_order.prompt
+        if retire_failed:
+            return False
         _sh(work, "merge", "--no-ff", "--no-edit", case.moved, check=False)
         (work / "app.py").write_text("value = 34\n")
         _sh(work, "commit", "-qam", "Merge the moved head")
@@ -1373,6 +1720,26 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
         return real_trusted(repo, ref, before, after)
 
     case.provider.ref_updater = updater
+    if retire_failed:
+        from mimir_cultivate.worklink.checkout import ExactPRCheckout
+        from mimir_cultivate.worklink.pr_publish import mirror_path
+
+        retire = ExactPRCheckout.retire
+
+        def fail_rebuild_retire(checkout):
+            if checkout.remediation and len(case.builds) == 2:
+                raise PermissionError("could not retire the rebuild")
+            retire(checkout)
+
+        monkeypatch.setattr(ExactPRCheckout, "retire", fail_rebuild_retire)
+        assert await case.drain() == "refused:checkout_retire_failed"
+        first, _rebuild = case.builds
+        ref = f"refs/worklink/pr/{case.order.pr_number}/candidate-{first.spec.pr_remediation_checkout.attempt}"
+        assert case.row()["result"] == {"refused": "checkout_retire_failed", "candidate_ref": ref}
+        assert _sh(mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 3"
+        assert not case.pushes
+        return
+
     assert await case.drain() == "parked_ci"
     published = case.provider.head()
     parents = _sh(case.origin, "rev-list", "--parents", "-n", "1", published).split()[1:]
@@ -1389,6 +1756,257 @@ _DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("committed", ["nothing", "part_of_the_fix", "only_the_base_merge"])
+async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case, committed):
+    """The builder is asked for a patch: uncommitted edits, additions and deletions are its repair."""
+    from mimir_cultivate.worklink.orchestrator import _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE
+
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 7\n") if committed == "only_the_base_merge" else None
+
+    def build(work, prepared):
+        if base is not None:
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 2\n")
+            _sh(work, "commit", "-qam", "Merge the base")
+        elif committed == "part_of_the_fix":
+            (work / "app.py").write_text("value = 5\n")
+            _sh(work, "commit", "-qam", "First half")
+        (work / "app.py").write_text("value = 3\n")
+        (work / "added.txt").write_text("new\n")
+        (work / "notes.txt").unlink()
+        for name in (_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE):  # The ordinary build's own files.
+            (work / name).write_text("not for publication\n")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    assert _sh(case.origin, "ls-tree", "-r", "--name-only", published).split() == ["added.txt", "app.py"]
+    subject, trailer = _sh(case.origin, "log", "-1", "--format=%B", published).split("\n\n")
+    assert subject == "Repair PR #31" and trailer.startswith("Generated-By: Cultivate Worklink (opencode, ")
+    assert "unknown" not in trailer
+    for parent in filter(None, (case.reviewed, base)):
+        _sh(case.origin, "merge-base", "--is-ancestor", parent, published)
+    assert len(case.builds) == 1 and (case.row()["launch_generation"], case.row()["charged"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["secret", "too_many_files", "unreclaimable", "still_dirty"])
+async def test_pr_remediation_publish_refuses_changes_it_cannot_commit(publish_case, monkeypatch, caplog, problem):
+    from mimir_cultivate.worklink import orchestrator, worker_client
+
+    case = publish_case
+    token = "ghp_" + "A" * 36
+    if problem == "too_many_files":
+        (case.home / "worklink.yaml").write_text("defaults:\n  max_new_untracked_files: 1\n")
+    elif problem == "unreclaimable":
+        monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", lambda self, fd, **kwargs: ["private"])
+    elif problem == "still_dirty":
+        monkeypatch.setattr(orchestrator, "_commit_checkout_changes", lambda *args, **kwargs: None)
+
+    def build(work, prepared):
+        (work / "app.py").write_text(f"value = '{token}'\n" if problem == "secret" else "value = 3\n")
+        for name in ("one.txt", "two.txt"):
+            (work / name).write_text("new\n")
+        if problem == "unreclaimable":
+            # Git can't list files in a directory it can't open, so nothing else looks uncommitted.
+            _sh(work, "add", "-A")
+            _sh(work, "commit", "-qm", "Everything the controller can see")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:commit_failed"
+    assert case.provider.head() == case.reviewed and case.pushes == [] and case.row()["phase"] == "terminal"
+    [comment] = case.provider.posted
+    assert "the builder's changes could not be committed" in comment
+    assert "PR remediation commit failed for" in caplog.text
+    assert token not in comment and token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_retries_when_the_executor_cannot_reclaim(publish_case, monkeypatch):
+    """An unavailable executor is a system failure: nothing settles, and nothing is charged."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+
+    def unavailable(self, fd, **kwargs):
+        raise ConnectionRefusedError("no executor")
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", unavailable)
+    assert await case.drain() == "deferred"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 0) and case.provider.posted == []
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
+    assert await case.drain() == "parked_ci"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_reclaims_a_finished_checkout_once(publish_case, monkeypatch):
+    """The commit uses the first reclaim, so an executor that disappears after it changes nothing."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+    calls = []
+
+    def answer_once(self, fd, **kwargs):
+        calls.append(kwargs)
+        if len(calls) > 1:
+            raise ConnectionResetError("the executor went away")
+        return reclaim(self, fd, **kwargs)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", answer_once)
+    assert await case.drain() == "parked_ci"
+    assert len(calls) == 1 and len(case.builds) == 1
+    assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_and_retirement(
+    publish_case, monkeypatch, caplog,
+):
+    """The executor both reclaims and removes worker-owned directories: its outage settles nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down, asked = True, []
+
+    def reclaim_when_up(self, fd, **kwargs):
+        asked.append("reclaim")
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_when_up(self, **kwargs):
+        asked.append("retire")
+        raise ConnectionRefusedError("no executor")
+
+    def rmtree_after_reclaim(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_when_up)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_after_reclaim)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    assert asked == ["reclaim", "retire"]
+    [built] = case.builds
+    retained = built.spec.local_checkout
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and case.provider.posted == []
+
+    # Still down: the order waits with its checkout instead of starting another builder.
+    assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified" and case.builds == [built]
+    assert (retained / "app.py").read_text() == "value = 3\n"
+
+    down = False
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert not retained.exists() and "builder_cleanup" not in row["result"]
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", [
+    "retired", "replaced", "dangling_link", "parent_replaced", "parent_missing", "session_unreleased",
+])
+async def test_pr_remediation_publish_recovers_when_only_the_retirement_reply_was_lost(
+    publish_case, monkeypatch, caplog, found,
+):
+    """A checkout missing from its original parent was retired; any other absence proves nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, compute, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down = True
+
+    def reclaim_when_up(self, fd, **kwargs):
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_then_disconnect(self, **kwargs):
+        parent, _ = kwargs["exact_pr_fds"]
+        rmtree(parent, built_path().name)
+        raise ConnectionResetError("the reply was lost")
+
+    def rmtree_needs_executor(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def built_path():
+        return case.builds[0].spec.local_checkout
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_then_disconnect)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_needs_executor)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    retired = built_path()
+    assert not retired.exists() and case.provider.posted == []
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+
+    down = False
+    if found == "replaced":
+        retired.mkdir()
+    elif found == "dangling_link":
+        retired.symlink_to("missing")
+    elif found.startswith("parent_"):
+        retired.parent.rename(retired.parent.with_name("moved"))
+        if found == "parent_replaced":
+            retired.parent.mkdir(mode=0o711)
+            retired.parent.chmod(0o711)
+    elif found == "session_unreleased":
+        async def released(self, handle):
+            pass
+
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "bind_retained_checkout", lambda *a, **k: None)
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", released)
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["prs"][f"{_SLUG}#31"]["result"]["builder_cleanup"]["handle"] = asdict(
+                compute.LaunchHandle("opencode_daemon", "ses_retained"))
+
+    if found != "retired":
+        assert await case.drain() is None
+        assert case.row()["phase"] == "builder_cleanup_unverified" and len(case.builds) == 1
+        return
+    caplog.clear()
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert "builder_cleanup" not in row["result"] and len(case.builds) == 2
+    assert "Could not retire" not in caplog.text
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
     "rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "gate_failed", "edit_limit",
     "builder_incomplete", "no_change", "evidence_committed", "evidence_tampered", "no_destination",
@@ -1401,6 +2019,9 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
     from mimir_cultivate.worklink.compute import PRRemediationCILimit
 
     case = publish_case
+    if problem in {"builder_incomplete", "no_change", "evidence_committed", "unresolved_conflict", "merge_ignored"}:
+        inventory = case.home / "repositories.yaml"
+        inventory.write_text(inventory.read_text().replace("  base_branch: main\n", "  base_branch: main\n  worklink_gate: ci\n"))
 
     def build(work, prepared):
         if problem == "no_change":
@@ -1629,7 +2250,7 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
     # Editable ordinary state cannot stand in for the protected record.
     (case.home / "state/worklink").mkdir(parents=True, exist_ok=True)
     (case.home / "state/worklink/pr-publish.json").write_text(json.dumps({"phase": "terminal"}))
-    recovered = pr_publish.recover_orphaned_owners(case.runtime)
+    recovered = await pr_publish.recover_orphaned_owners(case.runtime)
     row = case.row()
     if observed == "candidate" and gate is None:
         # A confirmed CAS without its gate evidence cannot be reported: it waits.
@@ -1659,7 +2280,7 @@ async def test_pr_remediation_publish_live_owner_is_not_recovered(publish_case):
         controller_identity={"pid": 2})
     with pr_publish.owner_lock(case.home, f"{_SLUG}#31") as held:
         assert held
-        assert pr_publish.recover_orphaned_owners(case.runtime) == []
+        assert await pr_publish.recover_orphaned_owners(case.runtime) == []
     assert case.row()["phase"] == "running" and row["launch_generation"] == 1
 
 
@@ -2478,7 +3099,7 @@ async def test_pr_remediation_publish_finishes_a_confirmed_cas_and_repairs_from_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("order_type", ["repair", "repair_crash", "merge"])
+@pytest.mark.parametrize("order_type", ["repair", "ci_repair", "repair_crash", "merge"])
 async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publish_case, monkeypatch, order_type):
     """The base check is the last step before the send, after checkout allocation and capture.
 
@@ -2490,6 +3111,9 @@ async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publis
     from mimir_cultivate.worklink import safe_git
 
     case = publish_case
+    if order_type == "ci_repair":
+        inventory = case.home / "repositories.yaml"
+        inventory.write_text(inventory.read_text().replace("  base_branch: main\n", "  base_branch: main\n  worklink_gate: ci\n"))
     if order_type == "merge":
         base = _advance_base(case, "app.py", "value = 5\n")
         _base_update_order(case, "merge", base)
@@ -2546,7 +3170,8 @@ async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publis
     published = case.provider.head()
     [push] = case.pushes  # Only the reconciled candidate was ever sent.
     assert push[-1].startswith(f"{published}^{{commit}}:")
-    assert tip in _parents(case, published) and len(case.gate.commands) == 2
+    assert tip in _parents(case, published)
+    assert len(case.gate.commands) == (0 if order_type == "ci_repair" else 2)
     assert case.row()["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
 
 
@@ -2968,7 +3593,7 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
         land()
         if when.startswith("after_an_unknown"):
             # Recovery resolves the resumed send's record (observed alone: a later push would also readmit CI).
-            assert pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+            assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
         else:
             assert await case.drain() == "parked_ci"
         generations = 2 if when.startswith("after_an_unknown") else 3
@@ -3015,6 +3640,43 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
         stale, "acknowledged", generations)
     [report] = reports
     assert f"`{stale}`" in report and record["gate"]["command"] in report
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.checkout import ExactPRCheckout
+
+    case = publish_case
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    [prior] = sends
+    base = _advance_base(case, "app.py", "value = 4\n")
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    retire = ExactPRCheckout.retire
+
+    def resolve(work, prepared):
+        _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "Resolve the new base conflict")
+        return True
+
+    def retire_after_prior_lands(checkout):
+        if not checkout.remediation:
+            return retire(checkout)
+        _land_late(case, prior, case.reviewed)
+        raise PermissionError("cannot retire the new checkout")
+
+    case.builder.hook = resolve
+    monkeypatch.setattr(ExactPRCheckout, "retire", retire_after_prior_lands)
+    assert await case.drain() == "refused:checkout_retire_failed"
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"], row["result"]["published"]) == ("parked_ci", prior, prior)
+    checkout = case.builds[-1].spec.pr_remediation_checkout
+    ref = f"refs/worklink/pr/{checkout.issue_id}/candidate-{checkout.attempt}"
+    assert row["cas"]["checkout_retirement"] == {"refused": "checkout_retire_failed", "candidate_ref": ref}
+    assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 5"
+    assert sends == [prior]
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,76 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc41] — 2026-12-22
+
+- Suppress unchanged GitHub PR triage turns and their duplicate alerts, and queue new activity ahead of daily rechecks.
+
+- PR repairs keep the changes a builder leaves uncommitted. The controller now commits them, after the same secret scan as an ordinary Worklink build, instead of reporting that the builder made no change or publishing only the merge with the base branch (#2484).
+
+## [1.0.0rc40] — 2026-12-21
+
+- Slack admins can ask for reviews, PR comments and posts, and the agent acts in the turn that asked instead of handing off to a separate one. Automatic memory recall is limited to what the conversation's audience may see (#2460).
+
+- Run focused tests for Worklink PR remediation in CI gate mode and leave full-suite validation to PR CI (#2470).
+
+- Worklink retires PR remediation checkouts containing worker-owned caches and keeps draining after a retirement failure, recording any captured candidate ref.
+
+- When a Worklink PR remediation builder's cleanup can't be verified, keep its checkout, free the slot and continue with other PRs. Recovery verifies the cleanup before rebuilding (#2472).
+
+- A transient failure reading Worklink's lock table during CI-slot admission no longer fails the run (#2473).
+
+- Update claude-agent-sdk to 0.2.199.
+
+## [1.0.0rc39] — 2026-12-21
+
+- Let Worklink remediate outstanding changes requests using sampled live PR base tips when GitHub's recorded PR base SHA lags the branch (#2467).
+
+- Fix Worklink PR remediation for suites with per-leg environments, and keep the PR drain moving when one builder cannot be prepared (#2468).
+
+## [1.0.0rc38] — 2026-12-20
+
+- Fix PR remediation stalling on Worklink-authored PRs with no live job. An `attach_only` decision for a PR that no Worklink job owns now returns a distinct, attested refusal telling the agent to settle the same candidate with `code_change`, and the triage presentation and github-poller skill say so up front. Genuine binding conflicts keep the generic deferral.
+
+- Backfill free heavy-run lease slots: a runnable medium job can take a free main slot past class-blocked waiters, waiters that cannot use that slot, and large jobs that are not at the front. Tickets publish their main slot count, so mixed 2- and 3-slot participants are handled. A large job at the front captures slots as they free and starts once it holds all of them; large is for timing and benchmark runs that need a quiet machine.
+
+- Forward `MIMIR_HEAVY_MAIN_SLOTS` from the agent environment to Worklink builder sessions, the builder relay, controller-owned gates and leased `repo_test` legs, validated like the lease helper (2–8).
+
+- Run mimir's self-hosted macOS CI legs with three main heavy-run lease slots (`MIMIR_HEAVY_MAIN_SLOTS=3`) as part of the shared-host three-slot trial.
+
+## [1.0.0rc37] — 2026-12-20
+
+- Let medium heavy-run jobs declare `MIMIR_HEAVY_EXCLUSIVE_CLASS` so memory-heavy builds in the same class cannot overlap. Eligible medium jobs can use a free slot while a same-class waiter keeps its place. Worklink carries the setting through builders, gates and leased `repo_test` legs. (#2447)
+
+- Fix invalid `compose.yml` output from `mimir scaffold-docker` in both PyPI and workspace modes (#2454).
+
+- Fix the systemd unit so failure alerts and restart rate limits take effect (#2455).
+
+- Report the browser session cookie and API key header in authenticated web bootstrap metadata.
+- Describe the deepagents (LangGraph) runtime in `mimir --help`.
+- Fix links to the README in seeded operator docs.
+
+- Let Worklink retry PR remediation in the same turn after a content-free refusal or deferral (#2458).
+
+- Let Worklink settle head-bound PR feedback after the base branch advances, using the verified new tip.
+
+## [1.0.0rc36] — 2026-12-19
+
+- Fix PR remediation decisions being rejected when a model sends unused optional fields as `null`. `worklink_run`'s `pr_remediation` argument now treats an explicit `null` exactly like an omitted field, so `attach_only`, `no_job` and `code_change` decisions validate, and every existing guard still applies.
+
+- Stop refused PR-remediation items from starting a model turn and an operator alert on every GitHub poller fire. A refused item is now dropped with one operator notice per distinct source, deduplicated for the 24-hour handoff lifetime. Delivered items in a mixed batch keep their recovery stash and acknowledgement.
+
+- Add `mimir worklink codex-reconcile --adopt-agent-account` so an operator who re-logs a Cultivate bot into a different ChatGPT account can move Worklink's OpenCode builders to it. Automatic reconciles still never switch accounts on their own. They now report the mismatch as `agent_opencode_account_mismatch`, with one operator alert naming the command.
+
+- Document, for deployers, how to opt in to or stay out of the shared heavy-run lease and what the small-lane memory gate does and doesn't cover.
+
+## [1.0.0rc35] — 2026-12-18
+
+- Resume a pull request's changes-requested review after a `repo_test` job that held its checkout completes. The deferred review is re-offered uncharged instead of being dropped.
+
+- Add an opt-in small-lane heavy-run memory gate using a shared macOS host snapshot; memory waits retain FIFO order and are visible in lease metrics.
+
+- Restore PR remediation: GitHub poller fires now run remediation binding and claims under the scheduler's plugin policy, so a configured repository's change-requested review gets a PR triage candidate and a Worklink `pr_remediation` order again. Since 1.0.0rc34, no candidate was ever issued.
+
 ## [1.0.0rc34] — 2026-12-17
 
 - Re-observe the tracker after a non-contention `chainlink locks claim` refusal instead of stranding the leaf. If our claimant holds no reservation and the claim history is unchanged, the claim had no effect and fails normally. A reservation that did not exist before the send is confirmed. Unreadable or partial evidence still refuses with `protected_admission_recovery_required`. The new `mimir worklink reconcile-admission <issue>` re-observes such an admission and settles it or rolls it back once the tracker is readable (#2379).

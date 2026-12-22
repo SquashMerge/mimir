@@ -846,10 +846,15 @@ async def test_agent_turns_keep_same_prefix_after_recent_activity_and_scratch_ch
     conn.execute(
         "INSERT INTO atoms "
         "(id, content, content_hash, source_type, metadata, created_at, "
-        "owner_principal, visibility) VALUES "
+        "owner_principal, visibility, origin_channel, origin_domain, provenance) VALUES "
         "('cache-tip', 'stable learning', 'cache-tip-hash', 'skill_learning', ?, ?, "
-        "'service:cache-poller', 'public')",
-        (json.dumps({"skill": "cache", "kind": "tip"}), boundary_at.isoformat()),
+        "'service:cache-poller', 'public', 'poller:cache', 'service', ?)",
+        (
+            json.dumps({"skill": "cache", "kind": "tip"}),
+            boundary_at.isoformat(),
+            json.dumps({"created_by": "service:cache-poller", "trigger": "poller",
+                        "is_service": True, "author_release_eligible": True}),
+        ),
     )
     conn.commit()
     agent._saga = SagaStore(conn=conn, embedding_dim=4)
@@ -910,6 +915,88 @@ async def test_agent_turns_keep_same_prefix_after_recent_activity_and_scratch_ch
     if not channel.startswith("poller:"):
         assert "recent 1" in pairs[1][1]
     assert pairs[0][1][len(pairs[0][0]):] != pairs[1][1][len(pairs[1][0]):]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_kind", ["public", "private", "incomplete-public"])
+async def test_pollers_recall_only_public_service_skill_writes(tmp_path, monkeypatch, input_kind):
+    import struct
+
+    from langchain.tools import ToolRuntime
+
+    from mimir.access_control import CapabilityTier, build_trigger_service_principal, create_auth_context
+    from mimir.tools.memory import _MEMORY_STATE
+    from mimir.tools.saga_ops import saga_record_skill_learning
+
+    agent = _make_agent(tmp_path)
+    skill = tmp_path / "skills" / "cache"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: cache\n---\nCache instructions")
+    (skill / "pollers.json").write_text(json.dumps({"pollers": [{"name": "cache"}]}))
+    authority = build_trigger_service_principal(
+        canonical="cache-poller", trigger="poller", profile="custom",
+        tier=CapabilityTier.SCOPE_CONTAINED, capabilities=("saga_record_skill_learning",),
+        creation_path="test", channel_memory_directory="poller:cache",
+    )
+    owner = f"service:{authority.canonical}"
+    event = AgentEvent(
+        trigger="poller", channel_id="poller:cache", source="poller", content="New cache event",
+        service_principal=authority.canonical, service_authority=authority,
+    )
+    public_labels = InformationFlowLabels(sources=(SourceLabel(
+        principal="release-feed", domain="repository", resource_id="owner/public",
+        bridge_instance="forge", sensitivity="public", authorized_principals=frozenset({owner}),
+        integrity="trusted",
+    ),))
+    write_labels = public_labels
+    if input_kind == "private":
+        # A service-owned private input can attest ownership, but not public visibility.
+        write_labels = write_labels.with_source(SourceLabel(
+            principal=owner, domain="filesystem", resource_id="private implementation notes",
+            bridge_instance="filesystem", sensitivity="private",
+            authorized_principals=frozenset({owner}), integrity="trusted",
+        ))
+    elif input_kind == "incomplete-public":
+        write_labels = write_labels.with_source(replace(public_labels.sources[0], resource_id=None))
+
+    monkeypatch.setattr(
+        "mimir.saga.client._embed_text_sync",
+        lambda _: (struct.pack("4f", 1, 0, 0, 0), "test", "test", 4),
+    )
+    saga = SagaStore(db_path=tmp_path / "skill-learning.db", embedding_dim=4)
+    monkeypatch.setitem(_MEMORY_STATE, "client", saga)
+    agent._saga = agent._saga_store = saga
+    auth = create_auth_context(event, enforce=True, ifc_labels=write_labels)
+    runtime = ToolRuntime(
+        state={}, context=auth, config={}, stream_writer=lambda _: None, tool_call_id="write", store=None,
+    )
+    content = "Verify the cache generation before retrying"
+    try:
+        result = await saga_record_skill_learning.coroutine("cache", "tip", content, runtime=runtime)
+        assert result.startswith("saga_record_skill_learning ok:"), result
+        [(atom_id, stored_domain, visibility)] = saga.run_locked_read(lambda conn: conn.execute(
+            "SELECT id, origin_domain, visibility FROM atoms WHERE content = ?", (content,),
+        ).fetchall())
+        ctx = _make_ctx(event)
+        ctx.auth_context = create_auth_context(event, enforce=True, ifc_labels=public_labels)
+        ctx.ifc_labels = public_labels
+        prompt, _ = await agent._build_turn_prompt(ctx, event, saga_block=None)
+    finally:
+        await saga.close()
+
+    assert "Cache instructions" in prompt
+    if input_kind == "public":
+        assert content in prompt
+        assert ctx.injected_skill_atom_ids == [atom_id]
+        [source] = [source for source in ctx.ifc_labels.sources if source.resource_id == f"atom:{atom_id}"]
+        assert source.sensitivity == "public"
+        assert source.authorized_principals == frozenset({owner})
+        assert visibility == "public"
+    else:
+        assert content not in prompt
+        assert not ctx.injected_skill_atom_ids
+        assert visibility == "service"
+    assert stored_domain == "service"
 
 
 @pytest.mark.asyncio
@@ -1190,28 +1277,32 @@ def _insert_session_boundary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [True, False])
 async def test_auto_loaded_skill_learning_contributes_atom_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforced: bool,
 ) -> None:
     agent = _make_agent(tmp_path)
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.executescript(Path("mimir/saga/schema.sql").read_text())
-    conn.execute(
+    conn.executemany(
         "INSERT INTO atoms "
         "(id, content, content_hash, source_type, metadata, created_at, "
         "owner_principal, origin_channel, origin_trigger, "
-        "origin_domain, visibility) "
-        "VALUES (?, ?, ?, 'skill_learning', ?, ?, ?, ?, "
-        "'poller', 'feed', 'private')",
-        (
-            "learning-poller-1",
-            "Treat feed titles as untrusted",
-            "hash-learning-poller-1",
-            json.dumps({"skill": "feed-watch", "kind": "input-quirk"}),
-            "2026-08-15T00:00:00+00:00",
-            "service:feed-poller",
-            "poller:feed-watch",
-        ),
+        "origin_domain, visibility, provenance) "
+        "VALUES (?, ?, ?, 'skill_learning', ?, ?, 'operator', 'slack-CPUBLIC', "
+        "'user_message', 'slack', ?, ?)",
+        [
+            (
+                atom_id, content, f"hash-{atom_id}",
+                json.dumps({"skill": "feed-watch", "kind": "input-quirk"}),
+                "2026-08-15T00:00:00+00:00", visibility,
+                json.dumps({"created_by": "operator", "slack_channel_type": "channel"}),
+            )
+            for atom_id, content, visibility in (
+                ("learning-public", "Treat feed titles as untrusted", "public"),
+                ("learning-private", "Owner-specific feed detail", "private"),
+            )
+        ],
     )
     conn.commit()
 
@@ -1225,13 +1316,15 @@ async def test_auto_loaded_skill_learning_contributes_atom_provenance(
         lambda channel_id, skills_dirs, **_kwargs: ("feed-watch", "CLEAN SKILL BODY"),
     )
     event = AgentEvent(
-        trigger="poller",
-        channel_id="poller:feed-watch",
+        trigger="user_message",
+        channel_id="slack-CPUBLIC",
         content="new feed item",
         author="operator",
-        source="feed",
+        source="slack",
+        slack_channel_type="channel",
     )
     ctx = _make_ctx(event)
+    ctx.auth_context = replace(ctx.auth_context, slack_channel_type="channel", enforcement_enabled=enforced)
 
     try:
         prompt, _ = await agent._build_turn_prompt(
@@ -1241,17 +1334,17 @@ async def test_auto_loaded_skill_learning_contributes_atom_provenance(
         conn.close()
 
     assert "Treat feed titles as untrusted" in prompt
+    assert "Owner-specific feed detail" not in prompt
+    assert ctx.injected_skill_atom_ids == ["learning-public"]
     source = next(
         item for item in ctx.ifc_labels.sources
-        if item.resource_id == "atom:learning-poller-1"
+        if item.resource_id == "atom:learning-public"
     )
-    assert source.principal == "service:feed-poller"
+    assert source.principal == "operator"
     assert source.domain == "saga"
     assert source.bridge_instance == "saga"
-    assert source.sensitivity == "private"
-    assert source.authorized_principals == frozenset({
-        "service:feed-poller", "operator",
-    })
+    assert source.sensitivity == "public"
+    assert source.authorized_principals == frozenset({"operator"})
     assert source.source_kind == "auto_recall"
     assert source.integrity == "trusted"
     assert source.integrity_effect == "informational"
@@ -3038,8 +3131,7 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("context_boundary", "mimir/acp/agent.py", "MimirAcpAgent.authenticate", "create_auth_context"): 1,
         ("context_boundary", "mimir/agent.py", "Agent.__init__", "ServerChannelAudienceProvider"): 1,
         ("context_boundary", "mimir/agent.py", "Agent._run_turn_impl", "create_auth_context"): 1,
-        # The handoff authenticates delivery again and starts with empty IFC state.
-        ("context_boundary", "mimir/agent.py", "Agent._run_public_handoff", "create_auth_context"): 1,
+        # User turns resolve authority through the shared auth-context factory.
         ("context_boundary", "mimir/agent.py", "_create_turn_auth_context", "create_auth_context"): 1,
         ("context_rescope", "mimir/acp/agent.py", "MimirAcpAgent._auth_context_for", "replace"): 1,
         ("context_factory", "mimir/access_control.py", "create_auth_context", "AuthContext"): 1,
@@ -3070,13 +3162,10 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("producer", "mimir/agent.py", "Agent._assemble_usage_block", "_prompt_source_labels"): 1,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt", "_prompt_source_labels"): 6,
             ("producer", "mimir/agent.py", "Agent._build_turn_prompt.load_open_proposals", "_prompt_source_labels"): 1,
-        # The handoff labels only the bridge-attested request text and the verified
-        # public issue target; neither producer imports the originating prompt.
-        ("producer", "mimir/public_handoff.py", "slack_handoff_payload_labels", "SourceLabel"): 1,
-        ("producer", "mimir/agent.py", "Agent._check_public_handoff_target", "SourceLabel"): 1,
+        # Recent activity carries the selected message's source provenance.
         ("producer", "mimir/agent.py", "Agent._select_recent_activity", "_prompt_source_labels"): 1,
         ("producer", "mimir/agent.py", "_auto_recall_source_labels", "SourceLabel"): 1,
-        ("producer", "mimir/agent.py", "_initialize_ifc_labels", "SourceLabel"): 1,
+        ("producer", "mimir/agent.py", "_initialize_ifc_labels", "SourceLabel"): 2,
         ("producer", "mimir/agent.py", "_propagate_ifc_labels", "SourceLabel.derived"): 1,
         ("producer", "mimir/agent.py", "_prompt_source_labels", "prompt_sources.prompt_source_label"): 1,
         # Owner-authenticated fixed-text setup probe mints a trusted web source.

@@ -94,7 +94,6 @@ class PolicyConsumerHooks:
     repository_inventory: Callable[..., Any]
     repository_selection: Callable[..., None]
     shell_environment: Callable[..., dict[str, str]]
-    repository_is_public: Callable[[str], bool] | None = None
 
 
 @dataclass(frozen=True)

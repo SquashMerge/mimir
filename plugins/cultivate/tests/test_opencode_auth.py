@@ -1,14 +1,17 @@
 """Offline credential reconciliation against the pinned credential wire contract."""
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -47,6 +50,8 @@ async def stores(tmp_path, monkeypatch, aiohttp_server, events):
     template = json.loads((root / "auth-export.json").read_text())[0]
     schema = OpenCodeSchema()
     fixture = SimpleNamespace(entries=[], writes=0, reads=0, locked=[], corrupt=None, validate_export=True)
+    fixture.requests = []
+    fixture.fail_method = None
     fixture.path = tmp_path / ".codex/auth.json"
     fixture.path.parent.mkdir(mode=0o700)
     fixture.lock = fixture.path.with_name("auth.json.lock")
@@ -85,6 +90,9 @@ async def stores(tmp_path, monkeypatch, aiohttp_server, events):
         if request.headers.get("Authorization") != expected:
             return web.Response(status=401, text=fixture.secret)
         fixture.locked.append(lock_held())
+        fixture.requests.append((request.method, request.match_info.get("id")))
+        if request.method == fixture.fail_method:
+            return web.Response(status=503, text=fixture.secret)
         if request.method == "GET":
             fixture.reads += 1
             if fixture.validate_export:
@@ -130,6 +138,24 @@ async def stores(tmp_path, monkeypatch, aiohttp_server, events):
     fixture.reconcile = reconcile
     save()
     return fixture
+
+
+@pytest.fixture
+def codex_command(stores, monkeypatch):
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import daemon_service, identities
+
+    monkeypatch.setenv("CODEX_HOME", str(stores.path.parent))
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: stores.paths)
+    monkeypatch.setattr(identities, "get_identities", lambda: stores.ids)
+    parser = argparse.ArgumentParser(prog="mimir")
+    commands.add_argparse(parser.add_subparsers())
+
+    async def invoke(*args):
+        parsed = parser.parse_args(["worklink", "codex-reconcile", *args])
+        return await asyncio.to_thread(commands.dispatch, parsed, parser)
+
+    return invoke
 
 
 async def test_seed_supported_api_only_and_secret_nowhere_else(stores, tmp_path, caplog, capsys):
@@ -330,12 +356,148 @@ async def test_only_mimir_uid_may_read_agent_login(stores, monkeypatch, uid):
     assert not stores.reads and not stores.writes
 
 
-async def test_different_account_is_not_written_back(stores):
-    stores.entries = [stores.credential(1900000100, metadata={"accountID": "different"})]
+@pytest.mark.parametrize("oauth_updates", [{}, {"access": "bad-jwt"}])
+async def test_different_account_is_not_written_back(stores, events, oauth_updates):
+    stores.entries = [stores.credential(1900000100, metadata={"accountID": "different"}, **oauth_updates)]
+    entries = copy.deepcopy(stores.entries)
     before = stores.path.read_bytes()
-    with pytest.raises(opencode.CodexReconcileError, match="accounts differ"):
+    with pytest.raises(opencode.CodexAccountMismatch, match="accounts differ"):
         await stores.reconcile()
     assert stores.path.read_bytes() == before and stores.writes == 0
+    assert stores.entries == entries
+    assert events()[-1]["reason"] == "agent_opencode_account_mismatch"
+
+
+async def test_codex_command_adopts_different_account(stores, codex_command, events, caplog, capsys):
+    s = stores
+    old = s.credential(1900000100, metadata={"accountID": "previous-account"})
+    inactive = s.credential(1900000200, metadata={"accountID": "inactive-account"})
+    inactive["active"] = False
+    unrelated = s.credential(1900000300, metadata={"accountID": "other-provider"})
+    unrelated["integrationID"] = "other"
+    s.entries = [old, inactive, unrelated]
+    before = s.path.read_bytes()
+
+    assert await codex_command("--adopt-agent-account") == 0
+    assert s.requests == [("GET", None), ("DELETE", old["id"]), ("POST", None)]
+    assert all(s.locked)
+    assert s.entries[:-1] == [inactive, unrelated]
+    assert s.entries[-1]["active"] is True
+    assert s.entries[-1]["value"] == {
+        "type": "oauth", "methodID": "chatgpt-browser", "expires": 0,
+        "metadata": {"accountID": s.document["tokens"]["account_id"]},
+        "access": s.document["tokens"]["access_token"], "refresh": s.secret,
+    }
+    assert s.path.read_bytes() == before
+    assert events()[-1]["outcome"] == "adopted"
+    output = capsys.readouterr()
+    old_fingerprint = hashlib.sha256(b"previous-account").hexdigest()[:10]
+    inactive_fingerprint = hashlib.sha256(b"inactive-account").hexdigest()[:10]
+    assert output.out.splitlines() == [
+        f"OpenAI credential (active): account fingerprint {old_fingerprint}",
+        f"OpenAI credential (inactive): account fingerprint {inactive_fingerprint}",
+        "Replaced the active daemon credential with the agent's Codex login.",
+    ]
+    assert not output.err
+    diagnostics = output.out + caplog.text + json.dumps(events())
+    for entry in (old, inactive, unrelated, s.entries[-1]):
+        value = entry["value"]
+        for secret in (value["access"], value["access"].split(".")[1], value["refresh"],
+                       value["metadata"]["accountID"], entry["id"], s.password):
+            assert secret not in diagnostics
+
+
+async def test_codex_command_matching_account_does_nothing(stores, codex_command, monkeypatch, capsys):
+    import langchain_codex_plus as provider
+
+    # A newer, non-normalized daemon token would write both stores during normal reconcile.
+    now = int(time.time())
+    stores.entries = [stores.credential(now + 120)]
+    stores.document["tokens"]["access_token"] = jwt(now + 60)
+    stores.save()
+    monkeypatch.setattr(provider, "refresh_codex_auth_coordinated", lambda *a, **kw: pytest.fail(
+        "a matching account must not trigger a refresh",
+    ))
+    entries = copy.deepcopy(stores.entries)
+    before = stores.path.read_bytes()
+    assert await codex_command("--adopt-agent-account") == 0
+    assert stores.requests == [("GET", None)]
+    assert stores.entries == entries and stores.path.read_bytes() == before
+    assert "no changes made" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("uid", ["getuid", "geteuid"])
+async def test_codex_command_requires_controller_uid(stores, codex_command, monkeypatch, capsys, uid):
+    stores.entries = [stores.credential(1900000100, metadata={"accountID": "different"})]
+    monkeypatch.setattr(opencode.os, uid, lambda: stores.ids.worklink_uid)
+    assert await codex_command("--adopt-agent-account") == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "requires the mimir controller uid" in output.err
+    assert not stores.requests
+
+
+@pytest.mark.parametrize("switch", [(), ("--adopt-agent",)])
+async def test_codex_command_requires_explicit_adoption(stores, codex_command, switch):
+    stores.entries = [stores.credential(1900000100, metadata={"accountID": "different"})]
+    with pytest.raises(SystemExit) as exc:
+        await codex_command(*switch)
+    assert exc.value.code == 2
+    assert not stores.requests
+
+
+async def test_codex_command_requires_daemon_api(stores, codex_command, capsys):
+    stores.paths.controller_api.unlink()
+    assert await codex_command("--adopt-agent-account") == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "OpenCode credential API unavailable" in output.err
+    assert not stores.requests
+
+
+@pytest.mark.parametrize(("problem", "message"), [
+    ("ambiguous", "ambiguous active"),
+    ("unknown", "Cannot determine the active"),
+    ("unsupported", "Cannot determine the active"),
+    ("missing_id", "Cannot identify the active"),
+    ("invalid_agent", "Agent Codex login missing or invalid"),
+])
+async def test_codex_command_refuses_unverified_adoption(stores, codex_command, capsys, problem, message):
+    stores.entries = [stores.credential(1900000100, metadata={"accountID": "different"})]
+    if problem == "ambiguous":
+        stores.entries.append(stores.credential(1900000200))
+    elif problem == "unknown":
+        stores.entries[0]["value"]["metadata"] = {}
+    elif problem == "unsupported":
+        stores.entries[0]["value"]["methodID"] = "unsupported"
+    elif problem == "missing_id":
+        stores.entries[0].pop("id")
+        stores.validate_export = False
+    else:
+        stores.document["tokens"]["account_id"] = None
+        stores.save()
+    assert await codex_command("--adopt-agent-account") == 1
+    assert message in capsys.readouterr().err
+    assert not stores.writes
+
+
+@pytest.mark.parametrize("method", ["DELETE", "POST"])
+async def test_codex_command_retry_after_api_failure(stores, codex_command, capsys, method):
+    old = stores.credential(1900000100, metadata={"accountID": "different"})
+    stores.entries = [old]
+    stores.fail_method = method
+    assert await codex_command("--adopt-agent-account") == 1
+    output = capsys.readouterr()
+    assert "OpenCode credential API unavailable" in output.err
+    assert stores.secret not in output.out + output.err
+    if method == "DELETE":
+        assert stores.entries == [old]
+        assert stores.requests == [("GET", None), ("DELETE", old["id"])]
+    else:
+        assert not stores.entries
+    stores.fail_method = None
+    assert await codex_command("--adopt-agent-account") == 0
+    assert stores.entries[0]["value"]["metadata"] == {"accountID": "synthetic-account"}
 
 
 @pytest.mark.parametrize("change", [
@@ -528,6 +690,77 @@ async def test_preflight_and_periodic_job_reconcile_on_controller(stores, monkey
     assert s.reads == 2
     assert scheduler.add_codex_reconcile_job(fake_scheduler, "*/5 * * * *")
     assert registered["default_cron"] == "*/5 * * * *"
+
+
+async def test_codex_gate_refuses_healthy_daemon_on_account_mismatch(stores, monkeypatch, events, capsys):
+    from mimir import worklink_daemon_activation as activation
+    from mimir_cultivate import server
+    from mimir_cultivate.worklink import identities
+
+    s = stores
+    s.entries = [s.credential(1900000100, metadata={"accountID": "different"})]
+    before = s.path.read_bytes()
+    monkeypatch.setattr(activation, "resolve_activation", lambda env: SimpleNamespace(enabled=True))
+    monkeypatch.setattr(identities, "get_identities", lambda: s.ids)
+    monkeypatch.setattr(daemon_health, "daemon_health", lambda *a, **kw: {
+        "daemon_enabled": True, "daemon_state": "ready", "ok": True, "login_state": "locally_unexpired",
+    })
+    health = await asyncio.to_thread(daemon_gate.prepare_daemon_health, s.env, paths=s.paths)
+    assert health["ok"] is False
+    assert health["login_state"] == "locally_unexpired"
+    assert daemon_gate.workload_refusal(health) == "agent_opencode_account_mismatch"
+    assert s.writes == 0 and s.path.read_bytes() == before
+    assert events()[-1]["reason"] == "agent_opencode_account_mismatch"
+
+    monkeypatch.setattr(daemon_gate, "wait_for_daemon", lambda env: health)
+    assert daemon_gate.main() == 1
+    assert "mimir worklink codex-reconcile --adopt-agent-account" in capsys.readouterr().err
+
+    async def record(event_type, **payload):
+        startup_events.append((event_type, payload))
+
+    startup_events = []
+    monkeypatch.setattr(server, "reattach_inflight_worklink_runs", lambda home: [])
+    await server.reconcile_startup(s.path.parent, record)
+    assert startup_events[0] == (
+        "worklink_codex_reconcile_failed", {"reason": "agent_opencode_account_mismatch"},
+    )
+
+
+async def test_periodic_codex_reconcile_reports_account_mismatch_without_adopting(stores, monkeypatch, events):
+    import importlib
+    from mimir_cultivate import scheduler
+    from mimir_cultivate.worklink import daemon_service, identities
+
+    s = stores
+    old = s.credential(1900000100, metadata={"accountID": "different"})
+    s.entries = [old]
+    before = s.path.read_bytes()
+    monkeypatch.setenv("CODEX_HOME", str(s.path.parent))
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: s.paths)
+    monkeypatch.setattr(identities, "get_identities", lambda: s.ids)
+    alerts = importlib.import_module("mimir.tools.operator_alert")
+    notices = []
+
+    async def send(text):
+        notices.append(text)
+        return True
+
+    monkeypatch.setattr(alerts, "send_operator_notice", send)
+    registered = {}
+    scheduler.add_codex_reconcile_job(SimpleNamespace(
+        register_callable=lambda **kw: registered.update(kw) or True,
+    ))
+    await registered["fn"]()
+    await registered["fn"]()
+    failures = [e["reason"] for e in events() if e["type"] == "worklink_codex_reconcile_failed"]
+    assert failures == ["agent_opencode_account_mismatch"] * 2
+    assert s.entries == [old] and s.writes == 0 and s.path.read_bytes() == before
+    assert len(notices) == 1
+    assert "mimir worklink codex-reconcile --adopt-agent-account" in notices[0]
+    diagnostics = json.dumps(events()) + notices[0]
+    for secret in (s.secret, old["value"]["access"], s.document["tokens"]["access_token"]):
+        assert secret not in diagnostics
 
 
 @pytest.mark.parametrize("valid_agent", [True, False])

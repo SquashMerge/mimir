@@ -26,8 +26,8 @@ from langchain_core.tools import tool
 
 from ..access_control import (
     can_write_saga,
-    get_provenance_from_auth_context,
     is_trusted_service,
+    saga_atom_write_provenance,
     saga_mutation_taint_refusal,
 )
 from ..models import AuthContext
@@ -72,9 +72,8 @@ async def memory_store(
         A short string with the resulting atom_id, or an error message.
 
     Note:
-        ``origin_domain`` is unset because a service can span multiple readable
-        domains and this call has no source-domain context. Service self-access
-        is authorized by the stamped ``service:{canonical}`` owner instead.
+        ``origin_domain`` records an attested Slack origin when available.
+        Service self-access uses the stamped ``service:{canonical}`` owner.
     """
     client = _MEMORY_STATE["client"]
     if client is None:
@@ -97,7 +96,8 @@ async def memory_store(
     # ``session_id`` is attribution-only. It may label the write, but cannot
     # select a TurnContext or influence any authority/ownership field.
     effective_session_id = (session_id or "").strip() or None
-    provenance = get_provenance_from_auth_context(auth_context)
+    labels = auth_context.ifc_state.current(auth_context.ifc_labels)
+    provenance = saga_atom_write_provenance(auth_context, labels)
     owner_principal = provenance["created_by"]
     origin_channel = auth_context.channel_id
     visibility = "service" if is_trusted_service(auth_context) else "private"
@@ -112,7 +112,7 @@ async def memory_store(
             origin_channel=origin_channel,
             origin_trigger=auth_context.origin_trigger or auth_context.trigger,
             origin_ref=auth_context.origin_ref,
-            origin_domain=None,
+            origin_domain="slack" if "slack_channel_type" in provenance else None,
             visibility=visibility,
             provenance=provenance,
         )

@@ -2960,6 +2960,7 @@ class Scheduler:
                         enqueue=enqueue_with_turn_budget,
                         home=self._home,
                         timeout=timeout,
+                        **({"policy": self._policy} if self._policy is not None else {}),
                         **({"operator_notice": self._operator_notice}
                            if self._operator_notice is not None else {}),
                         **({"operator_live_notice": self._operator_live_notice}

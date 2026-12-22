@@ -9547,6 +9547,8 @@ class RepoProjectTests:
                 environment["UV_NO_CONFIG"] = "1"
                 environment.setdefault("UV_CACHE_DIR", f'{environment["XDG_CACHE_HOME"]}/uv')
             if lease_wrapper is not None:
+                # Each wrapper acquires with the operator's validated lease
+                # settings, including the tier and optional exclusivity class.
                 environment.update(lease_environment)
                 environment.setdefault("MIMIR_HEAVY_TIER", "medium")
                 environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))
@@ -10629,13 +10631,6 @@ def checkout_scoped_pr(
         }
 
     try:
-        if getattr(context, "public_handoff", None) is not None:
-            # Fresh public turns must never recover, archive, or reveal another
-            # turn's retained drafts. Use the published head in its own lease.
-            resolve_author_trust()
-            lease = create_pr_checkout_lease(scope, owner=scope.principal, review_state=state)
-            _publish_attested_lease_result(runtime, state)
-            return {"status": "checked_out", "head_sha": lease.head_sha}
         if continuation is not None and not from_published_head:
             if existing is None:
                 return resume_completion()  # Reports the mismatched handoff before any effect.

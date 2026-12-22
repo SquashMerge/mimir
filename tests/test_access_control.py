@@ -10440,6 +10440,28 @@ def test_repo_review_diff_pathspecs_reject_external_and_ambiguous_paths(
     assert reason in bound["mimir_shell_refusal"]
 
 
+def test_repo_review_diff_pathspecs_reject_loop_behind_symlinked_temp_root(
+    tmp_path: Path,
+) -> None:
+    real_tmp = tmp_path / "private" / "tmp"
+    real_tmp.mkdir(parents=True)
+    tmp_alias = tmp_path / "tmp"
+    tmp_alias.symlink_to(real_tmp, target_is_directory=True)
+    aliased_repo = tmp_alias / "repo-review"
+    aliased_repo.mkdir()
+    root = aliased_repo.resolve(strict=True)
+    (aliased_repo / "loop").symlink_to(aliased_repo / "loop")
+
+    # Both absolute pathspecs start through the temp-root alias. A historical
+    # path can be missing, but a path that cannot be followed must be refused.
+    assert access_control._repo_review_git_read_arguments(
+        "diff", ["HEAD~1..HEAD", "--", str(aliased_repo / "removed.txt")], root=root,
+    )
+    assert not access_control._repo_review_git_read_arguments(
+        "diff", ["HEAD~1..HEAD", "--", str(aliased_repo / "loop")], root=root,
+    )
+
+
 @pytest.mark.parametrize("failure", [OSError, RuntimeError, ValueError])
 def test_repo_review_diff_pathspec_resolution_failure_is_closed(
     failure: type[Exception], repo_review_state: RepoReviewState, monkeypatch: pytest.MonkeyPatch,
@@ -18190,6 +18212,70 @@ def test_autonomous_worklink_requires_trusted_turn_and_spawn_stays_blocked(
     assert spawn.reason == "ifc_label_blocked:spawn"
 
 
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("case", [
+    "attested-message", "attested-exception", "missing", "empty", "mismatched-message",
+    "mismatched-exception", "prefixed-message", "sources", "artifact", "other-tool",
+    "other-owner", "not-failed", "success-message", "raw-string",
+])
+def test_worklink_content_free_error_is_exact_and_fails_closed(case, monkeypatch) -> None:
+    from langchain_core.messages import ToolMessage
+    from langchain_core.tools import ToolException
+
+    from mimir.access_control import ProtectedResultProvenance, ToolAuthorization
+    from mimir.plugins.core import selected_policy_registry
+
+    message = "worklink_run refused: no authorized current-turn PR candidate for the target"
+    policy = selected_policy_registry()
+    tool_name = "worklink_resume" if case == "other-tool" else "worklink_run"
+    if case == "other-owner":
+        monkeypatch.setitem(policy._tools, tool_name, replace(policy.tools[tool_name], owner="other"))
+    auth = _write_auth(admin=True)
+    authorization = ToolAuthorization(tool_name, OperationDecision.RESOURCE_SCOPED, allowed=True, policy=policy)
+    source = SourceLabel(
+        principal="alice", domain="worklink", resource_id="private input", bridge_instance="worklink",
+        sensitivity="private", authorized_principals=frozenset({"alice"}),
+        source_kind="protected_tool", integrity="untrusted", integrity_effect="active_ingest",
+    )
+    provenance = ProtectedResultProvenance((), content_free_error=message)
+    if case == "missing":
+        provenance = None
+    elif case == "empty":
+        provenance = ProtectedResultProvenance(())
+    elif case == "sources":
+        provenance = ProtectedResultProvenance((source,), content_free_error=message)
+    text = message
+    if case.startswith("mismatched"):
+        text = f"{message}: external diagnostic"
+    elif case == "prefixed-message":
+        text = f"Error: {message}"
+    if case.endswith("-exception"):
+        result = ToolException(text)
+    elif case == "raw-string":
+        result = text
+    else:
+        result = ToolMessage(
+            content=text, tool_call_id="worklink-refusal",
+            status="success" if case == "success-message" else "error",
+            artifact=ProtectedResultProvenance((source,)) if case == "artifact" else None,
+        )
+    labels = classify_protected_result(
+        tool_name, {"pr_remediation": {"decision": "attach_only"}}, auth, authorization,
+        result=result, provenance=provenance, failed=case != "not-failed",
+    )
+    if case in {"attested-message", "attested-exception"}:
+        assert labels is None
+        return
+
+    assert labels is not None
+    [untrusted] = labels.sources
+    assert (untrusted.source_kind, untrusted.domain, untrusted.resource_id) == (
+        "protected_tool", "worklink", f"<unresolved-resource:protected_tool:{tool_name}>",
+    )
+    auth.ifc_state.merge(labels)
+    assert auth.ifc_state.has_untrusted_active_ingest()
+
+
 @pytest.mark.parametrize("tool_name", ["worklink_run", "worklink_resume"])
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize("route", ["service", "operator"])
@@ -20777,9 +20863,6 @@ def test_non_acp_execution_decisions_are_unchanged(monkeypatch: pytest.MonkeyPat
         "hands_request_scope",
     }
     admin_catalog.add("memory_propose")
-    flows[access_control.ToolFlowDirection.NEITHER].add("handoff_public_action")
-    decisions[OperationDecision.ADMIN_REQUIRED].add("handoff_public_action")
-    admin_catalog.add("handoff_public_action")
     decisions[OperationDecision.ADMIN_REQUIRED].add("memory_propose")
     decisions[OperationDecision.RESOURCE_SCOPED].add("replace_file")
     decisions[OperationDecision.ADMIN_REQUIRED].add("set_schedule_cron")

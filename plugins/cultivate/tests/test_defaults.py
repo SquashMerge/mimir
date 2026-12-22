@@ -137,6 +137,15 @@ def test_github_poller_delete_guidance_and_capability():
     assert "repo_delete_paths" in manifest["pollers"][0]["authority"]["capabilities"]
 
 
+def test_github_poller_attach_only_requires_a_current_job():
+    text = " ".join((SKILLS / "github-poller/SKILL.md").read_text().split())
+    assert 'Use `decision: "attach_only"` only when a Worklink job is currently running for the PR' in text
+    assert (
+        'If it is deferred because no Worklink job owns the PR, settle the same candidate with '
+        '`decision: "code_change"` and the `requested_changes`'
+    ) in text
+
+
 def test_ci_remediation_guidance_reports_unrelated_failures():
     from mimir_cultivate.repository import repo_checkout, repo_diff
 

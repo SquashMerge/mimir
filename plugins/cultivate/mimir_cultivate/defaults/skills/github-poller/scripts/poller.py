@@ -148,6 +148,7 @@ from mimir.pollers import (
     _github_api_attestation,
     _github_author_is_trusted, _github_content_author, github_author_trust_cause,
     bounded_github_author_cause, _github_author_diagnostic_sink,
+    pr_triage_presentation_source, read_pr_triage_presentations,
 )
 from mimir.prompt_safety import sanitize_prompt_field
 from mimir.github_identity import own_conflict_pr_author, publisher_triage_author, same_github_pr_url
@@ -1114,12 +1115,14 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     if _persist_triage_hints and event.get("pr_remediation_review") is True:
         try:
             hint_key = _remember_triage_hint(event)
-            if hint_key is None:
-                return False
-            if _delivery_receipt_exists(hint_key):
-                return True
-            event.setdefault("delivery_key", hint_key)
-            event["triage_hint_key"] = hint_key
+            if hint_key is None or _delivery_receipt_exists(hint_key):
+                if event_type != "pr_changes_requested_stale":
+                    return hint_key is not None
+                # This is a fresh observation of an ongoing PR state. A
+                # receipt releases a retained hint, not future observations.
+            else:
+                event.setdefault("delivery_key", hint_key)
+                event["triage_hint_key"] = hint_key
         except OSError:
             _triage_hint_write_failed = True
             _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
@@ -2992,6 +2995,7 @@ def _check_own_changes_requested(
         return 0, dict(prior)
     count = 0
     new: dict[str, object] = {}
+    presentations = read_pr_triage_presentations(STATE_DIR) if _persist_triage_hints else {}
     # Reconcile from where the previous tick stopped, so a truncated tick does not
     # starve the same tail every time (#1433).
     data = _rotate(list(data), rotate_offset)
@@ -3037,8 +3041,10 @@ def _check_own_changes_requested(
                 new[key] = prior[key]
             continue
         blocking = remediation_blocking_reviews(reviews, me)
-        if not blocking:
-            continue  # not blocked — entry drops; a later CR cycle starts fresh
+        source = pr_triage_presentation_source(repo, number, "pr_changes_requested_stale")
+        presented = source in presentations
+        if not blocking and (not presented or key not in prior):
+            continue  # No live or previously presented request to reconcile.
         if not owned:
             ownership.skipped("pr_changes_requested_stale")
             continue
@@ -3051,6 +3057,30 @@ def _check_own_changes_requested(
             if key in prior:
                 new[key] = prior[key]
             continue
+        proposal = dict(
+            repo=repo,
+            number=number,
+            url=pr.get("html_url", ""),
+            head_sha=head_sha,
+            head_repo=((pr.get("head") or {}).get("repo") or {}).get("full_name"),
+            head_remote="origin",
+            head_ref=(pr.get("head") or {}).get("ref"),
+            base_ref=(pr.get("base") or {}).get("ref"),
+            base_sha=base_sha,
+            source_version=remediation_review_version(blocking),
+            author=(pr.get("user") or {}).get("login"),
+        )
+        if not blocking:
+            # Present the change once when the last blocker was dismissed
+            # or superseded. The normal hint owns retry if enqueue is refused.
+            if _emit(
+                "Revalidate the previously blocking PR reviews.", remediation=True,
+                event_type="pr_changes_requested_stale", **proposal,
+            ) is False:
+                new[key] = prior[key]
+            else:
+                count += 1
+            continue  # The cursor drops the cleared request.
         prior_entry = prior.get(key)
         handoff_at = review_handoff_at(repo, number, head_sha)
         rearmed_for_handoff = False
@@ -3206,7 +3236,8 @@ def _check_own_changes_requested(
             timedelta(0),
             reminder_interval - CHANGES_REQUESTED_REMINDER_SLACK,
         )
-        if last_reminded is not None and observed_at - last_reminded < eligible_after:
+        debounced = last_reminded is not None and observed_at - last_reminded < eligible_after
+        if debounced:
             new[key] = {
                 "head_sha": head_sha,
                 "base_sha": base_sha,
@@ -3214,7 +3245,11 @@ def _check_own_changes_requested(
                 "attempts": prior_attempts,
                 **({"rearmed_at": recovery_after} if recovery_after else {}),
             }
-            continue
+            if not presented or prior_attempts >= REVIEW_REQUEST_MAX_ATTEMPTS:
+                continue
+            # A live observation can have new discussion or delivery state
+            # even during the ordinary reminder interval. The controller
+            # rebinds it and decides whether another presentation is needed.
         if key in prior and not rearmed_for_handoff and last_reminded is None and not head_changed:
             # Quietly repair malformed structured state just like a legacy
             # entry rather than turning cursor corruption into an emit storm.
@@ -3275,18 +3310,7 @@ def _check_own_changes_requested(
             prompt,
             remediation=True,
             event_type="pr_changes_requested_stale",
-            repo=repo,
-            number=number,
-            url=url,
-            head_sha=head_sha,
-            head_repo=((pr.get("head") or {}).get("repo") or {}).get("full_name"),
-            head_remote="origin",
-            head_ref=(pr.get("head") or {}).get("ref"),
-            base_ref=(pr.get("base") or {}).get("ref"),
-            base_sha=base_sha,
-            source_version=remediation_review_version(blocking),
             reviewers=reviewer_logins,
-            author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
             max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
             prior_refusal_reasons=refusal_reasons,
@@ -3298,6 +3322,7 @@ def _check_own_changes_requested(
                 "retry on the next ordinary reminder with freshly derived facts"
                 if refusal_reasons else None
             ),
+            **proposal,
         )
         if dispatched is False:
             # Worklink's fence deferred the turn. Do not debounce or charge it;
@@ -3306,6 +3331,8 @@ def _check_own_changes_requested(
                 new[key] = prior[key]
             continue
         count += 1
+        if debounced:
+            continue  # Refreshing review-only evidence does not charge reminders.
         new[key] = {
             "head_sha": head_sha,
             "base_sha": base_sha,
@@ -4649,6 +4676,7 @@ cursor.json
 pr-triage-hints.json
 *.tmp
 .delivery-receipts/
+.pr-triage-presentations.json
 .delivery-claims/
 """
 

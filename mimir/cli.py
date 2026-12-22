@@ -115,7 +115,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     words = list(argv) if argv is not None else sys.argv[1:]
     parser = argparse.ArgumentParser(
         prog="mimir",
-        description="Memory-centric agent harness on the Claude Agent SDK. "
+        description="Memory-centric agent harness built on deepagents (LangGraph). "
                     "See `mimir plugins list` for installed providers and their commands; "
                     "operator commands work without selecting the provider.",
     )

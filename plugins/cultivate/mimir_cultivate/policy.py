@@ -1116,12 +1116,18 @@ def _worklink_target(_name: str, _arguments: dict, _context: object) -> tuple[st
 
 def pr_remediation_repo_target(repository: str) -> bool | None:
     """Match the configured Worklink checkout to the server-resolved repository."""
+    from yaml import YAMLError
+
     from mimir.access_control import _canonical_repo_binding_resolution
 
     (target,) = _worklink_target("worklink_run", {}, None)
     if not target:
         return False
-    resolution = _canonical_repo_binding_resolution(repository)
+    try:
+        resolution = _canonical_repo_binding_resolution(repository)
+    except YAMLError as exc:
+        # Let the poller defer this delivery as it does for invalid inventory fields.
+        raise ValueError("invalid repository inventory YAML") from exc
     if resolution.binding is None:
         return None
     try:
@@ -1454,7 +1460,6 @@ def register_tools(registrar: PolicyRegistrar) -> None:
         owner="cultivate", resolve_review=forge.resolve_review_state_for_context,
         revalidate_head=forge.revalidate_review_head_for_context,
         resolve_issue=forge.resolve_issue_comment_target,
-        repository_is_public=forge.public_handoff_repository,
         superseded_push=repository.was_superseded_by_own_push,
         verified_push=repository.was_verified_push,
         agent_push=repository.was_agent_push,

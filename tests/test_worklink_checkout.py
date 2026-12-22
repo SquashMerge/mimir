@@ -404,6 +404,28 @@ def test_pr_remediation_retirement_does_not_delete_source_ref(tmp_path, exact_pr
     assert _git(repo, "rev-parse", f"refs/heads/{branch}") == head
 
 
+def test_pr_gate_retire_does_not_request_remediation_fallback(tmp_path, exact_pr_root, monkeypatch):
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    repo = _repo_with_main(tmp_path)
+    lease = create_pr_gate_checkout(
+        repo, repo_slug="acme/widget", pr_number=31, gate_sequence=2,
+        candidate_oid=_git(repo, "rev-parse", "HEAD"), candidate_tree=_git(repo, "rev-parse", "HEAD^{tree}"),
+    )
+
+    def deny_retire(parent, name):
+        raise PermissionError("local cleanup failed")
+
+    def deny_rpc(*args, **kwargs):
+        pytest.fail("gate checkout must not request privileged remediation retirement")
+
+    monkeypatch.setattr(checkout_module, "_pr_rmtree", deny_retire)
+    monkeypatch.setattr(WorkerClient, "delete_attempt", deny_rpc)
+    with pytest.raises(PermissionError, match="local cleanup failed"):
+        lease.retire()
+    assert lease.path.is_dir()
+
+
 def test_pr_remediation_evidence_collision_and_no_follow_cleanup(tmp_path, exact_pr_root, monkeypatch):
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
     from mimir_cultivate.worklink.compute import (

@@ -1,15 +1,17 @@
-"""Composed retained-remediation coverage across the production seams."""
+"""Composed Worklink remediation coverage across the production seams."""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import pwd
 import grp
 import select
+import shlex
 import shutil
 import socket
 import stat
@@ -35,7 +37,7 @@ from mimir.event_logger import init_logger
 from mimir.models import InformationFlowLabels, TurnContext
 from mimir.pollers import discover_pollers, run_poller
 from mimir.readonly_backend import FileToolRouter, WriteGuardBackend, build_file_tool_routes
-from mimir.plugins.core import policy_scope
+from mimir.plugins.core import core_policy_registry, policy_scope, selected_policy_registry
 from mimir.plugins.manager import load_plugins
 from mimir_cultivate.worklink.backends.feature_factory import FactoryStatus
 from mimir_cultivate.worklink.compute import LaunchHandle
@@ -54,6 +56,273 @@ class _CapturingEnqueue:
     async def __call__(self, event, **_kwargs: object) -> bool:
         self.events.append(event)
         return True
+
+
+async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
+    from mimir import event_logger, pollers
+    from mimir.plugins.skills import PluginSkill, install_skill
+    from mimir.scheduler import Scheduler
+    from mimir_cultivate import forge
+
+    home = tmp_path / "home"
+    home.mkdir()
+    # Give PR control a private home even when pytest's temp root is setgid.
+    home.chmod(0o700)
+    root = tmp_path / "checkout"
+    root.mkdir()
+    repo, bot = "owner/repo", "mimir-bot"
+    head, base = "a" * 40, "b" * 40
+    token = "offline-provider-token"
+    origin = f"https://github.com/{repo}.git"
+    for key, value in {
+        "MIMIR_HOME": str(home), "WORKLINK_REPO": str(root),
+        "GITHUB_TOKEN": token, "GITHUB_REPOS": repo, "MIMIR_GITHUB_SELF_LOGIN": bot,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
+        home / "logs" / "events.jsonl", "scheduler-pr-remediation",
+    ))
+
+    inventory = home / "repositories.yaml"
+    record = dict(slug=repo, root=str(root), mode="rw", origin=origin, base_branch="main")
+    inventory.write_text(json.dumps({"repositories": [record]}), encoding="utf-8")
+
+    pr_url = f"https://github.com/{repo}/pull/7"
+    pr = dict(number=7, html_url=pr_url, state="open", user={"login": bot},
+              head={"sha": head, "ref": "worklink/7", "repo": {"full_name": repo}},
+              base={"sha": base, "ref": "main", "repo": {"full_name": repo}})
+    actor = bot if case == "own_feedback" else "collaborator"
+    review = dict(id=101, html_url=f"{pr_url}#pullrequestreview-101", user={"login": actor},
+                  state="CHANGES_REQUESTED", body="Please fix file.txt.",
+                  submitted_at=datetime.now(timezone.utc).isoformat(),
+                  commit_id=base if case == "stale_head" else head)
+    endpoints = {
+        f"repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=100": (200, [pr]),
+        f"repos/{repo}/pulls/7": (200, pr),
+        f"repos/{repo}/pulls/7/reviews/101": (200, review),
+        f"repos/{repo}/pulls/7/comments?per_page=100&page=1": (200, []),
+        f"repos/{repo}/commits/{head}/check-runs?filter=all&per_page=100": (
+            200, {"check_runs": [], "total_count": 0},
+        ),
+        f"repos/{repo}/actions/runs?head_sha={head}&per_page=100": (
+            200, {"workflow_runs": [], "total_count": 0},
+        ),
+        f"repos/{repo}/git/ref/heads/main": (
+            200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}},
+        ),
+        f"repos/{repo}/collaborators/{actor}": (404 if case == "untrusted_author" else 204, None),
+        f"orgs/owner/memberships/{actor}": (404, None),
+    }
+
+    def api_read(endpoint, credential, **_kwargs):
+        assert credential == token
+        return endpoints[endpoint]
+
+    monkeypatch.setattr(pollers, "_github_api_attestation", api_read)
+    client = forge.GitHubForgeClient(token=token)
+
+    def request(method, endpoint, **_kwargs):
+        assert method == "GET"
+        return api_read(endpoint.lstrip("/"), token)[1]
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+
+    selected = load_plugins(enable="cultivate").policy
+    [candidate] = selected.selected_plugin_candidates
+    install_skill(home, PluginSkill(candidate, "github-poller", "github", False))
+    captured = []
+
+    async def enqueue(event, **_kwargs):
+        captured.append((event, selected_policy_registry()))
+        return True
+
+    scheduler = Scheduler(home / "scheduler.yaml", enqueue, home=home, policy=selected)
+    scheduler.add_poller_jobs(home / "skills")
+    config = scheduler._pollers["github-activity"]
+    item = dict(prompt=review["body"], repo=repo, number=7, event_type="pr_review",
+                url=review["html_url"], state=review["state"], head_sha=head)
+    emitter = tmp_path / "emit-review.py"
+    emitter.write_text(f"print({json.dumps(item)!r})\n", encoding="utf-8")
+    scheduler._pollers[config.name] = replace(
+        config, command=f"{shlex.quote(sys.executable)} {shlex.quote(str(emitter))}",
+    )
+
+    # The inventory can change while an already-registered poller is running.
+    if case == "unconfigured":
+        inventory.write_text("repositories: []", encoding="utf-8")
+    elif case == "invalid_inventory":
+        record["origin"] = "https://github.com/owner/other.git"
+        inventory.write_text(json.dumps({"repositories": [record]}), encoding="utf-8")
+    elif case == "malformed_yaml":
+        inventory.write_text("repositories: [", encoding="utf-8")
+    elif case == "unreadable_inventory":
+        inventory.unlink()
+        inventory.mkdir()
+    elif case == "no_target":
+        monkeypatch.delenv("WORKLINK_REPO")
+        monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+    elif case == "wrong_target":
+        monkeypatch.setenv("WORKLINK_REPO", str(home))
+    elif case == "target_changed":
+        bind = forge.bind_remediation_review
+
+        def bind_before_target_changes(*args):
+            result = bind(*args)
+            assert result is not None and result[0].candidate_id is not None
+            monkeypatch.setenv("WORKLINK_REPO", str(home))
+            return result
+
+        monkeypatch.setattr(forge, "bind_remediation_review", bind_before_target_changes)
+
+    assert selected_policy_registry() is core_policy_registry()
+    await scheduler._fire_poller(poller_name=config.name)
+    assert selected_policy_registry() is core_policy_registry()
+
+    event = None
+    if captured:
+        [(event, enqueue_policy)] = captured
+        assert enqueue_policy is core_policy_registry()
+    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"], repo=repo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "configured", "unconfigured", "no_target", "wrong_target", "target_changed",
+    "invalid_inventory", "malformed_yaml", "unreadable_inventory",
+    "untrusted_author", "own_feedback", "stale_head",
+])
+async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case):
+    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch, case)
+    event = fire.event
+    deliveries = fire.home / ".mimir" / "cultivate" / "pr-control" / "triage-deliveries-v1.json"
+    if case in {"invalid_inventory", "malformed_yaml", "unreadable_inventory", "untrusted_author", "own_feedback"}:
+        assert event is None
+        assert not deliveries.exists()
+        logs = fire.home / "logs" / "events.jsonl"
+        [notice] = [
+            record for record in map(json.loads, logs.read_text().splitlines())
+            if record["type"] == "pr_remediation_fresh_handoff_required"
+        ]
+        assert notice["operator_visible"] is True
+        assert (notice["repository"], notice["number"], notice["github_event_type"]) == (fire.repo, 7, "pr_review")
+        return
+
+    assert event is not None
+    bindings = event.repo_pr_action_scope or ()
+    if case != "configured":
+        assert all(binding.candidate_id is None for binding in bindings)
+        assert "PR triage candidate ID" not in event.content
+        assert not deliveries.exists()
+        if case == "wrong_target":
+            [binding] = bindings
+            # Only a definitive target mismatch completes discovery on this actionable review.
+            assert binding.discovery_complete
+        return
+
+    [binding] = bindings
+    assert binding.candidate_id is not None
+    assert f"PR triage candidate ID: {binding.candidate_id}" in event.content
+    [delivery] = json.loads(deliveries.read_text(encoding="utf-8"))["records"].values()
+    assert delivery["delivery"] == binding.delivery_id
+    assert delivery["attempts"] == 1 and delivery["item"]["head_sha"] == fire.head
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enforce", "producer_bound"), [
+    pytest.param(True, False, id="enforced"),
+    pytest.param(False, False, id="shadow"),
+    pytest.param(False, True, id="both-deferred"),
+])
+async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
+    tmp_path, monkeypatch, enforce, producer_bound,
+):
+    from langchain.agents.middleware import ToolCallRequest
+    from langchain.tools import ToolRuntime
+    from langgraph.runtime import Runtime
+
+    from mimir.tools import registry as core_tools
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+    from mimir_cultivate.registration import worklink_run
+    from mimir_cultivate.worklink import pr_ownership
+
+    monkeypatch.delitem(core_tools._STATE, "arbiter", raising=False)
+    fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
+    [binding] = fire.event.repo_pr_action_scope
+    assert binding.candidate_id is not None
+    producer_deferral = (
+        "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
+    )
+    no_owner_deferral = (
+        "worklink_run deferred: no Worklink remediation job owns this PR; "
+        'settle this candidate with decision "code_change" to start one'
+    )
+    if producer_bound:
+        # Let the real admission path defer both decisions when the PR is bound.
+        monkeypatch.setattr(pr_ownership, "_legacy_ownership_refusal", lambda *_: "producer still binding")
+
+    # The turn installs its own policy after the scheduler has delivered the candidate.
+    with policy_scope(fire.policy):
+        labels = _initialize_ifc_labels(fire.event, policy=fire.policy)
+        auth = _create_turn_auth_context(
+            fire.event, None, policy_version=None, enforce=enforce,
+            ifc_labels=labels, policy=fire.policy,
+        )
+        turn = TurnContext(
+            turn_id="pr-remediation-deferral", session_id=fire.event.channel_id,
+            trigger=fire.event.trigger, channel_id=fire.event.channel_id, started_at=0.0,
+            auth_context=auth, ifc_labels=labels,
+        )
+        gate = BudgetGateMiddleware(fire.policy)
+
+        async def call(decision, **fields):
+            request = ToolCallRequest(
+                tool_call={
+                    "name": "worklink_run", "type": "tool_call", "id": decision,
+                    "args": {"pr_remediation": {
+                        "candidate_id": binding.candidate_id, "decision": decision, **fields,
+                    }},
+                },
+                tool=worklink_run, state={}, runtime=Runtime(context=auth),
+            )
+
+            async def invoke(tool_request):
+                runtime = ToolRuntime(
+                    state={}, context=auth, config={}, stream_writer=lambda _: None,
+                    tool_call_id=decision, store=None,
+                )
+                tool_call = tool_request.tool_call
+                return await worklink_run.ainvoke({
+                    **tool_call, "args": {**tool_call["args"], "runtime": runtime},
+                })
+
+            return await gate.awrap_tool_call(request, invoke)
+
+        token = set_current_turn(turn)
+        try:
+            assert not auth.ifc_state.has_untrusted_active_ingest()
+            deferred = await call("attach_only")
+            assert deferred.status == "error"
+            assert deferred.content == (producer_deferral if producer_bound else no_owner_deferral)
+            assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
+            labels_after_deferral = auth.ifc_state.current(labels)
+            result = await call("code_change", requested_changes="Fix file.txt.")
+        finally:
+            reset_current_turn(token)
+
+    if producer_bound:
+        assert result.status == "error"
+        assert result.content == producer_deferral
+        assert auth.ifc_state.current(labels) == labels
+        assert binding.delivery_id not in pr_ownership.read_pr_ledger(fire.home)["deliveries"]
+        return
+
+    assert result.status == "success", result.content
+    assert labels_after_deferral == labels
+    order = pr_ownership.read_pr_ledger(fire.home)["deliveries"][binding.delivery_id]
+    assert order["status"] == "queued"
+    assert order["order"]["head_oid"] == fire.head
+    assert order["order"]["reviews"][0]["provider_id"] == fire.review_id
 
 
 class _ScriptedModel(GenericFakeChatModel):
@@ -1261,6 +1530,64 @@ async def test_external_read_taints_the_same_retained_turn_and_blocks_every_effe
             assert decision.reason == "write_blocked_by_untrusted_ingest"
             assert decision.refusal_detail == ac._tainted_write_refusal()
     assert not (case.sandbox / "blocked.txt").exists()
+
+
+@pytest.mark.real_worklink_identities
+def test_pr_remediation_retire_removes_real_worker_bytecode(monkeypatch):
+    from tempfile import TemporaryDirectory
+
+    from mimir_cultivate.worklink import checkout, worker_client
+
+    identities = _system_identities()
+    with TemporaryDirectory(prefix="mimir-pr-retire-", dir="/tmp") as temporary:
+        workspace = Path(temporary)
+        workspace.chmod(0o755)
+        repo = workspace / "source"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.name", "PR bot")
+        _git(repo, "config", "user.email", "bot@example.invalid")
+        (repo / "app.py").write_text("value = 3\n")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "Build candidate")
+        monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(workspace / "checkouts"))
+        lease = checkout.create_pr_remediation_checkout(
+            repo, repo_slug="owner/repo", pr_number=31, launch_sequence=11,
+            reviewed_head=_git(repo, "rev-parse", "HEAD"), head_ref="refs/heads/repair",
+        )
+        os.chown(lease.path.parent, identities.mimir_uid, identities.mimir_gid)
+
+        subprocess.run(
+            [sys.executable, "-I", "-m", "py_compile", "app.py"], cwd=lease.path, umask=0o022,
+            user=identities.worklink_uid, group=identities.worklink_gid, extra_groups=[], check=True,
+        )
+        cache = lease.path / "__pycache__"
+        info = cache.stat()
+        assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (
+            identities.worklink_uid, identities.worklink_gid, 0o2755,
+        )
+        (cache / "outside").symlink_to(repo, target_is_directory=True)
+
+        socket_path = workspace / "executor.sock"
+        monkeypatch.setattr(worker_client, "DEFAULT_EXECUTOR_SOCKET", socket_path)
+        with _ExecutorServer(socket_path, controller_uid=identities.mimir_uid) as executor:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setgroups([identities.worklink_gid])
+                    os.setresgid(identities.mimir_gid, identities.mimir_gid, identities.mimir_gid)
+                    os.setresuid(identities.mimir_uid, identities.mimir_uid, identities.mimir_uid)
+                    assert not os.access(cache, os.W_OK)
+                    lease.retire()
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+        assert executor.connections == 1
+        assert not lease.path.exists()
+        assert (repo / "app.py").read_text() == "value = 3\n"
 
 
 @pytest.mark.real_worklink_identities

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import type { WebBootstrapData } from "../api/generated/contracts";
 
 const { bootstrapApi, whoamiApi } = vi.hoisted(() => ({
   bootstrapApi: { apiFetchEnvelope: vi.fn() },
@@ -52,9 +53,10 @@ function renderProvider(children: ReactNode, skinId?: string) {
 const bootstrap = {
   auth: {
     required: true,
-    scheme: "x-api-key",
-    storage: "browser-localStorage",
-  },
+    scheme: "session-cookie",
+    cookie: "mimir_session",
+    api_key_header: "X-API-Key",
+  } satisfies WebBootstrapData["auth"],
   server: {
     web_host: "0.0.0.0",
     public_bind: true,

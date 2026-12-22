@@ -734,7 +734,7 @@ jobs:
 
       - name: Run retained-remediation coverage as root with distinct identities
         # Coding integration: Cultivate is installed (above) and selected here.
-        # These seven tests require mimir_cultivate and Linux
+        # These eight tests require mimir_cultivate and Linux
         # root or distinct identities, so a passing exit code alone proves
         # nothing: the JUnit check below requires every one of them to EXECUTE.
         env:
@@ -751,13 +751,14 @@ jobs:
               --basetemp "$PYTEST_EVIDENCE_ROOT/remediation-root" \
               --junitxml "$junit" \
               tests/test_worklink_remediation_e2e.py::test_retained_remediation_uses_real_owner_rpc_git_and_contained_tests \
+              tests/test_worklink_remediation_e2e.py::test_pr_remediation_retire_removes_real_worker_bytecode \
               tests/test_worklink_remediation_e2e.py::test_leaf_checkout_lets_the_worklink_uid_run_real_git \
               tests/test_worklink_worker_exec.py::test_factory_file_rpc_creates_as_worklink_not_controller \
               tests/test_repo_tools.py::test_project_test_real_executor_preserves_active_lease_for_later_commit \
               plugins/cultivate/tests/test_worklink_daemon_service.py::test_daemon_descendant_has_worker_privileges_and_no_drop_mutation_fails \
               plugins/cultivate/tests/test_worklink_daemon_service.py::test_daemon_child_output_cleanup_and_private_umask_mutation \
               plugins/cultivate/tests/test_worklink_daemon_service.py::test_spawn_checkout_real_session_path_and_scope_mutation
-          # Fail unless exactly the seven selected tests ran and passed: one
+          # Fail unless exactly the eight selected tests ran and passed: one
           # quiet skip (a missing account, a lost import) is the regression.
           sudo .venv/bin/python - "$junit" <<'PY'
           import sys
@@ -767,7 +768,7 @@ jobs:
           cases = list(root.iter("testcase"))
           ran = [c.get("name") for c in cases
                  if not any(c.find(tag) is not None for tag in ("skipped", "failure", "error"))]
-          if len(cases) != 7 or len(ran) != 7:
+          if len(cases) != 8 or len(ran) != 8:
               skipped = {c.get("name"): (c.find("skipped").get("message") if c.find("skipped") is not None else None)
                          for c in cases}
               print(f"::error::real-identity coding tests did not all execute: ran={ran} all={skipped}")
@@ -866,6 +867,8 @@ jobs:
       # bot containers (/Users/Shared, since the runner user's HOME differs), and cap xdist:
       # -n auto would start one worker per logical CPU (18) on a shared machine.
       MIMIR_HEAVY_LOCK_FILE: /Users/Shared/mimir-heavy-locks/heavy.lock
+      # Owner-approved 3-slot trial (2026-12-20); remove the next line to revert.
+      MIMIR_HEAVY_MAIN_SLOTS: "3"
       MIMIR_HEAVY_TIER: medium
       MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
       # 4 (2026-12-15, Jason): up to three medium lease holders share the 18 cores, and
