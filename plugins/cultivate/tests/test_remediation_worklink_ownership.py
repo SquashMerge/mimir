@@ -1544,8 +1544,12 @@ async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, 
     denied = []
 
     def unlink_as_actor(name, *, dir_fd=None):
+        nonlocal cache
         if (cache is not None and dir_fd is not None and name.endswith(".pyc")
                 and threading.get_ident() == controller and os.path.samestat(os.fstat(dir_fd), cache)):
+            # The published checkout has this directory too, and may reuse the
+            # builder's inode once the executor has removed it.
+            cache = None
             denied.append(name)
             raise PermissionError("the controller cannot unlink inside a worker's 2755 directory")
         unlink(name, dir_fd=dir_fd)
