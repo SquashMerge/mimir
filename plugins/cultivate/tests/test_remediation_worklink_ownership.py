@@ -4209,3 +4209,37 @@ def test_pr_remediation_publish_provider_reads_the_live_base_tip(monkeypatch):
     assert provider.base_tip(_SLUG, "refs/heads/tag-like") is None
     assert provider.base_tip(_SLUG, "refs/heads/missing") is None
     assert provider.base_tip(_SLUG, "main") is None and len(calls) == 3
+
+
+def _leave_legacy_gate_checkouts(case, *sequences):
+    """Checkouts an order from before the owner-scoped paths never retired."""
+    from mimir_cultivate.worklink.checkout import create_pr_gate_checkout
+
+    tree = _sh(case.source, "rev-parse", f"{case.reviewed}^{{tree}}")
+    return [create_pr_gate_checkout(case.source, repo_slug=_SLUG, pr_number=31, gate_sequence=sequence,
+                                    candidate_oid=case.reviewed, candidate_tree=tree) for sequence in sequences]
+
+
+@pytest.mark.asyncio
+async def test_publish_ignores_legacy_checkouts(publish_case):
+    case = publish_case
+    legacy = _leave_legacy_gate_checkouts(case, 11, 12, 13)
+    assert await case.drain() == "parked_ci"
+    assert (case.row()["launch_generation"], case.row()["charged"], len(case.builds)) == (1, 0, 1)
+    for checkout in legacy:
+        checkout.verify()
+
+
+@pytest.mark.asyncio
+async def test_resend_ignores_legacy_checkouts(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    legacy = _leave_legacy_gate_checkouts(case, 11, 12, 13)
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None
+    assert case.row()["phase"] == "parked_ci" and len(sends) == 2 and len(case.builds) == 1
+    for checkout in legacy:
+        checkout.verify()
