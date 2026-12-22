@@ -119,6 +119,7 @@ def test_deferred_review_readiness_requires_configured_identity(monkeypatch, cas
         ("unknown_contributor", None), ("unreadable_commit", None), ("untrusted_author", True),
         ("trusted_contributor", True), ("pr_opened", True), ("pr_synchronize", True),
         ("pr_checks_completed", True), ("draft_feedback", True), ("closed", False),
+        ("pr_mergeability_conflicting", None),
     ],
 )
 def test_deferred_review_readiness(case, expected, monkeypatch):
@@ -128,7 +129,9 @@ def test_deferred_review_readiness(case, expected, monkeypatch):
     repo, sha = "acme/repo", "a" * 40
     fork = case in {"unknown_contributor", "unreadable_commit", "trusted_contributor", "untrusted_author"}
     head_repo = "outside/fork" if fork else repo
-    event_type = case if case in {"pr_opened", "pr_synchronize", "pr_checks_completed"} else "pr_review_requested"
+    event_type = case if case in {
+        "pr_opened", "pr_synchronize", "pr_checks_completed", "pr_mergeability_conflicting",
+    } else "pr_review_requested"
     if case == "draft_feedback":
         event_type = "pr_review"
     item = {"repo": repo, "number": 7, "event_type": event_type}
@@ -167,7 +170,7 @@ def test_deferred_review_readiness(case, expected, monkeypatch):
     monkeypatch.setattr(pollers, "_github_author_is_trusted", attest)
     recipient = "" if case == "empty_recipient" else "bot"
     assert forge.deferred_review_attestation_ready([item], repo, "token", recipient, "author_unresolved") is expected
-    if case == "empty_recipient":
+    if case in {"empty_recipient", "pr_mergeability_conflicting"}:
         assert not calls
     elif case == "untrusted_author":
         assert calls == [f"repos/{repo}/pulls/7", "author"]  # No need to attest a fork after conclusive distrust.

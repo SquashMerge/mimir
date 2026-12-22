@@ -1139,7 +1139,7 @@ async def test_requested_review_author_trust_recovers_on_later_poll(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["pr_review", "pr_review_comment"])
-@pytest.mark.parametrize("scenario", ["recovers", "pre_model_crash", "edited", "reviewer_distrusted"])
+@pytest.mark.parametrize("scenario", ["recovers", "pre_model_crash", "pr_unreadable", "edited", "reviewer_distrusted"])
 async def test_receipted_review_feedback_recovers_after_precheckout_outage(
     fork_review, tmp_path, monkeypatch, kind, scenario,
 ):
@@ -1206,12 +1206,28 @@ async def test_receipted_review_feedback_recovers_after_precheckout_outage(
     assert await api.fire() == (None, None)  # Observe the outcome and schedule the retry.
     entry = poller_recovery._load_state(api.persist)["inflight"][event.source_id]
     assert not entry["event"].get("repo_pr_action_scope")
+    assert entry["event"]["content"] == ""
     assert entry["attempts"] == 0
     due = datetime.fromisoformat(entry["transient_due_at"])
+    del api.collaborator_status["outside-author"]
+    # The receipt still covers feedback that waits here for its retry.
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: due - timedelta(seconds=1))
+    assert await api.fire(item, expected=0) == (None, None)
     monkeypatch.setattr(poller_recovery, "_utc_now", lambda: due)
     api.restart_controller()
     agent._config.plugin_manager.policy = api.policy
-    del api.collaborator_status["outside-author"]
+    if scenario == "pr_unreadable":
+        # The readiness check passes, then the PR cannot be read for the new binding.
+        def lose_pr(login):
+            if login == "collaborator":
+                api.pr_available = False
+
+        api.after_collaborator = lose_pr
+        assert await api.fire() == (None, None)
+        assert not api.pr_available
+        api.after_collaborator, api.pr_available = None, True
+        entry = poller_recovery._load_state(api.persist)["inflight"][event.source_id]
+        due = datetime.fromisoformat(entry["transient_due_at"])
     api.calls.clear()
     if scenario == "edited":
         api.records[endpoint]["body"] = "A new version of the feedback"
@@ -1238,6 +1254,27 @@ async def test_receipted_review_feedback_recovers_after_precheckout_outage(
     assert await api.fire() == (None, None)
     assert await api.fire(item, expected=0) == (None, None)  # Even if the producer offers it again.
     assert not poller_recovery._load_state(api.persist)["inflight"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False])
+async def test_review_feedback_receipt_requires_a_saved_copy(fork_review, monkeypatch, saved):
+    from mimir import poller_recovery
+    from mimir.pollers import _delivery_receipt_path
+
+    api = fork_review
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.collaborators.add("outside-author")
+    monkeypatch.delenv("WORKLINK_REPO", raising=False)
+    monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+    item, _ = api.feedback("pr_review")
+    item.update(delivery_key="producer-feedback", triage_hint_key=f"github-pr-triage-hint:{'a' * 64}")
+    if not saved:
+        monkeypatch.setattr(poller_recovery, "_save_state", lambda *_: False)
+    event, _ = await api.fire(item)
+    assert event is not None
+    for key in ("delivery_key", "triage_hint_key"):
+        assert _delivery_receipt_path(api.persist, item[key]).is_file() is saved
 
 
 @pytest.mark.asyncio
@@ -1444,6 +1481,30 @@ async def test_pinned_review_liveness_requires_author_trust(fork_review, unavail
             assert not lease.is_active
             assert state.pinned_checkout_refused is (verdict is False)
         repository.cleanup_deferred_pr_checkouts(auth)
+
+
+@pytest.mark.asyncio
+async def test_pinned_review_deferral_detaches_its_checkout(fork_review):
+    from mimir_cultivate import repository
+
+    api = fork_review
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.collaborators.add("outside-author")
+    _, auth = await api.fire(api.feedback()[0])
+    state = auth.repo_review_state
+    scope = state.action_scope
+    with policy_scope(api.policy):
+        with pytest.raises(repository.LeaseAttestationRefusal, match="no_author_trust"):
+            repository.acquire_pr_checkout_lease(scope, owner=scope.principal, review_state=state)
+        lease, _ = repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, review_state=state, review_validator=lambda: True,
+        )
+        assert state.checkout_lease is lease and lease.is_active
+        state.defer_pinned_checkout("author_unresolved")
+        assert state.checkout_lease is None and not lease.is_active
+        assert not state.pinned_checkout_refused
+        repository.cleanup_deferred_pr_checkouts(auth)
+    assert list(api.leases.iterdir()) == []
 
 
 @pytest.fixture

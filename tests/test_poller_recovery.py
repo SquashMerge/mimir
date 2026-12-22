@@ -663,6 +663,31 @@ async def test_transient_poller_retry_backoff_cap_and_exhaustion(
     assert len([kind for kind, _ in emitted if kind == "poller_turn_gave_up"]) == 1
 
 
+@pytest.mark.parametrize("remaining", [1, 0], ids=["current", "expired"])
+async def test_deferred_review_feedback_expires_with_its_binding(tmp_path, monkeypatch, remaining):
+    now = datetime(2026, 10, 13, tzinfo=timezone.utc)
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: now)
+    event = _make_event("deferred-feedback", channel_id="poller:github-activity")
+    assert await poller_recovery.stash_enqueued_event(
+        tmp_path, event, enqueued_at=now.isoformat(),
+        review_feedback_expires_at=int(now.timestamp()) + remaining,
+    )
+    state = poller_recovery._load_state(tmp_path)
+    state["inflight"][event.source_id].update(
+        outcome_disposition="transient_checkout_attestation",
+        transient_due_at=(now + timedelta(hours=1)).isoformat(),
+    )
+    assert poller_recovery._save_state(tmp_path, state)
+    enq = _FakeEnqueue()
+    summary = await poller_recovery.reconcile_failed_turns(
+        poller_name="github-activity", channel_id=event.channel_id, persist_dir=tmp_path,
+        events_path=tmp_path / "events.jsonl", enqueue=enq, recover_failed_turns=False,
+    )
+    assert summary["expired"] == 1 - remaining
+    assert (event.source_id in poller_recovery._load_state(tmp_path)["inflight"]) is bool(remaining)
+    assert not enq.calls
+
+
 @pytest.mark.parametrize("outcome", ["turn_completed", "turn_failed"])
 @pytest.mark.parametrize("notice_fails_once", [False, True])
 async def test_checkout_author_trust_deferral_outlives_retry_budget(
