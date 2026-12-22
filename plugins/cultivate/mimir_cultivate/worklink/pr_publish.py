@@ -63,12 +63,15 @@ import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
 
 from .pr_ownership import (
     BUILDER_CLEANUP_UNVERIFIED, PRControlError, pr_control_directory, pr_ledger_transaction,
     read_pr_ledger, try_arm_pr, update_pr_owner,
 )
+
+if TYPE_CHECKING:
+    from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
 MAX_HEAD_RACES = 2
@@ -745,6 +748,7 @@ async def _build(
         finally:
             os.close(fd)
         with publication:
+            _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
@@ -774,6 +778,54 @@ async def _build(
     for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
     return candidate
+
+
+def _commit_builder_changes(
+    gen: _Generation, path: Path, publication: ControllerGitPublication, model: object,
+) -> None:
+    """Commit the changes the builder left uncommitted, as the ordinary leaf path does.
+
+    The builder is asked for a patch, not for a commit. Only commits reach the
+    candidate, so an uncommitted repair would otherwise be dropped with the
+    checkout. The shared commit step also scans the staged content for secrets.
+    """
+    from mimir.redaction import redact_text
+
+    from .backends.registry import WorklinkConfig
+    from .checkout import PR_REMEDIATION_EVIDENCE_DIR
+    from .orchestrator import (
+        _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, WorklinkError, _commit_checkout_changes,
+        _ensure_clean_checkout, _gate_checkout_snapshot, _publication_attribution,
+    )
+    from .safe_git import SafeGitError
+
+    try:
+        failed = publication.reclaim_checkout()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The worker executor did not answer: a system failure, not the repair's.
+        raise PRPublishDeferred("the builder checkout could not be reclaimed") from exc
+    try:
+        if failed:
+            raise WorklinkError("checkout reclaim failed")
+        dirty = _gate_checkout_snapshot(path, runner=subprocess.run, publication=publication, protected=()).dirty
+        # Never commit a change to the reserved evidence: deleting it here would
+        # hide evidence the builder committed from the check on the candidate.
+        excluded = {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE} | {
+            name for name in dirty if name.split("/", 1)[0] == PR_REMEDIATION_EVIDENCE_DIR
+        }
+        if not dirty - excluded:
+            return
+        config = WorklinkConfig.load(gen.runtime.home / "worklink.yaml")
+        _commit_checkout_changes(
+            path, None, runner=subprocess.run, publication=publication, paths=dirty, excluded=excluded,
+            max_new_untracked_files=config.defaults.max_new_untracked_files,
+            subject=f"Repair PR #{gen.number}",
+            attribution=_publication_attribution(config.publication, gen.runtime.backend.name, model),
+        )
+        _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
+    except (WorklinkError, SafeGitError) as exc:
+        log.warning("PR remediation commit failed for %s: %s", gen.key, redact_text(str(exc))[:500])
+        raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from exc
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:

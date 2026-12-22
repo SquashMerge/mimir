@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1213,7 +1214,7 @@ class _GateCompute:
 
 @pytest.fixture
 def publish_case(tmp_path, monkeypatch, exact_pr_root):
-    from mimir_cultivate.worklink import identities, pr_publish
+    from mimir_cultivate.worklink import identities, pr_publish, publication_checkout, worker_client
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
     from mimir_cultivate.worklink.compute import PRRemediationOrder
 
@@ -1223,6 +1224,7 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setattr(identities, "get_identities", lambda: exact_pr_root.identities)
+    monkeypatch.setattr(publication_checkout, "get_identities", lambda: exact_pr_root.identities)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -1260,6 +1262,15 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
                                      delivery_id="delivery-1", order=asdict(order), expires=expires) == "queued"
     provider = _Provider(origin)
     builds = []
+
+    def reclaim(self, fd, *, issue, attempt):
+        # The executor's own validation and repair, without its socket.
+        observed = os.fstat(fd)
+        request = {"issue": issue, "attempt": attempt, "device": observed.st_dev, "inode": observed.st_ino}
+        assert publication_checkout.validate_reclaim_checkout(fd, request) is False
+        return publication_checkout.reclaim_directory(fd)
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
 
     async def builder(prepared):
         builds.append(prepared)
@@ -1310,6 +1321,7 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     # The drained builder session is told its own test failures are the fix (main's #458).
     [build] = case.builds
     assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
+    assert "the controller commits whatever is left" in build.spec.session_request.text
     published = case.provider.head()
     # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
     assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
@@ -1741,6 +1753,82 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
 
 _MOVES = {"rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "unresolved_conflict", "merge_ignored"}
 _DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mismatch"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", ["nothing", "part_of_the_fix", "only_the_base_merge"])
+async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case, committed):
+    """The builder is asked for a patch: uncommitted edits, additions and deletions are its repair."""
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 7\n") if committed == "only_the_base_merge" else None
+
+    def build(work, prepared):
+        if base is not None:
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 2\n")
+            _sh(work, "commit", "-qam", "Merge the base")
+        elif committed == "part_of_the_fix":
+            (work / "app.py").write_text("value = 5\n")
+            _sh(work, "commit", "-qam", "First half")
+        (work / "app.py").write_text("value = 3\n")
+        (work / "added.txt").write_text("new\n")
+        (work / "notes.txt").unlink()
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    assert _sh(case.origin, "ls-tree", "-r", "--name-only", published).split() == ["added.txt", "app.py"]
+    assert _sh(case.origin, "log", "-1", "--format=%s", published) == "Repair PR #31"
+    for parent in filter(None, (case.reviewed, base)):
+        _sh(case.origin, "merge-base", "--is-ancestor", parent, published)
+    assert len(case.builds) == 1 and (case.row()["launch_generation"], case.row()["charged"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["secret", "too_many_files", "unreclaimable"])
+async def test_pr_remediation_publish_refuses_changes_it_cannot_commit(publish_case, monkeypatch, caplog, problem):
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    token = "ghp_" + "A" * 36
+    if problem == "too_many_files":
+        (case.home / "worklink.yaml").write_text("defaults:\n  max_new_untracked_files: 1\n")
+    elif problem == "unreclaimable":
+        monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", lambda self, fd, **kwargs: ["app.py"])
+
+    def build(work, prepared):
+        (work / "app.py").write_text(f"value = '{token}'\n" if problem == "secret" else "value = 3\n")
+        for name in ("one.txt", "two.txt"):
+            (work / name).write_text("new\n")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:commit_failed"
+    assert case.provider.head() == case.reviewed and case.pushes == [] and case.row()["phase"] == "terminal"
+    [comment] = case.provider.posted
+    assert "the builder's changes could not be committed" in comment
+    assert "PR remediation commit failed for" in caplog.text
+    assert token not in comment and token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_retries_when_the_executor_cannot_reclaim(publish_case, monkeypatch):
+    """An unavailable executor is a system failure: nothing settles, and nothing is charged."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+
+    def unavailable(self, fd, **kwargs):
+        raise ConnectionRefusedError("no executor")
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", unavailable)
+    assert await case.drain() == "deferred"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 0) and case.provider.posted == []
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
+    assert await case.drain() == "parked_ci"
 
 
 @pytest.mark.asyncio
