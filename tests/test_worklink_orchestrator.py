@@ -4180,8 +4180,9 @@ async def test_leaf_session_admission_retry_budget(tmp_path, monkeypatch, failur
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
-    "retired", "live", "unreadable", "cancel-unverified", "release-unverified",
-    "known-session", "continuation", "helper-timeout", "socket-timeout", "unrelated-refusal", "stopped",
+    "retired", "live", "unreadable", "cancel-unverified", "release-unverified", "ledger-self-heal",
+    "known-session", "continuation", "continuation-unreadable",
+    "helper-timeout", "socket-timeout", "unrelated-refusal", "stopped",
     "changed-at-handoff", "no-lock-at-handoff",
 ])
 async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario):
@@ -4189,6 +4190,7 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
     from mimir_cultivate.worklink.control import _mark_operator_stop
     from mimir_cultivate.worklink.dispatch_failures import (
         dispatch_failure_state_dir, failure_state_transaction, load_failure_state, pending_failure_alerts,
+        record_failure,
     )
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
@@ -4202,7 +4204,14 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
     monkeypatch.setattr(orch, "_create_backend_checkout", lambda *args, attempt, **kwargs:
                         CheckoutLease(441, attempt, repo, checkout, f"issue/441-a{attempt}", "main",
                                       isolated_checkout=True))
-    monkeypatch.setattr(orch.WorklinkRunner, "_preserve_unpublished_attempt", lambda *args: None)
+    preserved = []
+
+    def preserve(self, claims, lease, *args):
+        preserved.append((lease.issue_id, lease.attempt, lease.path))
+
+    monkeypatch.setattr(orch.WorklinkRunner, "_preserve_unpublished_attempt", preserve)
+    events = []
+    monkeypatch.setattr(orch, "_log_event", lambda name, **fields: events.append(name))
     monkeypatch.setattr(orch, "_sweep_retained_attempts", lambda *args, **kwargs: None)
     monkeypatch.setattr(daemon_gate, "prepare_daemon_health",
                         lambda env: {"ok": True, "launch_generation": "fixture-generation"})
@@ -4217,7 +4226,10 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
     effects = []
     creates = probes = 0
     healthy = False
-    live = scenario in {"live", "unreadable", "cancel-unverified", "release-unverified", "known-session", "continuation"}
+    unreadable = scenario in {"unreadable", "continuation-unreadable", "ledger-self-heal", "stopped"}
+    continuation = scenario in {"continuation", "continuation-unreadable"}
+    needs_recheck = unreadable or scenario in {"cancel-unverified", "release-unverified"}
+    live = scenario in {"live", "known-session"} or (needs_recheck or continuation) and scenario != "stopped"
     session_id = "ses_timeout"
     extra_comment = None
     comment_after_cleanup = None
@@ -4258,7 +4270,7 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
                 probes = 0
                 if scenario == "retired":
                     live = True
-                if scenario == "continuation" and creates == 1:
+                if continuation and creates == 1:
                     response = {"opencode_session_id": "ses_initial"}
                 elif scenario == "unrelated-refusal":
                     response = {"admission_state": "refused"}
@@ -4271,7 +4283,7 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
                 if probes == 1 and scenario == "retired":
                     response = {"admission_state": "retained", "opencode_session_id": session_id,
                                 "retained_admission_state": "admitted"}
-                elif (probes == 1 and scenario != "known-session") or (scenario in {"unreadable", "stopped"} and not healthy):
+                elif (probes == 1 and scenario != "known-session") or (unreadable and not healthy):
                     # A reply whose record cannot be trusted. Real recovery must
                     # keep the lock instead of interpreting it as absence.
                     response = {"admission_state": "absent", "unexpected_field": True}
@@ -4320,6 +4332,8 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
     # certain SessionNotAdmittedError refusals.
     for attempt in range(1, 4 if scenario == "retired" else 2):
         effects.clear()
+        preserved.clear()
+        events.clear()
         result = await run()
         if scenario in {"changed-at-handoff", "no-lock-at-handoff"}:
             assert result.reason == "protected_admission_recovery_required"
@@ -4350,20 +4364,30 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
         assert pending_failure_alerts(state_dir)[1] == []
         assert "worklink:blocked" not in effects
 
-        if scenario in {"unreadable", "cancel-unverified", "release-unverified", "stopped"}:
+        if needs_recheck:
+            assert preserved == []
             assert labels == {"worklink:in-progress"}
+            assert "441" in tracker.locks.table
             assert "locks_release" not in effects
             retained = load_run_state(tmp_path, 441)
             assert retained.phase == "admission_timeout"
-            assert (await run()).attempt is None  # No second builder while retained.
+            fresh = await run()
+            assert fresh.status == "refused" and fresh.attempt is None
+            assert creates == attempt + int(continuation)
             # An expired heartbeat is not evidence that the daemon session ended.
             claims.clock = lambda: datetime.now(UTC) + timedelta(days=1)
             assert not autonomy.reap_stale_claims_for_home(tmp_path, claims=claims).reaped
             assert "worklink:blocked" not in effects
             assert "441" in tracker.locks.table
-            pending = await recheck()
-            assert pending.reason == "session admission timeout recovery pending; next poll rechecks"
-            assert "locks_release" not in effects
+            for _ in range(2):
+                pending = await recheck()
+                assert pending.reason == "session admission timeout recovery pending; next poll rechecks"
+                assert "locks_release" not in effects
+                current = load_failure_state(state_dir)["issues"]["441"]
+                assert current["retry_after"] == ledger["retry_after"]
+                assert current["occurrence_id"] == ledger["occurrence_id"]
+                assert events.count("worklink_run_failed") == 1
+                assert preserved == []
             healthy = True
             if scenario == "unreadable":
                 # Recheck must use the same repository, claim and reservation.
@@ -4400,9 +4424,24 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
                 assert not autonomy.reap_stale_claims_for_home(tmp_path, claims=claims).reaped
                 assert ["chainlink", "locks", "steal", "441"] not in calls
                 fail_tracker_release = False
+            if scenario == "ledger-self-heal":
+                incident = record_failure(
+                    state_dir, issue_id=441, attempt=attempt, exit_status=1,
+                    error="interrupted admission timeout recovery", log_path=None, failure_kind="operator_required",
+                )
+                assert incident["active"] is True
+                assert [alert["issue_id"] for alert in pending_failure_alerts(state_dir)[1]] == [441]
             if scenario == "stopped":
                 _mark_operator_stop(tmp_path, 441, attempt)
             result = await recheck()
+            if scenario == "ledger-self-heal":
+                healed = load_failure_state(state_dir)["issues"]["441"]
+                assert healed["attempt"] == attempt
+                assert healed["failure_kind"] == "session_not_admitted"
+                assert healed["active"] is healed["attempt_consumed"] is False
+                assert pending_failure_alerts(state_dir)[1] == []
+        else:
+            assert preserved == [(441, attempt, checkout)]
 
         if scenario == "stopped":
             assert result.status == "stopped"
@@ -4414,10 +4453,9 @@ async def test_leaf_uncertain_admission_timeout(tmp_path, monkeypatch, scenario)
         assert "worklink:blocked" not in effects
         assert load_run_state(tmp_path, 441) is None
         assert not tracker.locks.table
-        assert creates == attempt + int(scenario == "continuation")
+        assert creates == attempt + int(continuation)
         assert not live
-        if scenario in {"retired", "live", "unreadable", "cancel-unverified", "release-unverified",
-                        "known-session", "continuation"}:
+        if needs_recheck or continuation or scenario in {"retired", "live", "known-session"}:
             assert effects.index("session_cancel") < effects.index("session_release") < effects.index("worklink:ready")
         if scenario == "retired":
             assert probes == 2 and effects[-4:] == ["session_release", "session_observe", "worklink:ready", "locks_release"]

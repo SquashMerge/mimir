@@ -4062,12 +4062,17 @@ def test_ready_poll_rechecks_admission_timeouts_without_dispatch(tmp_path, monke
     monkeypatch.setattr("mimir.event_logger.init_logger", lambda *args, **kwargs: None)
     monkeypatch.setattr(commands, "run_worklink", lambda **kwargs: pytest.fail("poll recheck must not run a builder"))
 
+    reattach_calls = []
+
     def reattach(**kwargs):
-        assert kwargs["admission_timeout_only"] and kwargs["issue_id"] == 2447
+        reattach_calls.append(kwargs)
         return orchestrator.WorklinkRunResult(2447, 1, "refused", reason="session_not_admitted")
 
     monkeypatch.setattr(commands, "run_worklink_reattach", reattach)
     assert commands.dispatch(args, worklink) == 1
+    assert len(reattach_calls) == 1
+    assert reattach_calls[0]["issue_id"] == 2447
+    assert reattach_calls[0]["admission_timeout_only"] is True
 
 
 def test_poller_retries_claim_contention_after_backoff(tmp_path, monkeypatch):
