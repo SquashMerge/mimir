@@ -118,7 +118,7 @@ def test_deferred_review_readiness_requires_configured_identity(monkeypatch, cas
         ("pr_503", None), ("pr_absent", None), ("malformed_reviewers", None), ("empty_recipient", None),
         ("unknown_contributor", None), ("unreadable_commit", None), ("untrusted_author", True),
         ("trusted_contributor", True), ("pr_opened", True), ("pr_synchronize", True),
-        ("pr_checks_completed", True), ("draft_feedback", True), ("closed", False),
+        ("pr_checks_completed", True), ("pr_ci_starved_retry", True), ("draft_feedback", True), ("closed", False),
         ("pr_mergeability_conflicting", None),
     ],
 )
@@ -130,7 +130,7 @@ def test_deferred_review_readiness(case, expected, monkeypatch):
     fork = case in {"unknown_contributor", "unreadable_commit", "trusted_contributor", "untrusted_author"}
     head_repo = "outside/fork" if fork else repo
     event_type = case if case in {
-        "pr_opened", "pr_synchronize", "pr_checks_completed", "pr_mergeability_conflicting",
+        "pr_opened", "pr_synchronize", "pr_checks_completed", "pr_ci_starved_retry", "pr_mergeability_conflicting",
     } else "pr_review_requested"
     if case == "draft_feedback":
         event_type = "pr_review"

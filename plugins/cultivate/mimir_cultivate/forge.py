@@ -5349,7 +5349,7 @@ def deferred_review_attestation_ready(
     items: object, repositories: str, token: str, recipient: str, cause: str,
 ) -> bool | None:
     """Probe live readiness; supply no authority to a deferred review."""
-    from mimir.pollers import _github_author_is_trusted
+    from mimir.pollers import _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS, _github_author_is_trusted
 
     if not isinstance(items, list) or not items or not _handoff_login(recipient):
         return None
@@ -5359,8 +5359,8 @@ def deferred_review_attestation_ready(
                 or _handoff_login(_pr_object(identity[1]).get("login")) != recipient.casefold()):
             return None
     configured = _remediation_repos(repositories)
-    review_types = GITHUB_PR_FEEDBACK_TYPES | {
-        "pr_review_requested", "pr_opened", "pr_synchronize", "pr_checks_completed",
+    review_types = GITHUB_PR_FEEDBACK_TYPES | _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS | {
+        "pr_review_requested", "pr_opened", "pr_synchronize",
     }
     ready = False
     for item in items:
