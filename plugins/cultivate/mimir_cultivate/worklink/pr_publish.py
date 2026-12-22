@@ -63,12 +63,16 @@ import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
 
 from .pr_ownership import (
     BUILDER_CLEANUP_UNVERIFIED, PRControlError, pr_control_directory, pr_ledger_transaction,
     read_pr_ledger, try_arm_pr, update_pr_owner,
 )
+
+if TYPE_CHECKING:
+    from .checkout import ExactPRCheckout
+    from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
 MAX_HEAD_RACES = 2
@@ -95,8 +99,12 @@ class _EffectRefused(PRPublishDeferred):
     """The provider refused this repair's own effect: retried, and charged to the budget."""
 
 
+class _ReclaimUnavailable(PRPublishDeferred):
+    """The worker executor could not hand the finished checkout back to the controller."""
+
+
 class _BuilderCleanupPending(Exception):
-    """The protected owner is waiting for verified session release."""
+    """The protected owner is waiting for the executor to release its builder session or checkout."""
 
 
 class PRPublishRefused(RuntimeError):
@@ -310,8 +318,8 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     - anything inconclusive (or a report that cannot be confirmed yet) stays
       ``publishing`` and is observed again next cycle.
     A running owner never sent anything and readmits, without charge.
-    A builder with unverified cleanup waits for release of its exact session
-    before it can readmit and rebuild.
+    A builder with unverified cleanup waits for release of its exact session,
+    or of the checkout alone, before it can readmit and rebuild.
     """
     phases = {"running", "publishing", BUILDER_CLEANUP_UNVERIFIED}
     recovered = []
@@ -360,9 +368,10 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
 
 
 async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> bool:
-    """Release the original session before allowing a fresh checkout to build."""
+    """Release the original session or checkout before allowing a fresh checkout to build."""
     from .checkout import ExactPRCheckout
     from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
+    from .publication_checkout import reclaim_for_publication
 
     try:
         pending = row["result"]["builder_cleanup"]
@@ -371,15 +380,26 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             **record, "path": Path(record["path"]), "repo": Path(record["repo"]),
             "boundary": tuple(tuple(identity) for identity in record["boundary"]),
         })
-        handle = LaunchHandle(**pending["handle"])
-        # Rebind only to the original allocation. Opening checks identity and
-        # does not inspect or modify the builder's files.
-        os.close(checkout.open())
-        compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
-        compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
-        # Release either proves quiescence now or checks the executor's durable
-        # retirement witness if the earlier release succeeded without replying.
-        await compute.cleanup(handle)
+        # With its session released, a checkout that is gone was retired and only
+        # the executor's reply was lost. A session still needs its own release.
+        retired = pending["handle"] is None and checkout.retired()
+        if not retired:
+            # Rebind only to the original allocation. Opening checks identity and
+            # does not inspect or modify the builder's files.
+            fd = checkout.open()
+            try:
+                if pending["handle"] is None:
+                    # Only the executor was missing: once it answers, the
+                    # checkout can be retired.
+                    reclaim_for_publication(fd)
+            finally:
+                os.close(fd)
+        if pending["handle"] is not None:
+            compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
+            compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
+            # Release either proves quiescence now or checks the executor's durable
+            # retirement witness if the earlier release succeeded without replying.
+            await compute.cleanup(LaunchHandle(**pending["handle"]))
     except Exception as exc:
         log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
         return False
@@ -388,6 +408,8 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
     # A crash between these steps leaves a quiescent checkout and a rebuild
     # queued on a new generation/sequence, with no need to release it again.
     _readmit(runtime, key, row)
+    if retired:
+        return True
     try:
         checkout.retire()
     except (OSError, RuntimeError, ValueError) as exc:
@@ -698,6 +720,7 @@ async def _build(
     merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
     checkout = None
     safe_to_retire = True  # No builder admitted yet.
+    unavailable = False
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -724,13 +747,7 @@ async def _build(
         try:
             complete = await runtime.builder(prepared)
         except ComputeCleanupError as exc:
-            pending = {
-                "checkout": {**asdict(checkout), "path": str(checkout.path), "repo": str(checkout.repo)},
-                "handle": asdict(exc.handle),
-            }
-            log.warning("%s for %s; retained checkout %s: %s",
-                        BUILDER_CLEANUP_UNVERIFIED, gen.key, checkout.path, exc)
-            gen.update(BUILDER_CLEANUP_UNVERIFIED, result={**(gen.row["result"] or {}), "builder_cleanup": pending})
+            _retain_checkout(gen, checkout, asdict(exc.handle), exc)
             raise _BuilderCleanupPending from exc
         safe_to_retire = True  # A builder return includes successful cleanup.
         try:
@@ -745,17 +762,26 @@ async def _build(
         finally:
             os.close(fd)
         with publication:
+            _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
             target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
             publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
             gen.candidate_ref = target
+    except _ReclaimUnavailable:
+        unavailable = True
+        raise
     finally:
         if checkout is not None and safe_to_retire:
             try:
                 checkout.retire()
             except Exception as exc:
+                if unavailable:
+                    # Removing the builder's directories can need the same
+                    # executor. Its outage must not settle the repair.
+                    _retain_checkout(gen, checkout, None, type(exc).__name__)
+                    raise _BuilderCleanupPending from exc
                 refusal = _CheckoutRetireFailed(gen.candidate_ref)
                 log.warning("PR remediation %s for %s: %s (%s)",
                             refusal.code, gen.key, refusal, type(exc).__name__)
@@ -774,6 +800,66 @@ async def _build(
     for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
     return candidate
+
+
+def _retain_checkout(gen: _Generation, checkout: ExactPRCheckout, handle: dict | None, reason: object) -> None:
+    """Record the exact checkout, and its unreleased session if any, for ``_recover_builder_cleanup``."""
+    pending = {
+        "checkout": {**asdict(checkout), "path": str(checkout.path), "repo": str(checkout.repo)},
+        "handle": handle,
+    }
+    log.warning("%s for %s; retained checkout %s: %s",
+                BUILDER_CLEANUP_UNVERIFIED, gen.key, checkout.path, reason)
+    gen.update(BUILDER_CLEANUP_UNVERIFIED, result={**(gen.row["result"] or {}), "builder_cleanup": pending})
+
+
+def _commit_builder_changes(
+    gen: _Generation, path: Path, publication: ControllerGitPublication, model: object,
+) -> None:
+    """Commit the changes the builder left uncommitted, as the ordinary leaf path does.
+
+    The builder is asked for a patch, not for a commit. Only commits reach the
+    candidate, so an uncommitted repair would otherwise be dropped with the
+    checkout. The shared commit step also scans the staged content for secrets.
+    """
+    from mimir.redaction import redact_text
+
+    from .backends.registry import WorklinkConfig
+    from .checkout import PR_REMEDIATION_EVIDENCE_DIR
+    from .orchestrator import (
+        _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, WorklinkError, _commit_checkout_changes,
+        _ensure_clean_checkout, _gate_checkout_snapshot, _publication_attribution,
+    )
+    from .safe_git import SafeGitError
+
+    try:
+        failed = publication.reclaim_checkout()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The worker executor did not answer: a system failure, not the repair's.
+        raise _ReclaimUnavailable("the builder checkout could not be reclaimed") from exc
+    try:
+        if failed:
+            raise WorklinkError("checkout reclaim failed")
+        dirty = _gate_checkout_snapshot(path, runner=subprocess.run, publication=publication, protected=()).dirty
+        # Never commit a change to the reserved evidence: deleting it here would
+        # hide evidence the builder committed from the check on the candidate.
+        excluded = {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE} | {
+            name for name in dirty if name.split("/", 1)[0] == PR_REMEDIATION_EVIDENCE_DIR
+        }
+        if not dirty - excluded:
+            return
+        config = WorklinkConfig.load(gen.runtime.home / "worklink.yaml")
+        _commit_checkout_changes(
+            path, None, runner=subprocess.run, publication=publication, paths=dirty, excluded=excluded,
+            max_new_untracked_files=config.defaults.max_new_untracked_files,
+            subject=f"Repair PR #{gen.number}",
+            attribution=_publication_attribution(config.publication, gen.runtime.backend.name, model),
+            reclaimed=True,  # A second executor call here would have its own outage to handle.
+        )
+        _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
+    except (WorklinkError, SafeGitError) as exc:
+        log.warning("PR remediation commit failed for %s: %s", gen.key, redact_text(str(exc))[:500])
+        raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from exc
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:

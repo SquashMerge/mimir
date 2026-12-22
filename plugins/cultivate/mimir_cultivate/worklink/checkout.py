@@ -168,6 +168,15 @@ class ExactPRCheckout(CheckoutLease):
             finally:
                 os.close(fd)
 
+    def retired(self) -> bool:
+        """Whether nothing is left at this path, observed under its original parent."""
+        with _pr_parent(self.path, expected=self.boundary) as (parent, _):
+            try:
+                os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            return False
+
     def remove_evidence(self, projection: PREvidenceProjection | None) -> None:
         if not self.remediation:
             raise ValueError("evidence cleanup requires a PR remediation checkout")

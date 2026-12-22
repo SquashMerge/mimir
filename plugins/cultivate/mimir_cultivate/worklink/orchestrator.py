@@ -9147,7 +9147,7 @@ def _gate_checkout_snapshot(
 
 def _commit_checkout_changes(
     checkout: Path,
-    issue: IssueContext,
+    issue: IssueContext | None,
     *,
     runner: Runner,
     publication: ControllerGitPublication | None = None,
@@ -9156,8 +9156,9 @@ def _commit_checkout_changes(
     max_new_untracked_files: int = 200,
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
+    reclaimed: bool = False,
 ) -> None:
-    if publication is not None:
+    if publication is not None and not reclaimed:
         failed = publication.reclaim_checkout()
         if failed:
             raise WorklinkError("checkout reclaim failed: " + ", ".join(failed))
@@ -9168,6 +9169,8 @@ def _commit_checkout_changes(
         return runner(["git", "-C", str(checkout), *args])
 
     if subject is None:
+        if issue is None:
+            raise ValueError("a commit without an issue needs a subject")
         subject = _read_commit_subject(checkout, issue.title, issue_id=issue.issue_id)
     if attribution is None:
         attribution = _publication_attribution(WorklinkPublication(), "unknown", None)

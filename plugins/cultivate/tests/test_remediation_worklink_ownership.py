@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1213,7 +1214,7 @@ class _GateCompute:
 
 @pytest.fixture
 def publish_case(tmp_path, monkeypatch, exact_pr_root):
-    from mimir_cultivate.worklink import identities, pr_publish
+    from mimir_cultivate.worklink import identities, pr_publish, publication_checkout, worker_client
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
     from mimir_cultivate.worklink.compute import PRRemediationOrder
 
@@ -1223,6 +1224,7 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setattr(identities, "get_identities", lambda: exact_pr_root.identities)
+    monkeypatch.setattr(publication_checkout, "get_identities", lambda: exact_pr_root.identities)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -1260,6 +1262,15 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
                                      delivery_id="delivery-1", order=asdict(order), expires=expires) == "queued"
     provider = _Provider(origin)
     builds = []
+
+    def reclaim(self, fd, *, issue, attempt):
+        # The executor's own validation and repair, without its socket.
+        observed = os.fstat(fd)
+        request = {"issue": issue, "attempt": attempt, "device": observed.st_dev, "inode": observed.st_ino}
+        assert publication_checkout.validate_reclaim_checkout(fd, request) is False
+        return publication_checkout.reclaim_directory(fd)
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
 
     async def builder(prepared):
         builds.append(prepared)
@@ -1310,6 +1321,7 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     # The drained builder session is told its own test failures are the fix (main's #458).
     [build] = case.builds
     assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
+    assert "The controller commits whatever is left" in build.spec.session_request.text
     published = case.provider.head()
     # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
     assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
@@ -1741,6 +1753,257 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
 
 _MOVES = {"rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "unresolved_conflict", "merge_ignored"}
 _DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mismatch"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", ["nothing", "part_of_the_fix", "only_the_base_merge"])
+async def test_pr_remediation_publish_commits_what_the_builder_left(publish_case, committed):
+    """The builder is asked for a patch: uncommitted edits, additions and deletions are its repair."""
+    from mimir_cultivate.worklink.orchestrator import _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE
+
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 7\n") if committed == "only_the_base_merge" else None
+
+    def build(work, prepared):
+        if base is not None:
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 2\n")
+            _sh(work, "commit", "-qam", "Merge the base")
+        elif committed == "part_of_the_fix":
+            (work / "app.py").write_text("value = 5\n")
+            _sh(work, "commit", "-qam", "First half")
+        (work / "app.py").write_text("value = 3\n")
+        (work / "added.txt").write_text("new\n")
+        (work / "notes.txt").unlink()
+        for name in (_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE):  # The ordinary build's own files.
+            (work / name).write_text("not for publication\n")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    assert _sh(case.origin, "ls-tree", "-r", "--name-only", published).split() == ["added.txt", "app.py"]
+    subject, trailer = _sh(case.origin, "log", "-1", "--format=%B", published).split("\n\n")
+    assert subject == "Repair PR #31" and trailer.startswith("Generated-By: Cultivate Worklink (opencode, ")
+    assert "unknown" not in trailer
+    for parent in filter(None, (case.reviewed, base)):
+        _sh(case.origin, "merge-base", "--is-ancestor", parent, published)
+    assert len(case.builds) == 1 and (case.row()["launch_generation"], case.row()["charged"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["secret", "too_many_files", "unreclaimable", "still_dirty"])
+async def test_pr_remediation_publish_refuses_changes_it_cannot_commit(publish_case, monkeypatch, caplog, problem):
+    from mimir_cultivate.worklink import orchestrator, worker_client
+
+    case = publish_case
+    token = "ghp_" + "A" * 36
+    if problem == "too_many_files":
+        (case.home / "worklink.yaml").write_text("defaults:\n  max_new_untracked_files: 1\n")
+    elif problem == "unreclaimable":
+        monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", lambda self, fd, **kwargs: ["private"])
+    elif problem == "still_dirty":
+        monkeypatch.setattr(orchestrator, "_commit_checkout_changes", lambda *args, **kwargs: None)
+
+    def build(work, prepared):
+        (work / "app.py").write_text(f"value = '{token}'\n" if problem == "secret" else "value = 3\n")
+        for name in ("one.txt", "two.txt"):
+            (work / name).write_text("new\n")
+        if problem == "unreclaimable":
+            # Git can't list files in a directory it can't open, so nothing else looks uncommitted.
+            _sh(work, "add", "-A")
+            _sh(work, "commit", "-qm", "Everything the controller can see")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:commit_failed"
+    assert case.provider.head() == case.reviewed and case.pushes == [] and case.row()["phase"] == "terminal"
+    [comment] = case.provider.posted
+    assert "the builder's changes could not be committed" in comment
+    assert "PR remediation commit failed for" in caplog.text
+    assert token not in comment and token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_retries_when_the_executor_cannot_reclaim(publish_case, monkeypatch):
+    """An unavailable executor is a system failure: nothing settles, and nothing is charged."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+
+    def unavailable(self, fd, **kwargs):
+        raise ConnectionRefusedError("no executor")
+
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", unavailable)
+    assert await case.drain() == "deferred"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 0) and case.provider.posted == []
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim)
+    assert await case.drain() == "parked_ci"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_reclaims_a_finished_checkout_once(publish_case, monkeypatch):
+    """The commit uses the first reclaim, so an executor that disappears after it changes nothing."""
+    from mimir_cultivate.worklink import worker_client
+
+    case = publish_case
+    reclaim = worker_client.WorkerClient.reclaim_checkout
+    calls = []
+
+    def answer_once(self, fd, **kwargs):
+        calls.append(kwargs)
+        if len(calls) > 1:
+            raise ConnectionResetError("the executor went away")
+        return reclaim(self, fd, **kwargs)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", answer_once)
+    assert await case.drain() == "parked_ci"
+    assert len(calls) == 1 and len(case.builds) == 1
+    assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_and_retirement(
+    publish_case, monkeypatch, caplog,
+):
+    """The executor both reclaims and removes worker-owned directories: its outage settles nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down, asked = True, []
+
+    def reclaim_when_up(self, fd, **kwargs):
+        asked.append("reclaim")
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_when_up(self, **kwargs):
+        asked.append("retire")
+        raise ConnectionRefusedError("no executor")
+
+    def rmtree_after_reclaim(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_when_up)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_after_reclaim)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    assert asked == ["reclaim", "retire"]
+    [built] = case.builds
+    retained = built.spec.local_checkout
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+    assert row["result"]["builder_cleanup"]["checkout"]["path"] == str(retained)
+    assert str(retained) in caplog.text and case.provider.posted == []
+
+    # Still down: the order waits with its checkout instead of starting another builder.
+    assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified" and case.builds == [built]
+    assert (retained / "app.py").read_text() == "value = 3\n"
+
+    down = False
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert not retained.exists() and "builder_cleanup" not in row["result"]
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", [
+    "retired", "replaced", "dangling_link", "parent_replaced", "parent_missing", "session_unreleased",
+])
+async def test_pr_remediation_publish_recovers_when_only_the_retirement_reply_was_lost(
+    publish_case, monkeypatch, caplog, found,
+):
+    """A checkout missing from its original parent was retired; any other absence proves nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, compute, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down = True
+
+    def reclaim_when_up(self, fd, **kwargs):
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_then_disconnect(self, **kwargs):
+        parent, _ = kwargs["exact_pr_fds"]
+        rmtree(parent, built_path().name)
+        raise ConnectionResetError("the reply was lost")
+
+    def rmtree_needs_executor(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def built_path():
+        return case.builds[0].spec.local_checkout
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_then_disconnect)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_needs_executor)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    retired = built_path()
+    assert not retired.exists() and case.provider.posted == []
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+
+    down = False
+    if found == "replaced":
+        retired.mkdir()
+    elif found == "dangling_link":
+        retired.symlink_to("missing")
+    elif found.startswith("parent_"):
+        retired.parent.rename(retired.parent.with_name("moved"))
+        if found == "parent_replaced":
+            retired.parent.mkdir(mode=0o711)
+            retired.parent.chmod(0o711)
+    elif found == "session_unreleased":
+        async def released(self, handle):
+            pass
+
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "bind_retained_checkout", lambda *a, **k: None)
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", released)
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["prs"][f"{_SLUG}#31"]["result"]["builder_cleanup"]["handle"] = asdict(
+                compute.LaunchHandle("opencode_daemon", "ses_retained"))
+
+    if found != "retired":
+        assert await case.drain() is None
+        assert case.row()["phase"] == "builder_cleanup_unverified" and len(case.builds) == 1
+        return
+    caplog.clear()
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert "builder_cleanup" not in row["result"] and len(case.builds) == 2
+    assert "Could not retire" not in caplog.text
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
 
 
 @pytest.mark.asyncio
