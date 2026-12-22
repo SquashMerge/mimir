@@ -4011,6 +4011,70 @@ def _load_poller_module():
     return module
 
 
+def test_ready_poll_rechecks_admission_timeouts_without_dispatch(tmp_path, monkeypatch):
+    import argparse
+    from mimir_cultivate import commands, server
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, save_run_state
+
+    poller = _load_poller_module()
+    repo = str(tmp_path / "repo")
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("WORKLINK_REPO", repo)
+    monkeypatch.setenv("WORKLINK_RUN_BIN", "mimir")
+    monkeypatch.setattr(poller.ChainlinkClaims, "reconcile_orphan_locks", lambda *_, **__: [])
+    # Simulate another incident suppressing ordinary ready dispatch.
+    monkeypatch.setattr(poller, "_deliver_failure_alerts", lambda *args: False)
+    state = WorklinkRunState(
+        issue_id=2447, attempt=1, backend="opencode", compute_name="opencode_daemon",
+        handle_substrate="opencode_daemon", handle_identifier="admission", branch="issue/2447-a1",
+        base_ref="main", local_base="main", repo=repo, repo_url="git@github.com:owner/repo.git",
+        test_command=None, started_at="2026-12-18T14:00:35+00:00", checkout=str(tmp_path / "checkout"),
+        launch_generation="generation", phase="admission_timeout",
+        admission_timeout_lock={"agent_id": "fixture", "claimed_at": "2026-12-18T14:00:35+00:00"},
+    )
+    save_run_state(tmp_path, state)
+    assert server.reattach_inflight_worklink_runs(
+        tmp_path, popen=lambda *args, **kwargs: pytest.fail("ready poll owns admission timeout recovery"),
+    ) == []
+    save_run_state(tmp_path, replace(state, issue_id=2448, phase="admission_uncertain", admission_timeout_lock=None))
+    save_run_state(tmp_path, replace(state, issue_id=2449, admission_timeout_lock=None))
+    (tmp_path / "state/worklink/runs/2450.json").write_bytes(b"\xff")
+    spawned, signals = [], []
+
+    def spawn(**kwargs):
+        spawned.append(kwargs["argv"])
+        if len(spawned) == 1:
+            raise OSError("executor temporarily unavailable")
+
+    monkeypatch.setattr(poller, "launch_detached_worklink", spawn)
+    monkeypatch.setattr(poller, "_emit", signals.append)
+    assert poller.main() == poller.main() == 0
+    assert spawned == [[
+        "mimir", "worklink", "run", "2447", "--home", str(tmp_path), "--repo", repo,
+        "--autonomous", "--reconcile-admission-timeout",
+    ]] * 2
+    assert any(event["signal"] == "worklink_admission_recheck_failed" for event in signals)
+    assert load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"] == {}
+    parser = argparse.ArgumentParser()
+    worklink = commands.add_argparse(parser.add_subparsers())
+    args = parser.parse_args(spawned[-1][1:])
+    monkeypatch.setattr(commands, "_resolve_worklink_repo", lambda repo: repo)
+    monkeypatch.setattr("mimir.event_logger.init_logger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(commands, "run_worklink", lambda **kwargs: pytest.fail("poll recheck must not run a builder"))
+
+    reattach_calls = []
+
+    def reattach(**kwargs):
+        reattach_calls.append(kwargs)
+        return orchestrator.WorklinkRunResult(2447, 1, "refused", reason="session_not_admitted")
+
+    monkeypatch.setattr(commands, "run_worklink_reattach", reattach)
+    assert commands.dispatch(args, worklink) == 1
+    assert len(reattach_calls) == 1
+    assert reattach_calls[0]["issue_id"] == 2447
+    assert reattach_calls[0]["admission_timeout_only"] is True
+
+
 def test_poller_retries_claim_contention_after_backoff(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import dispatch_failures
 
