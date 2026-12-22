@@ -214,6 +214,7 @@ TRACKER_ATTESTATION_SECONDS_PER_FIRE = 60.0
 # or >=1s reads bound outage/slow-server amplification without making healthy
 # batch volume change trust. 6 x 10s = 60s nominal socket wait, not a hard
 # deadline: urlopen's timeout bounds socket operations, not the whole response.
+# Reads that only deduplicate review-only triage have a second budget this size.
 GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL = 6
 GITHUB_TRUST_SLOW_REQUEST_SECONDS = 1.0
 # Cap stderr text recorded in events.jsonl so a chatty poller doesn't
@@ -882,6 +883,8 @@ def _pr_triage_repeat(
 ) -> bool:
     return (
         record is not None and record.fingerprint == fingerprint
+        # A failed cache write leaves a lost turn's record in the file.
+        and (record.pending_turn is None or record.process == _PR_TRIAGE_PROCESS)
         and now - record.timestamp < _PR_TRIAGE_RECHECK_SECONDS
     )
 
@@ -3552,6 +3555,9 @@ async def run_poller(
     env = filter_otlp_env(env)
 
     github_fire = _GithubFireAttestation()
+    # Deduplication is optional: its failed or slow reads must not use up the
+    # budget that a later item needs for trust and binding.
+    presentation_fire = dataclasses.replace(github_fire, attempts=0)
     authority = poller.resolved_authority()
     pr_review_backend = None
     if (poller.name == "github-activity" and poller.trust_source == "github"
@@ -3559,11 +3565,11 @@ async def run_poller(
         # Discovery stamped this authority from the selected Cultivate manifest.
         from mimir_cultivate import forge as pr_review_backend
 
-    def review_in_fire(function, *args):
+    def review_in_fire(function, *args, fire=github_fire):
         # Scheduler callbacks need not have a turn policy installed. Select it
         # inside the worker so the scheduler and enqueue callback stay unscoped.
         with policy_scope(policy):
-            return _github_attest_in_fire(github_fire, function, *args)
+            return _github_attest_in_fire(fire, function, *args)
 
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
@@ -4640,7 +4646,7 @@ async def run_poller(
                 binding = item["review_binding"]
                 version = await run_in_pool(
                     _ATTESTATION_POOL, review_in_fire, pr_review_backend.review_only_presentation_version,
-                    binding, env.get("GITHUB_TOKEN", ""),
+                    binding, env.get("GITHUB_TOKEN", ""), fire=presentation_fire,
                 )
                 if version is not None:
                     if triage_presentations is None:

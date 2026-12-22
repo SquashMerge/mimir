@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 import asyncio
+import errno
 import hashlib
 import os
 import shlex
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from io import BytesIO
@@ -26,6 +27,7 @@ from mimir import access_control
 from mimir.models import SourceLabel
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
+from mimir.pollers import _github_api_attestation as _READ_GITHUB
 from mimir_cultivate.policy import RepoPRAction, RepoPRScopeProvenance
 from tests.test_worklink_checkout import exact_pr_root  # noqa: F401
 
@@ -1033,6 +1035,94 @@ async def test_review_only_new_comment_lost_in_restart_is_presented_again(review
     api.restart_controller()
     api.now += 60
     await api.fire(item, expected=1)
+
+
+@pytest.mark.asyncio
+async def test_review_only_lost_turn_is_presented_when_cache_cannot_be_written(review_only_changes, monkeypatch):
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    await api.fire(api.produce())
+    api.restart_controller()
+    api.now += 600
+    cache = api.persist / framework._PR_TRIAGE_PRESENTATIONS_FILE
+    before = cache.read_bytes()
+    write = framework.atomic_write_json
+
+    def full_disk(path, *args, **kwargs):
+        if path == cache:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(framework, "atomic_write_json", full_disk)
+    await api.fire(api.produce(), expected=1)
+    assert cache.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_review_only_lost_turn_is_removed_from_cache(review_only_changes):
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    await api.fire(api.produce())
+    [lost] = framework.read_pr_triage_presentations(api.persist)
+    api.restart_controller()
+    api.now += 60
+    await api.fire(api.feedback()[0])  # Another source; the lost one isn't offered again.
+    [current] = framework.read_pr_triage_presentations(api.persist)
+    assert current != lost
+
+
+@pytest.fixture
+def failed_deduplication(review_only_changes, monkeypatch):
+    """Use the real per-fire budget, with every conversation-comment listing failing."""
+    from mimir import pollers as framework
+
+    api = review_only_changes
+    api.failed_reads = []
+
+    def urlopen(request, *, timeout):
+        endpoint = request.full_url.removeprefix("https://api.github.com/")
+        if endpoint.startswith(f"repos/{REPO}/issues/372/comments?"):
+            api.failed_reads.append(endpoint)
+            raise OSError("connection reset")
+        body = json.loads(request.data) if request.data else None
+        status, payload = api.http(endpoint, request.get_header("Authorization").removeprefix("Bearer "), body=body)
+        raw = json.dumps(payload).encode()
+        if status >= 400:
+            raise framework.urllib.error.HTTPError(request.full_url, status, "refused", {}, BytesIO(raw))
+        return nullcontext(SimpleNamespace(status=status, read=lambda: raw))
+
+    monkeypatch.setattr(framework, "_github_api_attestation", _READ_GITHUB)
+    monkeypatch.setattr(framework.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(framework, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 3600)  # Count failures, not host speed.
+    api.budget = framework.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+    return api
+
+
+@pytest.mark.asyncio
+async def test_review_only_failed_deduplication_does_not_starve_repair_offer(failed_deduplication, monkeypatch):
+    api = failed_deduplication
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    # No earlier head sample binds these comments, so they are review-only.
+    comments = [api.feedback(event_id=700 + index)[0] for index in range(api.budget)]
+    actionable, _ = api.feedback("pr_review", event_id=800)
+    await api.fire([*comments, actionable], expected=len(comments) + 1)
+    bindings = [event.repo_pr_action_scope[0] for event in api.last_deliveries]
+    assert [binding.candidate_id is not None for binding in bindings] == [False] * len(comments) + [True]
+    assert bindings[-1].feedback_id == 800 and bindings[-1].delivery_transport is not None
+    assert len(api.failed_reads) == api.budget
+
+
+@pytest.mark.asyncio
+async def test_review_only_deduplication_reads_are_bounded_per_fire(failed_deduplication):
+    api = failed_deduplication
+    comments = [api.feedback(event_id=700 + index)[0] for index in range(api.budget + 2)]
+    api.calls.clear()
+    await api.fire(comments, expected=len(comments))  # Without evidence, every item is delivered.
+    assert len(api.failed_reads) == api.budget
+    listings = [call for call in api.calls if call.startswith(f"repos/{REPO}/pulls/372/reviews?")]
+    assert len(listings) == api.budget  # The last two items attempted no optional read at all.
 
 
 @pytest.mark.asyncio
