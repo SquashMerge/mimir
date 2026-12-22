@@ -1228,7 +1228,7 @@ class PRCheckoutLease:
     # Disposition only, never authority. Unknown prior scopes preserve drafts.
     review_only: bool = False
     pinned_review: bool = False
-    review_validator: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    review_validator: Callable[[], bool | None] | None = field(default=None, repr=False, compare=False)
     review_invalidator: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
@@ -1249,11 +1249,13 @@ class PRCheckoutLease:
     @property
     def is_active(self) -> bool:
         if self.pinned_review:
-            active = (
-                not self.revoked and self.path.is_dir() and datetime.now(UTC) < self.expires_at
-                and self.review_validator is not None and self.review_validator()
-                and _pinned_checkout_matches(self)
-            )
+            verdict = False
+            if not self.revoked and self.path.is_dir() and datetime.now(UTC) < self.expires_at:
+                if self.review_validator is not None:
+                    verdict = self.review_validator()
+            if verdict is None:
+                return False
+            active = verdict is True and _pinned_checkout_matches(self)
             if not active and not self.revoked and self.review_invalidator is not None:
                 self.review_invalidator()
             return active and not self.revoked
@@ -1819,7 +1821,7 @@ def _create_pr_checkout_lease_locked(
     scope: RepoPRActionScope, *, owner: str, lease_root: Path | None = None,
     ttl: timedelta = timedelta(hours=2), review_state: RepoReviewState | None = None,
     runner: Runner = _default_runner,
-    review_validator: Callable[[], bool] | None = None,
+    review_validator: Callable[[], bool | None] | None = None,
     review_invalidator: Callable[[], None] | None = None,
 ) -> PRCheckoutLease:
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
@@ -1827,8 +1829,8 @@ def _create_pr_checkout_lease_locked(
         raise RuntimeError("scope does not grant PR checkout")
     if owner != scope.principal:
         raise RuntimeError("PR checkout lease owner does not match scope")
-    if scope.pinned_review and (review_validator is None or not review_validator()):
-        raise LeaseAttestationRefusal("no_author_trust")
+    if scope.pinned_review:
+        _require_review_author_trust(review_validator() if review_validator is not None else False)
     if ttl <= timedelta(0):
         raise ValueError("PR checkout lease ttl must be positive")
 
@@ -1956,8 +1958,8 @@ def _create_pr_checkout_lease_locked(
             "could not record the published PR head",
         )
         _assert_self_contained_checkout(staging, runner=runner)
-        if review_validator is not None and not review_validator():
-            raise LeaseAttestationRefusal("no_author_trust")
+        if review_validator is not None:
+            _require_review_author_trust(review_validator())
         (staging / _METADATA).write_text(
             json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",
         )
@@ -1972,6 +1974,7 @@ def _create_pr_checkout_lease_locked(
             if not scope.pinned_review:
                 raise
             shutil.rmtree(path, ignore_errors=True)
+            _raise_if_review_deferred(review_state)
             raise LeaseAttestationRefusal("no_author_trust") from None
     return lease
 
@@ -4614,7 +4617,7 @@ def acquire_pr_checkout_lease(
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
     from_published_head: bool = False,
     attached: PRCheckoutLease | None = None,
-    review_validator: Callable[[], bool] | None = None,
+    review_validator: Callable[[], bool | None] | None = None,
     review_invalidator: Callable[[], None] | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
@@ -4633,7 +4636,7 @@ def _acquire_pr_checkout_lease_locked(
     ttl: timedelta, review_state: RepoReviewState | None, runner: Runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None,
     from_published_head: bool, attached: PRCheckoutLease | None,
-    review_validator: Callable[[], bool] | None = None,
+    review_validator: Callable[[], bool | None] | None = None,
     review_invalidator: Callable[[], None] | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     from .scheduler import active_pr_checkout_lease_paths
@@ -10113,6 +10116,7 @@ def _publish_attested_lease_result(
     context = getattr(runtime, "context", None) if runtime is not None else None
 
     def refuse(reason: str) -> None:
+        _raise_if_review_deferred(state)
         log_pr_checkout_lease_attestation_refused(context, scope, reason)
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
@@ -10286,7 +10290,7 @@ def _execute(
             ),
         )
         return result
-    except LeaseAttestationRefusal:
+    except (LeaseAttestationRefusal, LeaseAttestationDeferred):
         raise
     except (GitRefusal, ToolException, RuntimeError, ValueError) as exc:
         cause_code = getattr(exc, "code", None)
@@ -10371,6 +10375,38 @@ class LeaseAttestationRefusal(ToolPolicyRefusal):
         super().__init__(f"repository checkout rejected: {detail} ({self.reason})")
 
 
+class LeaseAttestationDeferred(ToolPolicyRefusal):
+    """No checkout authority can be returned until GitHub can attest it."""
+
+    def __init__(self, cause: str | None = None) -> None:
+        from mimir.pollers import bounded_github_author_cause, github_author_trust_cause
+
+        self.cause = bounded_github_author_cause(cause or github_author_trust_cause())
+        super().__init__(
+            f"repository checkout deferred: author trust unavailable ({self.cause}); retry on a later poll"
+        )
+
+    def record(self) -> LeaseAttestationDeferred:
+        from mimir._context import get_current_turn
+
+        turn = get_current_turn()
+        if turn is not None:
+            turn.pr_checkout_attestation_deferred = self.cause
+        return self
+
+
+def _require_review_author_trust(verdict: bool | None) -> None:
+    if verdict is None:
+        raise LeaseAttestationDeferred
+    if verdict is not True:
+        raise LeaseAttestationRefusal("no_author_trust")
+
+
+def _raise_if_review_deferred(state: RepoReviewState) -> None:
+    if state.pinned_checkout_deferred is not None:
+        raise LeaseAttestationDeferred(state.pinned_checkout_deferred)
+
+
 def _resumed_candidate_details(scope: RepoPRActionScope, candidate: str | None) -> dict[str, str]:
     published = scope.observed_head_sha.lower()
     if candidate is None or candidate == published:
@@ -10397,6 +10433,20 @@ def invalidate_pinned_review(context: AuthContext | None, scope: RepoPRActionSco
     state = pinned_review_state(context, scope)
     if state is not None:
         state.refuse_pinned_checkout()
+    _clear_pinned_review_authority(context, scope)
+
+
+def defer_pinned_review(context: AuthContext, scope: RepoPRActionScope, cause: str) -> None:
+    """Suspend this turn's checkout without recording an untrusted verdict."""
+    deferred = LeaseAttestationDeferred(cause)
+    state = pinned_review_state(context, scope)
+    if state is not None:
+        state.defer_pinned_checkout(deferred.cause)
+    _clear_pinned_review_authority(context, scope)
+    deferred.record()
+
+
+def _clear_pinned_review_authority(context: AuthContext | None, scope: RepoPRActionScope) -> None:
     ifc = getattr(context, "ifc_state", None)
     if ifc is not None:
         ifc.framework_pr_checkouts.pop(scope.scope_id, None)
@@ -10435,6 +10485,11 @@ def checkout_scoped_pr(
             return {"status": "review_deferred", "code": exc.code, "job_id": job_id,
                     "review_id": binding.feedback_id, "message": str(exc)}
         return None
+
+    def checkout_deferred(exc: LeaseAttestationDeferred) -> dict[str, str]:
+        if not pre_turn:
+            raise exc
+        return {"status": "attestation_deferred", "cause": exc.cause}
 
     # Refuse before preflight, framework reuse or attestation can mutate any
     # shared state. Only the identical host binding may enter completion resume;
@@ -10487,6 +10542,8 @@ def checkout_scoped_pr(
     else:
         try:
             state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+        except LeaseAttestationDeferred as exc:
+            return checkout_deferred(exc)
         except PRRemediationDeferred as exc:
             return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
     if stopped is not None:
@@ -10520,9 +10577,15 @@ def checkout_scoped_pr(
     )
 
     def live_review_verdict() -> bool | None:
+        from mimir.pollers import _github_author_trust_cause
+
+        # A new checkout check must never inherit another lookup's cause.
+        _github_author_trust_cause.set(None)
         if context is None or context.ifc_state is None:
-            return None
-        return pr_trust_verdict(context, scope, _client(scope))
+            return False if scope.pinned_review else None
+        verdict = pr_trust_verdict(context, scope, _client(scope))
+        # A conclusive identity mismatch also invalidates the pinned scope.
+        return False if state.pinned_checkout_refused else verdict
 
     if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
@@ -10530,15 +10593,21 @@ def checkout_scoped_pr(
         try:
             with _hold_cached_pr_admission(scope, existing):
                 if scope.pinned_review:
-                    context.ifc_state.pr_checkout_author_trust[scope.scope_id] = live_review_verdict()
+                    verdict = live_review_verdict()
+                    _require_review_author_trust(verdict)
+                    context.ifc_state.pr_checkout_author_trust[scope.scope_id] = verdict
                     try:
                         assert_live_pr_checkout_lease(existing)
                     except (OSError, RuntimeError, ValueError) as exc:
+                        _raise_if_review_deferred(state)
                         raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
                 attestation = pr_checkout_lease_attestation(context, scope, existing)
                 if not attestation.ok:
+                    _raise_if_review_deferred(state)
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
                 _publish_attested_lease_result(runtime, state)
+        except LeaseAttestationDeferred as exc:
+            return checkout_deferred(exc)
         except LeaseAttestationRefusal as refusal:
             from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
@@ -10576,10 +10645,11 @@ def checkout_scoped_pr(
         # Record only turn-local authority, never trust checkout metadata.
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
         context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
-        from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
+        from mimir.pollers import github_author_trust_cause
 
-        _github_author_trust_cause.set(None)
         verdict = live_review_verdict()
+        if scope.pinned_review:
+            _require_review_author_trust(verdict)
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = verdict
         if verdict is None:
             context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = (
@@ -10641,7 +10711,7 @@ def checkout_scoped_pr(
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
-            **({"review_validator": lambda: live_review_verdict() is True,
+            **({"review_validator": live_review_verdict,
                 "review_invalidator": lambda: invalidate_pinned_review(context, scope)}
                if scope.pinned_review else {}),
             **({"from_published_head": True, "attached": existing if framework_match else None}
@@ -10677,6 +10747,8 @@ def checkout_scoped_pr(
                    if state.checkout_recovery_notices else {}),
             },
         }
+    except LeaseAttestationDeferred as exc:
+        return checkout_deferred(exc)
     except LeaseAttestationRefusal as exc:
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
@@ -10733,9 +10805,11 @@ def checkout_scoped_pr(
                    if state.checkout_recovery_notices else {}),
             }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
-    resolve_author_trust()
     try:
+        resolve_author_trust()
         _publish_attested_lease_result(runtime, state)
+    except LeaseAttestationDeferred as exc:
+        return checkout_deferred(exc)
     except LeaseAttestationRefusal as refusal:
         if getattr(runtime, "pre_turn_checkout", False):
             return {"status": "attestation_refused", "reason": refusal.reason}
@@ -12220,6 +12294,7 @@ async def repo_exec(
         with hold_pr_checkout_lease(state.checkout_lease):
             attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
             if not attestation.ok:
+                _raise_if_review_deferred(state)
                 raise LeaseAttestationRefusal(attestation.reason)
             result = await _exec_in_lease(
                 state, argv, timeout_s, auth_context=context, heavy=heavy, audit=audit,

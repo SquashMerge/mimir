@@ -189,6 +189,7 @@ _EVENT_RULES: dict[str, tuple[Polarity, str]] = {
     "poller_reload_invalid_entry": ("negative", "poller_invalid_entry"),
     "poller_tick_hard_deadline": ("negative", "poller_tick_hard_deadline"),
     "poller_pr_reconcile_truncated": ("negative", "poller_pr_reconcile_truncated"),
+    "poller_review_attestation_retry_exhausted": ("negative", "poller_review_attestation_retry_exhausted"),
     # chainlink #108: env_required validation — emitted when a poller's
     # declared required env vars are absent from the assembled subprocess
     # env.  The poller run is skipped entirely for that tick.  Negative so

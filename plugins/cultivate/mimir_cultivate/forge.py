@@ -1000,18 +1000,7 @@ class GitHubForgeClient:
         data = self._request(
             "GET", f"/repos/{scope.head_repo}/commits/{scope.observed_head_sha}",
         )
-        if not isinstance(data, Mapping) or data.get("sha") != scope.observed_head_sha:
-            return None
-        commit = data.get("commit")
-        verification = commit.get("verification") if isinstance(commit, Mapping) else None
-        verified = verification.get("verified") if isinstance(verification, Mapping) else None
-        if type(verified) is not bool:
-            return None
-        # GitHub links the author from freely chosen email text; only the
-        # verified committer is bound to the signing identity.
-        committer = data.get("committer")
-        login = committer.get("login") if isinstance(committer, Mapping) else None
-        return verified, login if isinstance(login, str) and login else None
+        return _head_commit_identity(data, scope.observed_head_sha)
 
     def get_pull_request(self, scope: RepoPRActionScope) -> PullRequestProjection:
         repository, number = self._target(scope)
@@ -2183,6 +2172,11 @@ def resolve_review_state_for_context(
 
     service = get_trusted_service_from_auth_context(context)
     pinned_review = github_pr_review_issuer(service)
+    if pinned_review:
+        from mimir.pollers import _github_author_trust_cause
+        from .repository import LeaseAttestationDeferred
+
+        _github_author_trust_cause.set(None)
     if heartbeat_git_authority_enabled(service) or heartbeat_git_authority_enabled(
         getattr(context, "service_authority", None),
     ):
@@ -2309,10 +2303,16 @@ def resolve_review_state_for_context(
         return cached
     if snapshot is None:
         client = _client_for_repository(repository)
-        snapshot = _call(
-            lambda: client.get_pull_request_snapshot(repository.lower(), pull_request),
-            error_prefix="pull-request operation rejected: ",
-        )
+        if pinned_review:
+            try:
+                snapshot = client.get_pull_request_snapshot(repository.lower(), pull_request)
+            except ForgeError as exc:
+                raise LeaseAttestationDeferred(_trust_lookup_failure("pr_identity", exc)).record() from None
+        else:
+            snapshot = _call(
+                lambda: client.get_pull_request_snapshot(repository.lower(), pull_request),
+                error_prefix="pull-request operation rejected: ",
+            )
     self_login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
     if (
         not can_resolve_forge_review_scope(
@@ -2350,11 +2350,18 @@ def resolve_review_state_for_context(
                     latest[review.author] = state
             if "CHANGES_REQUESTED" in latest.values():
                 review_state = "CHANGES_REQUESTED"
-    verdict = (
-        True if snapshot.author == self_login else
-        _author_verdict(context, snapshot.repo, snapshot.author, client)
-        if isinstance(snapshot.author, str) and snapshot.author else None
-    )
+    try:
+        verdict = (
+            True if snapshot.author == self_login else
+            _author_verdict(context, snapshot.repo, snapshot.author, client)
+            if isinstance(snapshot.author, str) and snapshot.author else None
+        )
+    except ForgeError as exc:
+        if not pinned_review:
+            raise
+        raise LeaseAttestationDeferred(_trust_lookup_failure("contributor_trust", exc)).record() from None
+    if pinned_review and verdict is None:
+        raise LeaseAttestationDeferred().record()
     resolution = resolve_server_discovered_review_scope(
         snapshot.repo, snapshot, review_state=review_state,
         pr_author_is_trusted=verdict,
@@ -2506,6 +2513,9 @@ def revalidate_review_head_for_context(
     client = _client_for_repository(scope.canonical_repo)
     if scope.pinned_review:
         if pr_trust_verdict(context, scope, client) is not True:
+            from .repository import _raise_if_review_deferred
+
+            _raise_if_review_deferred(state)
             raise ToolPolicyRefusal(_FRESH_HANDOFF)
         return
     snapshot = _call(
@@ -4871,7 +4881,10 @@ def remediation_checkout_preflight(
         if cached is not None and cached.action_scope.pinned_review:
             original = cached
     if original is not None and original.action_scope.pinned_review:
+        from .repository import _raise_if_review_deferred
+
         scope = original.action_scope
+        _raise_if_review_deferred(original)
         if original.pinned_checkout_refused:
             return original, _FRESH_HANDOFF
         if scope.event_type == "pr_ci_failure":
@@ -4880,10 +4893,14 @@ def remediation_checkout_preflight(
             if binding is not None and binding.source_proof is not None:
                 try:
                     _dispatch_live_review(context, original, client)
+                except PRRemediationDeferred:
+                    _raise_if_review_deferred(original)
+                    raise
                 except _StaleRemediationSource as exc:
                     return original, str(exc)
                 return original, None
             if pr_trust_verdict(context, scope, client) is not True:
+                _raise_if_review_deferred(original)
                 return original, _FRESH_HANDOFF
             # This read-only path can show a check but cannot establish a
             # disposition or grant a dispatch candidate or edit limit.
@@ -4894,6 +4911,7 @@ def remediation_checkout_preflight(
             if not any(check.status == "completed" and check.conclusion in _REMEDIATION_FAILURES for check in checks):
                 return original, "current failing checks could not be verified for this head"
             if pr_trust_verdict(context, scope, client) is not True:
+                _raise_if_review_deferred(original)
                 return original, _FRESH_HANDOFF
         return original, None
     ownership_refusal = remediation_ownership_refusal(repository, pull_request)
@@ -5307,6 +5325,99 @@ def _author_verdict(
     return context.ifc_state.repository_author_trust.resolve(repository, author, verify)
 
 
+def _head_commit_identity(data: Any, sha: str) -> tuple[bool, str | None] | None:
+    if not isinstance(data, Mapping) or data.get("sha") != sha:
+        return None
+    commit = data.get("commit")
+    verification = commit.get("verification") if isinstance(commit, Mapping) else None
+    verified = verification.get("verified") if isinstance(verification, Mapping) else None
+    if type(verified) is not bool:
+        return None
+    # GitHub binds the verified committer, not the freely chosen author email.
+    committer = data.get("committer")
+    login = committer.get("login") if isinstance(committer, Mapping) else None
+    return verified, login if isinstance(login, str) and login else None
+
+
+def _fork_contributor(head_repo: str, verified: bool, committer: str | None) -> str | None:
+    if verified and (not isinstance(committer, str) or committer.casefold() != "web-flow"):
+        return committer
+    return head_repo.split("/", 1)[0]
+
+
+def deferred_review_attestation_ready(
+    items: object, repositories: str, token: str, recipient: str, cause: str,
+) -> bool | None:
+    """Probe live readiness; supply no authority to a deferred review."""
+    from mimir.pollers import _github_author_is_trusted
+
+    if not isinstance(items, list) or not items or not _handoff_login(recipient):
+        return None
+    if cause == "github_identity_verification_failed":
+        identity = _api_pr_read("user", token)
+        if (identity is None or identity[0] != 200
+                or _handoff_login(_pr_object(identity[1]).get("login")) != recipient.casefold()):
+            return None
+    configured = _remediation_repos(repositories)
+    review_types = GITHUB_PR_FEEDBACK_TYPES | {
+        "pr_review_requested", "pr_opened", "pr_synchronize", "pr_checks_completed",
+    }
+    ready = False
+    for item in items:
+        kind = item.get("event_type") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or kind not in review_types:
+            continue
+        repo, number = item.get("repo"), item.get("number")
+        if (not isinstance(repo, str) or repo.casefold() not in configured
+                or type(number) is not int or number < 1):
+            return None
+        result = _api_pr_read(f"repos/{repo}/pulls/{number}", token)
+        if result is None or result[0] != 200 or not isinstance(result[1], dict):
+            return None
+        pr = result[1]
+        head = _provider_head(repo.casefold(), pr, allow_closed=True)
+        if head is None or head.number != number:
+            return None
+        if (pr["state"] == "closed"
+                or (kind not in GITHUB_PR_FEEDBACK_TYPES and pr.get("draft") is True)
+                or head.head_sha != (item.get("head_sha") or item.get("new_head"))):
+            return False
+        if kind == "pr_review_requested":
+            reviewers = pr.get("requested_reviewers")
+            if not isinstance(reviewers, list):
+                return None
+            if not any(_handoff_login(_pr_object(row).get("login")) == recipient.casefold() for row in reviewers):
+                return False
+        if head.pr_author.casefold() != recipient.casefold():
+            verdict = _github_author_is_trusted(head.repo, head.pr_author, token)
+            if verdict is None:
+                return None
+            if verdict is False:
+                ready = True  # Conclusive distrust proceeds through the refusal path.
+                continue
+        if head.head_repo != head.repo:
+            commit = _api_pr_read(f"repos/{head.head_repo}/commits/{head.head_sha}", token)
+            identity = _head_commit_identity(commit[1], head.head_sha) if commit and commit[0] == 200 else None
+            contributor = _fork_contributor(head.head_repo, *identity) if identity is not None else None
+            if not contributor or _github_author_is_trusted(head.repo, contributor, token) is None:
+                return None
+        ready = True
+    return True if ready else None
+
+
+def _trust_lookup_failure(stage: str, exc: ForgeError) -> str:
+    if isinstance(exc, GitHubIdentityVerificationError):
+        _latch_github_identity_degraded(exc)
+        return "github_identity_verification_failed"
+    if isinstance(exc, _GitHubRequestError):
+        status = exc.status_code
+        kind = ("rate_limited" if status == 429 else
+                "server_error" if status is not None and status >= 500 else
+                "request_refused" if status is not None else "transport_failed")
+        return f"{stage}_{kind}"
+    return f"{stage}_unavailable"
+
+
 def pr_trust_verdict(
     context: AuthContext, scope: RepoPRActionScope, client: Any,
 ) -> bool | None:
@@ -5316,34 +5427,35 @@ def pr_trust_verdict(
     A base-repository head is writable only by principals with repository write
     access. On a fork, GitHub verification binds the committer, not the author.
     Web-flow signatures cannot identify a contributor; use the repository owner.
+    A pinned scope is revoked on contradictory identity facts. An unavailable
+    proof instead suspends checkout authority and leaves the review retryable.
     """
     from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
-    from .repository import invalidate_pinned_review, pinned_review_state
+    from .repository import defer_pinned_review, invalidate_pinned_review, pinned_review_state
+
+    _github_author_trust_cause.set(None)
 
     def unresolved(cause: str) -> None:
+        _github_author_trust_cause.set(cause)
+        if scope.pinned_review:
+            defer_pinned_review(context, scope, cause)
+        return None
+
+    def mismatch(cause: str) -> None:
         _github_author_trust_cause.set(cause)
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
         return None
 
-    def lookup_failed(stage: str, exc: ForgeError) -> None:
-        if isinstance(exc, GitHubIdentityVerificationError):
-            _latch_github_identity_degraded(exc)
-            return unresolved("github_identity_verification_failed")
-        if isinstance(exc, _GitHubRequestError):
-            status = exc.status_code
-            kind = ("rate_limited" if status == 429 else
-                    "server_error" if status is not None and status >= 500 else
-                    "request_refused" if status is not None else "transport_failed")
-            return unresolved(f"{stage}_{kind}")
-        return unresolved(f"{stage}_unavailable")
-
     if context.ifc_state is None:
-        return unresolved("ifc_state_missing")
+        return mismatch("ifc_state_missing")
     if scope.pinned_review:
         state = pinned_review_state(context, scope)
         if state is not None and state.pinned_checkout_refused:
-            return unresolved("pr_identity_unavailable")
+            return mismatch("pr_identity_unavailable")
+        if state is not None and state.pinned_checkout_deferred is not None:
+            _github_author_trust_cause.set(state.pinned_checkout_deferred)
+            return None
     # A content projection lacks live repository identity. Do not trust the
     # poller-supplied head_repo as a substitute, including for legacy adapters.
     read_snapshot = getattr(client, "get_pull_request_identity", None)
@@ -5352,7 +5464,7 @@ def pr_trust_verdict(
     try:
         metadata = read_snapshot(scope.canonical_repo, scope.pr_number)
     except ForgeError as exc:
-        return lookup_failed("pr_identity", exc)
+        return unresolved(_trust_lookup_failure("pr_identity", exc))
     for field, expected, cause in (
         ("number", scope.pr_number, "pr_number_mismatch"),
         ("head_sha", scope.observed_head_sha, "pr_head_sha_mismatch"),
@@ -5360,34 +5472,38 @@ def pr_trust_verdict(
     ):
         value = getattr(metadata, field, None)
         if value != expected or (field == "author" and (not isinstance(value, str) or not value)):
-            return unresolved(cause)
+            return mismatch(cause)
     for field, expected, cause in (
         ("repo", scope.canonical_repo, "pr_repository_mismatch"),
         ("head_repo", scope.head_repo, "pr_head_repository_mismatch"),
     ):
         value = getattr(metadata, field, None)
         if not isinstance(value, str) or value.casefold() != expected.casefold():
-            return unresolved(cause)
+            return mismatch(cause)
     if scope.pinned_review:
         if _scope_binding_misbound(scope):
-            return unresolved("scope_binding_mismatch")
+            return mismatch("scope_binding_mismatch")
         if (
             getattr(metadata, "state", None) != "open"
             or getattr(metadata, "head_ref", None) != scope.head_ref
             or _handoff_login(os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()) != scope.principal.casefold()
         ):
-            return unresolved("pr_identity_unavailable")
+            return mismatch("pr_identity_unavailable")
         if scope.pr_handoff is not None:
             verdict = _live_handoff(scope, getattr(client, "_token", os.environ.get("GITHUB_TOKEN", "")))
             if verdict is False:
                 invalidate_pinned_review(context, scope)
+            if verdict is None:
+                return unresolved(github_author_trust_cause() or "handoff_attestation_unavailable")
             return verdict
         if scope.pull_request_author.casefold() != scope.principal.casefold():
             attest = getattr(client, "author_is_trusted", None)
             try:
                 verdict = attest(scope.canonical_repo, scope.pull_request_author) if callable(attest) else None
             except ForgeError as exc:
-                return lookup_failed("contributor_trust", exc)
+                return unresolved(_trust_lookup_failure("contributor_trust", exc))
+            if verdict is None:
+                return unresolved(github_author_trust_cause() or "contributor_trust_unavailable")
             if verdict is not True:
                 invalidate_pinned_review(context, scope)
                 return verdict
@@ -5399,21 +5515,18 @@ def pr_trust_verdict(
     try:
         head = lookup(scope)
     except ForgeError as exc:
-        return lookup_failed("head_identity", exc)
+        return unresolved(_trust_lookup_failure("head_identity", exc))
     if head is None or not isinstance(head, tuple) or len(head) != 2 or type(head[0]) is not bool:
         return unresolved("head_identity_unavailable")
-    verified, committer = head
-    owner = scope.head_repo.split("/", 1)[0]
-    web_flow = isinstance(committer, str) and committer.casefold() == "web-flow"
-    contributor = committer if verified and not web_flow else owner
+    contributor = _fork_contributor(scope.head_repo, *head)
     if not isinstance(contributor, str) or not contributor:
         return unresolved("head_committer_unavailable")
     try:
         verdict = _author_verdict(context, scope.canonical_repo, contributor, client, live=scope.pinned_review)
     except ForgeError as exc:
-        return lookup_failed("contributor_trust", exc)
-    if verdict is None and github_author_trust_cause() is None:
-        return unresolved("contributor_trust_unavailable")
+        return unresolved(_trust_lookup_failure("contributor_trust", exc))
+    if verdict is None:
+        return unresolved(github_author_trust_cause() or "contributor_trust_unavailable")
     if scope.pinned_review and verdict is not True:
         invalidate_pinned_review(context, scope)
     return verdict
@@ -5456,7 +5569,7 @@ def _pinned_review_result_refusal(
     context: AuthContext, scope: RepoPRActionScope, client: ForgeClient,
 ) -> str | None:
     """Require an exact open PR observation after the live authority checks."""
-    from .repository import invalidate_pinned_review
+    from .repository import invalidate_pinned_review, pinned_review_state
 
     if pr_trust_verdict(context, scope, client) is True:
         token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
@@ -5473,6 +5586,9 @@ def _pinned_review_result_refusal(
             return None
         live_head = head.head_sha if head is not None else None
     else:
+        state = pinned_review_state(context, scope)
+        if state is not None and state.pinned_checkout_deferred is not None:
+            return "review authority revoked or unavailable"
         live_head = _live_pr_head(client, scope)
     invalidate_pinned_review(context, scope)
     return ("head moved" if live_head is not None and live_head != scope.observed_head_sha
@@ -5520,7 +5636,6 @@ def _trusted_pr_head(
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
         _refuse_pr_content(tool, None)
-    _github_author_trust_cause.set(None)
     verdict = pr_trust_verdict(context, scope, client)
     if verdict is True:
         state.pr_content_trusted_scopes.add(scope.scope_id)
@@ -5548,6 +5663,11 @@ def _confirm_pr_head(
     if scope.pinned_review and (
         context is None or pr_trust_verdict(context, scope, client) is not True
     ):
+        from .repository import _raise_if_review_deferred, pinned_review_state
+
+        state = pinned_review_state(context, scope)
+        if state is not None:
+            _raise_if_review_deferred(state)
         raise ToolPolicyRefusal(f"{tool} withheld: {_FRESH_HANDOFF}; nothing was returned")
     if (read_head if read_head is not None else
             head_sha if scope.pinned_review else _live_pr_head(client, scope)) != head_sha:
