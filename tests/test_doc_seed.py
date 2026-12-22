@@ -84,17 +84,24 @@ def test_seeded_readme_guide_links_resolve_inside_home(tmp_path):
 
     original_links = re.findall(r"\]\(([^)\s]+)\)", original)
     seeded_links = re.findall(r"\]\(([^)\s]+)\)", readme.read_text(encoding="utf-8"))
+    assert any(link in ("./docs/", "docs/") for link in original_links)
     guide_links_checked = 0
     for original_link, seeded_link in zip(original_links, seeded_links, strict=True):
-        if not original_link.startswith("./docs/") or original_link == "./docs/":
+        relative_link = original_link.removeprefix("./")
+        if not relative_link.startswith("docs/"):
             assert seeded_link == original_link
             continue
-        guide_links_checked += 1
         path = seeded_link.split("#", 1)[0]
         target = (readme.parent / path).resolve()
+        assert not target.is_relative_to(readme.parent / "docs"), seeded_link
+        if relative_link == "docs/":
+            assert target == readme.parent.resolve()
+            assert seeded_link == "./"
+            continue
+        guide_links_checked += 1
         assert target.is_relative_to(readme.parent)
         assert target.is_file(), seeded_link
-        assert seeded_link == original_link.removeprefix("./docs/")
+        assert seeded_link == relative_link.removeprefix("docs/")
     assert guide_links_checked > 0
     assert source_readme.read_text(encoding="utf-8") == original
 
@@ -105,6 +112,8 @@ def test_refresh_rewrites_readme_guide_links_and_compares_rewritten_content(sour
     original = (
         "[Configuration](docs/configuration.md#flags)\n"
         "[Authentication](./docs/web-ui-auth.md)\n"
+        "[Docs](./docs/)\n"
+        "[Docs without dot prefix](docs/)\n"
         "[External](https://example.com/docs/configuration.md#flags)\n"
         "[License](./LICENSE)\n"
     )
@@ -117,6 +126,8 @@ def test_refresh_rewrites_readme_guide_links_and_compares_rewritten_content(sour
     assert readme.read_text(encoding="utf-8") == (
         "[Configuration](configuration.md#flags)\n"
         "[Authentication](web-ui-auth.md)\n"
+        "[Docs](./)\n"
+        "[Docs without dot prefix](./)\n"
         "[External](https://example.com/docs/configuration.md#flags)\n"
         "[License](./LICENSE)\n"
     )

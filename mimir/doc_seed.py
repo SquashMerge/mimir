@@ -97,7 +97,8 @@ def _write_manifest(home: Path, version: str | None, seeded: set[str]) -> None:
 def _doc_content(src: Path) -> bytes:
     content = src.read_bytes()
     if src.name == "README.md":
-        # The guides are next to the seeded README, so drop the directory prefix.
+        # The seeded README is already in docs/, alongside the guides.
+        content = re.sub(rb"\]\((?:\./)?docs/\)", b"](./)", content)
         return re.sub(rb"(?<=\]\()(?:\./)?docs/(?=[^/#)\s])", b"", content)
     if src.parent.name == "docs":
         # The seeded README is a sibling of these docs; preserve any fragment.
