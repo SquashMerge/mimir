@@ -1927,6 +1927,86 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("found", [
+    "retired", "replaced", "dangling_link", "parent_replaced", "parent_missing", "session_unreleased",
+])
+async def test_pr_remediation_publish_recovers_when_only_the_retirement_reply_was_lost(
+    publish_case, monkeypatch, caplog, found,
+):
+    """A checkout missing from its original parent was retired; any other absence proves nothing."""
+    from mimir_cultivate.worklink import checkout as checkouts, compute, worker_client
+
+    case = publish_case
+    reclaim, rmtree = worker_client.WorkerClient.reclaim_checkout, checkouts._pr_rmtree
+    down = True
+
+    def reclaim_when_up(self, fd, **kwargs):
+        if down:
+            raise ConnectionRefusedError("no executor")
+        return reclaim(self, fd, **kwargs)
+
+    def delete_then_disconnect(self, **kwargs):
+        parent, _ = kwargs["exact_pr_fds"]
+        rmtree(parent, built_path().name)
+        raise ConnectionResetError("the reply was lost")
+
+    def rmtree_needs_executor(parent, name):
+        if down:
+            raise PermissionError("a worker-owned directory")
+        rmtree(parent, name)
+
+    def built_path():
+        return case.builds[0].spec.local_checkout
+
+    def build(work, prepared):
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    monkeypatch.setattr(worker_client.WorkerClient, "reclaim_checkout", reclaim_when_up)
+    monkeypatch.setattr(worker_client.WorkerClient, "delete_attempt", delete_then_disconnect)
+    monkeypatch.setattr(checkouts, "_pr_rmtree", rmtree_needs_executor)
+
+    assert await case.drain() == "builder_cleanup_unverified"
+    retired = built_path()
+    assert not retired.exists() and case.provider.posted == []
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"]) == ("builder_cleanup_unverified", False, 0)
+
+    down = False
+    if found == "replaced":
+        retired.mkdir()
+    elif found == "dangling_link":
+        retired.symlink_to("missing")
+    elif found.startswith("parent_"):
+        retired.parent.rename(retired.parent.with_name("moved"))
+        if found == "parent_replaced":
+            retired.parent.mkdir(mode=0o711)
+            retired.parent.chmod(0o711)
+    elif found == "session_unreleased":
+        async def released(self, handle):
+            pass
+
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "bind_retained_checkout", lambda *a, **k: None)
+        monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", released)
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["prs"][f"{_SLUG}#31"]["result"]["builder_cleanup"]["handle"] = asdict(
+                compute.LaunchHandle("opencode_daemon", "ses_retained"))
+
+    if found != "retired":
+        assert await case.drain() is None
+        assert case.row()["phase"] == "builder_cleanup_unverified" and len(case.builds) == 1
+        return
+    caplog.clear()
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
+    assert "builder_cleanup" not in row["result"] and len(case.builds) == 2
+    assert "Could not retire" not in caplog.text
+    assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
     "rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "gate_failed", "edit_limit",
     "builder_incomplete", "no_change", "evidence_committed", "evidence_tampered", "no_destination",

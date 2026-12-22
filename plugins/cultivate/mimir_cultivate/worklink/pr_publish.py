@@ -380,16 +380,20 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             **record, "path": Path(record["path"]), "repo": Path(record["repo"]),
             "boundary": tuple(tuple(identity) for identity in record["boundary"]),
         })
-        # Rebind only to the original allocation. Opening checks identity and
-        # does not inspect or modify the builder's files.
-        fd = checkout.open()
-        try:
-            if pending["handle"] is None:
-                # The session is already released. Only the executor was
-                # missing: once it answers, the checkout can be retired.
-                reclaim_for_publication(fd)
-        finally:
-            os.close(fd)
+        # With its session released, a checkout that is gone was retired and only
+        # the executor's reply was lost. A session still needs its own release.
+        retired = pending["handle"] is None and checkout.retired()
+        if not retired:
+            # Rebind only to the original allocation. Opening checks identity and
+            # does not inspect or modify the builder's files.
+            fd = checkout.open()
+            try:
+                if pending["handle"] is None:
+                    # Only the executor was missing: once it answers, the
+                    # checkout can be retired.
+                    reclaim_for_publication(fd)
+            finally:
+                os.close(fd)
         if pending["handle"] is not None:
             compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
             compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
@@ -404,6 +408,8 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
     # A crash between these steps leaves a quiescent checkout and a rebuild
     # queued on a new generation/sequence, with no need to release it again.
     _readmit(runtime, key, row)
+    if retired:
+        return True
     try:
         checkout.retire()
     except (OSError, RuntimeError, ValueError) as exc:
