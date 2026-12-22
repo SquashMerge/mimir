@@ -281,7 +281,6 @@ class CIJobLog:
 class ForgeClient(Protocol):
     """Narrow adapter contract; every target comes from an immutable scope."""
 
-    def repository_is_public(self, repository: str) -> bool: ...
 
     def get_pull_request_snapshot(
         self, repository: str, number: int,
@@ -561,17 +560,6 @@ class GitHubForgeClient:
         if token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
         return headers
-
-    def repository_is_public(self, repository: str) -> bool:
-        """Check the live visibility and identity without exposing metadata to the model."""
-        if _REPOSITORY.fullmatch(repository) is None:
-            return False
-        data = self._request("GET", f"/repos/{repository}")
-        return (
-            isinstance(data, Mapping)
-            and str(data.get("full_name", "")).lower() == repository.lower()
-            and data.get("private") is False and data.get("visibility") == "public"
-        )
 
     def verify_identity(self, declared_login: str) -> str:
         """Resolve and process-cache the token owner, refusing any mismatch."""
@@ -3942,6 +3930,10 @@ class _ChangedReviewedDiff(_StaleRemediationSource):
     """Both published diffs were verified and they differ."""
 
 
+class _ClearedBlockingReviews(_StaleRemediationSource):
+    """A complete review listing has no current trusted blocker."""
+
+
 class _UnverifiedRemediationBase(PRRemediationDeferred):
     """The live tip could not be proven to descend from the offered base."""
 
@@ -3990,12 +3982,13 @@ def _observed_feedback_target(
     raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
 
 
-def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str) -> list[dict]:
+def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str, *, issue: bool = False) -> list[dict]:
     rows = []
     ids = set()
+    route = "issues" if issue else "pulls"
     for page in range(1, 4):
         response = _api_pr_read(
-            f"repos/{head.repo}/pulls/{head.number}/{collection}?per_page=100&page={page}", token,
+            f"repos/{head.repo}/{route}/{head.number}/{collection}?per_page=100&page={page}", token,
         )
         batch = response[1] if response and response[0] == 200 else None
         if not isinstance(batch, list) or len(batch) > 100:
@@ -4009,6 +4002,69 @@ def _remediation_pr_rows(head: GithubPRHead, collection: str, token: str) -> lis
         if len(batch) < 100:
             return rows
     raise PRRemediationDeferred("incomplete PR review evidence")
+
+
+def _review_only_delivery_state(binding: GithubPRReviewBinding) -> tuple[list, list]:
+    from .worklink.pr_ownership import locked_pr_ledger, protected_pr_lock
+
+    head = binding.head
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        if files is None:
+            return [], []
+        with locked_pr_ledger(files) as ledger:
+            settled = sorted(
+                (key, row["status"]) for key, row in ledger["deliveries"].items()
+                if row["key"] == f"{head.repo}#{head.number}"
+            )
+        now = _clock.time()
+        pending = sorted(
+            (key, row["delivery"], row["attempts"], row["transport"], row["expires"] <= now,
+             row.get("checkout_deferral"))
+            for key, row in _control_records(files, _REMEDIATION_DELIVERIES).items()
+            if (row["item"]["repo"], row["item"]["number"]) == (head.repo, head.number)
+        )
+    # Time spent rereading unmodified hints is not a delivery state change.
+    return pending, settled
+
+
+def review_only_presentation_version(binding: GithubPRReviewBinding, token: str) -> str | None:
+    """Observe metadata for deduplication, with no effect on the live binding."""
+    from .worklink.pr_ownership import PRControlError
+
+    if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is None:
+        return None
+    if binding.event_type == "pr_ci_failure" and binding.derived_version is None:
+        # An unproven check generation can't establish that this is the
+        # same failure. Keep the existing delivery path in that case.
+        return None
+    head = binding.head
+    try:
+        reviews = _remediation_pr_rows(head, "reviews", token)
+        comments = _remediation_pr_rows(head, "comments", token, issue=True)
+        inline = _remediation_pr_rows(head, "comments", token)
+        deliveries = _review_only_delivery_state(binding)
+        base_tip = (
+            binding.base_sha if _triage_owner(head, binding.recipient, binding.event_type) is not None
+            else _remediation_base_tip(head.repo, binding.base_ref, token)
+        )
+        if base_tip is None:
+            return None
+        return hashlib.sha256(json.dumps((
+            base_tip,
+            remediation_review_version(remediation_blocking_reviews(reviews, binding.recipient)),
+            sorted((row["id"], remediation_feedback_version(row)) for row in reviews),
+            sorted((row["id"], row.get("updated_at")) for row in comments),
+            sorted((row["id"], row.get("updated_at")) for row in inline),
+            # A retained hint can name an older review generation. The live review
+            # listing, not whether that hint matched, defines this presentation.
+            binding.feedback_version,
+            binding.derived_version if binding.event_type != "pr_changes_requested_stale" else None,
+            binding.cleared_blocking_reviews,
+            binding.handoff.version_digest if binding.handoff else None,
+            deliveries,
+        ), sort_keys=True).encode()).hexdigest()
+    except (ForgeError, PRControlError, OSError, ValueError, TypeError, KeyError):
+        return None  # Incomplete evidence cannot prove a repeat.
 
 
 def _deferred_review_is_current(head: GithubPRHead, review_id: int, recipient: str, token: str) -> bool:
@@ -4119,7 +4175,7 @@ def _derived_remediation_source(
     blocking = remediation_blocking_reviews(trusted_reviews, recipient)
     if kind == "pr_changes_requested_stale":
         if not blocking:
-            raise _StaleRemediationSource("no current, trusted request for changes on this head")
+            raise _ClearedBlockingReviews("no current, trusted request for changes on this head")
         version = remediation_review_version(blocking)
         if review_hint is not None and review_hint != version:
             raise PRRemediationDeferred("the hinted review generation could not be verified")
@@ -4314,6 +4370,7 @@ def bind_remediation_review(
     ))
     derived = None
     source_stale = False
+    cleared_reviews = False
     mergeable = None
     if kind not in GITHUB_PR_FEEDBACK_TYPES:
         try:
@@ -4324,7 +4381,9 @@ def bind_remediation_review(
             )
         except _StaleRemediationSource as exc:
             actionable = False
-            complete = source_stale = isinstance(exc, _ChangedReviewedDiff)
+            source_stale = isinstance(exc, _ChangedReviewedDiff)
+            cleared_reviews = isinstance(exc, _ClearedBlockingReviews)
+            complete = source_stale or cleared_reviews
         except ForgeError:
             actionable = False
         else:
@@ -4341,7 +4400,7 @@ def bind_remediation_review(
                     or _dispatch_mergeability(kind, closing) != mergeable):
                 raise PRRemediationDeferred("the live PR target could not be bound")
         except PRRemediationDeferred:
-            actionable = complete = source_stale = False
+            actionable = complete = source_stale = cleared_reviews = False
             derived = None
     derived_version, source_proof = (derived.version, derived.proof) if derived else (None, None)
     source_version = feedback_fields.get("feedback_version") or (base_sha.lower(), derived_version, source_proof)
@@ -4356,7 +4415,7 @@ def bind_remediation_review(
         derived_version=derived_version, ordinary_author=ordinary_author,
         discovery_complete=complete or actionable and configured is False, source_proof=source_proof,
         ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
-        checkout_deferred=checkout_deferred, **feedback_fields,
+        checkout_deferred=checkout_deferred, cleared_blocking_reviews=cleared_reviews, **feedback_fields,
     )
     if binding.candidate_id is not None and kind in GITHUB_PR_FEEDBACK_TYPES:
         binding = _bind_feedback_retry(binding, token)
@@ -4366,6 +4425,8 @@ def bind_remediation_review(
         "pr_mergeability_rebase": "Inspect and report base drift at the bound head.",
         "pr_mergeability_conflicting": "Inspect and report the conflict or ask for clarification.",
     }.get(kind, "Read the current feedback and answer, ask for clarification, or report what needs to change.")
+    if cleared_reviews:
+        goal = "The current reviews no longer contain a trusted request for changes. Check whether any reply is needed."
     limitation = (
         " Current source evidence could not be verified; defer remediation and report that limitation."
         if not actionable and not complete else ""
@@ -5146,18 +5207,6 @@ def resolve_issue_comment_target(repository: str, issue: int) -> IssueTarget:
             ToolPolicyRefusal,
         )
     return _call(lambda: _client_for_repository(repo).get_open_issue_target(repo, number))
-
-
-def public_handoff_repository(repository: str) -> bool:
-    """Fail closed unless the configured forge provider attests this exact repo."""
-    from mimir.access_control import is_configured_github_repo
-
-    if not is_configured_github_repo(repository):
-        return False
-    try:
-        return _client_for_repository(repository).repository_is_public(repository)
-    except ForgeError:
-        return False
 
 
 def _path(value: str) -> str:

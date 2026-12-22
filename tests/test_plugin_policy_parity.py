@@ -418,16 +418,6 @@ def test_original_core_policy_matches_frozen_oracle(
         variant: [tool for tool in tools if tool != "bash_async"]
         for variant, tools in projected["conditional_surface"].items()
     }
-    # An additive admin action; pin its metadata beside the historical oracle.
-    for table in (projected["descriptors"], projected["authorization"], projected["extractor_results"],
-                  projected["tables"]["flow"], projected["tables"]["catalog"]):
-        table["handoff_public_action"] = table["approve_declassification"]
-    projected["tables"]["catalog_admin"] = sorted(
-        [*projected["tables"]["catalog_admin"], "handoff_public_action"],
-    )
-    for tools in projected["conditional_surface"].values():
-        tools.append("handoff_public_action")
-        tools.sort()
     # The retained turn reader takes over the old alias's synthesis grant.
     session_boundary = projected["tables"]["profiles"]["session-boundary"]
     session_boundary[:] = sorted({*session_boundary, "get_turn"})
