@@ -223,7 +223,9 @@ For each repo in `GITHUB_REPOS`:
   for their check runs, Actions workflows, and commit statuses to finish before
   starting one review. If CI has not started, is incomplete, or is unavailable
   after one hour, the prompt states the limitation and asks for one review
-  without assuming green CI. Drafts wait until ready.
+  without assuming green CI. For a repository opted into the starved-CI
+  exception, the unfinished-CI wait is `min_queued_minutes` plus five minutes.
+  Drafts wait until ready.
   The poller calls `GET /repos/{repo}/compare/{prev}...{new}` to fetch up to 3
   commit subjects inline. If multiple commits land between polls, all are
   surfaced (total count + first 3 subjects + "… N more" when truncated).
@@ -234,7 +236,8 @@ For each repo in `GITHUB_REPOS`:
   request from a trusted human for the same reviewer. Duplicate or stale
   requests and requests from Mimir or the configured Worklink publisher leave
   the head settled. An enqueued turn owns its head until an outcome is known;
-  GitHub's substantive review, not an emission or a tool attempt, settles it.
+  GitHub's substantive review, not an emission or a tool attempt, settles the
+  ordinary request. CI-only follow-ups are tracked separately.
   Missing submissions retry within three charged attempts. A separate six-failure
   infrastructure bound backs off from 15 minutes to two hours for failures before
   work. Exhaustion emits one `pr_review_request_gave_up` signal. The post-turn
@@ -246,6 +249,11 @@ For each repo in `GITHUB_REPOS`:
   commit-status-only check set qualifies; unavailable or incomplete evidence
   does not. A registry rate limit or runner startup failure still gets at most
   one Actions rerun per head before operator escalation.
+- **Starved-CI follow-up** (`pr_ci_starved_retry`) — if the reviewer records
+  that the forge refused approval because a queued job was too young, the
+  head is eligible for one further review after the configured wait, without
+  spending an ordinary review attempt. Use the scoped approval guidance to
+  recheck CI on that head.
 - **Stale changes-requested on eligible PRs** (`pr_changes_requested_stale`) —
   state-reconciling reminder (chainlink #449): reviews ON your PRs are otherwise
   edge-triggered only, so a turn that

@@ -35,6 +35,7 @@ _PERMANENT_FORGE_READ = re.compile(
 _HTTP_STATUS = re.compile(r"^HTTP/\d(?:\.\d+)? (\d{3})(?:\s|$)")
 _RATE_LIMIT = re.compile(r"rate[\s_-]*limit|too many requests|abuse detection", re.I)
 _MAX_RATE_LIMIT_SLEEP = 3600
+QUEUED_JOB_TOO_YOUNG = "CI job has not been queued for the required time"
 
 
 class _TransientForgeReadError(RuntimeError):
@@ -502,7 +503,7 @@ def queued_runner_starvation_blocker(job: Mapping, *, min_queued_minutes: int, n
     except (AttributeError, KeyError, TypeError, ValueError):
         return "CI job queue time could not be verified"
     if queued_seconds < min_queued_minutes * 60:
-        return "CI job has not been queued for the required time"
+        return QUEUED_JOB_TOO_YOUNG
     return None
 
 

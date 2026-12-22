@@ -975,9 +975,11 @@ class _StarvedReview:
     platforms = ["checks (ubuntu-latest)", "tests (ubuntu-latest)", "checks (macos-latest)"]
     user = {"login": "supervisor", "id": 7}
 
-    def __init__(self, home):
+    def __init__(self, home, *, head=None):
         self.home = home
+        self.head = head or self.head
         self.live_head = self.head
+        self.live_pr = {"number": 17, "state": "open", "user": {"login": "author"}}
         self.checks = [
             {"head_sha": self.head, "name": name, "status": "completed", "conclusion": "success",
              "app": {"slug": "github-actions"}}
@@ -1020,13 +1022,15 @@ class _StarvedReview:
             "- **Local verify:** `./tools/verify` passed (CARGO_INCREMENTAL=0, medium lease)."
         )
 
-    def configure(self, *, opted_in="owner/repo", min_minutes=90, required=None):
+    def configure(self, *, opted_in="owner/repo", min_minutes=90, required=None, checkout=None):
         entries = [
             {"slug": f"owner/{name}", "root": str(self.home / name), "mode": "rw",
              "origin": f"https://github.com/owner/{name}.git", "base_branch": "main"}
             for name in ("repo", "other")
         ]
         for entry in entries:
+            if entry["slug"] == "owner/repo" and checkout is not None:
+                entry["root"] = str(checkout)
             if entry["slug"] == opted_in:
                 entry["review"] = {"starved_ci_exception": {
                     "min_queued_minutes": min_minutes,
@@ -1044,10 +1048,13 @@ class _StarvedReview:
         self.calls.append((method, path))
         if (method, path) == ("POST", f"{self.prefix}/pulls/17/reviews"):
             self.posts.append(kwargs["body"])
-            return {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", **kwargs["body"]}
+            verdict = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED"}[kwargs["body"]["event"]]
+            return {"id": 1, "user": {"login": "reviewer"}, "state": verdict, **kwargs["body"]}
         assert method == "GET"
         if path == f"{self.prefix}/pulls/17":
-            return {"head": {"sha": self.live_head}}
+            return {**self.live_pr, "head": {**self.live_pr.get("head", {}), "sha": self.live_head}}
+        if path == f"{self.prefix}/commits/{self.head}":
+            return {"sha": self.head, "commit": {"verification": {"verified": False}}}
         if path == f"{self.prefix}/commits/{self.head}/check-runs?per_page=100":
             return {"check_runs": self.checks, "total_count": len(self.checks)}
         if path == f"{self.prefix}/commits/{self.head}/check-runs?per_page=100&filter=all":
@@ -1107,6 +1114,133 @@ def test_pr_submit_review_records_the_starved_exception(monkeypatch, starved_rev
     assert state.calls[-2:] == [
         ("GET", f"{state.prefix}/pulls/17"), ("POST", f"{state.prefix}/pulls/17/reviews"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stub_opencode")
+@pytest.mark.parametrize(("refusal", "reason"), [
+    (None, None),
+    ("missing attestation", "CI exception requires a passing local verify attestation"),
+    ("queue too young", "CI job has not been queued for the required time"),
+], ids=["approved", "missing-attestation", "too-young"])
+async def test_starved_ci_review_turn_submits_approval_or_comments_refusal(tmp_path, monkeypatch, refusal, reason):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from pydantic import Field
+
+    from mimir import pollers
+    from mimir.models import AgentEvent, SourceLabel
+    from mimir.plugins.core import policy_scope
+    from mimir.plugins.manager import load_plugins
+    from tests.test_agent import _FakeSessionManager
+    from tests.test_agent_system_prompt_refresh import _make_agent
+    from tests.test_pr_checkout_lease import _git, _repo_and_scope
+
+    for key, value in {
+        "MIMIR_PLUGINS": "cultivate", "MIMIR_MODEL_SPEC": "openai:test",
+        "MIMIR_ACCESS_CONTROL_ENFORCED": "1", "MIMIR_GITHUB_SELF_LOGIN": "reviewer",
+        "GITHUB_REPOS": "owner/repo", "MIMIR_PR_CHECKOUT_LEASE_ROOT": str(tmp_path / "leases"),
+    }.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "leases").mkdir()
+    monkeypatch.setattr(forge, "_github_identity_degraded", False)
+    monkeypatch.setattr(forge, "_github_identity_degraded_error", None)
+    repo, template = _repo_and_scope(tmp_path)
+    _git(repo, "push", "-q", "origin", "HEAD:refs/pull/17/head")
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _:
+        access_control.RepoBindingResolution((str(repo.resolve()), template.canonical_origin),
+                                             (str(repo.resolve()),), 1))
+    monkeypatch.setattr(forge, "_github_origin_matches", lambda _: True)
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: "owner/repo")
+
+    selected = load_plugins(enable="cultivate")
+    agent = _make_agent(tmp_path, monkeypatch)
+    agent._config = replace(agent._config, plugin_manager=selected)
+    agent._session_manager = _FakeSessionManager()
+    state = _StarvedReview(agent._config.home, head=template.observed_head_sha)
+    state.configure(checkout=repo)
+    state.live_pr.update(
+        head={"repo": {"full_name": "owner/repo"}, "ref": template.head_ref},
+        base={"repo": {"full_name": "owner/repo"}, "ref": template.base_ref, "sha": template.observed_base_sha},
+    )
+    if refusal == "missing attestation":
+        state.comments.clear()
+    elif refusal == "queue too young":
+        state.job["created_at"] = state.queued_at(5)
+    client = forge.GitHubForgeClient(token="test")
+    monkeypatch.setattr(client, "_request", state.request)
+    monkeypatch.setattr(client, "_confirm_effect_identity", lambda _: None)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda endpoint, token, **kwargs:
+        (204, None) if endpoint == "repos/owner/repo/collaborators/author"
+        else state.collaborator(endpoint, token, **kwargs))
+
+    args = {"repository": "owner/repo", "pull_request": 17}
+    marker = "ci-pending:0123456789abcdef"
+
+    def call(verdict, body):
+        return AIMessage(content="", tool_calls=[{
+            "name": "pr_submit_review", "args": {**args, "verdict": verdict, "body": body},
+            "id": verdict, "type": "tool_call",
+        }])
+
+    class ReviewModel(GenericFakeChatModel):
+        requests: list = Field(default_factory=list)
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            self.requests.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    def responses():
+        assert "all unfinished checks on the exact reviewed head are queued, submit `APPROVE`" in str(model.requests[0])
+        yield call("approve", "Source review found no blockers.")
+        result = next(m for m in model.requests[-1] if isinstance(m, ToolMessage) and m.tool_call_id == "approve")
+        if reason:
+            assert result.status == "error" and reason in result.content
+            yield call("comment", f"Source review found no blockers. Approval deferred:\n\n{reason}\n{marker}")
+        else:
+            assert result.status != "error" and "ci-exception: starved-attested" in result.content
+        yield AIMessage(content="Review delivered")
+
+    model = ReviewModel(messages=responses(), disable_streaming=True)
+    agent._agent_model = model
+    authority = access_control.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=access_control.CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout", "pr_submit_review"),
+        creation_path="test", policy=selected.policy, poller_owner="cultivate",
+    )
+    item = {
+        "event_type": "pr_ci_starved_retry" if refusal is None else "pr_opened",
+        "repo": "owner/repo", "number": 17, "author": "author", "pr_author_is_trusted": True,
+        "head_repo": "owner/repo", "head_remote": "origin", "head_ref": template.head_ref,
+        "head_sha": state.head, "base_ref": template.base_ref, "base_sha": template.observed_base_sha,
+    }
+    with policy_scope(selected.policy):
+        record = await agent.run_turn(AgentEvent(
+            trigger="poller", channel_id=authority.canonical, source="poller",
+            service_principal=authority.canonical, service_authority=authority,
+            content=f"Review PR 17. If CI alone blocks approval, use {marker}.",
+            extra={"poller_name": "github-activity", "items": [item]},
+            ifc_labels=InformationFlowLabels().with_source(SourceLabel(
+                principal=authority.canonical, domain="channel", resource_id=authority.canonical,
+                bridge_instance="poller", sensitivity="internal", source_kind="service",
+                authorized_principals=frozenset({authority.canonical}),
+                integrity="trusted", integrity_effect="active_ingest",
+            )),
+        ), turn_id="starved-ci-review", saga_session_id="starved-ci-test")
+    assert record.error is None
+    posted, = state.posts
+    assert posted["commit_id"] == state.head
+    if reason:
+        assert posted["event"] == "COMMENT" and marker in posted["body"]
+        assert reason in posted["body"].splitlines()
+        assert "ci-exception:" not in posted["body"]
+    else:
+        assert posted["event"] == "APPROVE"
+        assert f"ci-exception: starved-attested qualifier={state.qualifier} attestation=123" in posted["body"]
 
 
 @pytest.mark.parametrize("other_repo_opted_in", [False, True])

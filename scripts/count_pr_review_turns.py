@@ -16,6 +16,7 @@ from pathlib import Path
 
 REVIEW_TRIGGERS = frozenset({
     "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
+    "pr_ci_starved_retry",
 })
 
 

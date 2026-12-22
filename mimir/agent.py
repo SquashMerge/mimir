@@ -5946,6 +5946,8 @@ class Agent:
         use_plugins("commitments")
         self_state_block = use(self_state_source)
         use_plugins("self_state")
+        if uses_github_activity_brief(event):
+            use_plugins("github_review_exceptions")
         saga_block, saga_labels = saga_result
         # chainlink #783: slash-command chat skills resolve only through the
         # injected registry + the server-owned serialized invocation stored in
