@@ -5443,7 +5443,7 @@ def _author_verdict(
 
     if live:
         return verify()
-    return context.ifc_state.repository_author_trust.resolve(repository, author, verify)
+    return asks_again(context.ifc_state.repository_author_trust.resolve)(repository, author, verify)
 
 
 def pr_trust_verdict(

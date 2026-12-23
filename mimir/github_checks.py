@@ -26,6 +26,7 @@ class _Check:
     spent: list[float] = field(default_factory=list)  # Shared with the checks inside this one.
     asked: list[bool] = field(default_factory=list)  # Shared with those inside that keep the same marks.
     failure: tuple[str, float] | None = None
+    asking: bool = False
 
 
 _check: ContextVar[_Check | None] = ContextVar("github_check", default=None)
@@ -69,25 +70,30 @@ def note_unanswered(cause: int | str, headers: Any = None) -> None:
         header = (headers or {}).get  # An exhausted quota lasts too long to wait for.
         asked = header("Retry-After") or ("inf" if header("X-RateLimit-Remaining") == "0" else "0")
         check.failure = (f"http_{cause}" if isinstance(cause, int) else cause,
-                         float(asked if asked.isdigit() else "inf"))
+                         float(asked if asked.isdecimal() else "inf"))
 
 
 def asks_again(read: Callable[..., Any]) -> Callable[..., Any]:
-    """Repeat a read inside a check while it notes that GitHub did not answer."""
+    """Repeat a read inside a check while it notes that GitHub did not answer.
+
+    Of nested reads, the outermost is repeated, so that a lock it takes is free during the pause.
+    """
     @functools.wraps(read)
     def reading(*args: Any, **kwargs: Any) -> Any:
         check = _check.get()
-        if check is None:
+        if check is None or check.asking:
             return read(*args, **kwargs)
         if not check.asked:
             check.asked.append(True)
             check.marks.pop(check.key, None)
         for pause in (*(_WAITS if check.wait else (0.0,)), float("inf")):
-            check.failure, began, result, error = None, _clock(), None, None
+            check.failure, check.asking, began, result, error = None, True, _clock(), None, None
             try:
                 result = read(*args, **kwargs)
             except Exception as exc:  # noqa: BLE001 — raised again below
                 error = exc
+            finally:
+                check.asking = False
             if check.failure is None:
                 break
             (cause, asked), took = check.failure, _clock() - began

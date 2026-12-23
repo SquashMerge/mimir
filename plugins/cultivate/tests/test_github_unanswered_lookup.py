@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from io import BytesIO
 from itertools import chain, repeat
@@ -372,6 +374,23 @@ def test_checks_inside_one_check_share_its_time_limit(github):
         assert github.verdict(wait=None) is None  # The limit is used up: one try each.
     assert github.clock.waits == [1.0, 3.0, 1.0, 3.0]
     assert github.calls == ["identity"] * 4 + ["head"] * 3 + ["identity", "head"]
+
+
+def test_a_check_that_may_not_wait_is_not_held_up_by_one_that_waits(github, monkeypatch):
+    """Both need the same author. Nothing pauses while the turn's record of authors is locked."""
+    github.failures["author"] = iter([(503, {}, None)])
+    pausing, go_on = threading.Event(), threading.Event()
+    monkeypatch.setattr(github_checks, "_sleep", lambda _seconds: pausing.set() or go_on.wait(20))
+    with ThreadPoolExecutor(2) as threads:
+        waiting = threads.submit(github.verdict)
+        try:
+            assert pausing.wait(20)
+            assert threads.submit(github.verdict, wait=None).result(timeout=20) is True
+            assert not waiting.done()
+        finally:
+            go_on.set()
+        assert waiting.result(timeout=20) is True
+    assert github.calls.count("author") == 2  # The other check's answer served both.
 
 
 def test_a_check_of_another_pull_request_has_its_own_time_limit(github):
