@@ -10402,7 +10402,7 @@ def invalidate_pinned_review(context: AuthContext | None, scope: RepoPRActionSco
         ifc.pr_content_trusted_scopes.discard(scope.scope_id)
         if ifc.pr_checkout_author_trust.get(scope.scope_id) is True:
             # A failed verdict grants nothing, and its cause explains the refusal.
-            del ifc.pr_checkout_author_trust[scope.scope_id]
+            ifc.pr_checkout_author_trust.pop(scope.scope_id, None)  # Another call may withdraw it as well.
 
 
 def checkout_scoped_pr(
@@ -10534,7 +10534,7 @@ def checkout_scoped_pr(
     def live_review_verdict(*, renew: bool = True) -> bool | None:
         """Take a live verdict and record it, with its cause, for this turn only.
 
-        A lease check (``renew=False``) can take trust away but never give it.
+        A check with ``renew=False`` can take trust away but never give it.
         Tool calls run in parallel, so the old verdict stays while GitHub is read.
         """
         from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
@@ -10658,7 +10658,8 @@ def checkout_scoped_pr(
                 return resume_completion()  # Reports the mismatched handoff before any effect.
             with _hold_cached_pr_admission(scope, existing):
                 return resume_completion()
-        if scope.pinned_review and ask_before_turn(live_review_verdict)() is not True:  # May wait: no lock is held.
+        # May wait: no lock is held. Trust is recorded below, once there is a checkout.
+        if scope.pinned_review and ask_before_turn(live_review_verdict)(renew=False) is not True:
             raise LeaseAttestationRefusal("no_author_trust")
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,

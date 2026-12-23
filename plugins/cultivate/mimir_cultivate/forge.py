@@ -4602,7 +4602,7 @@ def rebind_remediation_review(
         try:
             bound = bind_remediation_review(
                 Path(binding.home), repos, token, recipient, hints, binding.actor,
-                hints["base_sha"] != binding.base_sha, raise_unverified_base=True,
+                True, raise_unverified_base=True,  # A push can change the drift, so the old version proves nothing.
             )
         except _UnverifiedRemediationBase:
             return None

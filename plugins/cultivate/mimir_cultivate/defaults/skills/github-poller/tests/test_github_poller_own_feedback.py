@@ -6737,12 +6737,13 @@ def _other_repository(api):
     ("pr_review", lambda api: api.records[f"repos/{REPO}/pulls/372/reviews/101"]["user"].update(login="assigner"),
      "refused_at_current_head"),
     ("pr_mergeability_conflicting", lambda api: api.pr.update(mergeable=True), "not_confirmed_at_current_head"),
+    ("pr_mergeability_conflicting", lambda api: api.pr.update(mergeable=None), "not_confirmed_at_current_head"),
     ("pr_mergeability_conflicting", lambda api: api.pr["base"].update(ref="release"),
      "not_confirmed_at_current_head"),
     ("pr_ci_failure", lambda api: None, "not_confirmed_at_current_head"),
     ("pr_changes_requested_stale", lambda api: None, "not_confirmed_at_current_head"),
 ], ids=["closed", "author", "head_repo", "head_ref", "feedback_untrusted", "feedback_author",
-        "conflict_resolved", "base_ref", "ci", "changes_requested"])
+        "conflict_resolved", "conflict_not_computed_yet", "base_ref", "ci", "changes_requested"])
 async def test_queued_pr_event_is_dropped_with_its_reason(fork_review, queued_turn, kind, change, reason):
     api = fork_review
     event, _ = await api.fire(_own_pr_item(api, kind), hold=True)
@@ -6836,6 +6837,62 @@ async def test_queued_pr_event_is_dropped_when_its_author_changes_during_its_che
     result = await queued_turn(event)
     assert result.turns == []
     assert [row["reason"] for row in result.dropped] == ["refused_at_current_head"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+@pytest.mark.parametrize("behind", [1, 3])
+@pytest.mark.parametrize("kind", ["pr_mergeability_conflicting", "pr_mergeability_rebase"])
+async def test_queued_pr_event_whose_drift_changed_reads_like_a_new_event(fork_review, monkeypatch, kind, behind):
+    from mimir_cultivate import forge
+
+    api = fork_review
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    item = _own_pr_item(api, kind)  # Two commits behind.
+    event, _ = await api.fire(item, hold=True)
+    pushed = _push(api)
+    drift = f"repos/{REPO}/compare/{api.alternate}...{pushed}"
+    api.records[drift] = {"behind_by": behind}
+    api.calls.clear()
+    assert await api.queued_offers.pop(event.source_id)(event) is None
+    assert event.repo_pr_action_scope[0].head.head_sha == pushed
+    # The PR is read once more after its evidence.
+    assert f"repos/{REPO}/pulls/372" in api.calls[api.calls.index(drift):]
+    rebase = kind == "pr_mergeability_rebase"
+    new, _ = await api.fire(dict(item, head_sha=pushed, source_version=forge.remediation_mergeability_version(
+        rebase, behind, "required" if rebase else "conflict")), hold=True)
+    assert new.content.startswith("PR triage candidate ID") and new.content.endswith(event.content)
+    assert event.content.startswith("Review-only") and "could not be verified" not in event.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+async def test_queued_ci_event_whose_checks_change_during_the_look_is_dropped(fork_review, queued_turn, monkeypatch):
+    from mimir import pollers
+    from mimir_cultivate import forge
+
+    api = fork_review
+    event, _ = await api.fire(_own_pr_item(api, "pr_ci_failure"), hold=True)
+    [offered] = event.repo_pr_action_scope
+    api.head = _push(api)
+    api.workflows.clear()
+    api.checks = [_ci_job(api, check_id=10, run_id=29, job_id=20)]
+    assert forge._live_remediation_ci(replace(offered.head, head_sha=api.head), "offline-provider-token").failed
+    monkeypatch.setattr(pollers, "_github_framework_trigger_is_trusted", lambda *_: True)  # Read just before.
+    result = await queued_turn(event)
+    assert result.turns == [] and [row["reason"] for row in result.dropped] == ["not_confirmed_at_current_head"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+async def test_queued_pr_event_that_follows_its_head_hides_forwarded_values(fork_review):
+    api = fork_review
+    settings = replace(api.config, env={**api.config.env, "FORWARDED_VALUE": api.pr["head"]["ref"]})
+    event, _ = await api.fire(_own_pr_item(api, "pr_review"), settings=settings, hold=True)
+    pushed = _push(api)
+    assert await api.queued_offers.pop(event.source_id)(event) is None
+    [item] = event.extra["items"]
+    assert (item["head_sha"], item["head_ref"]) == (pushed, "[REDACTED]")
 
 
 @pytest.mark.asyncio
@@ -7003,6 +7060,76 @@ async def test_review_withdrawn_with_a_trusted_author_leaves_no_trust(fork_revie
     event, _ = await api.fire(_own_pr_item(api, "pr_review"), hold=True)
     await queued_turn(event, during=alter_checkout)
     assert checked == [(False, None)]
+
+
+@pytest.mark.parametrize(("meanwhile", "refusal"), [
+    ("withdrawn", "no_author_trust"), (False, "no_author_trust"), (None, "pr_head_moved"),
+])
+def test_review_withdrawn_while_another_call_ends_it_as_well(meanwhile, refusal):
+    from mimir_cultivate.repository import invalidate_pinned_review
+
+    scope = SimpleNamespace(scope_id="review", canonical_repo=REPO, pr_number=372)
+
+    def other_call():
+        if meanwhile == "withdrawn":
+            invalidate_pinned_review(context, scope)
+            return
+        trust[scope.scope_id] = meanwhile
+        if meanwhile is None:
+            context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "pr_head_sha_mismatch"
+
+    class Trust(dict):
+        pending = [other_call]
+
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if self.pending:
+                self.pending.pop()()
+            return value
+
+    trust = Trust(review=True)
+    context = SimpleNamespace(repo_review_state=None, ifc_state=SimpleNamespace(
+        framework_pr_checkouts={}, pr_content_trusted_scopes=set(), pr_trust_unanswered={},
+        pr_checkout_author_trust=trust, pr_checkout_author_trust_cause={}))
+    invalidate_pinned_review(context, scope)
+    assert not trust.pending and trust.get(scope.scope_id) is not True
+    assert access_control.author_trust_refusal(context, scope) == refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+@pytest.mark.parametrize("stopped", ["dirty", "owned", "tested"])
+async def test_review_trusts_the_author_only_once_it_has_a_checkout(fork_review, monkeypatch, stopped):
+    from mimir_cultivate import forge, repository
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    api = fork_review
+    _, auth = await api.fire(_own_pr_item(api, "pr_review"))
+    scope_id, state = auth.repo_pr_action_scope.scope_id, auth.ifc_state
+    state.pr_checkout_author_trust_cause[scope_id] = "pr_head_sha_mismatch"  # From an earlier check.
+    run = {"head_repository": REPO, "head_branch": api.pr["head"]["ref"], "head_sha": api.head}
+    refusal = {
+        "dirty": lambda: repository.DirtyPRCheckoutLeaseRefusal(SimpleNamespace(last_turn_id=None, path="lease")),
+        "owned": lambda: PRControlError("another job owns this PR"),
+        "tested": lambda: repository.RepoTestPendingRefusal("rt_1"),
+    }[stopped]
+
+    def refuse(*_, **__):
+        raise refusal()
+
+    def checkout():
+        return repository.checkout_scoped_pr(REPO, 372, SimpleNamespace(context=auth, pre_turn_checkout=True))["status"]
+
+    with policy_scope(api.policy):
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "acquire_pr_checkout_lease", refuse)
+            with pytest.raises(repository.RepoTestPendingRefusal) if stopped == "tested" else nullcontext():
+                assert checkout() == {"dirty": "attestation_refused", "owned": "stopped"}[stopped]
+        assert scope_id not in state.pr_checkout_author_trust
+        assert not forge._trusted_ci_head(auth, REPO, run)
+        assert checkout() == "checked_out"
+        assert state.pr_checkout_author_trust[scope_id] is True and not state.pr_checkout_author_trust_cause
+        assert forge._trusted_ci_head(auth, REPO, run)
 
 
 def _close(api):
