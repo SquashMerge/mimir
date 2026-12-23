@@ -7,6 +7,10 @@ This records the completed promotion gate for declaring `claude-code:*` supporte
 stayed guarded until this checklist had live evidence from a container with
 Claude Code CLI credentials; that evidence is now satisfied.
 
+Since #2493 (adapter 0.1.7) the hooks named below no longer exist. Claude Code
+only asks the model, and the prohibited-action guard runs in the agent graph like
+every other guard. `tests/test_claude_code_route.py` covers the route.
+
 ## Secret Boundary
 
 Allowed probes:
