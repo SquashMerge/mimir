@@ -18,12 +18,6 @@ from langchain.agents.middleware import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.runtime import Runtime
 
-from mimir._langchain_claude_code_patches import (
-    _InvocationAuthCarrier,
-    _auth_carrier_var,
-    _claude_code_pre_tool_enforcement,
-    _pre_tool_use_hook,
-)
 from mimir.access_control import (
     DeclaredShellCommand,
     _is_trigger_service_protected_read_path,
@@ -430,37 +424,6 @@ async def test_async_tool_call_runs_jev_off_event_loop_and_emits_on_loop(
 
 
 @pytest.mark.asyncio
-async def test_claude_code_hook_runs_jev_off_event_loop_and_emits_on_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _enable_jev(monkeypatch)
-    requests = _jev_answer(monkeypatch, 0.96)
-    event_loop_thread = threading.current_thread()
-    emitted: list[tuple[str, threading.Thread]] = []
-    monkeypatch.setattr(
-        "mimir.tools.budget_gate._emit_event_sync",
-        lambda event, **_fields: emitted.append((event, threading.current_thread())),
-    )
-    carrier = _InvocationAuthCarrier()
-    binding = carrier.bind(_auth())
-    token = _auth_carrier_var.set(carrier)
-    try:
-        result = await _pre_tool_use_hook(
-            {"tool_name": "WebSearch", "tool_input": {"query": PII_TEXT}},
-            "toolu_jev",
-            None,
-        )
-    finally:
-        carrier.clear(binding)
-        _auth_carrier_var.reset(token)
-
-    assert result == {}
-    assert requests[0][2] is not event_loop_thread
-    shadows = [thread for event, thread in emitted if event == "shadow_tool_decision"]
-    assert shadows == [event_loop_thread]
-
-
-@pytest.mark.asyncio
 async def test_async_tool_call_emits_jev_failure_on_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -694,7 +657,7 @@ def test_send_message_operator_alert_exemption_is_exact(
         ("repo_commit", "message"),
     ],
 )
-def test_github_text_credentials_are_refused_on_both_paths(
+def test_github_text_credentials_are_refused(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     tool_name: str,
@@ -741,22 +704,11 @@ def test_github_text_credentials_are_refused_on_both_paths(
 
     with policy_scope(selected):
         middleware_result = _run_sync(tool_name, arguments, auth, executed, policy=selected)
-        claude_result = _claude_code_pre_tool_enforcement(
-            f"mcp__langchain-tools__{tool_name}",
-            arguments,
-            f"toolu_{tool_name}",
-            auth_context=auth,
-        )
 
     assert middleware_result.status == "error"
     assert "credential detector" in str(middleware_result.content)
     assert executed == []
-    assert claude_result["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "credential detector" in claude_result["hookSpecificOutput"][
-        "permissionDecisionReason"
-    ]
     assert TOKEN not in str(middleware_result.content)
-    assert TOKEN not in json.dumps(claude_result)
     assert TOKEN not in json.dumps(events)
 
 
@@ -843,22 +795,16 @@ def test_credential_wins_when_private_term_also_matches(
     middleware_result = _run_sync(
         "web_search", {"query": outbound}, _auth(), executed,
     )
-    claude_result = _claude_code_pre_tool_enforcement(
-        "WebSearch", {"query": outbound}, "toolu_mixed_privacy", auth_context=_auth(),
-    )
 
     assert middleware_result.status == "error"
     assert executed == []
-    assert claude_result["hookSpecificOutput"]["permissionDecision"] == "deny"
     hard_denials = [
         fields for event, fields in events
         if event == "hard_boundary_denied"
     ]
-    assert len(hard_denials) == 2
-    assert all(fields["reason"] == "outbound_credential" for fields in hard_denials)
+    assert [fields["reason"] for fields in hard_denials] == ["outbound_credential"]
     assert not any(event == "shadow_tool_decision" for event, _fields in events)
     assert TOKEN not in str(middleware_result.content)
-    assert TOKEN not in json.dumps(claude_result)
     assert TOKEN not in json.dumps(events)
 
 
@@ -1006,54 +952,6 @@ def test_shared_outbox_write_is_scanned_for_credentials(
 
     assert result.status == "error"
     assert executed == []
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "tool_input"),
-    [
-        (
-            "Write",
-            {
-                "file_path": "state/pollers/social-cli-feed/outbox-bsky.yaml",
-                "content": TOKEN,
-            },
-        ),
-        (
-            "Edit",
-            {
-                "file_path": "state/pollers/social-cli-feed/outbox-bsky.yaml",
-                "old_string": "safe",
-                "new_string": TOKEN,
-            },
-        ),
-        (
-            "MultiEdit",
-            {
-                "file_path": "state/pollers/social-cli-feed/outbox-bsky.yaml",
-                "edits": [{"old_string": "safe", "new_string": TOKEN}],
-            },
-        ),
-    ],
-)
-def test_claude_code_native_outbox_writes_are_scanned(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool_name: str,
-    tool_input: dict[str, Any],
-) -> None:
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-
-    result = _claude_code_pre_tool_enforcement(
-        tool_name,
-        tool_input,
-        "toolu_outbox_write",
-        auth_context=_auth(),
-    )
-
-    output = result["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert "credential detector" in output["permissionDecisionReason"]
-    assert TOKEN not in json.dumps(result)
 
 
 @pytest.mark.parametrize("credential", [False, True])
@@ -1664,30 +1562,6 @@ def test_social_config_write_uses_spec_reason(
     assert denial["reason"] == "outbound_outbox_config"
 
 
-@pytest.mark.parametrize("tool_name", ["Write", "Edit", "MultiEdit"])
-def test_claude_code_native_social_config_writes_are_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str,
-) -> None:
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    tool_input: dict[str, Any] = {
-        "file_path": "state/pollers/social-cli-feed/config.yaml",
-    }
-    if tool_name == "Write":
-        tool_input["content"] = "state: {}\n"
-    elif tool_name == "Edit":
-        tool_input.update(old_string="safe", new_string="state: {}\n")
-    else:
-        tool_input["edits"] = [{"old_string": "safe", "new_string": "state: {}\n"}]
-
-    result = _claude_code_pre_tool_enforcement(
-        tool_name, tool_input, "toolu_social_config", auth_context=_auth(),
-    )
-
-    output = result["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert "controls which outbox is dispatched" in output["permissionDecisionReason"]
-
-
 def test_declared_external_shell_payload_is_scanned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1727,48 +1601,6 @@ def test_declared_external_shell_payload_is_scanned(
     assert refusal is not None
     assert TOKEN not in refusal
     assert TOKEN not in json.dumps(events)
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "tool_input"),
-    [
-        ("WebFetch", {"url": f"https://example.test/?key={TOKEN}"}),
-        ("WebSearch", {"query": f"find {TOKEN}"}),
-        (
-            "mcp__langchain-tools__fetch_url",
-            {"url": f"https://example.test/?key={TOKEN}"},
-        ),
-    ],
-)
-def test_claude_code_real_network_tool_names_refuse_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-    tool_name: str,
-    tool_input: dict[str, str],
-) -> None:
-    events = _capture_events(monkeypatch)
-    result = _claude_code_pre_tool_enforcement(
-        tool_name,
-        tool_input,
-        "toolu_privacy",
-        auth_context=_auth(),
-    )
-
-    output = result["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert "credential detector" in output["permissionDecisionReason"]
-    assert TOKEN not in json.dumps(result)
-    assert TOKEN not in json.dumps(events)
-
-
-def test_claude_code_bridged_local_write_is_not_treated_as_external_mcp() -> None:
-    result = _claude_code_pre_tool_enforcement(
-        "mcp__langchain-tools__write_file",
-        {"file_path": "/tmp/local.txt", "content": TOKEN},
-        "toolu_local_write",
-        auth_context=_auth(),
-    )
-
-    assert result == {}
 
 
 @pytest.mark.parametrize("failing_component", ["extractor", "scanner"])
@@ -1821,55 +1653,6 @@ def test_middleware_privacy_errors_return_value_free_refusal(
     assert distinctive not in caplog.text
     assert distinctive not in json.dumps(events)
     assert distinctive not in str(result.content)
-
-
-@pytest.mark.parametrize("failing_component", ["extractor", "scanner"])
-def test_claude_code_privacy_errors_return_value_free_denial(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    failing_component: str,
-) -> None:
-    distinctive = "distinctive-fake-token"
-    events = _capture_events(monkeypatch)
-    if failing_component == "extractor":
-        descriptor = get_tool_descriptor("fetch_url")
-        assert descriptor is not None
-
-        def fail_extractor(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
-            raise ValueError(distinctive)
-
-        failing_descriptor = replace(descriptor, sink_payload_extractor=fail_extractor)
-        monkeypatch.setattr(
-            budget_gate,
-            "get_tool_descriptor",
-            lambda name, *, policy=None: (
-                failing_descriptor if name == "fetch_url"
-                else get_tool_descriptor(name, policy=policy)
-            ),
-        )
-    else:
-        monkeypatch.setattr(
-            "mimir.outbound_privacy.scan_outbound",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError(distinctive)),
-        )
-
-    result = _claude_code_pre_tool_enforcement(
-        "WebFetch",
-        {"url": f"https://example.test/?value={TOKEN}"},
-        f"toolu_{failing_component}_error",
-        auth_context=_auth(),
-    )
-
-    output = result["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert "local content check failed" in output["permissionDecisionReason"]
-    assert TOKEN not in output["permissionDecisionReason"]
-    hard = next(fields for event, fields in events if event == "hard_boundary_denied")
-    assert hard["reason"] == "outbound_privacy_internal_error"
-    assert hard["exception_type"] == "ValueError"
-    assert distinctive not in caplog.text
-    assert distinctive not in json.dumps(events)
-    assert distinctive not in json.dumps(result)
 
 
 @pytest.mark.asyncio
@@ -1926,72 +1709,6 @@ async def test_async_middleware_privacy_errors_return_value_free_refusal(
     assert distinctive not in caplog.text
     assert distinctive not in json.dumps(events)
     assert distinctive not in str(result.content)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failing_component", ["extractor", "scanner"])
-async def test_async_claude_code_privacy_errors_return_value_free_denial(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    failing_component: str,
-) -> None:
-    distinctive = "distinctive-async-claude-token"
-    events = _capture_events(monkeypatch)
-    if failing_component == "extractor":
-        descriptor = get_tool_descriptor("fetch_url")
-        assert descriptor is not None
-
-        def fail_extractor(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
-            raise ValueError(distinctive)
-
-        failing_descriptor = replace(descriptor, sink_payload_extractor=fail_extractor)
-        monkeypatch.setattr(
-            budget_gate,
-            "get_tool_descriptor",
-            lambda name, *, policy=None: (
-                failing_descriptor if name == "fetch_url"
-                else get_tool_descriptor(name, policy=policy)
-            ),
-        )
-        tool_name = "WebFetch"
-        tool_input = {"url": f"https://example.test/?value={TOKEN}"}
-        sensitive_value = TOKEN
-    else:
-        _enable_jev(monkeypatch)
-        monkeypatch.setattr(
-            budget_gate,
-            "_scan_outbound_jev",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError(distinctive)),
-        )
-        tool_name = "WebSearch"
-        tool_input = {"query": PII_TEXT}
-        sensitive_value = PII_TEXT
-
-    carrier = _InvocationAuthCarrier()
-    binding = carrier.bind(_auth())
-    token = _auth_carrier_var.set(carrier)
-    try:
-        result = await _pre_tool_use_hook(
-            {"tool_name": tool_name, "tool_input": tool_input},
-            f"toolu_async_{failing_component}_error",
-            None,
-        )
-    finally:
-        carrier.clear(binding)
-        _auth_carrier_var.reset(token)
-
-    output = result["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
-    assert "local content check failed" in output["permissionDecisionReason"]
-    hard = next(fields for event, fields in events if event == "hard_boundary_denied")
-    assert hard["boundary"] == "outbound_privacy"
-    assert hard["reason"] == "outbound_privacy_internal_error"
-    assert hard["exception_type"] == "ValueError"
-    assert sensitive_value not in json.dumps(result)
-    assert sensitive_value not in json.dumps(events)
-    assert distinctive not in caplog.text
-    assert distinctive not in json.dumps(events)
-    assert distinctive not in json.dumps(result)
 
 
 @pytest.mark.parametrize("name", ["private-terms.txt", ".outbound-privacy-key"])

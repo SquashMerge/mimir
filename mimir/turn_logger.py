@@ -11,10 +11,8 @@ The schema is unchanged from the SDK era — bench tooling
 (``benchmark/scripts/collate_turns.py``, ``benchmark/overview_turns.py``,
 the turn viewer) reads this output without modification.
 
-Three message shapes are supported:
-  - ``AIMessage.tool_calls`` (langchain-anthropic, langchain-openai)
-  - ``AIMessage.response_metadata["internal_tool_calls"]`` +
-    ``["tool_results"]`` (ChatClaudeCode / Max OAuth subprocess)
+Two message shapes are supported:
+  - ``AIMessage.tool_calls`` (all model routes)
   - ``ToolMessage`` (standard LangGraph tool-call roundtrip)
 """
 
@@ -235,16 +233,9 @@ def extract_turn_events(
       AIMessage with only content          → appended to output
       ToolMessage                          → tool_result event
 
-    Why the "final AIMessage is output even with tool_calls" rule:
-    when the model runs through ChatClaudeCode, the claude subprocess
-    executes tools INSIDE the subprocess and returns ONE AIMessage with
-    {final answer text, internal_tool_calls, internal_tool_results}. If
-    we treat that as pure reasoning, ``output`` ends up empty even
-    though the agent actually answered. Bench adapters poll ``output``
-    for the canonical reply; without this rule every turn looks like a
-    no-op. Pre-181-P regression: the bluesky_recall bench scored
-    near-zero because every probe's ``output`` field was blank — the
-    answer text was sitting in a reasoning event.
+    A turn can end on an AIMessage with tool_calls, for example when a limit
+    stops it. Its text is still the reply: consumers such as the bench
+    adapters poll ``output`` for it.
 
     streaming_active + message_t_ms are accepted for back-compat
     with the SDK version's call sites; ignored in this build.
@@ -276,100 +267,7 @@ def extract_turn_events(
                     "content": _think_text,
                 })
             content_text = _coerce_content(msg.content)
-            # ChatClaudeCode executes tools inside the ``claude`` CLI
-            # subprocess and stashes the parsed ToolUseBlocks under
-            # ``response_metadata["internal_tool_calls"]`` (NOT on
-            # ``msg.tool_calls``, to keep LangGraph from re-executing
-            # them). Tool results land under one of two keys depending
-            # on how the message reached us:
-            #   - ``"tool_results"``           — non-streaming
-            #     ``_generate`` path (``ChatClaudeCode.invoke``).
-            #   - ``"internal_tool_results"``  — streaming ``_stream``
-            #     path (``ChatClaudeCode.astream``), which is what
-            #     ``Agent._run_turn_body`` uses via ``agent.astream``.
-            # Read both so we capture results regardless of provider /
-            # call mode. Pre-fix the streaming path silently dropped
-            # results from every claude-code built-in tool
-            # (Bash/Read/Edit/Grep/Glob): only the LangGraph-native
-            # ``ToolMessage`` path was captured, while the subprocess-
-            # executed Bash/Read/Edit/Grep/Glob ToolResultBlocks
-            # surfaced under ``internal_tool_results`` and we missed
-            # them all. mimirbot's turn 24a1a8858209 (2026-05-17,
-            # commitment-store-bug fix) recorded 63 tool_calls but
-            # only 2 tool_results — every result captured was the
-            # LangGraph-native path.
-            rmd = getattr(msg, "response_metadata", None) or {}
-            # Hooks-based capture path (preferred when present): the
-            # ``install_tool_event_hooks`` patch in
-            # ``_langchain_claude_code_patches.py`` registers SDK
-            # PreToolUse/PostToolUse/PostToolUseFailure hooks that record
-            # every tool invocation — built-in, bridged, MCP — into a
-            # single ordered list paired by ``tool_use_id``. When that
-            # list is present, walk it directly: events arrive in the
-            # actual call→result→call→result order the model executed
-            # (vs. the bunched call-list-then-result-list shape produced
-            # by the legacy ``internal_tool_calls`` / ``internal_tool_results``
-            # split). Falls through to the legacy path when the hooks
-            # patch isn't loaded (e.g. anthropic-only operator).
-            tool_events = rmd.get("tool_events")
-            if tool_events:
-                is_final_ai = i == last_ai_idx
-                if content_text and not is_final_ai:
-                    events.append({"type": "reasoning", "content": content_text})
-                elif content_text:
-                    output_parts.append(content_text)
-                    events.append({"type": "reasoning", "content": content_text})
-                for te in tool_events:
-                    te_type = te.get("type")
-                    if te_type == "tool_call":
-                        events.append({
-                            "type": "tool_call",
-                            "id": te.get("tool_use_id", ""),
-                            "name": te.get("name", "unknown"),
-                            "args": te.get("input"),
-                        })
-                    elif te_type == "tool_result":
-                        # Use ``is not None`` rather than truthiness so an
-                        # empty-string result (e.g. a Bash call with no
-                        # output) is preserved rather than falling through
-                        # to the error field.
-                        _te_result = te.get("result")
-                        body = _coerce_content(
-                            _te_result if _te_result is not None else te.get("error")
-                        )
-                        # Scrub before truncation can make a credential unrecognizable.
-                        body = redact_payload(body)
-                        if len(body) > MAX_TOOL_RESULT_BYTES:
-                            body = body[:MAX_TOOL_RESULT_BYTES] + "…[truncated]"
-                        events.append({
-                            "type": "tool_result",
-                            "id": te.get("tool_use_id", ""),
-                            "name": te.get("name", ""),
-                            "content": body,
-                            "is_error": bool(te.get("is_error")),
-                        })
-                continue  # AIMessage handled via tool_events; skip legacy path
-            internal_tcs = rmd.get("internal_tool_calls") or []
-            internal_trs = (
-                rmd.get("internal_tool_results")
-                or rmd.get("tool_results")
-                or []
-            )
-            tcs = list(msg.tool_calls or []) + list(internal_tcs)
-            # Build a tool_use_id → name lookup so tool_result events
-            # can carry a usable ``name``. The records produced by
-            # langchain-claude-code's ``_parse_assistant_message``
-            # include ``tool_use_id``, ``content``, and ``is_error``
-            # but NOT ``name`` — that has to come from the matching
-            # tool_call's ``id``. Without this lookup, every captured
-            # tool_result rendered with ``name=""`` even when the
-            # streaming-keys fix above let them through.
-            tc_name_by_id: dict[str, str] = {}
-            for tc in tcs:
-                tc_id = tc.get("id")
-                tc_name = tc.get("name")
-                if tc_id and tc_name:
-                    tc_name_by_id[tc_id] = tc_name
+            tcs = msg.tool_calls or []
             is_final_ai = i == last_ai_idx
             if content_text and tcs and not is_final_ai:
                 # Intermediate "thinking out loud" between tool calls.
@@ -377,7 +275,7 @@ def extract_turn_events(
             elif content_text:
                 # Either a text-only AIMessage OR the final AIMessage
                 # (whose content is the agent's answer even if it also
-                # carries internal_tool_calls).
+                # carries tool calls).
                 output_parts.append(content_text)
                 if tcs:
                     # Still record the reasoning trace alongside output
@@ -392,30 +290,6 @@ def extract_turn_events(
                     "id": tc.get("id", ""),
                     "name": tc.get("name", "unknown"),
                     "args": tc.get("args") or tc.get("input"),
-                })
-            for tr in internal_trs:
-                # Use ``is not None`` rather than truthiness — empty-string
-                # content (a tool that returns "") is a valid result and
-                # must not fall through to the ``result`` fallback field.
-                _tr_content = tr.get("content")
-                body = _coerce_content(
-                    _tr_content if _tr_content is not None else tr.get("result")
-                )
-                body = redact_payload(body)
-                if len(body) > MAX_TOOL_RESULT_BYTES:
-                    body = body[:MAX_TOOL_RESULT_BYTES] + "…[truncated]"
-                tr_id = tr.get("tool_use_id", "") or ""
-                # Reverse-lookup name via the tool_use_id ↔ tool_call.id
-                # match; fall back to the record's own ``name`` (the
-                # non-streaming key shape used to include it) if the
-                # lookup misses.
-                tr_name = tc_name_by_id.get(tr_id) or tr.get("name", "") or ""
-                events.append({
-                    "type": "tool_result",
-                    "id": tr_id,
-                    "name": tr_name,
-                    "content": body,
-                    "is_error": bool(tr.get("is_error")),
                 })
         elif isinstance(msg, ToolMessage):
             body = _coerce_content(msg.content)
