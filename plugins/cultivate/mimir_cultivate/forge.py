@@ -2667,6 +2667,19 @@ def _source_key(head: GithubPRHead, kind: str, provider_id: int | None, version:
     return hashlib.sha256(json.dumps((head.repo, head.number, kind, provider_id, version)).encode()).hexdigest()
 
 
+def _offer_hints(binding: GithubPRReviewBinding) -> dict:
+    """Locators of an offer; whoever uses them attests the PR and its feedback again."""
+    head = binding.head
+    return dict(
+        repo=head.repo, number=head.number, event_type=binding.event_type,
+        url=binding.feedback_url or f"https://github.com/{head.repo}/pull/{head.number}",
+        head_sha=head.head_sha, head_ref=head.head_ref, head_repo=head.head_repo,
+        head_remote="origin" if head.head_repo == head.repo else "source",
+        author=head.pr_author, base_ref=binding.base_ref, base_sha=binding.base_sha,
+        source_version=binding.feedback_version or binding.derived_version,
+    )
+
+
 def claim_remediation_delivery(
     binding: GithubPRReviewBinding, retry_source: str | None, transport: str, process: str,
 ) -> tuple[int, tuple[str, str] | None] | None:
@@ -2681,15 +2694,7 @@ def claim_remediation_delivery(
     if expiry is None or expiry <= now or binding.delivery_id is None:
         return None
     source = _triage_source(binding)
-    head = binding.head
-    locator = binding.feedback_url or f"https://github.com/{head.repo}/pull/{head.number}"
-    item = dict(
-        repo=head.repo, number=head.number, event_type=binding.event_type, url=locator,
-        head_sha=head.head_sha, head_ref=head.head_ref, head_repo=head.head_repo,
-        head_remote="origin" if head.head_repo == head.repo else "source",
-        author=head.pr_author, base_ref=binding.base_ref, base_sha=binding.base_sha,
-        source_version=binding.feedback_version or binding.derived_version,
-    )
+    head, item = binding.head, _offer_hints(binding)
     proof = binding.handoff.version_digest if binding.handoff else None
     ci_jobs = [asdict(job) for job in binding.ci_jobs]
     with protected_pr_lock(Path(binding.home)) as files:
@@ -2773,7 +2778,7 @@ def _same_remediation_at_new_base(record: dict, item: dict, source_proof: str | 
 
 
 def reject_remediation_delivery(home: Path, receipt: tuple[str, str]) -> None:
-    """Return an offer that was never queued. It is neither an attempt nor a lost offer."""
+    """Return an offer that no turn started. It is neither an attempt nor a lost offer."""
     from .worklink.pr_ownership import protected_pr_lock
 
     source, transport = receipt
@@ -2785,6 +2790,11 @@ def reject_remediation_delivery(home: Path, receipt: tuple[str, str]) -> None:
         if record is not None and record["transport"] == transport and not record["started"]:
             record.update(transport=None, last_offer=int(_clock.time()))
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
+
+
+def return_remediation_offer(binding: GithubPRReviewBinding) -> None:
+    """Return a queued offer whose event was dropped, or follows its PR to another head."""
+    reject_remediation_delivery(Path(binding.home), (_triage_source(binding), binding.delivery_transport))
 
 
 def _current_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
@@ -4342,7 +4352,7 @@ def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPR
 
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
-    retrying_new_base: bool = False,
+    retrying_new_base: bool = False, *, raise_unverified_base: bool = False,
 ) -> tuple[GithubPRReviewBinding, str] | None:
     """Bind already-attested feedback to an independently observed open PR."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
@@ -4448,6 +4458,8 @@ def bind_remediation_review(
     if owned:
         tip = _remediation_base_tip(repo, base_ref, token)
         if tip is None:
+            if raise_unverified_base:
+                raise _UnverifiedRemediationBase("the current PR base tip could not be verified")
             return None
         base_sha = tip
     if kind not in GITHUB_PR_FEEDBACK_TYPES and item.get("base_sha") != base_sha:
@@ -4540,6 +4552,75 @@ def bind_remediation_review(
         f"Start with `repo_checkout` before scoped PR reads. {goal} "
         f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{feedback_text}"
     )
+
+
+_REBIND_IDENTITY = {
+    "pr_author": "pr_author_changed", "head_repo": "head_repository_changed", "head_ref": "head_ref_changed",
+}
+
+
+def rebind_remediation_review(
+    binding: GithubPRReviewBinding, repos: str, token: str,
+) -> tuple[GithubPRReviewBinding, str] | str | None:
+    """Follow a PR head that moved after the event was queued, through the checks of a new event.
+
+    Returns the new binding with its presentation, or the reason to drop the
+    event. ``None`` keeps the event unchanged: the head did not move, or GitHub
+    did not answer one of the checks, and a moved head is then refused at
+    checkout. The reads may wait for GitHub, so call this off the event loop
+    and without a lock.
+    """
+    from mimir.pollers import _github_author_is_trusted, _github_framework_trigger_is_trusted
+
+    head, kind, recipient = binding.head, binding.event_type, binding.recipient
+    with github_check(None, head.repo, head.number, wait=True) as check:
+        try:
+            live, _, _, pr = _read_dispatch_target(head, token)
+        except ForgeError:
+            return None
+        if pr["state"] != "open":
+            return "pr_closed"
+        for field, reason in _REBIND_IDENTITY.items():
+            if getattr(live, field) != getattr(head, field):
+                return reason
+        if live == head:
+            return None
+        hints = _offer_hints(replace(binding, head=live))
+        if binding.feedback_id is None:
+            checks = [("not_confirmed_at_current_head", _github_framework_trigger_is_trusted(
+                live.repo, hints, token, recipient, True,  # The base may have moved as well.
+            ))]
+        else:
+            del hints["source_version"]  # Present the feedback as it reads now.
+            checks = [("feedback_author_not_trusted", _github_author_is_trusted(live.repo, binding.actor, token))]
+            if _triage_owner(live, recipient, kind) is None:
+                checks.append(("pr_author_not_trusted", _github_author_is_trusted(live.repo, live.pr_author, token)))
+        for reason, trusted in checks:
+            if trusted is not True:
+                return reason if trusted is False else None
+        del hints["head_sha"]  # Bind to whichever head is live when the binding reads the PR.
+        try:
+            bound = bind_remediation_review(
+                Path(binding.home), repos, token, recipient, hints, binding.actor,
+                True, raise_unverified_base=True,  # A push can change the drift, so the old version proves nothing.
+            )
+        except _UnverifiedRemediationBase:
+            return None
+        if bound is None:
+            reason = "refused_at_current_head"
+        elif replace(bound[0].head, head_sha=head.head_sha) != head:
+            return "refused_at_current_head"
+        elif binding.feedback_id is None and bound[0].derived_version is None:
+            reason = "not_confirmed_at_current_head"
+        else:
+            # The offer was made for the old head. A new event has to make a new one.
+            rebound = replace(bound[0], candidate_id=None)
+            if binding.feedback_id is not None:  # Whether the poller sends it again was decided for this event.
+                rebound = replace(rebound, discovery_complete=(
+                    binding.discovery_complete or binding.delivery_transport is not None))
+            return rebound, bound[1]
+        # These two can also mean that a read behind them went unanswered.
+        return None if check.marks else reason
 
 
 def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> tuple[dict, str]:

@@ -105,6 +105,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, NamedTuple
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from .dispatcher import RelevanceCheck
     from .plugins.registry import PolicyRegistry
 
 from .plugins.core import policy_scope, scoped_policy_call
@@ -761,6 +762,15 @@ def github_pr_review_candidate(item: dict) -> bool:
     )
 
 
+def _review_binding_fields(binding: GithubPRReviewBinding) -> dict[str, Any]:
+    head = binding.head
+    return dict(
+        repo=head.repo, number=head.number, head_sha=head.head_sha, head_repo=head.head_repo,
+        head_ref=head.head_ref, base_sha=binding.base_sha, base_ref=binding.base_ref,
+        **({"state": binding.feedback_state} if binding.feedback_state is not None else {}),
+    )
+
+
 def github_feedback_locator(item: dict) -> tuple[str, int] | None:
     """Parse a provider locator, not the PR identity or an authorization decision."""
     url = item.get("url")
@@ -798,15 +808,16 @@ _PR_TRIAGE_PROCESS = uuid4().hex
 class _PrRemediationOffer:
     """A dequeue check owned by the dispatcher after admission."""
 
-    def __init__(self, start: Callable[[AgentEvent], Awaitable[bool]]) -> None:
+    def __init__(self, start: RelevanceCheck) -> None:
         self._start = start
         self.event: weakref.ReferenceType[AgentEvent] | None = None
         self.started: tuple[str, str] | None = None
 
-    async def __call__(self, event: AgentEvent) -> bool:
+    async def __call__(self, event: AgentEvent) -> bool | dict[str, Any] | None:
         started_at = datetime.now(tz=timezone.utc).isoformat()
-        if not await self._start(event):
-            return False
+        started = await self._start(event)
+        if started is not True:
+            return started  # The event is dropped, or its turn does not use this offer.
         if event.source_id:
             self.started = (event.source_id, started_at)
         return True
@@ -1097,6 +1108,7 @@ def _github_api_attestation(
     if fire is not None:
         if fire.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL:
             _github_attestation_failure.set("budget")
+            note_unanswered("budget", {"X-RateLimit-Remaining": "0"})  # No answer either, and no use in waiting.
             return None
     started = time.monotonic()
     failed = True
@@ -3456,8 +3468,26 @@ async def run_poller(
         else None
     )
 
+    async def follow_live_head(event: AgentEvent) -> bool | dict[str, Any] | None:
+        """Bind a queued review to the PR's live head just before its turn starts."""
+        [binding], [item] = event.repo_pr_action_scope, event.extra["items"]
+        rebound = await run_in_pool(
+            _ATTESTATION_POOL, review_in_fire, pr_review_backend.rebind_remediation_review,
+            binding, env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""), fire=_GithubFireAttestation(),
+        )
+        if isinstance(rebound, str):
+            return {"reason": rebound, "repo": binding.head.repo, "number": binding.head.number}
+        if rebound is not None:
+            binding, presentation = rebound
+            fields = _redact_poller_payload(_review_binding_fields(binding), env, explicit_env_redact_keys)
+            content = _redact_poller_env_values(presentation, env, explicit_env_redact_keys)
+            # Nothing may fail from here on: a half-updated event would still start a turn.
+            item.update(fields)
+            event.content, event.repo_pr_action_scope = content[:poller.prompt_chars], (binding,)
+        return None if relevance_check is None else await relevance_check(event)
+
     async def enqueue_for_delivery(
-        event: AgentEvent, *, check: poller_recovery.RelevanceFn | None = relevance_check,
+        event: AgentEvent, *, check: RelevanceCheck | None = relevance_check,
     ) -> bool:
         if check is None:
             return await enqueue(event)
@@ -4414,16 +4444,26 @@ async def run_poller(
             await asyncio.to_thread(_write_delivery_receipt, persist_dir, key)
 
     def watch_remediation_offer(transport: str) -> _PrRemediationOffer:
-        async def start(event: AgentEvent) -> bool:
-            if relevance_check is not None:
+        async def start(event: AgentEvent) -> bool | dict[str, Any] | None:
+            [offered] = event.repo_pr_action_scope
+            relevant = None
+            try:
+                relevant = await follow_live_head(event)
+            except Exception:  # Match the dispatcher's relevance policy.
+                log.warning("poller delivery relevance check failed open for %s", event.source_id)
+            moved = isinstance(relevant, dict) or event.repo_pr_action_scope != (offered,)
+            if moved:
+                # No turn can use this offer now: a turn that follows the PR to
+                # its new head only reviews. A later poll retires the delivery.
                 try:
-                    if await relevance_check(event) is False:
-                        return False
-                except Exception:  # Match the dispatcher's relevance policy.
-                    log.warning("poller delivery relevance check failed open for %s", event.source_id)
+                    await asyncio.to_thread(pr_review_backend.return_remediation_offer, offered)
+                except Exception:  # As below. The offer then counts as lost.
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+            if moved or relevant is False:
+                return None if relevant is True else relevant  # ``True`` would mean that the offer started.
             try:
                 return await asyncio.to_thread(
-                    pr_review_backend.start_remediation_delivery, event.repo_pr_action_scope[0], _PR_TRIAGE_PROCESS,
+                    pr_review_backend.start_remediation_delivery, offered, _PR_TRIAGE_PROCESS,
                 )
             except Exception:  # A dispatcher relevance check would otherwise fail open.
                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
@@ -4461,7 +4501,11 @@ async def run_poller(
                     return
             if start_offer is not None:
                 start_offer.event = weakref.ref(event)
-            accepted = await enqueue_for_delivery(event, check=start_offer or relevance_check)
+            # Only a batch of one can carry an offer, and the shipped poller has no other kind.
+            follows_head = bound and len(event.extra["items"]) == 1
+            accepted = await enqueue_for_delivery(
+                event, check=start_offer or (follow_live_head if follows_head else relevance_check),
+            )
             if accepted and fingerprints:
                 updates = {
                     key: _PrTriagePresentation(version, started, event.source_id, _PR_TRIAGE_PROCESS)
@@ -4684,17 +4728,10 @@ async def run_poller(
                             )
                         item["review_binding"] = binding
                         item["review_presentation"] = presentation
-                        item_extras.update(
-                            repo=binding.head.repo, number=binding.head.number,
-                            head_sha=binding.head.head_sha, head_repo=binding.head.head_repo,
-                            head_ref=binding.head.head_ref, base_sha=binding.base_sha,
-                            base_ref=binding.base_ref,
-                        )
+                        item_extras.update(_review_binding_fields(binding))
                         if binding.feedback_id is not None:
                             fragment = _GITHUB_FEEDBACK_FRAGMENTS[binding.event_type]
                             item_extras["url"] += f"#{fragment}{binding.feedback_id}"
-                        if binding.feedback_state is not None:
-                            item_extras["state"] = binding.feedback_state
                     else:
                         await asyncio.to_thread(
                             _log_pr_remediation_refusal, poller.name, persist_dir, item_extras,

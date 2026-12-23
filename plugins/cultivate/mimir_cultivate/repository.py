@@ -10400,8 +10400,9 @@ def invalidate_pinned_review(context: AuthContext | None, scope: RepoPRActionSco
     if ifc is not None:
         ifc.framework_pr_checkouts.pop(scope.scope_id, None)
         ifc.pr_content_trusted_scopes.discard(scope.scope_id)
-        ifc.pr_checkout_author_trust.pop(scope.scope_id, None)
-        ifc.pr_checkout_author_trust_cause.pop(scope.scope_id, None)
+        if ifc.pr_checkout_author_trust.get(scope.scope_id) is True:
+            # A failed verdict grants nothing, and its cause explains the refusal.
+            ifc.pr_checkout_author_trust.pop(scope.scope_id, None)  # Another call may withdraw it as well.
 
 
 def checkout_scoped_pr(
@@ -10411,7 +10412,7 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
-    from mimir.access_control import log_pr_checkout_lease_attestation_refused
+    from mimir.access_control import author_trust_refusal, log_pr_checkout_lease_attestation_refused
     from .forge import (
         PRRemediationDeferred, _client, _UnverifiedRemediationBase, defer_remediation_review, pr_trust_verdict,
         remediation_checkout_preflight,
@@ -10530,10 +10531,31 @@ def checkout_scoped_pr(
         and framework[0] == (str(existing.path), existing.recovery_id)
     )
 
-    def live_review_verdict() -> bool | None:
+    def live_review_verdict(*, renew: bool = True) -> bool | None:
+        """Take a live verdict and record it, with its cause, for this turn only.
+
+        A check with ``renew=False`` can take trust away but never give it.
+        Tool calls run in parallel, so the old verdict stays while GitHub is read.
+        """
+        from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
+
         if context is None or context.ifc_state is None:
             return None
-        return pr_trust_verdict(context, scope, _client(scope))
+        # Record only turn-local authority, never trust checkout metadata.
+        trust = context.ifc_state.pr_checkout_author_trust
+        causes = context.ifc_state.pr_checkout_author_trust_cause
+        _github_author_trust_cause.set(None)
+        verdict = None
+        try:
+            verdict = pr_trust_verdict(context, scope, _client(scope))
+        finally:
+            if verdict is None:
+                causes[scope.scope_id] = github_author_trust_cause() or "author_unresolved"
+            else:
+                causes.pop(scope.scope_id, None)
+            if renew or verdict is not True:
+                trust[scope.scope_id] = verdict
+        return verdict
 
     if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
@@ -10541,7 +10563,7 @@ def checkout_scoped_pr(
         try:
             with _hold_cached_pr_admission(scope, existing):
                 if scope.pinned_review:
-                    context.ifc_state.pr_checkout_author_trust[scope.scope_id] = live_review_verdict()
+                    live_review_verdict()
                     try:
                         assert_live_pr_checkout_lease(existing)
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -10584,20 +10606,9 @@ def checkout_scoped_pr(
         if author_resolved:
             return
         author_resolved = True
-        # Record only turn-local authority, never trust checkout metadata.
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
         context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
-        from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
-
-        _github_author_trust_cause.set(None)
-        verdict = live_review_verdict()
-        context.ifc_state.pr_checkout_author_trust[scope.scope_id] = verdict
-        if verdict is None:
-            context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = (
-                github_author_trust_cause() or "author_unresolved"
-            )
-        else:
-            context.ifc_state.pr_checkout_author_trust_cause.pop(scope.scope_id, None)
+        live_review_verdict()
 
     def attest_resume(lease: PRCheckoutLease) -> None:
         from mimir.access_control import pr_checkout_lease_attestation
@@ -10647,14 +10658,15 @@ def checkout_scoped_pr(
                 return resume_completion()  # Reports the mismatched handoff before any effect.
             with _hold_cached_pr_admission(scope, existing):
                 return resume_completion()
-        if scope.pinned_review and ask_before_turn(live_review_verdict)() is not True:  # May wait: no lock is held.
+        # May wait: no lock is held. Trust is recorded below, once there is a checkout.
+        if scope.pinned_review and ask_before_turn(live_review_verdict)(renew=False) is not True:
             raise LeaseAttestationRefusal("no_author_trust")
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
-            **({"review_validator": lambda: live_review_verdict() is True,
+            **({"review_validator": lambda: live_review_verdict(renew=False) is True,
                 "review_invalidator": lambda: invalidate_pinned_review(context, scope)}
                if scope.pinned_review else {}),
             **({"from_published_head": True, "attached": existing if framework_match else None}
@@ -10691,8 +10703,10 @@ def checkout_scoped_pr(
             },
         }
     except LeaseAttestationRefusal as exc:
-        if exc.reason == "no_author_trust" and github_trust_unanswered(context, repository, pull_request):
-            exc = LeaseAttestationRefusal("github_unreachable")
+        # The review validator only answers yes or no; its verdict recorded why.
+        recorded = author_trust_refusal(context, scope)
+        if exc.reason == "no_author_trust" and recorded != exc.reason:
+            exc = LeaseAttestationRefusal(recorded)
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)

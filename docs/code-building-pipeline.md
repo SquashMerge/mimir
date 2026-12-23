@@ -447,8 +447,9 @@ are repeated. Writes are never sent twice. If GitHub still does not answer:
 The usual rules still apply to a turn in which a later check was answered, or in
 which only a read of the PR's content failed: it sends no notice, and if it ends
 without its review it can be offered again. Tool calls that run at the same time share
-one record per PR. If GitHub starts to answer again between them, a refusal can name
-the wrong reason, or the notice can be missing. The refusal itself does not change.
+one record per PR. One call can clear or set the record while another is being
+refused. That refusal can then name the wrong reason, or the notice can be missing.
+The refusal itself does not change.
 
 Repairs of Mimir's own PRs are the exception: their delivery queue keeps offering
 them up to its own limits, and reports the limit, before and during the turn. That

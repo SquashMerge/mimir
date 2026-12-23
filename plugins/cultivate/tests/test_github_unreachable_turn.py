@@ -23,13 +23,15 @@ from mimir.plugins.core import policy_scope
 from mimir.repo_test_jobs import RepoTestCompletion
 from mimir.tools import budget_gate
 from mimir_cultivate import ci, forge, repository
+from mimir_cultivate.worklink.pr_ownership import protected_pr_lock
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
 _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tests"
 sys.path.insert(0, str(_POLLER_TESTS))
 
 from test_github_poller_own_feedback import (  # noqa: E402
-    _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _ci_job, _pending_repairs, _repair_hints,  # noqa: F401
+    _FOLLOWS_HEAD, _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _assert_delivery_ends_as_stale, _ci_job,
+    _own_pr_item, _pending_repairs, _push, _repair_hints,
     _review_tool, fork_review, poller,  # noqa: F401
     review_only_changes,  # noqa: F401
 )
@@ -855,3 +857,218 @@ async def test_text_of_another_pull_request_is_withheld(turn, monkeypatch, numbe
     [result] = turn.results
     assert (result.status == "error") is refused, result.content
     assert ("moved during the read; nothing was returned" in str(result.content)) is refused
+
+
+async def queue(api, monkeypatch, kind):
+    """Queue feedback on another person's PR, or a repair offer for the bot's own."""
+    if kind == "feedback":
+        api.collaborators.add("outside-author")
+        await api.fire()
+        api.now += 10
+        event, _ = await api.fire(api.feedback(tag=True)[0], hold=True)
+    else:
+        monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+        event, _ = await api.fire(_own_pr_item(api, kind), hold=True)
+    api.reads.clear()
+    return event
+
+
+def _pr_control_is_free(api):
+    with protected_pr_lock(api.home, blocking=False) as files:
+        assert files is not None
+
+
+async def follow(api, event):
+    """Look for a moved head as the dispatcher does; count the reads and the waits of this one look."""
+    api.reads.clear()
+    api.waits.clear()
+    api.while_waiting = lambda: _pr_control_is_free(api)
+    with policy_scope(api.policy):
+        return await asyncio.to_thread(
+            pollers._github_attest_in_fire, pollers._GithubFireAttestation(), forge.rebind_remediation_review,
+            event.repo_pr_action_scope[0], REPO, "offline-provider-token",
+        )
+
+
+# The reads that decide whether a queued event follows its head, and those that only confirm the result.
+# A conflict or base drift is confirmed by every read.
+LOOKS = {"feedback": (6, 3), "pr_review": (5, 3), "pr_review_comment": (6, 3), "issue_comment": (5, 3),
+         "pr_mergeability_conflicting": (10, 0), "pr_mergeability_rebase": (10, 0)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOKS)
+async def test_a_moved_head_is_followed_through_short_silences_and_never_guessed(turn, monkeypatch, kind):
+    assert set(LOOKS) == {"feedback", *_FOLLOWS_HEAD}
+    event = await queue(turn, monkeypatch, kind)
+    pushed = _push(turn)
+    [offered] = event.repo_pr_action_scope
+
+    def followed(result):
+        assert result is None or result[0].head == replace(offered.head, head_sha=pushed), result
+        return result is not None
+
+    assert followed(await follow(turn, event))
+    decide, confirm = LOOKS[kind]
+    assert len(turn.reads) == decide + confirm
+    lasting = []
+    for first in range(1, decide + confirm + 1):
+        turn.silent = lambda number, _endpoint: number in {first, first + 1}
+        assert followed(await follow(turn, event)) and turn.waits == [1.0, 3.0]
+        turn.silent = lambda number, _endpoint: number >= first
+        lasting.append(followed(await follow(turn, event)))
+        assert turn.waits == [1.0, 3.0]
+    assert lasting == [False] * decide + [True] * confirm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", LOOKS)
+async def test_a_github_that_is_too_slow_to_ask_everything_is_no_refusal(turn, monkeypatch, kind):
+    event = await queue(turn, monkeypatch, kind)
+    _push(turn)
+    monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 0.0)
+    result = await follow(turn, event)
+    assert len(turn.reads) == pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL and turn.waits == []
+    assert (result is None) is (LOOKS[kind][0] > len(turn.reads)) and not isinstance(result, str)
+
+
+def _change_author(api):
+    """Between the check of who wrote the feedback and the binding."""
+    api.after_collaborator = lambda _login: api.pr["user"].update(login="collaborator")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,silent,refusal", [
+    (lambda api: api.pr.update(state="closed"), lambda number, _: number == 1, "pr_closed"),
+    (lambda api: api.pr["user"].update(login="collaborator"), lambda number, _: number == 1, "pr_author_changed"),
+    (lambda api: api.collaborators.discard("collaborator"), lambda number, _: number == 2,
+     "feedback_author_not_trusted"),
+    (lambda api: api.records.update({f"repos/{REPO}/pulls/comments/101": None}), lambda number, _: number == 4,
+     "refused_at_current_head"),
+    (_change_author, lambda _, endpoint: endpoint == "graphql", "refused_at_current_head"),
+], ids=["closed", "author", "feedback_author", "feedback_deleted", "author_changed_meanwhile"])
+async def test_an_answered_refusal_of_the_new_head_outranks_an_earlier_silence(
+    turn, monkeypatch, change, silent, refusal,
+):
+    event = await queue(turn, monkeypatch, "pr_review_comment")
+    _push(turn)
+    change(turn)
+    turn.silent = silent
+    assert await follow(turn, event) == refusal
+    assert turn.waits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["feedback", "pr_review", "pr_mergeability_conflicting"])
+@pytest.mark.parametrize("silence", ["short", "until the checkout", "lasting"])
+async def test_a_head_that_moves_while_github_is_silent(turn, monkeypatch, kind, silence):
+    """The dispatcher's check, the turn and the polls after it."""
+    turn.turn_events = lambda: list(map(json.loads, turn.events_path.read_text().splitlines()))
+    event = await queue(turn, monkeypatch, kind)
+    [offered] = event.repo_pr_action_scope
+    assert (offered.candidate_id is None) is (kind == "feedback")
+    pushes = []
+
+    def push_once():
+        _pr_control_is_free(turn)
+        if not pushes:
+            pushes.append(_push(turn))
+            turn.records[f"repos/outside-author/fork/commits/{pushes[0]}"] = {
+                "sha": pushes[0], "commit": {"verification": {"verified": True}},
+                "committer": {"login": "outside-author"},
+            }
+
+    turn.while_waiting = push_once
+    unanswered = {"short": 2, "until the checkout": 3, "lasting": float("inf")}[silence]
+    turn.silent = lambda number, _endpoint: number <= unanswered
+    turn.tools = [("repo_checkout", TARGET)]
+    offer = turn.queued_offers.pop(event.source_id)
+    used = await offer(event)
+    assert used is (None if kind == "feedback" or silence == "short" else True)
+    assert turn.waits == [1.0, 3.0] and not turn.waits_on_loop and pushes
+    [bound] = event.repo_pr_action_scope
+    assert bound.head.head_sha == (pushes[0] if silence == "short" else offered.head.head_sha)
+    with pytest.raises(RuntimeError, match="github_unreachable") if silence == "lasting" else nullcontext():
+        await turn.run(event)
+
+    refused = [(row["reason"], row["cause"]) for row in turn.events("pr_checkout_lease_attestation_refused")]
+    [outcome] = turn.events("turn_completed", "turn_failed")
+    assert "github_unreachable" not in outcome
+    if silence == "short":
+        assert refused == [] and turn.results[0].status == "success", turn.results[0].content
+        assert json.loads(turn.results[0].content)["head_sha"] == pushes[0]
+    elif silence == "until the checkout":
+        assert refused == [("pr_head_moved", "pr_head_sha_mismatch")] and turn.results[0].status == "error"
+        assert len(turn.model.invocations) == 1 and "GitHub could not be reached" not in turn.results[0].content
+    else:
+        assert refused == [("github_unreachable", "http_503")] and not turn.model.invocations
+    # Nothing brings feedback on another person's PR back, so only then is the operator told.
+    told = kind == "feedback" and silence == "lasting"
+    assert [notice["turn_started"] for notice in turn.events(NOTICE)] == [False] * told
+
+    turn.silent = lambda *_: False
+    if kind == "feedback":
+        return
+    [record] = _pending_repairs(turn).values()
+    assert (record["attempts"], record["lost"], record["base_refusals"]) == (int(silence != "short"), 0, 0)
+    await poll_again(turn, event)
+    del event, offer  # The queue sees that this turn is over.
+    turn.context = None
+    await _assert_delivery_ends_as_stale(turn, offered)
+    assert not turn.events("pr_remediation_delivery_gave_up", NOTICE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [6, 100])  # Whether the reads that only confirm the new head are answered.
+async def test_followed_feedback_comes_back_only_if_its_event_was_not_acknowledged(turn, monkeypatch, first):
+    event = await queue(turn, monkeypatch, "pr_review")
+    [offered] = event.repo_pr_action_scope
+    _push(turn)
+    turn.silent = lambda number, _endpoint: number >= first
+    for returns, fields in (
+        (False, {}), (False, {"delivery_transport": None, "discovery_complete": True}),
+        (True, {"delivery_transport": None}),
+    ):
+        event.repo_pr_action_scope = (replace(offered, **fields),)
+        rebound, _ = await follow(turn, event)
+        event.repo_pr_action_scope = (rebound,)
+        assert pollers.github_delivery_returns(event, REPO, 372, started=False) is returns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,first,notices", [
+    ("feedback", 7, 1), ("pr_review", 6, 1), ("pr_review", 9, 1), ("pr_mergeability_conflicting", 11, 0),
+])
+async def test_an_event_that_followed_its_head_before_a_lasting_silence(turn, monkeypatch, kind, first, notices):
+    """The poller finds the conflict of the new head by itself, but not the feedback it has acknowledged."""
+    event = await queue(turn, monkeypatch, kind)
+    pushed = _push(turn)
+    turn.silent = lambda number, _endpoint: number >= first
+    assert await turn.queued_offers.pop(event.source_id)(event) is None
+    assert event.repo_pr_action_scope[0].head.head_sha == pushed
+    with pytest.raises(RuntimeError, match="github_unreachable"):
+        await turn.run(event)
+    assert not turn.model.invocations
+    assert [notice["turn_started"] for notice in turn.events(NOTICE)] == [False] * notices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,reason", [
+    (_push, "pr_head_moved"), (lambda api: api.collaborators.discard("collaborator"), "no_author_trust"),
+])
+async def test_a_checkout_refused_by_an_answer_ignores_the_silence_that_another_call_met(
+    turn, monkeypatch, change, reason,
+):
+    context = turn.authorize(await deliver(turn, "feedback"))
+    change(turn)
+    read = forge.pr_trust_verdict
+
+    def verdict(context, scope, client, **kwargs):
+        answered = read(context, scope, client, **kwargs)
+        context.ifc_state.pr_trust_unanswered[REPO, 372] = "http_503"  # The other call ends just now.
+        return answered
+
+    monkeypatch.setattr(forge, "pr_trust_verdict", verdict)
+    with policy_scope(turn.policy), pytest.raises(repository.LeaseAttestationRefusal) as refused:
+        repository.repo_checkout.func(REPO, 372, runtime=SimpleNamespace(context=context))
+    assert refused.value.reason == reason

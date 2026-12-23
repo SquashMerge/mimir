@@ -11921,6 +11921,7 @@ _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 class LeaseAttestationReason(StrEnum):
     OK = "ok"
     NO_AUTHOR_TRUST = "no_author_trust"
+    PR_HEAD_MOVED = "pr_head_moved"
     GITHUB_UNREACHABLE = "github_unreachable"
     SCOPE_LEASE_MISMATCH = "scope_lease_mismatch"
     INACTIVE_LEASE = "inactive_lease"
@@ -12048,7 +12049,7 @@ def log_pr_checkout_lease_attestation_refused(
 
     try:
         fields = dict(scope_id=scope_id, reason=reason)
-        if reason == LeaseAttestationReason.NO_AUTHOR_TRUST:
+        if reason in (LeaseAttestationReason.NO_AUTHOR_TRUST, LeaseAttestationReason.PR_HEAD_MOVED):
             from .pollers import bounded_github_author_cause
 
             verdicts = getattr(ifc_state, "pr_checkout_author_trust", {})
@@ -12098,6 +12099,19 @@ def _log_repository_result_untrusted_default(
         pass
 
 
+def author_trust_refusal(auth_context: "AuthContext | None", scope: Any) -> LeaseAttestationReason:
+    """Name why this turn holds no author trust. An answer from GitHub outranks a mark that it was silent."""
+    ifc_state, scope_id = getattr(auth_context, "ifc_state", None), getattr(scope, "scope_id", None)
+    verdict = getattr(ifc_state, "pr_checkout_author_trust", {}).get(scope_id)
+    cause = getattr(ifc_state, "pr_checkout_author_trust_cause", {}).get(scope_id)
+    if verdict is None and cause == "pr_head_sha_mismatch":
+        return LeaseAttestationReason.PR_HEAD_MOVED  # The check stopped before it reached the author.
+    if verdict is not False and github_trust_unanswered(
+            auth_context, getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None)):
+        return LeaseAttestationReason.GITHUB_UNREACHABLE
+    return LeaseAttestationReason.NO_AUTHOR_TRUST
+
+
 def _pr_checkout_lease_attestation(
     auth_context: "AuthContext | None", scope: Any, lease: Any,
 ) -> LeaseAttestation:
@@ -12105,9 +12119,8 @@ def _pr_checkout_lease_attestation(
         code = (LeaseAttestationReason.OK if ok else
                 reason or _lease_refusal_reason.get() or LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
         # Every read of a pinned lease repeats the trust check, so silence can end it at any step.
-        if (not ok and (code == LeaseAttestationReason.NO_AUTHOR_TRUST or getattr(scope, "pinned_review", False))
-                and author_trust.get(scope_id) is not False and github_trust_unanswered(
-                    auth_context, getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None))):
+        if (not ok and getattr(scope, "pinned_review", False)
+                and author_trust_refusal(auth_context, scope) == LeaseAttestationReason.GITHUB_UNREACHABLE):
             code = LeaseAttestationReason.GITHUB_UNREACHABLE
         return LeaseAttestation(ok, code.value)
 
@@ -12115,7 +12128,7 @@ def _pr_checkout_lease_attestation(
     author_trust = getattr(ifc_state, "pr_checkout_author_trust", {})
     scope_id = getattr(scope, "scope_id", None)
     if author_trust.get(scope_id) is not True:
-        return verdict(False, LeaseAttestationReason.NO_AUTHOR_TRUST)
+        return verdict(False, author_trust_refusal(auth_context, scope))
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()

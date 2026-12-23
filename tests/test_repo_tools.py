@@ -1310,7 +1310,7 @@ def test_github_activity_remediation_turn_attests_large_collaborator_pr(
             except repo.LeaseAttestationRefusal as exc:
                 assert tool is repo.repo_checkout
                 assert case in {"head_mismatch", "git_timeout"}
-                assert exc.reason == ("git_timeout" if case == "git_timeout" else "no_author_trust")
+                assert exc.reason == ("git_timeout" if case == "git_timeout" else "pr_head_moved")
                 assert state.checkout_lease is None
                 assert not auth.ifc_state.framework_pr_checkouts
                 assert not auth.ifc_state.has_untrusted_active_ingest()
@@ -1360,7 +1360,7 @@ def test_github_activity_remediation_turn_attests_large_collaborator_pr(
         assert status_probes  # The positive/timeout controls reached the real proof boundary.
     assert refusal_reasons == (
         [] if case in {"collaborator", "outsider"} else
-        ["git_timeout"] if case == "git_timeout" else ["no_author_trust"]
+        ["git_timeout"] if case == "git_timeout" else ["pr_head_moved"]
     )
     if not attested:
         assert state.checkout_lease is None
