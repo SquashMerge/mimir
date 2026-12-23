@@ -523,7 +523,13 @@ class _AsyncClaudeRunner:
                 log.warning("async claude-code disconnect failed: %s", exc)
             self._client = None
 
-        options_kwargs: dict[str, Any] = {}
+        # Memory text goes to the model as it is, and Claude Code gets no tools,
+        # settings, MCP servers or memory of its own.
+        options_kwargs: dict[str, Any] = {
+            "tools": [], "setting_sources": [], "strict_mcp_config": True, "verbatim_prompts": True,
+            "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+            "extra_args": {"no-session-persistence": None},
+        }
         if model:
             options_kwargs["model"] = model
         if system:
