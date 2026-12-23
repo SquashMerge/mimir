@@ -619,7 +619,7 @@ async def test_a_test_result_withheld_after_its_turn_sends_one_notice(turn, answ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind,notices", [("feedback", 1), ("ci", 0)])
+@pytest.mark.parametrize("kind,notices", [("feedback", 1), ("request", 1), ("ci", 0)])
 async def test_a_withheld_test_result_whose_own_turn_fails_is_still_reported(turn, monkeypatch, kind, notices):
     """Nothing offers a test result again, but a repair comes back from its own queue."""
     event = await deliver(turn, kind, monkeypatch)
@@ -627,16 +627,15 @@ async def test_a_withheld_test_result_whose_own_turn_fails_is_still_reported(tur
     queueing = turn.context
     turn.silent = lambda *_: True
     with policy_scope(turn.policy):
-        withheld = forge._pinned_review_result_refusal(
-            queueing, queueing.repo_review_state.action_scope, forge._client_for_repository(REPO))
-    assert withheld == "GitHub could not be reached to confirm review authority"
+        assert forge.pr_trust_verdict(
+            queueing, queueing.repo_review_state.action_scope, forge._client_for_repository(REPO)) is None
 
     async def full(_):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(type(turn.agent), "_snapshot_wiki_mtimes_async", full)
     with pytest.raises(OSError, match="No space left"):
-        await turn.run(_test_result(event, queueing, withheld))
+        await turn.run(_test_result(event, queueing, "stale: GitHub could not be reached"))
     assert len(turn.model.invocations) == 1
     assert [notice["turn_started"] for notice in turn.events(NOTICE)] == [False] * notices
 
