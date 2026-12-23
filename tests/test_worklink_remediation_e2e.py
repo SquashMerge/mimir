@@ -133,8 +133,8 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     install_skill(home, PluginSkill(candidate, "github-poller", "github", False))
     captured = []
 
-    async def enqueue(event, **_kwargs):
-        captured.append((event, selected_policy_registry()))
+    async def enqueue(event, *, relevance_check=None):
+        captured.append((event, relevance_check, selected_policy_registry()))
         return True
 
     scheduler = Scheduler(home / "scheduler.yaml", enqueue, home=home, policy=selected)
@@ -180,10 +180,14 @@ async def _fire_scheduler_pr_review(tmp_path, monkeypatch, case="configured"):
     assert selected_policy_registry() is core_policy_registry()
 
     event = None
+    dequeue_check = None
     if captured:
-        [(event, enqueue_policy)] = captured
+        [(event, dequeue_check, enqueue_policy)] = captured
         assert enqueue_policy is core_policy_registry()
-    return SimpleNamespace(event=event, home=home, policy=selected, head=head, review_id=review["id"], repo=repo)
+    return SimpleNamespace(
+        event=event, dequeue_check=dequeue_check, home=home, policy=selected, head=head,
+        review_id=review["id"], repo=repo,
+    )
 
 
 @pytest.mark.asyncio
@@ -225,7 +229,10 @@ async def test_pr_remediation_review_from_scheduler(tmp_path, monkeypatch, case)
     assert f"PR triage candidate ID: {binding.candidate_id}" in event.content
     [delivery] = json.loads(deliveries.read_text(encoding="utf-8"))["records"].values()
     assert delivery["delivery"] == binding.delivery_id
-    assert delivery["attempts"] == 1 and delivery["item"]["head_sha"] == fire.head
+    assert delivery["attempts"] == 0 and delivery["item"]["head_sha"] == fire.head
+    assert await fire.dequeue_check(event) is True
+    [started] = json.loads(deliveries.read_text(encoding="utf-8"))["records"].values()
+    assert started["attempts"] == 1
 
 
 @pytest.mark.asyncio
@@ -250,6 +257,7 @@ async def test_pr_remediation_attach_deferral_allows_code_change_in_same_turn(
     fire = await _fire_scheduler_pr_review(tmp_path, monkeypatch)
     [binding] = fire.event.repo_pr_action_scope
     assert binding.candidate_id is not None
+    assert await fire.dequeue_check(fire.event) is True
     producer_deferral = (
         "worklink_run deferred: no eligible owner or an existing producer is still binding this PR"
     )
