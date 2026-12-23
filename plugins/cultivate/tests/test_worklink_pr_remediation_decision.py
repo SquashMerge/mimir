@@ -165,6 +165,10 @@ async def test_worklink_run_validates_nullable_payload_before_refusing_unauthori
         forge._StaleRemediationSource("the scoped feedback generation changed"),
         "worklink_run refused: the scoped feedback generation changed", True, id="fixed-stale-refusal",
     ),
+    pytest.param(
+        forge._StaleRemediationSource("the PR remediation offer is no longer current"),
+        "worklink_run refused: the PR remediation offer is no longer current", True, id="ended-offer",
+    ),
     *(pytest.param(
         forge._UnverifiedRemediationBase(reason), f"worklink_run deferred: {reason}", True, id=case,
     ) for case, reason in (

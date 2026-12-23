@@ -2766,7 +2766,7 @@ def _same_remediation_at_new_base(record: dict, item: dict, source_proof: str | 
 
 
 def reject_remediation_delivery(home: Path, receipt: tuple[str, str]) -> None:
-    """Record a definite enqueue rejection without consuming a turn attempt."""
+    """Return an offer that was never queued. It is neither an attempt nor a lost offer."""
     from .worklink.pr_ownership import protected_pr_lock
 
     source, transport = receipt
@@ -2776,7 +2776,7 @@ def reject_remediation_delivery(home: Path, receipt: tuple[str, str]) -> None:
         records = _control_records(files, _REMEDIATION_DELIVERIES)
         record = records.get(source)
         if record is not None and record["transport"] == transport and not record["started"]:
-            record.update(transport=None, lost=record["lost"] + 1, last_offer=int(_clock.time()))
+            record.update(transport=None, last_offer=int(_clock.time()))
             files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
 
 
@@ -2784,7 +2784,7 @@ def _current_remediation_offer(records: dict, binding: GithubPRReviewBinding) ->
     record = records.get(_triage_source(binding))
     if (record is not None and record["delivery"] == binding.delivery_id
             and binding.delivery_transport is not None and record["transport"] == binding.delivery_transport
-            and record["expires"] > _clock.time() and not record.get("refunded")):
+            and record["expires"] > _clock.time()):
         return record
     return None
 
@@ -2814,9 +2814,10 @@ def start_remediation_delivery(binding: GithubPRReviewBinding, process: str) -> 
 
 def _refund_remediation_offer(records: dict, binding: GithubPRReviewBinding) -> dict | None:
     record = _current_remediation_offer(records, binding)
-    if record is None or not record.get("started"):
+    if record is None or not record.get("started") or record.get("refunded"):
         return None
-    # Retain the transport until the turn leaves the dispatcher.
+    # Retain the transport until the turn leaves the dispatcher: no other
+    # turn gets this delivery while this one can still settle it.
     record.update(attempts=record["attempts"] - 1, refunded=True)
     return record
 
@@ -2861,7 +2862,7 @@ def defer_remediation_review(binding: GithubPRReviewBinding, *, job_id: str | No
         # The next poll can offer it immediately once there is no lease holder.
         due = int(_clock.time()) - _TRIAGE_RETRY_INTERVAL
         record.update(
-            last_offer=due, last_read=due,
+            last_offer=due, last_read=due, deferred=True,
             checkout_deferral={"job_id": job_id, "review_id": binding.feedback_id},
         )
         files.replace_json(_REMEDIATION_DELIVERIES, {"version": 1, "records": records})
@@ -4579,12 +4580,20 @@ def _dispatch_live_review(
     context: AuthContext, state: RepoReviewState, client: ForgeClient, *, reason: str | None = None,
     before_close: Callable[[], None] | None = None,
 ) -> tuple[str | None, list[tuple[str, dict]], str]:
-    """Recheck authority, source version and both branch identities on use."""
-    for _ in range(3):
-        basis, sources, checked, base_oid = _observed_dispatch_review(context, state, client, reason, before_close)
-        if checked == base_oid:
-            return basis, sources, base_oid
-    raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
+    """Recheck authority, source version and both branch identities on use.
+
+    A base that cannot be verified returns the turn's attempt, once per turn.
+    The turn may still settle the delivery after the base can be read again.
+    """
+    try:
+        for _ in range(3):
+            basis, sources, checked, base_oid = _observed_dispatch_review(context, state, client, reason, before_close)
+            if checked == base_oid:
+                return basis, sources, base_oid
+        raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
+    except _UnverifiedRemediationBase:
+        refund_remediation_base_attempt(state.dispatch_binding)
+        raise
 
 
 def _observed_dispatch_review(
@@ -4910,7 +4919,7 @@ def _require_started_remediation_offer(binding: GithubPRReviewBinding) -> None:
     with protected_pr_lock(Path(binding.home), create=False) as files:
         records = _control_records(files, _REMEDIATION_DELIVERIES) if files is not None else {}
         record = _current_remediation_offer(records, binding)
-        if record is None or not record.get("started"):
+        if record is None or not record.get("started") or record.get("deferred"):
             raise _StaleRemediationSource("the PR remediation offer is no longer current")
 
 
