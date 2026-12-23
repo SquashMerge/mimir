@@ -5637,10 +5637,8 @@ def _trigger_service_read_target_is_allowed(
     from .read_policy import (
         _has_protected_read_name,
         file_contains_secret,
-        is_own_missing_channel_memory_path,
         is_memory_read_path,
         is_memory_read_path_allowed,
-        is_operator_secret_read_path,
     )
 
     args = arguments if isinstance(arguments, dict) else {}
@@ -5665,15 +5663,19 @@ def _trigger_service_read_target_is_allowed(
             candidate == home_root or candidate.is_relative_to(home_root)
         ):
             memory_candidate = home_root / raw.lstrip("/")
+        missing = False
         try:
             resolved_memory_candidate = memory_candidate.resolve(strict=True)
-        except FileNotFoundError:
-            if (
-                tool_name in {"read_file", "aread"}
-                and is_own_missing_channel_memory_path(memory_candidate, auth_context)
-            ):
-                return True
-            resolved_memory_candidate = None
+        except (FileNotFoundError, NotADirectoryError):
+            # The checks below judge a missing target like an existing one, so the
+            # backend can answer "not found". Shell operands must exist, and an
+            # external root mounted at /memory keeps its own check further down.
+            missing = (
+                not shell_roots and _resolve_file_tool_target(raw) == memory_candidate
+            )
+            resolved_memory_candidate = (
+                Path(os.path.realpath(memory_candidate)) if missing else None
+            )
         except (OSError, RuntimeError):
             resolved_memory_candidate = None
         if (
@@ -5686,9 +5688,9 @@ def _trigger_service_read_target_is_allowed(
                 return False
             if _is_trigger_service_protected_read_path(
                 resolved_memory_candidate.relative_to(home_root / "memory")
-            ) or is_operator_secret_read_path(resolved_memory_candidate):
+            ) or _has_protected_read_name(resolved_memory_candidate):
                 return False
-            return not (
+            return missing or not (
                 tool_name in {"read_file", "aread"}
                 and (
                     not resolved_memory_candidate.is_file()

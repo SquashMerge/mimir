@@ -8,8 +8,8 @@ from mimir.read_policy import (
     _has_protected_read_name,
     configured_non_admin_read_roots,
     derived_pr_checkout_read_root,
+    is_memory_read_path_allowed,
     is_protected_read_path,
-    is_own_missing_channel_memory_path,
     protected_read_denial_reason,
     resolve_non_admin_read_target,
 )
@@ -54,17 +54,269 @@ def test_missing_channel_note_is_only_own_channel_and_cannot_escape(
     own.mkdir(parents=True)
     monkeypatch.setenv("MIMIR_HOME", str(home))
     auth = SimpleNamespace(channel_id="scheduler:heartbeat", service_authority=None)
-    assert is_own_missing_channel_memory_path(own / "missing.md", auth)
-    assert not is_own_missing_channel_memory_path(
+    assert is_memory_read_path_allowed(own / "missing.md", auth)
+    assert not is_memory_read_path_allowed(
         home / "memory" / "channels" / "other" / "missing.md", auth,
     )
     outside = tmp_path / "outside"
     outside.mkdir()
     (own / "escape").symlink_to(outside, target_is_directory=True)
-    assert not is_own_missing_channel_memory_path(own / "escape" / "missing.md", auth)
-    assert not is_own_missing_channel_memory_path(own / ".git" / "missing.md", auth)
-    (own / "existing.md").write_text("real content")
-    assert not is_own_missing_channel_memory_path(own / "existing.md", auth)
+    assert not is_memory_read_path_allowed(own / "escape" / "missing.md", auth)
+    # The spelling must be in memory/ too, not only the place it leads to.
+    (home / "state").mkdir()
+    (home / "state" / "alias").symlink_to(home / "memory", target_is_directory=True)
+    assert not is_memory_read_path_allowed(home / "state" / "alias" / "missing.md", auth)
+    # memory/ itself may be a link.
+    (home / "memory").rename(tmp_path / "moved")
+    (home / "memory").symlink_to(tmp_path / "moved", target_is_directory=True)
+    assert is_memory_read_path_allowed(own / "missing.md", auth)
+
+
+def _scheduled_tick(home: Path, name: str = "reflect"):
+    """Return the event that the real scheduler enqueues for one job."""
+    import asyncio
+
+    from mimir.scheduler import Scheduler, SchedulerJob
+
+    events = []
+
+    async def enqueue(event):
+        events.append(event)
+        return True
+
+    scheduler = Scheduler(home / "scheduler.yaml", enqueue, home=home)
+    asyncio.run(scheduler._fire(job=SchedulerJob(name=name, prompt="go", cron="0 9 * * 0")))
+    return events[0]
+
+
+def _heartbeat(home: Path):
+    from mimir.access_control import builtin_trigger_service_principal
+    from mimir.models import AgentEvent
+
+    service = builtin_trigger_service_principal("heartbeat", home)
+    return AgentEvent(
+        trigger="scheduled_tick", channel_id="scheduler:heartbeat", content="go",
+        service_principal=service.canonical, service_authority=service,
+    )
+
+
+def _file_tools(home: Path, event, *, enforce: bool):
+    """Call the live file tools behind the live tool gate, as one turn does."""
+    import time
+
+    from langchain.agents.middleware import ToolCallRequest
+    from langchain_core.messages import ToolMessage
+    from langgraph.prebuilt import ToolRuntime
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.agent import _initialize_ifc_labels
+    from mimir.models import TurnContext
+    from mimir.readonly_backend import MimirFilesystemMiddleware, WriteGuardBackend
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+
+    labels = _initialize_ifc_labels(event)
+    auth = create_auth_context(event, enforce=enforce, ifc_labels=labels)
+    turn = TurnContext(
+        turn_id="t-files", session_id=event.channel_id, trigger=event.trigger,
+        channel_id=event.channel_id, started_at=time.monotonic(), tool_call_budget=1000,
+    )
+    turn.auth_context, turn.ifc_labels = auth, labels
+    backend = WriteGuardBackend(home, ["memory"], guard_outside_root=True)
+    tools = {tool.name: tool for tool in MimirFilesystemMiddleware(backend=backend).tools}
+    gate = BudgetGateMiddleware()
+
+    def call(name: str, **arguments) -> str:
+        runtime = ToolRuntime(
+            state={}, context=auth, config={}, stream_writer=lambda _: None,
+            tool_call_id=name, store=None,
+        )
+
+        def run(request):
+            result = tools[name].invoke({**request.tool_call["args"], "runtime": runtime})
+            return result if isinstance(result, ToolMessage) else ToolMessage(
+                content=str(result), tool_call_id=name,
+            )
+
+        token = set_current_turn(turn)
+        try:
+            return str(gate.wrap_tool_call(ToolCallRequest(
+                tool_call={"name": name, "args": arguments, "id": name, "type": "tool_call"},
+                tool=tools[name], state={}, runtime=runtime,
+            ), run).content)
+        finally:
+            reset_current_turn(token)
+
+    return call
+
+
+def _read_answers(call, path: str) -> dict[str, str]:
+    return {
+        "read_file": call("read_file", file_path=path),
+        "ls": call("ls", path=path),
+        "glob": call("glob", pattern="*", path=path),
+        "grep": call("grep", pattern="needle", path=path),
+    }
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+def test_reflection_drains_the_inbox_on_a_home_without_an_archive(
+    enforce, tmp_path, monkeypatch, middleware_event_logger,
+):
+    home = (tmp_path / "home").resolve()
+    inbox = home / "memory" / "learnings-inbox"
+    inbox.mkdir(parents=True)
+    note = "What I noticed: x\nSource: turn-1\n"
+    (inbox / "note.md").write_text(note, encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    call = _file_tools(home, _scheduled_tick(home), enforce=enforce)
+    source = "/memory/learnings-inbox/note.md"
+    archive = "/memory/learnings-inbox/archive/note.md"
+    receipt = f"<!-- learnings-inbox: reviewed -->\narchive: {archive}\ndisposition: drop\n"
+
+    assert source in call("glob", pattern="memory/learnings-inbox/*.md")
+    assert "What I noticed: x" in call("read_file", file_path=source)
+    assert call("read_file", file_path="/memory/learnings-pending.md") == (
+        "Error: File '/memory/learnings-pending.md' not found"
+    )
+    assert call("ls", path="/memory/learnings-inbox/archive") == (
+        "Error: Directory '/memory/learnings-inbox/archive' not found or not a directory"
+    )
+    assert call("read_file", file_path=archive) == f"Error: File '{archive}' not found"
+    call("write_file", file_path="/memory/learnings-pending.md", content="# Learnings Pending\n")
+    call("write_file", file_path=archive, content=note)
+    assert "What I noticed: x" in call("read_file", file_path=archive)
+    call("edit_file", file_path=source, old_string=note, new_string=receipt)
+
+    assert (home / "memory" / "learnings-pending.md").read_text() == "# Learnings Pending\n"
+    assert (inbox / "archive" / "note.md").read_text() == note
+    assert (inbox / "note.md").read_text() == receipt
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("path", [
+    "/memory/gone.md",
+    "/memory/no-folder/deeper/gone.md",
+    "/memory/file.md/gone.md",
+    "/memory/channels/other/gone.md",
+    "/memory/link/gone.md",
+])
+def test_scheduled_tick_is_told_that_a_readable_memory_path_is_missing(
+    enforce, path, tmp_path, monkeypatch, middleware_event_logger,
+):
+    home = (tmp_path / "home").resolve()
+    (home / "memory" / "channels" / "other").mkdir(parents=True)
+    (home / "memory" / "file.md").write_text("text\n", encoding="utf-8")
+    (home / "memory" / "link").symlink_to(home / "memory" / "channels" / "other")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    call = _file_tools(home, _scheduled_tick(home), enforce=enforce)
+
+    for spelling in (path, path[1:], str(home) + path):
+        shown = spelling if spelling.startswith("/") else "/" + spelling
+        assert _read_answers(call, spelling) == {
+            "read_file": f"Error: File '{shown}' not found",
+            "ls": f"Error: Directory '{shown}' not found or not a directory",
+            "glob": "No files found",
+            "grep": "No matches found",
+        }
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize(("turn", "path"), [
+    (_scheduled_tick, "/memory/.git/x.md"),
+    (_scheduled_tick, "/memory/server.key"),
+    (_scheduled_tick, "/memory/.env"),
+    (_scheduled_tick, "/memory/servers.json"),
+    (_scheduled_tick, "/memory/to-git/x.md"),
+    (_scheduled_tick, "/memory/to-outside/x.md"),
+    (_heartbeat, "/memory/channels/other/x.md"),
+    (_heartbeat, "/memory/channels/new/x.md"),
+    (_heartbeat, "/memory/to-other/x.md"),
+    (_heartbeat, "/memory/channels/scheduler:heartbeat/to-other/x.md"),
+    (_heartbeat, "/memory/channels/scheduler:heartbeat/.env"),
+])
+def test_refused_memory_path_does_not_disclose_whether_it_exists(
+    enforce, turn, path, tmp_path, monkeypatch, middleware_event_logger,
+):
+    home = (tmp_path / "home").resolve()
+    memory = home / "memory"
+    own = memory / "channels" / "scheduler:heartbeat"
+    other = memory / "channels" / "other"
+    outside = tmp_path / "outside"
+    for folder in (own, other, memory / ".git", outside):
+        folder.mkdir(parents=True)
+    (memory / "to-git").symlink_to(memory / ".git")
+    (memory / "to-outside").symlink_to(outside)
+    (memory / "to-other").symlink_to(other)
+    (own / "to-other").symlink_to(other)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(memory / "servers.json"))
+    call = _file_tools(home, turn(home), enforce=enforce)
+
+    missing = _read_answers(call, path)
+    target = home / path[1:]
+    target.parent.mkdir(exist_ok=True)
+    target.write_text("needle\n", encoding="utf-8")
+
+    assert _read_answers(call, path) == missing
+    assert "denied" in missing["read_file"] or "refused" in missing["read_file"]
+    assert "not found" not in "".join(missing.values())
+
+
+def _read_authorizer(event):
+    """Return the authorization layer's own answer, without the file backend."""
+    from types import SimpleNamespace
+
+    from mimir.access_control import _trigger_service_read_target_is_allowed
+
+    service = event.service_authority
+    auth = SimpleNamespace(channel_id=event.channel_id, service_authority=service)
+
+    def allowed(path: str, **kwargs) -> bool:
+        return _trigger_service_read_target_is_allowed(
+            service, "read_file", {"file_path": path}, auth_context=auth, **kwargs,
+        )
+
+    return allowed
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("/memory/x.md", True),
+    ("/memory/channels/scheduler:heartbeat/x.md", True),
+    ("/memory/channels/other/x.md", False),
+    ("/memory/.git/x.md", False),
+    ("/memory/server.key", False),
+])
+def test_missing_memory_path_is_authorized_like_an_existing_one(
+    path, expected, tmp_path, monkeypatch,
+):
+    home = (tmp_path / "home").resolve()
+    target = home / path[1:]
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    allowed = _read_authorizer(_heartbeat(home))
+
+    assert allowed(path) is expected
+    target.parent.mkdir(parents=True)
+    target.write_text("text\n", encoding="utf-8")
+    assert allowed(path) is expected
+
+
+def test_missing_memory_exemption_stays_out_of_shell_and_external_roots(
+    tmp_path, monkeypatch,
+):
+    from mimir import access_control
+
+    home = (tmp_path / "home").resolve()
+    (home / "memory").mkdir(parents=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    allowed = _read_authorizer(_heartbeat(home))
+
+    assert allowed("/memory/gone.md")
+    assert not allowed("/memory/gone.md", shell_roots=True)
+    assert not allowed("/memory/gone/../gone.md")
+    # The file router sends /memory/... to an external root mounted there.
+    monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [Path("/memory")])
+    assert not allowed("/memory/gone.md")
 
 
 @pytest.mark.parametrize("stem", [
