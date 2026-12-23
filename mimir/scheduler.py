@@ -2864,7 +2864,8 @@ class Scheduler:
             return
         if self.hold_pr_reviews and github_pr_review_issuer(poller.resolved_authority()):
             await log_event(
-                "poller_fire_suppressed", poller=poller_name, reason="pr_tools_not_offered",
+                "poller_fire_suppressed", poller=poller_name,
+                reason="Claude Code cannot be offered every pull-request tool (see claude_code_tools_not_offered)",
             )
             return
 

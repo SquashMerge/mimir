@@ -5257,6 +5257,7 @@ async def test_only_the_review_poller_waits_for_the_pr_tools(tmp_path: Path, mon
     from types import SimpleNamespace
 
     from mimir.event_logger import init_logger
+    from mimir.feedback.renderers import _render_event_line
 
     init_logger(tmp_path / "events.jsonl", session_id="test-session")
     sched = Scheduler(scheduler_yaml=tmp_path / "s.yaml", enqueue=mock.AsyncMock())
@@ -5279,9 +5280,12 @@ async def test_only_the_review_poller_waits_for_the_pr_tools(tmp_path: Path, mon
     await sched._fire_poller(poller_name="p1")
 
     assert ran == (["p1"] if hold else ["reviews", "p1"])
-    told = [(e["poller"], e["reason"]) for e in _read_event_types(tmp_path / "events.jsonl")
+    told = [_render_event_line("poller_suppressed", e) for e in _read_event_types(tmp_path / "events.jsonl")
             if e["type"] == "poller_fire_suppressed"]
-    assert told == ([("reviews", "pr_tools_not_offered")] if hold else [])
+    assert told == ([
+        "poller reviews held: Claude Code cannot be offered every pull-request tool "
+        "(see claude_code_tools_not_offered)"
+    ] if hold else [])
 
 
 @pytest.mark.asyncio
