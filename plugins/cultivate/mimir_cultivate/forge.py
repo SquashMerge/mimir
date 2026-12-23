@@ -4592,7 +4592,13 @@ def _dispatch_live_review(
                 return basis, sources, base_oid
         raise _UnverifiedRemediationBase("the PR base tip kept moving during verification")
     except _UnverifiedRemediationBase:
-        refund_remediation_base_attempt(state.dispatch_binding)
+        from .worklink.pr_ownership import PRControlError
+
+        try:
+            refund_remediation_base_attempt(state.dispatch_binding)
+        except (PRControlError, OSError, ValueError) as exc:
+            # The attempt stays charged. The turn still learns why it was refused.
+            log.warning("PR remediation attempt could not be returned: %s", type(exc).__name__)
         raise
 
 

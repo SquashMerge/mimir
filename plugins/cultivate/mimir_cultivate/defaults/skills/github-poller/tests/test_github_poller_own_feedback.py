@@ -4748,6 +4748,42 @@ async def test_pr_remediation_ci_checkout_returns_the_attempt_of_an_unverified_b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["control", "disk"])
+async def test_pr_remediation_ci_checkout_is_deferred_when_its_refund_fails(fork_review, monkeypatch, error):
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_ci_failure", (api.alternate,))
+    _, auth = await api.fire(hint)
+
+    def fail(_binding):
+        raise PRControlError("fixture") if error == "control" else OSError("fixture")
+
+    monkeypatch.setattr(forge, "refund_remediation_base_attempt", fail)
+    with _unreadable_base(api, monkeypatch):
+        assert _pre_turn_checkout(auth)["status"] == "deferred"
+    [record] = _pending_repairs(api).values()
+    assert (record["attempts"], record.get("base_refusals", 0)) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_restart_after_a_returned_attempt_is_not_indeterminate(fork_review, monkeypatch):
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_review", (api.alternate,))
+    _, auth = await api.fire(hint)
+    with _unreadable_base(api, monkeypatch):
+        refused, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix file")
+        assert refused.status == "error"
+    api.now += 301
+    api.restart_controller()
+    await api.fire(expected=1)
+    [record] = _pending_repairs(api).values()
+    # The outcome of the refused turn is known: only its successor is charged.
+    assert (record["attempts"], record["base_refusals"], record.get("indeterminate", 0)) == (1, 1, 0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("decision, checks", [("code_change", 2), ("no_job", 1)])
 async def test_pr_remediation_late_call_cannot_settle_an_ended_offer(fork_review, monkeypatch, decision, checks):
     from mimir import pollers
