@@ -1,9 +1,21 @@
-"""Repository-wide pytest collection policy."""
+"""Repository-wide pytest collection policy, and one wait no suite may make."""
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from _pytest.mark.structures import NOTSET
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_between_github_tries():
+    """Repeat an unanswered trust lookup at once; tests of the waits use a fake clock."""
+    forge = sys.modules.get("mimir_cultivate.forge")
+    with pytest.MonkeyPatch.context() as patch:
+        if forge is not None:
+            patch.setattr(forge, "_retry_sleep", lambda _seconds: None)
+        yield
 
 
 def pytest_itemcollected(item: pytest.Item) -> None:

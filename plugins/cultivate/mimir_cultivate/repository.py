@@ -10411,6 +10411,7 @@ def checkout_scoped_pr(
     *, from_published_head: bool = False,
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
+    from mimir.access_control import github_trust_unanswered
     from mimir._deepagents_subagent_auth import is_delegated_execution
     from .forge import (
         PRRemediationDeferred, _client, defer_remediation_review, pr_trust_verdict,
@@ -10492,6 +10493,11 @@ def checkout_scoped_pr(
     if stopped is not None:
         if state is not None and state.action_scope.pinned_review:
             invalidate_pinned_review(context, state.action_scope)
+            if github_trust_unanswered(context, repository, pull_request) is not None:
+                # Preflight got no answer. That is not "nothing to remediate".
+                if pre_turn:
+                    return {"status": "attestation_refused", "reason": "github_unreachable"}
+                raise LeaseAttestationRefusal("github_unreachable")
         return {
             "status": "stopped",
             "message": stopped,
@@ -10524,6 +10530,13 @@ def checkout_scoped_pr(
             return None
         return pr_trust_verdict(context, scope, _client(scope))
 
+    def named(refusal: LeaseAttestationRefusal) -> LeaseAttestationRefusal:
+        """Name GitHub when its silence, which also revokes a pinned lease, ended the checkout."""
+        if ((scope.pinned_review or refusal.reason == "no_author_trust")
+                and github_trust_unanswered(context, repository, pull_request) is not None):
+            return LeaseAttestationRefusal("github_unreachable")
+        return refusal
+
     if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
 
@@ -10539,9 +10552,10 @@ def checkout_scoped_pr(
                 if not attestation.ok:
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
                 _publish_attested_lease_result(runtime, state)
-        except LeaseAttestationRefusal as refusal:
+        except LeaseAttestationRefusal as exc:
             from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
+            refusal = named(exc)
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
             if scope.pinned_review:
                 invalidate_pinned_review(context, scope)
@@ -10551,7 +10565,7 @@ def checkout_scoped_pr(
                 context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
                 existing.revoke()
                 state.revoke_checkout_lease(existing)
-            raise
+            raise refusal
         except PRControlError as exc:
             return {"status": "stopped", "message": str(exc)}
         except PRCheckoutBusyRefusal as exc:
@@ -10677,9 +10691,10 @@ def checkout_scoped_pr(
                    if state.checkout_recovery_notices else {}),
             },
         }
-    except LeaseAttestationRefusal as exc:
+    except LeaseAttestationRefusal as refusal:
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
+        exc = named(refusal)
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
@@ -10699,7 +10714,7 @@ def checkout_scoped_pr(
                 **({"details": {"retained_leases": state.checkout_recovery_notices}}
                    if state.checkout_recovery_notices else {}),
             }
-        raise
+        raise exc
     except (OSError, RuntimeError, ValueError) as exc:
         if isinstance(exc, PRCheckoutBusyRefusal) and (deferred := defer_busy_review(exc)):
             return deferred

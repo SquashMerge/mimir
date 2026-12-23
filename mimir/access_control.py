@@ -11920,6 +11920,7 @@ _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 class LeaseAttestationReason(StrEnum):
     OK = "ok"
     NO_AUTHOR_TRUST = "no_author_trust"
+    GITHUB_UNREACHABLE = "github_unreachable"
     SCOPE_LEASE_MISMATCH = "scope_lease_mismatch"
     INACTIVE_LEASE = "inactive_lease"
     MISSING_EXPECTED_HEAD_OR_BRANCH = "missing_expected_head_or_branch"
@@ -12027,6 +12028,16 @@ def pr_checkout_lease_attestation(
         _lease_refusal_reason.reset(token)
 
 
+def github_trust_unanswered(
+    auth_context: "AuthContext | None", repository: Any, pull_request: Any,
+) -> str | None:
+    """Why GitHub left the last trust check of this PR unanswered, if it did."""
+    unanswered = getattr(getattr(auth_context, "ifc_state", None), "pr_trust_unanswered", None)
+    if not unanswered or not isinstance(repository, str) or type(pull_request) is not int:
+        return None
+    return unanswered.get((repository.casefold(), pull_request))
+
+
 def log_pr_checkout_lease_attestation_refused(
     auth_context: "AuthContext | None", scope: Any, reason: str,
 ) -> None:
@@ -12059,6 +12070,8 @@ def log_pr_checkout_lease_attestation_refused(
                     scope_id, "verdict_missing",
                 )
             fields["cause"] = bounded_github_author_cause(cause)
+        elif reason == LeaseAttestationReason.GITHUB_UNREACHABLE:
+            fields["cause"] = github_trust_unanswered(auth_context, scope.canonical_repo, scope.pr_number)
         log_event_sync("pr_checkout_lease_attestation_refused", **fields)
     except RuntimeError:
         # Standalone policy callers may not initialize the process event logger.
@@ -12105,8 +12118,17 @@ def _pr_checkout_lease_attestation(
     ifc_state = getattr(auth_context, "ifc_state", None)
     author_trust = getattr(ifc_state, "pr_checkout_author_trust", {})
     scope_id = getattr(scope, "scope_id", None)
-    if author_trust.get(scope_id) is not True:
-        return verdict(False, LeaseAttestationReason.NO_AUTHOR_TRUST)
+
+    def unless_unanswered(reason: LeaseAttestationReason) -> LeaseAttestationReason:
+        target = getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None)
+        if github_trust_unanswered(auth_context, *target) is not None:
+            return LeaseAttestationReason.GITHUB_UNREACHABLE
+        return reason
+
+    stored = author_trust.get(scope_id)
+    if stored is not True:
+        reason = LeaseAttestationReason.NO_AUTHOR_TRUST
+        return verdict(False, reason if stored is False else unless_unanswered(reason))
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()
@@ -12114,7 +12136,9 @@ def _pr_checkout_lease_attestation(
     ):
         return verdict(False, LeaseAttestationReason.SCOPE_LEASE_MISMATCH)
     if not getattr(lease, "is_active", False):
-        return verdict(False, LeaseAttestationReason.INACTIVE_LEASE)
+        # Reading a pinned lease repeats the trust check, so GitHub can be the cause.
+        reason = LeaseAttestationReason.INACTIVE_LEASE
+        return verdict(False, unless_unanswered(reason) if getattr(scope, "pinned_review", False) else reason)
 
     expected_head = getattr(scope, "observed_head_sha", "").lower()
     expected_branch = getattr(scope, "head_ref", None)

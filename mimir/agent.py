@@ -1343,6 +1343,27 @@ def _slack_recent_message_visible(message: Message, auth_context: AuthContext) -
     return auth_context.slack_channel_type in {"im", "mpim", "group"}
 
 
+_GITHUB_UNREACHABLE = "repository checkout rejected: GitHub could not be reached to confirm who changed this PR"
+
+
+async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, started: bool) -> bool:
+    """Return whether GitHub left a PR's trust check unanswered in this turn.
+
+    Tell the operator, unless a queue offers the delivery again and so reports its own limit.
+    """
+    from .pollers import github_delivery_returns
+
+    unanswered = dict(getattr(getattr(auth_context, "ifc_state", None), "pr_trust_unanswered", {}))
+    if unanswered and not github_delivery_returns(event, started=started):
+        for (repository, number), cause in unanswered.items():
+            await log_event(
+                "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
+                repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
+                detail=f"{repository}#{number}: the review may need to be requested again",
+            )
+    return bool(unanswered)
+
+
 # Default system prompt — production cutover replaces this with mimir's
 def _turn_outcome_identity(event: AgentEvent) -> dict:
     """Origin-correlation fields stamped onto the turn-outcome events
@@ -2970,6 +2991,9 @@ class Agent:
                         if refused_state.checkout_lease is not None:
                             refused_state.checkout_lease.revoke()
                             refused_state.revoke_checkout_lease(refused_state.checkout_lease)
+                        if reason is LeaseAttestationReason.GITHUB_UNREACHABLE:
+                            await _report_github_unreachable(event, auth_ctx, started=False)
+                            raise RuntimeError(_GITHUB_UNREACHABLE)
                         ctx.prechecked_pr_refusals.append({
                             "repository": scope.canonical_repo,
                             "pull_request": scope.pr_number,
@@ -3015,6 +3039,9 @@ class Agent:
                         if state.checkout_lease is not None:
                             state.checkout_lease.revoke()
                             state.revoke_checkout_lease(state.checkout_lease)
+                        if reason is LeaseAttestationReason.GITHUB_UNREACHABLE:
+                            await _report_github_unreachable(event, auth_ctx, started=False)
+                            raise RuntimeError(_GITHUB_UNREACHABLE)
                         ctx.prechecked_pr_refusals.append({
                             "repository": scope.canonical_repo,
                             "pull_request": scope.pr_number,
@@ -4121,6 +4148,11 @@ class Agent:
             if result_fields["result_subtype"] in (None, "success"):
                 result_fields["result_subtype"] = "error_turn"
         hard_refusals = list(getattr(ctx, "hard_boundary_denials", []) or [])
+        github_unreachable = event.trigger in {"poller", "repo_test_complete"} and (
+            await _report_github_unreachable(event, ctx.auth_context, started=True)
+        )
+        if github_unreachable:
+            hard_refusals.append({"boundary": "pr_checkout", "reason": "github_unreachable"})
         checkout_refusals = [
             {"boundary": "pr_checkout", "reason": f"lease_attestation_refused:{item['reason']}"}
             for item in getattr(ctx, "prechecked_pr_refusals", ())
@@ -4172,6 +4204,7 @@ class Agent:
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
             **({"deferred_reviews": deferred_reviews} if deferred_reviews else {}),
+            **({"github_unreachable": True} if github_unreachable else {}),
             **({"provider_limit": True} if provider_limit else {}),
         }
 

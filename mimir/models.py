@@ -623,6 +623,11 @@ class InformationFlowState:
     pr_checkout_author_trust_cause: dict[str, str] = field(
         default_factory=dict, repr=False, compare=False, init=False,
     )
+    # PRs whose last trust check GitHub left unanswered, with its bounded cause.
+    # Kept when a pinned checkout is revoked, so later refusals still name it.
+    pr_trust_unanswered: dict[tuple[str, int], str] = field(
+        default_factory=dict, repr=False, compare=False, init=False,
+    )
     # Scope IDs whose PR verdict a content read proved trusted in this turn;
     # a verified own push keeps that verdict for the pushed head.
     pr_content_trusted_scopes: set[str] = field(

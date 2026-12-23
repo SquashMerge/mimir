@@ -1,0 +1,297 @@
+"""A trust lookup GitHub did not answer is asked again, briefly; an answer never is."""
+
+from __future__ import annotations
+
+import json
+from contextlib import nullcontext
+from io import BytesIO
+from itertools import repeat
+from types import SimpleNamespace
+
+import pytest
+
+from mimir import access_control, pollers
+from mimir.models import InformationFlowState
+from mimir_cultivate import forge
+
+HEAD = "a" * 40
+RATE_LIMITED = {"Retry-After": "2"}
+
+
+class _GitHub:
+    """GitHub behind both HTTP clients that a trust check uses."""
+
+    def __init__(self, clock) -> None:
+        self.clock = clock
+        self.calls: list[str] = []
+        self.failures: dict[str, object] = {}
+        self.latency = 0.0
+        self.collaborators = {"collaborator"}
+        self.head_sha = HEAD
+
+    def _read(self, path: str):
+        kind = ("author" if "/collaborators/" in path else "membership" if "/memberships/" in path
+                else "head" if "/commits/" in path else "identity")
+        self.calls.append(kind)
+        self.clock.now += self.latency
+        failure = next(self.failures.get(kind, iter(())), None)
+        if failure is not None:
+            return failure
+        if kind == "author":
+            return (204 if path.rsplit("/", 1)[-1] in self.collaborators else 404), {}, None
+        if kind == "membership":
+            return 404, {}, None
+        if kind == "head":
+            return 200, {}, {"sha": HEAD, "commit": {"verification": {"verified": True}},
+                             "committer": {"login": "collaborator"}}
+        return 200, {}, {
+            "number": 7, "state": "open", "user": {"login": "outsider"},
+            "head": {"sha": self.head_sha, "ref": "change", "repo": {"full_name": "fork/repo"}},
+            "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "acme/repo"}},
+        }
+
+    def urlopen(self, request, *, timeout):
+        answer = self._read(request.full_url)
+        if answer == "transport":
+            raise OSError("connection reset")
+        status, headers, payload = answer
+        raw = json.dumps(payload).encode() if payload is not None else b""
+        if status >= 400:
+            raise pollers.urllib.error.HTTPError(request.full_url, status, "refused", headers, BytesIO(raw))
+        return nullcontext(SimpleNamespace(status=status, read=lambda: raw))
+
+    def request(self, _method, url, **_):
+        answer = self._read(url)
+        if answer == "transport":
+            raise forge.requests.ConnectionError("connection reset")
+        status, headers, payload = answer
+        return SimpleNamespace(
+            status_code=status, headers={"Content-Type": "application/json", **headers}, close=lambda: None,
+            iter_content=lambda chunk_size: [json.dumps(payload).encode()],
+        )
+
+
+@pytest.fixture
+def github(monkeypatch):
+    clock = SimpleNamespace(now=0.0, waits=[])
+
+    def sleep(seconds):
+        clock.waits.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(forge, "_retry_sleep", sleep, raising=False)
+    monkeypatch.setattr(forge, "_retry_clock", lambda: clock.now, raising=False)
+    provider = _GitHub(clock)
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", provider.urlopen)
+    provider.client = forge.GitHubForgeClient(token="token", session=provider)
+    provider.scope = SimpleNamespace(
+        pinned_review=False, canonical_repo="acme/repo", head_repo="fork/repo", pr_number=7, scope_id="scope",
+        observed_head_sha=HEAD, pull_request_author="outsider",
+    )
+    provider.context = SimpleNamespace(ifc_state=InformationFlowState())
+    provider.verdict = lambda: forge.pr_trust_verdict(provider.context, provider.scope, provider.client)
+    provider.unanswered = lambda: access_control.github_trust_unanswered(provider.context, "Acme/repo", 7)
+    return provider
+
+
+STAGES = ["identity", "head", "author", "membership"]
+NO_ANSWER = {
+    "transport": ("transport", 1.0),
+    "server_error": ((503, {}, None), 1.0),
+    "rate_limited": ((429, {}, None), 1.0),
+    "short_retry_after": ((429, RATE_LIMITED, None), 2.0),
+    "secondary_rate_limit": ((403, RATE_LIMITED, None), 2.0),
+    "unexpected_status": ((418, {}, None), 1.0),
+}
+
+
+@pytest.mark.parametrize("stage", STAGES)
+@pytest.mark.parametrize("failure", NO_ANSWER)
+def test_one_unanswered_lookup_is_asked_again(github, stage, failure):
+    if stage == "membership":
+        github.collaborators.clear()
+    answer, wait = NO_ANSWER[failure]
+    github.failures[stage] = iter([answer])
+    assert github.verdict() is (stage != "membership")
+    assert github.calls.count(stage) == 2
+    assert github.clock.waits == [wait]
+    assert not github.unanswered()
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_lookup_that_is_never_answered_stops_after_three_tries(github, stage):
+    if stage == "membership":
+        github.collaborators.clear()
+    github.failures[stage] = repeat((503, {}, None))
+    assert github.verdict() is None
+    assert github.calls.count(stage) == 3
+    assert github.clock.waits == [1.0, 3.0]
+    assert github.unanswered()
+    # The next check starts afresh, and its answer replaces the failure.
+    github.failures.clear()
+    github.verdict()
+    assert not github.unanswered()
+
+
+@pytest.mark.parametrize("stage", ["identity", "head", "author"])
+@pytest.mark.parametrize("status", [401, 404, 410])
+def test_an_answered_lookup_is_never_asked_again(github, stage, status):
+    github.failures[stage] = repeat((status, {}, None))
+    # Neither a collaborator nor an organization member: GitHub said no.
+    assert github.verdict() is (False if (stage, status) == ("author", 404) else None)
+    assert github.calls.count(stage) == 1
+    assert github.clock.waits == []
+    assert not github.unanswered()
+
+
+def test_a_mismatch_is_never_asked_again(github):
+    github.head_sha = "c" * 40
+    assert github.verdict() is None
+    assert github.calls == ["identity"]
+    assert github.clock.waits == [] and not github.unanswered()
+
+
+@pytest.mark.parametrize("headers", [
+    {"Retry-After": "60"}, {"Retry-After": "Tue, 22 Dec 2026 18:00:00 GMT"}, {"X-RateLimit-Remaining": "0"},
+])
+@pytest.mark.parametrize("stage,status", [("identity", 429), ("author", 429), ("author", 403)])
+def test_a_long_rate_limit_is_not_waited_out(github, stage, status, headers):
+    github.failures[stage] = repeat((status, headers, None))
+    assert github.verdict() is None
+    assert github.calls.count(stage) == 1
+    assert github.clock.waits == []
+    assert github.unanswered()
+
+
+def test_all_lookups_of_one_check_share_one_time_limit(github):
+    github.latency = 2.0
+    github.failures["identity"] = iter([(503, {}, None), (503, {}, None)])  # Answers at 2+1+2+3+2 = 10 s.
+    github.failures["head"] = repeat((503, {}, None))
+    assert github.verdict() is None
+    assert github.calls == ["identity"] * 3 + ["head"]
+    assert github.clock.waits == [1.0, 3.0]
+
+
+def test_a_lookup_that_timed_out_is_not_started_again(github):
+    github.latency = forge.GitHubForgeClient()._timeout
+    github.failures["identity"] = repeat("transport")
+    assert github.verdict() is None
+    assert github.calls == ["identity"] and github.clock.waits == []
+
+
+@pytest.mark.asyncio
+async def test_the_event_loop_never_waits_between_tries(github):
+    github.failures["author"] = iter([(503, {}, None), (503, {}, None)])
+    assert github.verdict() is True
+    assert github.calls.count("author") == 3
+    assert github.clock.waits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latency,failure", [(1.0, (503, {}, None)), (0.0, (429, RATE_LIMITED, None))])
+async def test_the_event_loop_does_not_repeat_a_slow_or_limited_lookup(github, latency, failure):
+    github.latency = latency
+    github.failures["identity"] = repeat(failure)
+    assert github.verdict() is None
+    assert github.calls == ["identity"] and github.clock.waits == []
+
+
+def test_a_later_answer_replaces_the_unanswered_check(github):
+    github.failures["identity"] = repeat("transport")
+    assert github.verdict() is None and github.unanswered()
+    github.failures.clear()
+    github.collaborators.clear()
+    assert github.verdict() is False
+    assert not github.unanswered()
+
+
+@pytest.mark.parametrize("stored,unanswered,reason", [
+    (None, True, "github_unreachable"), (None, False, "no_author_trust"), (False, True, "no_author_trust"),
+])
+def test_checkout_refusal_names_the_unanswered_lookup(github, stored, unanswered, reason):
+    scope = github.scope
+    state = github.context.ifc_state
+    state.pr_checkout_author_trust["scope"] = stored
+    if unanswered:
+        github.failures["identity"] = repeat("transport")
+        assert github.verdict() is None
+    assert access_control.pr_checkout_lease_attestation(github.context, scope, None).reason == reason
+
+
+@pytest.fixture
+def pinned(github, monkeypatch):
+    """A pinned review of someone else's PR, issued without a handoff."""
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "reviewer")
+    monkeypatch.setattr(forge, "_scope_binding_misbound", lambda _scope: False)
+    vars(github.scope).update(
+        pinned_review=True, principal="reviewer", head_ref="change", pr_handoff=None, head_repo="acme/repo",
+    )
+    original = github._read
+
+    def same_repository(path):
+        answer = original(path)
+        if isinstance(answer, tuple) and isinstance(answer[2], dict) and "head" in answer[2]:
+            answer[2]["head"]["repo"]["full_name"] = "acme/repo"
+        return answer
+
+    monkeypatch.setattr(github, "_read", same_repository)
+    github.collaborators.add("outsider")
+    return github
+
+
+def test_author_of_a_pinned_review_is_asked_again(pinned):
+    pinned.failures["author"] = iter([(503, {}, None)])
+    assert pinned.verdict() is True
+    assert pinned.calls == ["identity", "author", "author"]
+    pinned.failures["author"] = repeat((503, {}, None))
+    assert pinned.verdict() is None
+    assert pinned.unanswered() == "collaborator_unexpected_status"
+
+
+def test_an_answer_that_does_not_match_ends_the_retries(github, monkeypatch):
+    github.failures["head"] = iter([(503, {}, None), (200, {}, {"sha": "d" * 40})])
+    assert github.verdict() is None
+    assert github.calls == ["identity", "head", "head"]
+    assert not github.unanswered()
+
+
+def test_a_rate_limit_wait_does_not_outlive_its_answer(github):
+    github.failures["author"] = iter([(429, {"Retry-After": "5"}, None), "transport"])
+    assert github.verdict() is True
+    assert github.clock.waits == [5.0, 3.0]
+
+
+def test_silence_about_one_pull_request_says_nothing_about_another(github):
+    github.failures["identity"] = repeat("transport")
+    assert github.verdict() is None
+    other = SimpleNamespace(**vars(github.scope) | {"pr_number": 8})
+    assert forge.pr_trust_verdict(github.context, other, SimpleNamespace()) is None
+    assert github.unanswered()
+    assert access_control.github_trust_unanswered(github.context, "acme/repo", 8) is None
+
+
+@pytest.mark.parametrize("repository,pull_request", [(None, 7), (["acme/repo"], 7), ("acme/repo", [7]), ("acme/repo", "7")])
+def test_malformed_tool_arguments_name_no_pull_request(github, repository, pull_request):
+    github.failures["identity"] = repeat("transport")
+    assert github.verdict() is None and github.unanswered()
+    assert access_control.github_trust_unanswered(github.context, repository, pull_request) is None
+
+
+@pytest.mark.parametrize("pinned_review,unanswered,reason", [
+    (True, True, "github_unreachable"), (True, False, "inactive_lease"), (False, True, "inactive_lease"),
+])
+def test_revoked_lease_names_the_unanswered_lookup(github, pinned_review, unanswered, reason):
+    scope = SimpleNamespace(**vars(github.scope) | {"pinned_review": pinned_review})
+    github.context.ifc_state.pr_checkout_author_trust["scope"] = True
+    if unanswered:
+        github.failures["identity"] = repeat("transport")
+        assert github.verdict() is None
+    lease = SimpleNamespace(scope_id="scope", canonical_repo="acme/repo", pr_number=7, is_active=False)
+    assert access_control.pr_checkout_lease_attestation(github.context, scope, lease).reason == reason
+
+
+@pytest.mark.parametrize("failures,head,reads", [(1, HEAD, 2), (9, None, 3)])
+def test_live_head_read_is_asked_again(github, failures, head, reads):
+    github.failures["identity"] = iter([(503, {}, None)] * failures)
+    assert forge._live_pr_head(github.client, github.scope) == head
+    assert github.calls == ["identity"] * reads

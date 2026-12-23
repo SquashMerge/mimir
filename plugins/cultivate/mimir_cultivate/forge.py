@@ -490,10 +490,12 @@ def bound_diff(diff: str) -> str:
 
 
 class _GitHubRequestError(ForgeError):
-    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None) -> None:
+    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None,
+                 response_headers: Any = None) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
+        self.response_headers = response_headers
 
 
 class _ContentFreeGitHubRequestError(_GitHubRequestError, _ContentFreeForgeError):
@@ -687,6 +689,7 @@ class GitHubForgeClient:
                 ),
                 retryable=retryable,
                 status_code=response.status_code,
+                response_headers=getattr(response, "headers", None),
             )
         if not raw:
             return "" if accept == "application/vnd.github.raw" else None
@@ -3037,9 +3040,61 @@ def _looks_like_change_request(prose: str) -> bool:
 
 
 def _api_pr_read(endpoint: str, token: str) -> tuple[int, Any] | None:
-    from mimir.pollers import _github_api_attestation
+    from mimir.pollers import _github_api_attestation, note_github_read
 
-    return _github_api_attestation(endpoint, token)
+    result = _github_api_attestation(endpoint, token)
+    note_github_read(result)
+    return result
+
+
+# One trust check repeats an unanswered lookup after these waits. All lookups of
+# the check share the time limit, and no try starts after it.
+_LOOKUP_WAITS = (1.0, 3.0)
+_LOOKUP_SECONDS = 10.0
+_LOOP_LOOKUP_SECONDS = 1.0
+_retry_clock, _retry_sleep = _clock.monotonic, _clock.sleep
+
+
+def _ask_github(lookup: Callable[[], Any], started: float) -> Any:
+    """Run a trust lookup, asking again while GitHub gives no answer to it.
+
+    Lease checks on the event loop must not wait: they ask again at once, after quick failures only.
+    """
+    from mimir.pollers import _github_unanswered, github_retry_delay
+
+    for wait in (*_LOOKUP_WAITS, None):
+        _github_unanswered.set(None)
+        result = error = None
+        try:
+            result = lookup()
+        except _GitHubRequestError as exc:
+            error = exc
+            _github_unanswered.set(github_retry_delay(exc.status_code, exc.response_headers))
+        asked, elapsed = _github_unanswered.get(), _retry_clock() - started
+        if asked is None or wait is None:
+            break
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if elapsed + max(wait, asked) >= _LOOKUP_SECONDS:
+                break
+            _retry_sleep(max(wait, asked))
+        else:
+            if asked or elapsed >= _LOOP_LOOKUP_SECONDS:
+                break
+    if error is not None:
+        raise error
+    return result
+
+
+def _note_unanswered(context: AuthContext, scope: RepoPRActionScope) -> None:
+    """Remember for the rest of the turn that GitHub did not answer about this PR."""
+    from mimir.pollers import _github_unanswered, bounded_github_author_cause, github_author_trust_cause
+
+    if _github_unanswered.get() is not None and context.ifc_state is not None:
+        context.ifc_state.pr_trust_unanswered[scope.canonical_repo.casefold(), scope.pr_number] = (
+            bounded_github_author_cause(github_author_trust_cause())
+        )
 
 
 def _pr_object(value: Any) -> dict:
@@ -5310,6 +5365,19 @@ def _author_verdict(
 def pr_trust_verdict(
     context: AuthContext, scope: RepoPRActionScope, client: Any,
 ) -> bool | None:
+    """Return the PR's trust verdict, or None when it could not be established."""
+    from mimir.pollers import _github_author_trust_cause, _github_unanswered
+
+    _github_unanswered.set(None)
+    _github_author_trust_cause.set(None)
+    verdict = _read_pr_trust(context, scope, client, _retry_clock())
+    _note_unanswered(context, scope)
+    return verdict
+
+
+def _read_pr_trust(
+    context: AuthContext, scope: RepoPRActionScope, client: Any, started: float,
+) -> bool | None:
     """Attest the last contributor from pinned, identity-only GitHub facts.
 
     The event actor and unsigned commit email are never evidence of authorship.
@@ -5349,8 +5417,9 @@ def pr_trust_verdict(
     read_snapshot = getattr(client, "get_pull_request_identity", None)
     if not callable(read_snapshot):
         return unresolved("pr_identity_reader_missing")
+    context.ifc_state.pr_trust_unanswered.pop((scope.canonical_repo.casefold(), scope.pr_number), None)
     try:
-        metadata = read_snapshot(scope.canonical_repo, scope.pr_number)
+        metadata = _ask_github(lambda: read_snapshot(scope.canonical_repo, scope.pr_number), started)
     except ForgeError as exc:
         return lookup_failed("pr_identity", exc)
     for field, expected, cause in (
@@ -5378,14 +5447,16 @@ def pr_trust_verdict(
         ):
             return unresolved("pr_identity_unavailable")
         if scope.pr_handoff is not None:
-            verdict = _live_handoff(scope, getattr(client, "_token", os.environ.get("GITHUB_TOKEN", "")))
+            token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
+            verdict = _ask_github(lambda: _live_handoff(scope, token), started)
             if verdict is False:
                 invalidate_pinned_review(context, scope)
             return verdict
         if scope.pull_request_author.casefold() != scope.principal.casefold():
             attest = getattr(client, "author_is_trusted", None)
+            author = scope.canonical_repo, scope.pull_request_author
             try:
-                verdict = attest(scope.canonical_repo, scope.pull_request_author) if callable(attest) else None
+                verdict = _ask_github(lambda: attest(*author), started) if callable(attest) else None
             except ForgeError as exc:
                 return lookup_failed("contributor_trust", exc)
             if verdict is not True:
@@ -5397,7 +5468,7 @@ def pr_trust_verdict(
     if not callable(lookup):
         return unresolved("head_identity_reader_missing")
     try:
-        head = lookup(scope)
+        head = _ask_github(lambda: lookup(scope), started)
     except ForgeError as exc:
         return lookup_failed("head_identity", exc)
     if head is None or not isinstance(head, tuple) or len(head) != 2 or type(head[0]) is not bool:
@@ -5409,7 +5480,9 @@ def pr_trust_verdict(
     if not isinstance(contributor, str) or not contributor:
         return unresolved("head_committer_unavailable")
     try:
-        verdict = _author_verdict(context, scope.canonical_repo, contributor, client, live=scope.pinned_review)
+        verdict = _ask_github(lambda: _author_verdict(
+            context, scope.canonical_repo, contributor, client, live=scope.pinned_review,
+        ), started)
     except ForgeError as exc:
         return lookup_failed("contributor_trust", exc)
     if verdict is None and github_author_trust_cause() is None:
@@ -5445,7 +5518,7 @@ def _live_pr_head(client: Any, scope: RepoPRActionScope) -> str | None:
     if not callable(read_snapshot):
         return None
     try:
-        identity = read_snapshot(scope.canonical_repo, scope.pr_number)
+        identity = _ask_github(lambda: read_snapshot(scope.canonical_repo, scope.pr_number), _retry_clock())
     except ForgeError:
         return None
     head = getattr(identity, "head_sha", None)
@@ -5456,11 +5529,14 @@ def _pinned_review_result_refusal(
     context: AuthContext, scope: RepoPRActionScope, client: ForgeClient,
 ) -> str | None:
     """Require an exact open PR observation after the live authority checks."""
+    from mimir.access_control import github_trust_unanswered
     from .repository import invalidate_pinned_review
 
     if pr_trust_verdict(context, scope, client) is True:
         token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
-        observed = _read_live_remediation_pr(scope.canonical_repo, scope.pr_number, token)
+        target = scope.canonical_repo, scope.pr_number, token
+        observed = _ask_github(lambda: _read_live_remediation_pr(*target), _retry_clock())
+        _note_unanswered(context, scope)
         head = observed[0].head if observed is not None else None
         if (
             scope.pull_request_author is not None
@@ -5473,8 +5549,11 @@ def _pinned_review_result_refusal(
             return None
         live_head = head.head_sha if head is not None else None
     else:
-        live_head = _live_pr_head(client, scope)
+        unanswered = github_trust_unanswered(context, scope.canonical_repo, scope.pr_number)
+        live_head = _live_pr_head(client, scope) if unanswered is None else None
     invalidate_pinned_review(context, scope)
+    if github_trust_unanswered(context, scope.canonical_repo, scope.pr_number) is not None:
+        return "GitHub could not be reached to confirm review authority"
     return ("head moved" if live_head is not None and live_head != scope.observed_head_sha
             else "review authority revoked or unavailable")
 

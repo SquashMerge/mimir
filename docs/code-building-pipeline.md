@@ -421,6 +421,24 @@ the poller reconciles and retries a failed/missing review turn up to three times
 then emits a `pr_review_request_gave_up` signal for operator attention. A review
 already submitted at the current head satisfies a later duplicate request.
 
+Before and during a review, Mimir asks GitHub who last changed the PR. When GitHub
+does not answer (a connection error, 5xx, 429, 403 or an unexpected status), the
+check asks again up to twice, after 1 and 3 seconds, or after the short wait GitHub
+names. No try starts more than 10 seconds after the check began. Answers such as 404
+are never asked again. If GitHub still does not answer:
+
+- **Before the turn starts,** the turn does not start and the poller offers the
+  review again. It stops after its limit for infrastructure failures and then
+  emits `pr_review_request_gave_up`. A CI follow-up, or feedback the poller has
+  already acknowledged, is not offered again, so the operator is told at once.
+- **During the turn,** the action is refused with `github_unreachable` and the
+  turn is not run again, because it may already have commented.
+  `pr_review_github_unreachable_gave_up` tells the operator once that the review
+  may need to be requested again.
+
+Repairs of Mimir's own PRs are the exception: their delivery queue keeps offering
+them up to its own limit, and reports that limit, in both cases.
+
 Review and remediation turns use typed `repo_*` and `pr_*` tools under a
 server-issued immutable PR action scope and its active checkout lease. Repository,
 PR, observed head/base, allowed actions, and publication destination are bound by

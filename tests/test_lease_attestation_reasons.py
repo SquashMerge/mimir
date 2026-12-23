@@ -127,6 +127,7 @@ def test_verified_lease_base_relation_requires_policy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case,reason", [
     ("trust", "no_author_trust"),
+    ("github", "github_unreachable"),
     ("lease", "scope_lease_mismatch"),
     ("scope", "scope_lease_mismatch"),
     ("repo", "scope_lease_mismatch"),
@@ -153,6 +154,9 @@ def test_lease_verdict_branch(attested, monkeypatch, case, reason):
     auth, scope, lease = attested
     if case == "trust":
         auth.ifc_state.pr_checkout_author_trust.clear()
+    elif case == "github":
+        auth.ifc_state.pr_checkout_author_trust.clear()
+        auth.ifc_state.pr_trust_unanswered[scope.canonical_repo.casefold(), scope.pr_number] = "collaborator_timeout"
     elif case == "lease":
         lease = None
     elif case == "scope":

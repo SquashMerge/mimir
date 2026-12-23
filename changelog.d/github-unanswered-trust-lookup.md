@@ -1,0 +1,1 @@
+- Ask GitHub again, briefly, when it does not answer the check of who changed a pull request, instead of treating the failure as "not trusted". If it still does not answer, a review that has not started is offered again on a later poll; one that has started reports `github_unreachable` and tells the operator once that the review may need to be requested again.
