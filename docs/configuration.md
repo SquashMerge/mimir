@@ -11,7 +11,8 @@ external process.
 [`.env.example`](../.env.example) is a copy-paste starter that covers the common
 ones; this file is the exhaustive reference.
 
-**Not included** (owned/documented elsewhere, and on the test's allowlist):
+**Not included** (owned/documented elsewhere; those that core reads are on the
+test's allowlist):
 standard OS vars (`HOME`); environment injected by the harness into poller/tool
 subprocesses (`STATE_DIR`, `POLLER_NAME`, `ROOT_DIR`); and locators for external
 CLIs mimir shells out to, defined by those tools (`CODEX_HOME`,
