@@ -27,7 +27,10 @@ from tests.test_agent_system_prompt_refresh import _make_agent  # noqa: E402
 
 
 @pytest.fixture
-def agent(claude, tmp_path, monkeypatch):  # noqa: F811
+def agent(claude, tmp_path, monkeypatch, request):  # noqa: F811
+    # Not what the suite runs with: a plugin has requirements of its own.
+    monkeypatch.delenv("MIMIR_PLUGINS", raising=False)
+    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", getattr(request, "param", "0"))
     made = _make_agent(tmp_path, monkeypatch)
     made._session_manager = _FakeSessionManager()
     made._identity_resolver = _resolver(made._config.home, """people:
@@ -183,9 +186,8 @@ async def test_turns_and_sub_agents_see_their_own_context(agent, claude):  # noq
     assert [event["processes"] for event in events(agent, "claude_code_turn")] == [2]
 
 
-async def test_an_enforced_admin_can_send_a_message(claude, tmp_path, monkeypatch, request):  # noqa: F811
-    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
-    agent = request.getfixturevalue("agent")
+@pytest.mark.parametrize("agent", ["1"], indirect=True)
+async def test_an_enforced_admin_can_send_a_message(agent, claude, monkeypatch):  # noqa: F811
     from mimir.tools import registry
 
     channels = _RecordingChannels()
