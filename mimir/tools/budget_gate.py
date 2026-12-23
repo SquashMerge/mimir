@@ -66,6 +66,7 @@ import yaml
 
 from ..env import env_bool
 from ..event_logger import emit_event_background as _emit_event_sync
+from ..github_checks import github_trust_unanswered
 from ..models import AuthContext, InformationFlowLabels, InformationFlowState
 from ..plugins.core import policy_membership, scoped_policy_call, selected_policy_registry
 from ..redaction import redact_text
@@ -3653,6 +3654,17 @@ def _prepare_tool_call_review(
     return _ToolCallReview(request, tool_name, auth_context, arguments)
 
 
+def _name_unanswered_github(refusal: str, call: _ToolCallReview | _PreparedToolCall) -> str:
+    """Name GitHub when a PR tool was refused because the check of who changed the PR met silence."""
+    target = call.arguments if isinstance(call.arguments, Mapping) else {}
+    checked = ("scoped PR ", "(repo_pr_grant_denied).", "exact PR review refused", " withheld: ",
+               "[inactive_checkout]", "(github_unreachable)", f"#pull/{target.get('pull_request')}@")
+    if (refusal != "scoped PR checkout grant already used" and any(text in refusal for text in checked)
+            and github_trust_unanswered(call.auth_context, target.get("repository"), target.get("pull_request"))):
+        return f"GitHub could not be reached to confirm who changed this pull request.\n{refusal}"
+    return refusal
+
+
 def _tool_call_refusal(
     call: _ToolCallReview,
     refusal: str,
@@ -3671,7 +3683,7 @@ def _tool_call_refusal(
     if name == "shell_exec" and call.tool_name == "bash_async" and refusal.startswith("bash_async "):
         refusal = "shell_exec (async mode) " + refusal.removeprefix("bash_async ")
     return ToolMessage(
-        content=refusal, tool_call_id=_tool_call_id(call.request),
+        content=_name_unanswered_github(refusal, call), tool_call_id=_tool_call_id(call.request),
         name=name, status="error", id=None,
     )
 
@@ -4295,7 +4307,7 @@ def _finish_tool_exception(
         emit_kwargs["denied"] = True
     _emit_tool_call_sync(call.tool_name, **emit_kwargs)
     if is_tool_refusal:
-        return _tool_refusal_message(call.request, exc)
+        return _tool_refusal_message(call.request, ToolException(_name_unanswered_github(str(exc), call)))
     return None
 
 

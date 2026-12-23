@@ -127,6 +127,7 @@ def test_verified_lease_base_relation_requires_policy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case,reason", [
     ("trust", "no_author_trust"),
+    ("github", "github_unreachable"),
     ("lease", "scope_lease_mismatch"),
     ("scope", "scope_lease_mismatch"),
     ("repo", "scope_lease_mismatch"),
@@ -153,6 +154,9 @@ def test_lease_verdict_branch(attested, monkeypatch, case, reason):
     auth, scope, lease = attested
     if case == "trust":
         auth.ifc_state.pr_checkout_author_trust.clear()
+    elif case == "github":
+        auth.ifc_state.pr_checkout_author_trust.clear()
+        auth.ifc_state.pr_trust_unanswered[scope.canonical_repo.casefold(), scope.pr_number] = "collaborator_timeout"
     elif case == "lease":
         lease = None
     elif case == "scope":
@@ -213,6 +217,17 @@ def test_lease_verdict_branch(attested, monkeypatch, case, reason):
     result = ac.pr_checkout_lease_attestation(auth, scope, lease)
     assert result == ac.LeaseAttestation(False, reason)
     assert not ac._attested_pr_checkout_lease(auth, scope, lease)
+
+
+@pytest.mark.parametrize("silent,reason", [(True, "github_unreachable"), (False, "review_state_mismatch")])
+def test_pinned_lease_detached_during_its_check(attested, silent, reason):
+    """Each read of this lease asks GitHub, whose silence detaches it at any step."""
+    auth, scope, lease = attested
+    object.__setattr__(scope, "pinned_review", True)
+    if silent:
+        auth.ifc_state.pr_trust_unanswered[scope.canonical_repo.casefold(), scope.pr_number] = "http_503"
+    object.__setattr__(auth.repo_review_state, "checkout_lease", None)
+    assert ac.pr_checkout_lease_attestation(auth, scope, lease).reason == reason
 
 
 @pytest.mark.parametrize("case,reason", [
