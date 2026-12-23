@@ -1,0 +1,1 @@
+- **CI verify names the right reason** — `scripts/ci_verify.sh` no longer reports "no required checks started" when its overall deadline passes after checks have started; it reports "deadline reached".

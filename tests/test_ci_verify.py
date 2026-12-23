@@ -276,9 +276,9 @@ def test_missing_success_reaches_own_deadline(ci: FakeCI, variant: str) -> None:
     ci.assert_cleanup()
 
 
-@pytest.mark.parametrize("budget", range(13, 31))
+@pytest.mark.parametrize("budget", range(130, 310, 10))
 def test_deadline_after_a_check_was_seen_is_always_named(ci: FakeCI, budget: int) -> None:
-    """The clock moves one second per read, so that time runs out between any two reads."""
+    """The clock moves ten seconds per read, so that time runs out between any two reads."""
     checks = green_checks()
     checks[-1].update(status="queued", conclusion=None)
     (ci.path / "sitecustomize.py").write_text(
@@ -286,7 +286,7 @@ def test_deadline_after_a_check_was_seen_is_always_named(ci: FakeCI, budget: int
         "real, ticks = time.monotonic, itertools.count()\n"
         "def monotonic():\n"
         "    own = sys._getframe(1).f_globals.get('__name__') == '__main__'\n"
-        "    return float(next(ticks)) if own else real()\n"
+        "    return 10.0 * next(ticks) if own else real()\n"
         "time.monotonic = monotonic\n"
     )
     ci.env.update(PYTHONPATH=str(ci.path), CI_VERIFY_TIMEOUT_SECONDS=str(budget),
