@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import json
+import os
 import sys
+from contextlib import nullcontext, suppress
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
-from mimir import poller_recovery, pollers
+from mimir import github_checks, github_identity, poller_recovery, pollers
 from mimir.feedback import _render_event_line, classify
 from mimir.models import AgentEvent
 from mimir.plugins.core import policy_scope
-from mimir_cultivate import forge, repository
+from mimir.repo_test_jobs import RepoTestCompletion
+from mimir_cultivate import ci, forge, repository
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
 _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tests"
 sys.path.insert(0, str(_POLLER_TESTS))
 
 from test_github_poller_own_feedback import (  # noqa: E402
-    BOT, PR_URL, REPO, _review_tool, fork_review, poller, review_only_changes,  # noqa: F401
+    _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _ci_job, _review_tool, fork_review, poller,  # noqa: F401
+    review_only_changes,  # noqa: F401
 )
 
 TARGET = {"repository": REPO, "pull_request": 372}
@@ -33,14 +40,71 @@ def real_base_tip_read():
     """The imported fixture reads the base tip from the offline provider."""
 
 
+def _offline_transport(api, monkeypatch):
+    """Put the offline provider below the two functions every read goes through."""
+    provider = forge._client_for_repository(REPO)._request
+    api.reads, api.waits, api.waits_under_lock, api.waits_on_loop = [], [], [], []
+    api.silent, api.no_answer = lambda number, endpoint: False, 503
+    api.while_waiting, api.elapsed = lambda: None, 0.0
+
+    def read(endpoint, authorization, **kwargs):
+        api.reads.append(endpoint)
+        if api.silent(len(api.reads), endpoint):
+            return api.no_answer, None
+        return api.http(endpoint, authorization.removeprefix("Bearer "), **kwargs)
+
+    def urlopen(request, *, timeout):
+        body = json.loads(request.data) if request.data else None
+        status, payload = read(
+            request.full_url.removeprefix("https://api.github.com/"), request.get_header("Authorization"), body=body,
+        )
+        raw = json.dumps(payload).encode() if payload is not None else b""
+        if status >= 400:
+            raise pollers.urllib.error.HTTPError(request.full_url, status, "refused", {}, BytesIO(raw))
+        return nullcontext(SimpleNamespace(status=status, read=lambda: raw))
+
+    def request(method, url, *, headers, json, **_):
+        endpoint = url.removeprefix("https://api.github.com")
+        if method == "GET":
+            status, payload = read(endpoint.lstrip("/"), headers["Authorization"], accept=headers["Accept"])
+        else:
+            status, payload = 200, provider(method, endpoint, body=json)
+        text = isinstance(payload, str)
+        raw = payload if text else globals()["json"].dumps(payload)
+        return SimpleNamespace(
+            status_code=status, headers={"Content-Type": "text/plain" if text else "application/json"},
+            close=lambda: None, iter_content=lambda chunk_size: [raw.encode()],
+        )
+
+    def sleep(seconds):
+        api.waits.append(seconds)
+        api.while_waiting()
+        with suppress(RuntimeError):
+            api.waits_on_loop.append(asyncio.get_running_loop())
+        root = os.open(os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"], os.O_RDONLY)
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            api.waits_under_lock.append(len(api.reads))
+        finally:
+            os.close(root)
+
+    client = forge.GitHubForgeClient(token="offline-provider-token", session=SimpleNamespace(request=request))
+    monkeypatch.setattr(client, "is_pull_request_queued", MethodType(_READ_MERGE_QUEUE, client))
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    monkeypatch.setattr(pollers, "_github_api_attestation", _READ_GITHUB)
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(github_checks, "_sleep", sleep)
+    monkeypatch.setattr(github_checks, "_clock", lambda: api.elapsed)  # A slow host is not a slow GitHub.
+
+
 @pytest.fixture
 def turn(fork_review, monkeypatch, tmp_path):  # noqa: F811
     """Deliver one event to the real agent, with a model that calls PR tools."""
     from tests.test_agent import _build_agent, _FakeAgent
 
     api = fork_review
-    api.waits = []
-    monkeypatch.setattr(forge, "_retry_sleep", api.waits.append, raising=False)
+    _offline_transport(api, monkeypatch)
     api.tools = [("repo_status", TARGET)]
     api.results = []
     api.before_tools = lambda: None
@@ -71,7 +135,10 @@ def turn(fork_review, monkeypatch, tmp_path):  # noqa: F811
     api.events = lambda *kinds: [
         event for event in map(json.loads, api.events_path.read_text().splitlines()) if event["type"] in kinds
     ]
-    return api
+    monkeypatch.setattr(github_identity, "_verified_identity", (
+        BOT, github_identity.credential_fingerprint(api.config.env["GITHUB_TOKEN"])))
+    yield api
+    assert not api.waits_under_lock  # Every other checkout would fail meanwhile.
 
 
 def review_request(api):
@@ -96,24 +163,26 @@ def review_request(api):
     }
 
 
-class AnswersAfterOneFailure(set):
-    """Logins whose next lookup fails, and whose later lookups are answered."""
-
-    def __contains__(self, login):
-        failing = super().__contains__(login)
-        self.discard(login)
-        return failing
-
-
 # Whose collaborator lookup decides the trust of each kind of delivery.
 DECIDES = {"feedback": "collaborator", "request": "outside-author"}
 
 
-async def deliver(api, kind):
+async def deliver(api, kind, monkeypatch=None):
     if kind == "feedback":
         await api.fire()
         api.now += 10
         event, _ = await api.fire(api.feedback(tag=True)[0])
+    elif kind == "ci":
+        api.pr["user"]["login"], api.pr["head"]["repo"]["full_name"] = BOT, REPO
+        monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+        monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (b"FAILED tests/test_input.py::test_input\n", ""))
+        api.checks = [_ci_job(api)]
+        event, _ = await api.fire({
+            "event_type": "pr_ci_failure", "repo": REPO, "number": 372, "url": PR_URL, "author": BOT,
+            "prompt": "A check failed", "head_sha": api.head, "head_repo": REPO, "head_remote": "origin",
+            "head_ref": api.pr["head"]["ref"], "base_ref": "main", "base_sha": api.alternate,
+            "source_version": forge.remediation_check_version(api.checks),
+        })
     else:
         event, _ = await api.fire(review_request(api))
     return event
@@ -127,20 +196,89 @@ async def poll_again(api, event):
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", DECIDES)
-async def test_checkout_before_the_turn_survives_one_unanswered_lookup(turn, kind):
-    event = await deliver(turn, kind)
-    turn.unavailable = AnswersAfterOneFailure({DECIDES[kind]})
-    await turn.run(event)
-    assert turn.waits == [1.0]
-    [prompt] = turn.model.invocations
-    assert "already checked out this PR" in prompt
-    [result] = turn.results
-    assert result.status == "success", result.content
+# The tools each kind of turn calls, and the number of its reads that the sweep covers: all
+# before the turn and those of the first call. Raise the number when a check gains a read.
+SWEPT = {
+    "request": (["pr_metadata", "pr_comments", "repo_status"], 8),
+    "feedback": (["pr_comments", "repo_checkout", "repo_status", "pr_diff"], 60),
+    "ci": (["repo_status", "pr_diff", "pr_comment"], 39),
+}
+
+
+async def _run_swept(turn, monkeypatch, kind, silent):
+    event = await deliver(turn, kind, monkeypatch)
+    turn.tools = [(tool, TARGET | ({"body": "hello"} if tool == "pr_comment" else {})) for tool in SWEPT[kind][0]]
+    turn.reads.clear()
+    turn.waits.clear()
+    turn.silent = silent
+    try:
+        await turn.run(event)
+    except (RuntimeError, repository.LeaseAttestationRefusal) as raised:
+        assert not turn.model.invocations, raised
+    assert not turn.waits_on_loop
     [outcome] = turn.events("turn_completed", "turn_failed")
-    assert outcome["type"] == "turn_completed" and "github_unreachable" not in outcome
+    return event, outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", range(4))
+@pytest.mark.parametrize("kind", SWEPT)
+async def test_short_silences_change_nothing(turn, monkeypatch, kind, offset):
+    """With the four offsets, every single read fails once and is answered when asked again."""
+    asked = failed = 0
+
+    def silent(_number, _endpoint):
+        nonlocal asked, failed
+        asked += not failed
+        failed = not failed and asked % 4 == offset
+        return failed
+
+    _, outcome = await _run_swept(turn, monkeypatch, kind, silent)
+    assert len(turn.reads) > asked >= SWEPT[kind][1]
+    assert [result.content for result in turn.results if result.status != "success"] == []
+    assert len(turn.results) == len(turn.tools)
+    assert (outcome["type"], outcome["attempt_disposition"]) == ("turn_completed", "charge")
+    assert "github_unreachable" not in outcome
     assert not turn.events(NOTICE, "pr_checkout_lease_attestation_refused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,first", [("request", 1), ("request", 4), ("feedback", 1), ("ci", 1)])
+async def test_a_read_that_may_wait_survives_two_failures(turn, monkeypatch, kind, first):
+    """Before the turn, and in a PR tool: the fourth read of a requested review."""
+    _, outcome = await _run_swept(turn, monkeypatch, kind, lambda number, _endpoint: number in {first, first + 1})
+    assert turn.waits == [1.0, 3.0]
+    assert outcome["attempt_disposition"] == "charge"
+    assert {result.status for result in turn.results} == {"success"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,first", [(kind, n + 1) for kind, (_, reads) in SWEPT.items() for n in range(reads)])
+async def test_silence_from_any_read_on_is_named_and_never_starts_a_second_turn(turn, monkeypatch, kind, first):
+    event, outcome = await _run_swept(turn, monkeypatch, kind, lambda number, _endpoint: number >= first)
+    assert len(turn.reads) >= first
+    started = len(turn.model.invocations)
+    refused = [result.content for result in turn.results if result.status != "success"]
+    said = json.dumps([outcome, refused, turn.events("pr_checkout_lease_attestation_refused")])
+    for wrong in ("no_author_trust", "head moved", "not trusted", "remediate"):
+        assert wrong not in said
+    if started:
+        assert started == 1 and refused
+        for refusal in refused:
+            # Reading the comments themselves is no check of who changed the PR.
+            assert "GitHub could not be reached" in refusal or refusal == "forge request failed (HTTP 503, retryable)"
+    else:
+        assert outcome["error"].endswith("GitHub could not be reached (http_503)"), outcome["error"]
+        assert outcome["phase"] == "pre_model_loop" and "github_unreachable" not in outcome
+    checked = not started or any("GitHub could not be reached" in refusal for refusal in refused)
+    assert outcome.get("github_unreachable", False) is bool(started and checked)
+    # A request comes back by itself until its turn starts; a repair, until its queue gives up.
+    told = checked and (kind == "feedback" or kind == "request" and started)
+    assert [notice["cause"] for notice in turn.events(NOTICE)] == ["http_503"] * told
+    # Only a request whose turn never started, or merely failed to read a comment, is still open.
+    await poll_again(turn, event)
+    waiting = poller_recovery._load_state(turn.persist)["inflight"]
+    assert bool(waiting) is (kind == "request" and not (started and checked))
 
 
 @pytest.mark.asyncio
@@ -149,7 +287,7 @@ async def test_turn_does_not_start_while_github_is_silent(turn, kind):
     event = await deliver(turn, kind)
     turn.unavailable.add(DECIDES[kind])
     pollers._github_author_trust_cause.set("membership_timeout")  # Left by an earlier check.
-    with pytest.raises(RuntimeError, match="GitHub could not be reached"):
+    with pytest.raises(RuntimeError, match="github_unreachable"):
         await turn.run(event)
     assert turn.model.invocations == []
     assert turn.waits == [1.0, 3.0]
@@ -160,11 +298,9 @@ async def test_turn_does_not_start_while_github_is_silent(turn, kind):
         "turn_failed", "pre_model_loop", 0, "charge",
     )
     assert "github_unreachable" not in outcome
-    causes = {"feedback": "author_unresolved", "request": "collaborator_unexpected_status"}
+    assert outcome["error"].endswith("GitHub could not be reached (http_503)"), outcome["error"]
     assert {(refusal["reason"], refusal["cause"])
-            for refusal in turn.events("pr_checkout_lease_attestation_refused")} == {
-        ("github_unreachable", causes[kind]),
-    }
+            for refusal in turn.events("pr_checkout_lease_attestation_refused")} == {("github_unreachable", "http_503")}
     # Feedback already acknowledged has no queue left to bring it back.
     assert [notice["turn_started"] for notice in turn.events(NOTICE)] == ([False] if kind == "feedback" else [])
 
@@ -186,40 +322,6 @@ async def test_unstarted_review_is_offered_again_and_then_runs(turn, monkeypatch
     again, _ = await turn.fire(event.extra["items"][0] | {"prompt": "Please review PR #372"})
     await turn.run(again)
     assert len(turn.model.invocations) == 1 and turn.results[0].status == "success"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind,tool", [
-    ("feedback", "repo_status"), ("feedback", "repo_checkout"), ("request", "pr_metadata"),
-])
-async def test_action_during_the_turn_survives_one_unanswered_lookup(turn, monkeypatch, kind, tool):
-    event = await deliver(turn, kind)
-    turn.tools = [(tool, TARGET)]
-
-    def one_failure():
-        turn.unavailable = AnswersAfterOneFailure({DECIDES[kind]})
-
-    if kind == "request":
-        # An ordinary review rereads the PR itself; its author is already known.
-        read = turn.http
-        failures = iter([(503, None)])
-
-        def one_failure():
-            monkeypatch.setattr(forge._client_for_repository(REPO), "_request", failing_request)
-
-        def failing_request(method, endpoint, **kwargs):
-            status, payload = next(failures, None) or read(endpoint.lstrip("/"), "offline-provider-token")
-            if status >= 400:
-                raise forge._GitHubRequestError("fixture", retryable=True, status_code=status)
-            return payload
-
-    turn.before_tools = one_failure
-    await turn.run(event)
-    [result] = turn.results
-    assert result.status == "success", result.content
-    [outcome] = turn.events("turn_completed", "turn_failed")
-    assert outcome["attempt_disposition"] == "charge" and "github_unreachable" not in outcome
-    assert not turn.events(NOTICE)
 
 
 @pytest.mark.asyncio
@@ -309,9 +411,6 @@ async def test_repeated_checkout_names_github_and_not_the_lease_it_revoked(turn)
         with pytest.raises(repository.LeaseAttestationRefusal) as refused:
             repository.repo_checkout.func(REPO, 372, runtime=SimpleNamespace(context=context))
         assert refused.value.reason == "github_unreachable"
-        assert repository.checkout_scoped_pr(
-            REPO, 372, SimpleNamespace(context=context, pre_turn_checkout=True),
-        ) == {"status": "attestation_refused", "reason": "github_unreachable"}
 
 
 @pytest.mark.asyncio
@@ -329,16 +428,14 @@ async def test_result_of_a_pinned_review_is_withheld_only_while_github_is_silent
         turn.unavailable.add("collaborator")
         monkeypatch.setattr(forge, "_live_pr_head", lambda *_: pytest.fail("asked again after no answer"))
     else:
-        monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
-        answers = iter([(503, None)] * failures)
-        monkeypatch.setattr(pollers, "_github_api_attestation", lambda endpoint, token: (
-            next(answers, None) or turn.http(endpoint, token)
-        ))
-    turn.calls.clear()
+        monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_, **__: True)
+        turn.silent = lambda number, endpoint: number <= failures
+    turn.reads.clear()
     client = forge._client_for_repository(REPO)
     assert forge._pinned_review_result_refusal(context, scope, client) == refusal
     if reads:
-        assert failures - len(list(answers)) + turn.calls.count(f"repos/{REPO}/pulls/372") == reads
+        assert turn.reads == [f"repos/{REPO}/pulls/372"] * reads
+    assert turn.waits == ([1.0, 3.0] if refusal else [1.0])
     assert bool(context.ifc_state.pr_trust_unanswered) is (refusal is not None)
 
 
@@ -379,3 +476,178 @@ def test_operator_is_told_only_when_no_queue_brings_the_delivery_back(scope, ite
     event = SimpleNamespace(repo_pr_action_scope=scope, extra={"items": items})
     assert pollers.github_delivery_returns(event, started=False) is before
     assert pollers.github_delivery_returns(event, started=True) is after
+
+
+@pytest.mark.asyncio
+async def test_the_handoff_lookup_shares_the_time_limit_of_its_check(turn):
+    event = await deliver(turn, "feedback")
+    turn.reads.clear()
+
+    def silent(number, _endpoint):
+        turn.elapsed += 3.0 * (number % 2)  # Each read fails once, after three seconds.
+        return number % 2
+
+    turn.silent = silent
+    with pytest.raises(RuntimeError):
+        await turn.run(event)
+    assert turn.waits == [1.0, 1.0] and turn.model.invocations == []
+    assert turn.reads == [f"repos/{REPO}/pulls/372"] * 4 + [f"repos/{REPO}/issues/comments/101"]
+
+
+def _revoke_recorded_handoff(api):
+    store = api.control / "verified-handoffs-v1.json"
+    recorded = json.loads(store.read_text())
+    for record in recorded["records"][f"{REPO}#372"].values():
+        record["revoked"] = True
+    store.write_text(json.dumps(recorded))
+
+
+def _expire_handoff(api):
+    api.while_waiting = lambda: setattr(api, "now", api.now + 10**6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("definite,waits", [(_revoke_recorded_handoff, []), (_expire_handoff, [1.0, 3.0])])
+async def test_a_recorded_no_ends_the_check_although_github_is_silent(turn, definite, waits):
+    context = turn.authorize(await deliver(turn, "feedback"))
+    definite(turn)
+    turn.silent = lambda _number, endpoint: "/collaborators/" in endpoint
+    scope, client = context.repo_review_state.action_scope, forge._client_for_repository(REPO)
+    assert forge.pr_trust_verdict(context, scope, client, wait=True) is False
+    assert turn.waits == waits
+    assert not context.ifc_state.pr_trust_unanswered
+
+
+REVIEW = "pr_submit_review", {**TARGET, "verdict": "comment", "body": "The full review"}
+
+
+@pytest.fixture
+def posted(turn, monkeypatch):
+    """The reviews that were submitted."""
+    bodies = []
+    fields = dict.fromkeys(forge.ReviewProjection.__dataclass_fields__, "")
+    monkeypatch.setattr(forge._client_for_repository(REPO), "submit_review", lambda _scope, _verdict, body: (
+        bodies.append(body) or forge.ReviewProjection(**fields | {"body": body})
+    ))
+    return bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", DECIDES)
+async def test_a_review_is_submitted_once_when_github_answers_again(turn, posted, kind):
+    event = await deliver(turn, kind)
+    turn.tools = [REVIEW]
+    turn.before_tools = lambda: turn.reads.clear() or setattr(turn, "silent", lambda number, _endpoint: number % 2)
+    await turn.run(event)
+    assert turn.results[0].status == "success", turn.results[0].content
+    assert posted == ["The full review"] and 1.0 in turn.waits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,reason", [("feedback", "GitHub could not be reached"), ("request", "HTTP 503")])
+async def test_a_review_is_not_submitted_while_github_stays_silent(turn, posted, kind, reason):
+    event = await deliver(turn, kind)
+    turn.tools = [REVIEW]
+    turn.before_tools = lambda: setattr(turn, "silent", lambda *_: True)
+    await turn.run(event)
+    assert posted == [] and reason in turn.results[0].content
+    assert turn.waits == [1.0, 3.0] and len(turn.events(NOTICE)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("review_at,notices", [(1, 0), (0, 1)])
+async def test_only_silence_after_the_posted_review_sends_the_notice(turn, posted, review_at, notices):
+    event = await deliver(turn, "request")
+    turn.tools = [("pr_metadata", TARGET)]
+    turn.tools.insert(review_at, REVIEW)
+    turn.silent = lambda *_: turn.model.invocations and turn.tools[len(turn.results)] is not REVIEW
+    await turn.run(event)
+    assert posted == ["The full review"]
+    assert turn.results[review_at].status == "success" and turn.results[not review_at].status == "error"
+    assert len(turn.events(NOTICE)) == notices
+
+
+def _test_result(event, queueing, content):
+    """The event that brings a finished test job back after its turn has ended."""
+    completion = RepoTestCompletion(None, REPO, 372, queueing.repo_review_state.action_scope.observed_head_sha,
+                                    "completed", False)
+    return AgentEvent(
+        trigger="repo_test_complete", channel_id=event.channel_id, source="system", content=content,
+        extra={"job_id": "rt_1", "status": "completed", "starting_turn_id": "t", "_repo_test_completion": completion},
+        ifc_labels=queueing.ifc_labels, continuation_auth_context=queueing,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers_again", [True, False])
+async def test_a_test_result_withheld_after_its_turn_sends_one_notice(turn, answers_again):
+    event = await deliver(turn, "feedback")
+    await turn.run(event)
+    queueing = turn.context
+    scope = queueing.repo_review_state.action_scope
+    assert turn.results[0].status == "success" and not turn.events(NOTICE)
+    turn.silent, turn.no_answer = lambda *_: True, 403
+    with policy_scope(turn.policy):
+        withheld = forge._pinned_review_result_refusal(queueing, scope, forge._client_for_repository(REPO))
+    assert withheld == "GitHub could not be reached to confirm review authority"
+    if answers_again:
+        turn.silent = lambda *_: False
+    await turn.run(_test_result(event, queueing, withheld))
+    [notice] = turn.events(NOTICE)
+    assert notice["cause"] == "http_403"  # So that a missing permission can be recognised.
+
+
+@pytest.mark.asyncio
+async def test_a_test_result_does_not_report_the_silence_of_its_turn_again(turn):
+    event = await deliver(turn, "feedback")
+    turn.before_tools = lambda: setattr(turn, "silent", lambda *_: True)
+    await turn.run(event)
+    assert len(turn.events(NOTICE)) == 1
+    turn.before_tools, turn.silent, turn.tools = lambda: None, lambda *_: False, []
+    await turn.run(_test_result(event, turn.context, "tests passed"))
+    assert len(turn.model.invocations) == 2 and len(turn.events(NOTICE)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,answered,lease,again", [
+    ("feedback", 24, "existing lease", "error"),  # Silence ended the review's lease.
+    ("feedback", 39, "lease", "error"),
+    ("ci", 8, "lease", "success"),  # It met the preflight, which ends nothing.
+])
+async def test_checkout_during_the_turn_names_github(turn, monkeypatch, kind, answered, lease, again):
+    event = await deliver(turn, kind, monkeypatch)
+    turn.tools = [("repo_checkout", TARGET)] * 2
+    turn.before_tools = lambda: turn.reads.clear() or setattr(
+        turn, "silent", lambda number, _endpoint: answered < number < answered + 3)
+    await turn.run(event)
+    refused, second = turn.results
+    assert refused.content == (
+        "GitHub could not be reached to confirm who changed this pull request.\n"
+        f"repository checkout rejected: {lease} attestation refused (github_unreachable)"
+    )
+    assert second.status == again and "nothing to remediate" not in second.content
+    assert turn.waits == []  # Inside a turn, a checkout never waits.
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_refusal_does_not_blame_github(turn):
+    turn.tools = [("pr_metadata", TARGET), ("pr_comment", {**TARGET, "body": ""})]
+    event = await deliver(turn, "request")
+    turn.before_tools = lambda: setattr(turn, "silent", lambda *_: True)
+    await turn.run(event)
+    unanswered, unrelated = turn.results
+    assert unanswered.content.startswith("GitHub could not be reached")
+    assert unrelated.status == "error" and unrelated.content.startswith("body must be non-empty text")
+
+
+@pytest.mark.asyncio
+async def test_unanswered_lookup_of_who_wrote_the_text_is_named(turn):
+    """The description can be by someone other than the last contributor."""
+    turn.pr["user"]["login"] = "text-author"
+    turn.collaborators.add("text-author")
+    event = await deliver(turn, "request")
+    turn.tools = [("pr_metadata", TARGET)]
+    turn.silent = lambda _number, endpoint: endpoint.endswith("/collaborators/text-author")
+    await turn.run(event)
+    assert turn.results[0].content.startswith("GitHub could not be reached")
+    assert len(turn.events(NOTICE)) == 1

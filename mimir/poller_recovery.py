@@ -957,8 +957,7 @@ async def reconcile_failed_turns(
             if isinstance(ts, str):
                 entry["last_outcome_at"] = ts
             if rec.get("github_unreachable") is True:
-                # That turn had started and told the operator. A second delivery
-                # could repeat its comments, so only a new request starts another.
+                # That turn had started, and may have commented. Only a new request starts another.
                 key = _refusal_key(entry, source_id)
                 if key.startswith("review:"):
                     settled[key] = now_iso

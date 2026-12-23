@@ -422,22 +422,29 @@ then emits a `pr_review_request_gave_up` signal for operator attention. A review
 already submitted at the current head satisfies a later duplicate request.
 
 Before and during a review, Mimir asks GitHub who last changed the PR. When GitHub
-does not answer (a connection error, 5xx, 429, 403 or an unexpected status), the
-check asks again up to twice, after 1 and 3 seconds, or after the short wait GitHub
-names. No try starts more than 10 seconds after the check began. Answers such as 404
-are never asked again. If GitHub still does not answer:
+does not answer a read of that check (a connection error, 5xx, 429, 403 or an
+unexpected status), Mimir repeats the read up to twice, after 1 and 3 seconds, or
+after the short wait GitHub names. Failed tries and waits together may take 10
+seconds per check; after that, no failed read is repeated. While a checkout lock is
+held nothing waits: a read that failed within a second is repeated once, at once.
+Answers such as 404 are never asked again, and writes are never sent twice. If GitHub
+still does not answer:
 
 - **Before the turn starts,** the turn does not start and the poller offers the
   review again. It stops after its limit for infrastructure failures and then
   emits `pr_review_request_gave_up`. A CI follow-up, or feedback the poller has
   already acknowledged, is not offered again, so the operator is told at once.
-- **During the turn,** the action is refused with `github_unreachable` and the
-  turn is not run again, because it may already have commented.
+- **During the turn,** the action is refused, the refusal says that GitHub could not
+  be reached, and the turn is not run again, because it may already have commented.
   `pr_review_github_unreachable_gave_up` tells the operator once that the review
-  may need to be requested again.
+  may need to be requested again. If a later check of the same PR is answered, there
+  is nothing to report.
 
 Repairs of Mimir's own PRs are the exception: their delivery queue keeps offering
 them up to its own limit, and reports that limit, in both cases.
+
+The failed turn or the notice names the cause, such as `timeout` or `http_503`. A
+lasting `http_403` can mean that the token lacks a permission.
 
 Review and remediation turns use typed `repo_*` and `pr_*` tools under a
 server-issued immutable PR action scope and its active checkout lease. Repository,

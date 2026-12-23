@@ -5478,19 +5478,12 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
             else:
                 assert observed["stderr"] == ""
         else:
-            reason = ("head moved" if outcome.startswith("moved")
-                      else "GitHub could not be reached to confirm review authority"
-                      if outcome == "closing_read_unavailable"
-                      else "review authority revoked or unavailable")
+            reason = "head moved" if outcome.startswith("moved") else "review authority revoked or unavailable"
             assert observed == {"ok": False, "stale": True, "evidence": False, "message": f"stale: {reason}"}
             assert completion.ifc_labels == inherited_labels
             if changes_during_authority:
                 assert api.after_collaborator is None
-                # Only a read that GitHub leaves unanswered is asked again.
-                reads = 3 if outcome == "closing_read_unavailable" else 1
-                assert api.calls[-1 - reads:] == [
-                    f"repos/{REPO}/collaborators/collaborator", *[f"repos/{REPO}/pulls/372"] * reads,
-                ]
+                assert api.calls[-2:] == [f"repos/{REPO}/collaborators/collaborator", f"repos/{REPO}/pulls/372"]
         [launched] = launches
         assert launched.path == snapshot and closed == [snapshot] and not snapshot.exists()
         assert len(job.record["workers"]) == 1 and registry.pending_for_scope(REPO, 372) is None

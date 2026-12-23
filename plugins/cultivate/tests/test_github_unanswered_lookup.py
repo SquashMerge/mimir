@@ -1,16 +1,16 @@
-"""A trust lookup GitHub did not answer is asked again, briefly; an answer never is."""
+"""A read GitHub did not answer is asked again, briefly; an answer, or a write, never is."""
 
 from __future__ import annotations
 
 import json
 from contextlib import nullcontext
 from io import BytesIO
-from itertools import repeat
+from itertools import chain, repeat
 from types import SimpleNamespace
 
 import pytest
 
-from mimir import access_control, pollers
+from mimir import access_control, github_checks, pollers
 from mimir.models import InformationFlowState
 from mimir_cultivate import forge
 
@@ -24,6 +24,7 @@ class _GitHub:
     def __init__(self, clock) -> None:
         self.clock = clock
         self.calls: list[str] = []
+        self.methods: list[str] = []
         self.failures: dict[str, object] = {}
         self.latency = 0.0
         self.collaborators = {"collaborator"}
@@ -60,7 +61,8 @@ class _GitHub:
             raise pollers.urllib.error.HTTPError(request.full_url, status, "refused", headers, BytesIO(raw))
         return nullcontext(SimpleNamespace(status=status, read=lambda: raw))
 
-    def request(self, _method, url, **_):
+    def request(self, method, url, **_):
+        self.methods.append(method)
         answer = self._read(url)
         if answer == "transport":
             raise forge.requests.ConnectionError("connection reset")
@@ -79,8 +81,8 @@ def github(monkeypatch):
         clock.waits.append(seconds)
         clock.now += seconds
 
-    monkeypatch.setattr(forge, "_retry_sleep", sleep, raising=False)
-    monkeypatch.setattr(forge, "_retry_clock", lambda: clock.now, raising=False)
+    monkeypatch.setattr(github_checks, "_sleep", sleep)
+    monkeypatch.setattr(github_checks, "_clock", lambda: clock.now)
     provider = _GitHub(clock)
     monkeypatch.setattr(pollers.urllib.request, "urlopen", provider.urlopen)
     provider.client = forge.GitHubForgeClient(token="token", session=provider)
@@ -89,8 +91,10 @@ def github(monkeypatch):
         observed_head_sha=HEAD, pull_request_author="outsider",
     )
     provider.context = SimpleNamespace(ifc_state=InformationFlowState())
-    provider.verdict = lambda: forge.pr_trust_verdict(provider.context, provider.scope, provider.client)
-    provider.unanswered = lambda: access_control.github_trust_unanswered(provider.context, "Acme/repo", 7)
+    provider.verdict = lambda wait=True: forge.pr_trust_verdict(
+        provider.context, provider.scope, provider.client, wait=wait,
+    )
+    provider.unanswered = lambda: github_checks.github_trust_unanswered(provider.context, "Acme/repo", 7)
     return provider
 
 
@@ -126,7 +130,7 @@ def test_lookup_that_is_never_answered_stops_after_three_tries(github, stage):
     assert github.verdict() is None
     assert github.calls.count(stage) == 3
     assert github.clock.waits == [1.0, 3.0]
-    assert github.unanswered()
+    assert github.unanswered() == "http_503"
     # The next check starts afresh, and its answer replaces the failure.
     github.failures.clear()
     github.verdict()
@@ -134,7 +138,7 @@ def test_lookup_that_is_never_answered_stops_after_three_tries(github, stage):
 
 
 @pytest.mark.parametrize("stage", ["identity", "head", "author"])
-@pytest.mark.parametrize("status", [401, 404, 410])
+@pytest.mark.parametrize("status", [401, 404, 406, 409, 410, 422])
 def test_an_answered_lookup_is_never_asked_again(github, stage, status):
     github.failures[stage] = repeat((status, {}, None))
     # Neither a collaborator nor an organization member: GitHub said no.
@@ -160,7 +164,7 @@ def test_a_long_rate_limit_is_not_waited_out(github, stage, status, headers):
     assert github.verdict() is None
     assert github.calls.count(stage) == 1
     assert github.clock.waits == []
-    assert github.unanswered()
+    assert github.unanswered() == f"http_{status}"  # So that a missing permission can be recognised.
 
 
 def test_all_lookups_of_one_check_share_one_time_limit(github):
@@ -179,20 +183,21 @@ def test_a_lookup_that_timed_out_is_not_started_again(github):
     assert github.calls == ["identity"] and github.clock.waits == []
 
 
-@pytest.mark.asyncio
-async def test_the_event_loop_never_waits_between_tries(github):
-    github.failures["author"] = iter([(503, {}, None), (503, {}, None)])
-    assert github.verdict() is True
-    assert github.calls.count("author") == 3
+def test_a_check_that_may_not_wait_tries_once_more_at_once(github):
+    github.failures["author"] = repeat((503, {}, None))
+    assert github.verdict(wait=None) is None
+    assert github.calls.count("author") == 2 and github.unanswered() == "http_503"
+    github.failures["author"] = iter([(503, {}, None)])
+    assert github.verdict(wait=None) is True
+    assert github.calls.count("author") == 4 and not github.unanswered()
     assert github.clock.waits == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("latency,failure", [(1.0, (503, {}, None)), (0.0, (429, RATE_LIMITED, None))])
-async def test_the_event_loop_does_not_repeat_a_slow_or_limited_lookup(github, latency, failure):
+def test_a_check_that_may_not_wait_does_not_repeat_a_slow_or_limited_lookup(github, latency, failure):
     github.latency = latency
     github.failures["identity"] = repeat(failure)
-    assert github.verdict() is None
+    assert github.verdict(wait=None) is None
     assert github.calls == ["identity"] and github.clock.waits == []
 
 
@@ -245,7 +250,7 @@ def test_author_of_a_pinned_review_is_asked_again(pinned):
     assert pinned.calls == ["identity", "author", "author"]
     pinned.failures["author"] = repeat((503, {}, None))
     assert pinned.verdict() is None
-    assert pinned.unanswered() == "collaborator_unexpected_status"
+    assert pinned.unanswered() == "http_503"
 
 
 def test_an_answer_that_does_not_match_ends_the_retries(github, monkeypatch):
@@ -267,14 +272,14 @@ def test_silence_about_one_pull_request_says_nothing_about_another(github):
     other = SimpleNamespace(**vars(github.scope) | {"pr_number": 8})
     assert forge.pr_trust_verdict(github.context, other, SimpleNamespace()) is None
     assert github.unanswered()
-    assert access_control.github_trust_unanswered(github.context, "acme/repo", 8) is None
+    assert github_checks.github_trust_unanswered(github.context, "acme/repo", 8) is None
 
 
 @pytest.mark.parametrize("repository,pull_request", [(None, 7), (["acme/repo"], 7), ("acme/repo", [7]), ("acme/repo", "7")])
 def test_malformed_tool_arguments_name_no_pull_request(github, repository, pull_request):
     github.failures["identity"] = repeat("transport")
     assert github.verdict() is None and github.unanswered()
-    assert access_control.github_trust_unanswered(github.context, repository, pull_request) is None
+    assert github_checks.github_trust_unanswered(github.context, repository, pull_request) is None
 
 
 @pytest.mark.parametrize("pinned_review,unanswered,reason", [
@@ -293,5 +298,68 @@ def test_revoked_lease_names_the_unanswered_lookup(github, pinned_review, unansw
 @pytest.mark.parametrize("failures,head,reads", [(1, HEAD, 2), (9, None, 3)])
 def test_live_head_read_is_asked_again(github, failures, head, reads):
     github.failures["identity"] = iter([(503, {}, None)] * failures)
-    assert forge._live_pr_head(github.client, github.scope) == head
+    with github_checks.github_check(None, "acme/repo", 7, wait=True):
+        assert forge._live_pr_head(github.client, github.scope, github.context) == head
     assert github.calls == ["identity"] * reads
+    assert bool(github.unanswered()) is (head is None)
+
+
+@pytest.mark.parametrize("read", ["author", "identity"])
+def test_a_read_outside_a_check_is_tried_once_as_before(github, read):
+    github.failures[read] = repeat((503, {}, None))
+    if read == "author":
+        assert pollers._github_api_attestation("repos/acme/repo/collaborators/someone", "token") == (503, None)
+    else:
+        with pytest.raises(forge._GitHubRequestError):
+            github.client.get_pull_request_identity("acme/repo", 7)
+    assert github.calls == [read] and github.clock.waits == []
+
+
+@pytest.mark.parametrize("failure", ["transport", (503, {}, None), (429, RATE_LIMITED, None)])
+def test_a_write_is_never_sent_twice(github, failure):
+    github.failures["identity"] = repeat(failure)
+    with github_checks.github_check(github.context, "acme/repo", 7, wait=True):
+        with pytest.raises(forge._ContentFreeForgeError):
+            github.client._request("POST", "/repos/acme/repo/issues/7/comments", body={"body": "once"})
+    assert github.methods == ["POST"]
+    assert github.clock.waits == [] and not github.unanswered()
+
+
+def test_checks_inside_one_check_share_its_time_limit(github):
+    github.failures["identity"] = iter([(503, {}, None)] * 2)
+    github.failures["head"] = repeat((503, {}, None))
+    with github_checks.github_check(None, "Acme/Repo", 7, wait=True):  # As a tool call may spell it.
+        assert github.client.get_pull_request_identity("acme/repo", 7).number == 7
+        assert github.verdict(wait=None) is None
+        assert github.verdict(wait=None) is None  # The limit is used up: one try each.
+    assert github.clock.waits == [1.0, 3.0, 1.0, 3.0]
+    assert github.calls == ["identity"] * 4 + ["head"] * 3 + ["identity", "head"]
+
+
+def test_a_check_of_another_pull_request_has_its_own_time_limit(github):
+    github.failures["identity"] = repeat((503, {}, None))
+    with github_checks.github_check(github.context, "acme/repo", 8, wait=True):
+        with pytest.raises(forge._GitHubRequestError):
+            github.client.get_pull_request_identity("acme/repo", 8)
+        assert github.clock.waits == [1.0, 3.0]
+        assert github.verdict() is None
+    assert github.clock.waits == [1.0, 3.0] * 2
+
+
+@pytest.mark.parametrize("number", [None, "7", [7], True])
+def test_a_check_of_no_pull_request_changes_nothing(github, number):
+    github.failures["author"] = repeat((503, {}, None))
+    with github_checks.github_check(github.context, "acme/repo", number, wait=True):
+        assert pollers._github_api_attestation("repos/acme/repo/collaborators/someone", "token") == (503, None)
+    assert github.calls == ["author"] and not github.context.ifc_state.pr_trust_unanswered
+
+
+def test_own_push_whose_live_head_stays_unanswered_is_marked(github, monkeypatch):
+    """The head moved, and the read that would recognise our own push gets no answer."""
+    monkeypatch.setattr(forge, "_scope_binding_misbound", lambda _scope: False)
+    github.context.ifc_state.pr_checkout_author_trust["scope"] = True
+    github.head_sha = "c" * 40
+    github.failures["identity"] = chain([None], repeat((503, {}, None)))
+    with pytest.raises(forge.ToolPolicyRefusal, match="withheld: contributor attestation unavailable"):
+        forge._trusted_pr_head(SimpleNamespace(context=github.context), github.scope, github.client, "pr_diff")
+    assert github.unanswered() == "http_503"

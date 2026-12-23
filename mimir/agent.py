@@ -1343,17 +1343,17 @@ def _slack_recent_message_visible(message: Message, auth_context: AuthContext) -
     return auth_context.slack_channel_type in {"im", "mpim", "group"}
 
 
-_GITHUB_UNREACHABLE = "repository checkout rejected: GitHub could not be reached to confirm who changed this PR"
-
-
-async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, started: bool) -> bool:
-    """Return whether GitHub left a PR's trust check unanswered in this turn.
-
-    Tell the operator, unless a queue offers the delivery again and so reports its own limit.
-    """
+async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, started: bool) -> str:
+    """Return why GitHub left a PR check of this unattended turn unanswered, if it did, and tell
+    the operator, unless a queue offers the delivery again and so reports its own limit."""
     from .pollers import github_delivery_returns
 
-    unanswered = dict(getattr(getattr(auth_context, "ifc_state", None), "pr_trust_unanswered", {}))
+    unanswered: dict[tuple[str, int], str] = {}
+    contexts = auth_context, event.continuation_auth_context  # A test result is checked after its turn ended.
+    for context in contexts if event.trigger in {"poller", "repo_test_complete"} else ():
+        marks = getattr(getattr(context, "ifc_state", None), "pr_trust_unanswered", {})
+        unanswered |= marks
+        marks.clear()
     if unanswered and not github_delivery_returns(event, started=started):
         for (repository, number), cause in unanswered.items():
             await log_event(
@@ -1361,7 +1361,7 @@ async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, st
                 repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
                 detail=f"{repository}#{number}: the review may need to be requested again",
             )
-    return bool(unanswered)
+    return ", ".join(sorted(set(unanswered.values())))
 
 
 # Default system prompt — production cutover replaces this with mimir's
@@ -2991,9 +2991,6 @@ class Agent:
                         if refused_state.checkout_lease is not None:
                             refused_state.checkout_lease.revoke()
                             refused_state.revoke_checkout_lease(refused_state.checkout_lease)
-                        if reason is LeaseAttestationReason.GITHUB_UNREACHABLE:
-                            await _report_github_unreachable(event, auth_ctx, started=False)
-                            raise RuntimeError(_GITHUB_UNREACHABLE)
                         ctx.prechecked_pr_refusals.append({
                             "repository": scope.canonical_repo,
                             "pull_request": scope.pr_number,
@@ -3039,9 +3036,6 @@ class Agent:
                         if state.checkout_lease is not None:
                             state.checkout_lease.revoke()
                             state.revoke_checkout_lease(state.checkout_lease)
-                        if reason is LeaseAttestationReason.GITHUB_UNREACHABLE:
-                            await _report_github_unreachable(event, auth_ctx, started=False)
-                            raise RuntimeError(_GITHUB_UNREACHABLE)
                         ctx.prechecked_pr_refusals.append({
                             "repository": scope.canonical_repo,
                             "pull_request": scope.pr_number,
@@ -3059,6 +3053,8 @@ class Agent:
                         tuple(result.get("candidate_commits") or ()),
                     )
                     ctx.prechecked_pr_leases.append(result)
+                if getattr(auth_ctx.ifc_state, "pr_trust_unanswered", None):
+                    raise RuntimeError("repository checkout rejected: github_unreachable")
             # WikiBacklinksHook pre-snapshot — capture mtimes of every
             # state/wiki/ content page BEFORE the model loop runs so the
             # finalize step can tell if any wiki page was edited this turn.
@@ -3105,6 +3101,8 @@ class Agent:
             _turn_exc = exc
             raise
         except Exception as exc:
+            if cause := await _report_github_unreachable(event, ctx.auth_context, started=False):
+                exc = RuntimeError(f"repository checkout rejected: GitHub could not be reached ({cause})")
             _turn_exc = exc
             # chainlink #306 (+ #415): _run_turn_body's model-loop try/except emits
             # turn_failed/turn_completed only AFTER the early phase (prompt
@@ -4148,10 +4146,7 @@ class Agent:
             if result_fields["result_subtype"] in (None, "success"):
                 result_fields["result_subtype"] = "error_turn"
         hard_refusals = list(getattr(ctx, "hard_boundary_denials", []) or [])
-        github_unreachable = event.trigger in {"poller", "repo_test_complete"} and (
-            await _report_github_unreachable(event, ctx.auth_context, started=True)
-        )
-        if github_unreachable:
+        if github_unreachable := await _report_github_unreachable(event, ctx.auth_context, started=True):
             hard_refusals.append({"boundary": "pr_checkout", "reason": "github_unreachable"})
         checkout_refusals = [
             {"boundary": "pr_checkout", "reason": f"lease_attestation_refused:{item['reason']}"}

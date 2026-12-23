@@ -96,6 +96,7 @@ import urllib.request
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from .background_io import run_in_pool
+from .github_checks import asks_again, note_unanswered
 from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
 from pathlib import Path
@@ -627,13 +628,6 @@ def _github_attest_in_fire(fire: _GithubFireAttestation, function, *args):
 _github_attestation_failure: contextvars.ContextVar[str | None] = (
     contextvars.ContextVar("github_attestation_failure", default=None)
 )
-# After a trust read: None when GitHub answered it, else the wait it asked for.
-_github_unanswered: contextvars.ContextVar[float | None] = (
-    contextvars.ContextVar("github_unanswered", default=None)
-)
-_github_error_headers: contextvars.ContextVar[Any] = (
-    contextvars.ContextVar("github_error_headers", default=None)
-)
 _github_author_trust_cause: contextvars.ContextVar[str | None] = (
     contextvars.ContextVar("github_author_trust_cause", default=None)
 )
@@ -732,17 +726,12 @@ class GithubPRReviewBinding:
 
 
 def github_delivery_returns(event: AgentEvent, *, started: bool) -> bool:
-    """Whether an existing queue offers this delivery again by itself.
-
-    A started review is never run again. An unstarted one returns, unless it is a
-    CI follow-up or acknowledged feedback. The repair queue keeps its own limit.
-    """
+    """Whether a queue offers this delivery again: the repair queue, up to its own limit, or the
+    poller, unless the turn started or it is a CI follow-up or acknowledged feedback."""
     bindings = event.repo_pr_action_scope
     if isinstance(bindings, tuple) and bindings:
-        return all(
-            binding.delivery_transport is not None or not (started or binding.discovery_complete)
-            for binding in bindings
-        )
+        return all(binding.delivery_transport is not None or not (started or binding.discovery_complete)
+                   for binding in bindings)
     return not started and not any(
         item.get("event_type") in _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS
         for item in event.extra.get("items") or () if isinstance(item, dict)
@@ -1039,30 +1028,7 @@ def github_author_trust_cause() -> str | None:
     return _github_author_trust_cause.get()
 
 
-def github_retry_delay(status: int | None, headers: Any = None) -> float | None:
-    """Seconds to wait before repeating a read, or None when GitHub answered it.
-
-    401, 404 and 410 are answers. A 403 is not: GitHub also limits rates with it.
-    """
-    if status is not None and (status < 400 or status in {401, 404, 410}):
-        return None
-    header = getattr(headers, "get", lambda _name: None)
-    try:
-        delay = float(header("Retry-After"))
-    except TypeError:  # GitHub named no wait; an exhausted quota lasts too long.
-        return float("inf") if header("X-RateLimit-Remaining") == "0" else 0.0
-    except ValueError:
-        return float("inf")
-    return max(0.0, delay)
-
-
-def note_github_read(result: tuple[int, Any] | None) -> None:
-    """Record whether a trust read was answered, for a caller that may repeat it."""
-    _github_unanswered.set(github_retry_delay(
-        None if result is None else result[0], _github_error_headers.get(),
-    ))
-
-
+@asks_again
 def _github_api_attestation(
     endpoint: str,
     token: str,
@@ -1072,7 +1038,6 @@ def _github_api_attestation(
 ) -> tuple[int, Any] | None:
     """Read one GitHub API endpoint from the server process, failing closed."""
     _github_attestation_failure.set(None)
-    _github_error_headers.set(None)
     fire = _github_fire_attestation.get()
     if fire is not None:
         if fire.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL:
@@ -1106,7 +1071,7 @@ def _github_api_attestation(
         except (OSError, json.JSONDecodeError):
             payload = None
         failed = exc.code != 404
-        _github_error_headers.set(exc.headers)
+        note_unanswered(exc.code, exc.headers)
         return exc.code, payload
     except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
         if isinstance(exc, json.JSONDecodeError):
@@ -1118,6 +1083,7 @@ def _github_api_attestation(
         else:
             reason = "transport"
         _github_attestation_failure.set(reason)
+        note_unanswered(reason)
         return None
     finally:
         if fire is not None and (
@@ -1187,7 +1153,6 @@ def _github_author_is_trusted(
     collaborator = request(
         f"repos/{escaped_repo}/collaborators/{escaped_author}", token, **kwargs,
     )
-    note_github_read(collaborator)
     if collaborator is None:
         unavailable("collaborator", _github_attestation_failure.get() or "transport")
         return None
@@ -1202,7 +1167,6 @@ def _github_author_is_trusted(
         f"orgs/{urllib.parse.quote(parts[0], safe='')}/memberships/{escaped_author}",
         token, **kwargs,
     )
-    note_github_read(membership)
     if membership is None:
         unavailable("membership", _github_attestation_failure.get() or "transport")
         return None

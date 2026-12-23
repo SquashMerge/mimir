@@ -106,6 +106,7 @@ def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
     tmp_path, monkeypatch, disposal,
 ):
     from mimir_cultivate.policy import issue_repo_scope
+    from mimir_cultivate.repository import LeaseAttestationRefusal
 
     _, seed = _repo_and_scope(tmp_path)
     root = tmp_path / "leases"
@@ -135,6 +136,14 @@ def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
     assert state.checkout_lease is None and not list(root.iterdir())
 
     _git(remote, "update-ref", ref, seed.observed_head_sha)
+    for unconfirmed in (None, lambda: False, lambda: None):
+        for attached in (None, state):  # Attaching a lease checks it once more.
+            with pytest.raises(LeaseAttestationRefusal, match="no_author_trust"):
+                acquire_pr_checkout_lease(
+                    scope, owner=scope.principal, lease_root=root, review_state=attached,
+                    review_validator=unconfirmed,
+                )
+            assert state.checkout_lease is None and not list(root.iterdir())
     lease, candidates = acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=root, review_state=state,
         review_validator=lambda: True,

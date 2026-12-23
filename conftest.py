@@ -10,11 +10,11 @@ from _pytest.mark.structures import NOTSET
 
 @pytest.fixture(autouse=True)
 def _no_wait_between_github_tries():
-    """Repeat an unanswered trust lookup at once; tests of the waits use a fake clock."""
-    forge = sys.modules.get("mimir_cultivate.forge")
+    """Repeat an unanswered GitHub read at once; tests of the waits use a fake clock."""
+    checks = sys.modules.get("mimir.github_checks")
     with pytest.MonkeyPatch.context() as patch:
-        if forge is not None:
-            patch.setattr(forge, "_retry_sleep", lambda _seconds: None)
+        if checks is not None:
+            patch.setattr(checks, "_sleep", lambda _seconds: None)
         yield
 
 

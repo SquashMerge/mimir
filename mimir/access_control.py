@@ -48,6 +48,7 @@ from urllib.parse import urlsplit, urlunsplit
 from langchain_core.tools import ToolException
 
 from .channel_registry import OPERATOR_CHANNEL_SENTINEL, resolve_deliver_channel
+from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
@@ -12028,16 +12029,6 @@ def pr_checkout_lease_attestation(
         _lease_refusal_reason.reset(token)
 
 
-def github_trust_unanswered(
-    auth_context: "AuthContext | None", repository: Any, pull_request: Any,
-) -> str | None:
-    """Why GitHub left the last trust check of this PR unanswered, if it did."""
-    unanswered = getattr(getattr(auth_context, "ifc_state", None), "pr_trust_unanswered", None)
-    if not unanswered or not isinstance(repository, str) or type(pull_request) is not int:
-        return None
-    return unanswered.get((repository.casefold(), pull_request))
-
-
 def log_pr_checkout_lease_attestation_refused(
     auth_context: "AuthContext | None", scope: Any, reason: str,
 ) -> None:
@@ -12113,21 +12104,18 @@ def _pr_checkout_lease_attestation(
     def verdict(ok: bool, reason: LeaseAttestationReason | None = None) -> LeaseAttestation:
         code = (LeaseAttestationReason.OK if ok else
                 reason or _lease_refusal_reason.get() or LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
+        # Every read of a pinned lease repeats the trust check, so silence can end it at any step.
+        if (not ok and (code == LeaseAttestationReason.NO_AUTHOR_TRUST or getattr(scope, "pinned_review", False))
+                and author_trust.get(scope_id) is not False and github_trust_unanswered(
+                    auth_context, getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None))):
+            code = LeaseAttestationReason.GITHUB_UNREACHABLE
         return LeaseAttestation(ok, code.value)
 
     ifc_state = getattr(auth_context, "ifc_state", None)
     author_trust = getattr(ifc_state, "pr_checkout_author_trust", {})
     scope_id = getattr(scope, "scope_id", None)
-
-    def unless_unanswered(reason: LeaseAttestationReason) -> LeaseAttestationReason:
-        target = getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None)
-        if github_trust_unanswered(auth_context, *target) is not None:
-            return LeaseAttestationReason.GITHUB_UNREACHABLE
-        return reason
-
     if author_trust.get(scope_id) is not True:
-        reason = LeaseAttestationReason.NO_AUTHOR_TRUST
-        return verdict(False, reason if author_trust.get(scope_id) is False else unless_unanswered(reason))
+        return verdict(False, LeaseAttestationReason.NO_AUTHOR_TRUST)
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()
@@ -12135,9 +12123,7 @@ def _pr_checkout_lease_attestation(
     ):
         return verdict(False, LeaseAttestationReason.SCOPE_LEASE_MISMATCH)
     if not getattr(lease, "is_active", False):
-        # Reading a pinned lease repeats the trust check, so GitHub can be the cause.
-        reason = LeaseAttestationReason.INACTIVE_LEASE
-        return verdict(False, unless_unanswered(reason) if getattr(scope, "pinned_review", False) else reason)
+        return verdict(False, LeaseAttestationReason.INACTIVE_LEASE)
 
     expected_head = getattr(scope, "observed_head_sha", "").lower()
     expected_branch = getattr(scope, "head_ref", None)

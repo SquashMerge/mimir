@@ -66,6 +66,7 @@ import yaml
 
 from ..env import env_bool
 from ..event_logger import emit_event_background as _emit_event_sync
+from ..github_checks import github_trust_unanswered
 from ..models import AuthContext, InformationFlowLabels, InformationFlowState
 from ..plugins.core import policy_membership, scoped_policy_call, selected_policy_registry
 from ..redaction import redact_text
@@ -3654,13 +3655,14 @@ def _prepare_tool_call_review(
 
 
 def _name_unanswered_github(refusal: str, call: _ToolCallReview | _PreparedToolCall) -> str:
-    """Say so when a PR tool is refused because GitHub did not answer."""
-    from ..access_control import github_trust_unanswered
-
+    """Name GitHub when a PR tool was refused because the check of who changed the PR met silence."""
     target = call.arguments if isinstance(call.arguments, Mapping) else {}
-    if github_trust_unanswered(call.auth_context, target.get("repository"), target.get("pull_request")) is None:
-        return refusal
-    return f"GitHub could not be reached to confirm who changed this pull request.\n{refusal}"
+    checked = ("scoped PR ", "(repo_pr_grant_denied).", "exact PR review refused", " withheld: ",
+               "[inactive_checkout]", "(github_unreachable)", f"#pull/{target.get('pull_request')}@")
+    if any(text in refusal for text in checked) and github_trust_unanswered(
+            call.auth_context, target.get("repository"), target.get("pull_request")):
+        return f"GitHub could not be reached to confirm who changed this pull request.\n{refusal}"
+    return refusal
 
 
 def _tool_call_refusal(
@@ -4305,9 +4307,7 @@ def _finish_tool_exception(
         emit_kwargs["denied"] = True
     _emit_tool_call_sync(call.tool_name, **emit_kwargs)
     if is_tool_refusal:
-        refusal = _tool_refusal_message(call.request, exc)
-        refusal.content = _name_unanswered_github(refusal.content, call)
-        return refusal
+        return _tool_refusal_message(call.request, ToolException(_name_unanswered_github(str(exc), call)))
     return None
 
 
