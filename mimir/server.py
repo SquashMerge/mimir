@@ -1801,6 +1801,10 @@ def build_app(config: Config) -> web.Application:
                 app["mcp_manager"] = mcp_manager
                 bundle.install_mcp_tools(mcp_tools)
 
+        from .claude_code_route import check_tools_at_startup
+
+        await check_tools_at_startup(config, scheduler)
+
         startup_state.phase = "scheduler_registration"
         # Register SAGA weekly consolidation. Bad cron logs and continues.
         # Pass home so the closure can read identities.yaml at fire time

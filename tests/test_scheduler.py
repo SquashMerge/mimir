@@ -5252,6 +5252,39 @@ async def test_fire_poller_suppressed_skips_subprocess_and_emits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold", [True, False])
+async def test_only_the_review_poller_waits_for_the_pr_tools(tmp_path: Path, monkeypatch, hold):
+    from types import SimpleNamespace
+
+    from mimir.event_logger import init_logger
+
+    init_logger(tmp_path / "events.jsonl", session_id="test-session")
+    sched = Scheduler(scheduler_yaml=tmp_path / "s.yaml", enqueue=mock.AsyncMock())
+    skills = tmp_path / "skills"
+    _drop_priority_poller(skills, "reviews", priority="normal")
+    _drop_priority_poller(skills, "p1", priority="normal")
+    sched.add_poller_jobs(skills)
+    monkeypatch.setattr("mimir.scheduler.PollerConfig.resolved_authority", lambda self: SimpleNamespace(
+        canonical="poller:github-activity" if self.name == "reviews" else f"poller:{self.name}",
+        authority_profile="github", github_activity=True,
+    ))
+    ran = []
+
+    async def fake_run_poller(poller, enqueue, home=None, timeout=None):
+        ran.append(poller.name)
+
+    monkeypatch.setattr("mimir.scheduler.run_poller", fake_run_poller)
+    sched.hold_pr_reviews = hold
+    await sched._fire_poller(poller_name="reviews")
+    await sched._fire_poller(poller_name="p1")
+
+    assert ran == (["p1"] if hold else ["reviews", "p1"])
+    told = [(e["poller"], e["reason"]) for e in _read_event_types(tmp_path / "events.jsonl")
+            if e["type"] == "poller_fire_suppressed"]
+    assert told == ([("reviews", "pr_tools_not_offered")] if hold else [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["timed", "triggered"])
 async def test_fire_poller_unknown_names_do_not_allocate_locks(tmp_path: Path, source):
     sched = Scheduler(scheduler_yaml=tmp_path / "s.yaml", enqueue=mock.AsyncMock())

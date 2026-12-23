@@ -2547,6 +2547,25 @@ async def test_retained_mcp_manager_is_shutdown_on_later_startup_failure(
 
 
 @pytest.mark.asyncio
+async def test_model_tools_are_checked_after_mcp_and_before_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    control = _ServerControl(mcp_enabled=True)
+    app, control = _controlled_server_app(tmp_path, monkeypatch, control)
+
+    async def check(config, scheduler) -> None:
+        assert scheduler is control.scheduler
+        control.events.append("model:tools")
+
+    monkeypatch.setattr("mimir.claude_code_route.check_tools_at_startup", check)
+    await _run_startup(app)
+    order = [e for e in control.events if e in {"mcp:start", "model:tools", "scheduler:start"}]
+    assert order == ["mcp:start", "model:tools", "scheduler:start"]
+    await _run_cleanup(app)
+
+
+@pytest.mark.asyncio
 async def test_bridge_attempt_is_disconnected_on_startup_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
