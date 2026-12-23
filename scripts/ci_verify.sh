@@ -112,7 +112,9 @@ def command(*args, until=None):
     consecutive = 0
     command_deadline = min(deadline, until) if until is not None else deadline
     while True:
-        left = min(remaining(), command_deadline - time.monotonic())
+        left = remaining()
+        if until is not None:
+            left = min(left, command_deadline - time.monotonic())
         if left <= 0:
             unavailable("no required checks started before command timeout")
         try:
@@ -134,7 +136,7 @@ def command(*args, until=None):
         except (OSError, subprocess.SubprocessError) as exc:
             unavailable(f"{args[0]} could not run ({type(exc).__name__})")
         remaining()
-        if time.monotonic() >= command_deadline:
+        if until is not None and time.monotonic() >= command_deadline:
             unavailable("no required checks started before command timeout")
         consecutive += 1
         if consecutive >= MAX_CONSECUTIVE_TRANSIENT_FAILURES:
