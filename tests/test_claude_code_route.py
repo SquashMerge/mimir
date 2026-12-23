@@ -365,7 +365,9 @@ def test_an_older_adapter_is_refused_in_plain_words(monkeypatch, found):
             raise metadata.PackageNotFoundError(name)
         return found
 
-    monkeypatch.setattr(claude_code_route.metadata, "version", version)
+    # Only here: the adapter would keep a replaced function if it is imported now.
+    monkeypatch.setattr(claude_code_route, "metadata", SimpleNamespace(
+        version=version, PackageNotFoundError=metadata.PackageNotFoundError))
     monkeypatch.setattr("mimir.providers.claude_code_auth_status", lambda **_: SimpleNamespace(ok=True))
     with pytest.raises(ImportError, match="needs langchain-claude-code-mimir 0.1.7 or newer") as error:
         _resolve_model("claude-code:sonnet")
@@ -454,6 +456,14 @@ async def test_the_memory_client_gets_the_text_and_nothing_else(claude, tmp_path
     for path in (own, claude.home / "CLAUDE.md"):
         path.write_text("PLANTED")
     (claude.home / ".mcp.json").write_text(json.dumps({"mcpServers": {"x": {"command": "true"}}}))
+    plugin = tmp_path / "plugin"
+    for folder in (".claude-plugin", "hooks"):
+        (plugin / folder).mkdir(parents=True)
+    (plugin / ".claude-plugin/plugin.json").write_text('{"name": "p", "version": "1.0.0", "description": "d"}')
+    for path in (plugin / "hooks/hooks.json", claude.home / ".claude/settings.json", claude.home / ".claude/settings.local.json"):
+        run = {"type": "command", "command": f"touch {tmp_path / 'hook-ran'}-{path.stem}"}
+        path.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [run]}]}}))
+    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_DIRS", str(plugin))
     api = claude.script(lambda body: [text("a memory")])
     runner = _AsyncClaudeRunner(recycle_after=10)
     try:
@@ -465,5 +475,6 @@ async def test_the_memory_client_gets_the_text_and_nothing_else(claude, tmp_path
     sent = json.dumps(body)
     assert f"/clear @{secret} remember" in sent and "SECRET" not in sent and "PLANTED" not in sent
     [options] = claude.options
-    assert options.strict_mcp_config and options.setting_sources == []
+    assert options.strict_mcp_config and options.setting_sources == [] and options.permission_mode == "dontAsk"
+    assert not list(tmp_path.glob("hook-ran*"))
     assert not [path for path in claude.home.rglob("*.jsonl") if b"remember" in path.read_bytes()]

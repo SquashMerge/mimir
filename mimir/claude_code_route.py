@@ -33,8 +33,9 @@ def require_adapter() -> None:
     except InvalidVersion:
         supported = False
     if supported:
-        from langchain_claude_code import ChatClaudeCode  # type: ignore[import-untyped]
+        from langchain_claude_code import ChatClaudeCode, hand_back  # type: ignore[import-untyped]
 
+        hand_back.require_mcp()
         supported = "hand_back_tools" in ChatClaudeCode.model_fields
     if not supported:
         raise ImportError(

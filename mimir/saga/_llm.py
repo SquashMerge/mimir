@@ -524,10 +524,10 @@ class _AsyncClaudeRunner:
             self._client = None
 
         # Memory text goes to the model as it is, and Claude Code gets no tools,
-        # settings, MCP servers or memory of its own.
+        # settings, plugins, MCP servers or memory of its own.
         options_kwargs: dict[str, Any] = {
             "tools": [], "setting_sources": [], "strict_mcp_config": True, "verbatim_prompts": True,
-            "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+            "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_PLUGIN_DIRS": ""}, "permission_mode": "dontAsk",
             "extra_args": {"no-session-persistence": None},
         }
         if model:

@@ -2570,17 +2570,33 @@ async def test_model_tools_are_checked_after_mcp_and_before_polling(
 async def test_the_server_does_not_start_without_a_usable_claude_code_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str | None,
 ) -> None:
+    from importlib import metadata
+
     from mimir import claude_code_route
 
     def version(name: str) -> str:
         if found is None:
-            raise claude_code_route.metadata.PackageNotFoundError(name)
+            raise metadata.PackageNotFoundError(name)
         return found
 
     app, control = _controlled_server_app(tmp_path, monkeypatch)
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
-    monkeypatch.setattr(claude_code_route.metadata, "version", version)
+    monkeypatch.setattr(claude_code_route, "metadata", SimpleNamespace(
+        version=version, PackageNotFoundError=metadata.PackageNotFoundError))
     with pytest.raises(ImportError, match=r"Install it with `pip install 'mimir-agent\[claude-code\]'`"):
+        await _run_startup(app)
+    assert "scheduler:start" not in control.events
+
+
+@pytest.mark.asyncio
+async def test_the_server_does_not_start_on_claude_code_with_an_old_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = pytest.importorskip("langchain_claude_code")
+    app, control = _controlled_server_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    monkeypatch.setattr(adapter.hand_back, "version", lambda name: "1.23.0")
+    with pytest.raises(adapter.ClaudeCodeError, match=r"mcp 1\.23\.0 is too old .* install 2\.0 or newer"):
         await _run_startup(app)
     assert "scheduler:start" not in control.events
 
