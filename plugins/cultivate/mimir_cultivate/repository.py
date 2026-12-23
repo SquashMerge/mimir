@@ -854,6 +854,7 @@ from typing import Callable, Iterator, Sequence
 import uuid
 
 from mimir._rmtree import rmtree_missing_ok
+from mimir.github_checks import github_check, github_trust_unanswered
 from mimir.models import NormalizedPullRequestSnapshot
 from mimir.tools.refusals import ToolPolicyRefusal
 from .policy import RepoPRAction, RepoPRActionScope, RepoReviewState
@@ -1827,8 +1828,6 @@ def _create_pr_checkout_lease_locked(
         raise RuntimeError("scope does not grant PR checkout")
     if owner != scope.principal:
         raise RuntimeError("PR checkout lease owner does not match scope")
-    if scope.pinned_review and (review_validator is None or not review_validator()):
-        raise LeaseAttestationRefusal("no_author_trust")
     if ttl <= timedelta(0):
         raise ValueError("PR checkout lease ttl must be positive")
 
@@ -1956,7 +1955,7 @@ def _create_pr_checkout_lease_locked(
             "could not record the published PR head",
         )
         _assert_self_contained_checkout(staging, runner=runner)
-        if review_validator is not None and not review_validator():
+        if scope.pinned_review if review_validator is None else not review_validator():
             raise LeaseAttestationRefusal("no_author_trust")
         (staging / _METADATA).write_text(
             json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",
@@ -10401,8 +10400,9 @@ def invalidate_pinned_review(context: AuthContext | None, scope: RepoPRActionSco
     if ifc is not None:
         ifc.framework_pr_checkouts.pop(scope.scope_id, None)
         ifc.pr_content_trusted_scopes.discard(scope.scope_id)
-        ifc.pr_checkout_author_trust.pop(scope.scope_id, None)
-        ifc.pr_checkout_author_trust_cause.pop(scope.scope_id, None)
+        if ifc.pr_checkout_author_trust.get(scope.scope_id) is True:
+            # A failed verdict grants nothing, and its cause explains the refusal.
+            ifc.pr_checkout_author_trust.pop(scope.scope_id, None)  # Another call may withdraw it as well.
 
 
 def checkout_scoped_pr(
@@ -10412,8 +10412,9 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
+    from mimir.access_control import author_trust_refusal, log_pr_checkout_lease_attestation_refused
     from .forge import (
-        PRRemediationDeferred, _client, defer_remediation_review, pr_trust_verdict,
+        PRRemediationDeferred, _client, _UnverifiedRemediationBase, defer_remediation_review, pr_trust_verdict,
         remediation_checkout_preflight,
     )
     from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
@@ -10423,6 +10424,8 @@ def checkout_scoped_pr(
     grants = getattr(context, "scoped_pr_grants", None)
     continuation = getattr(grants, "repo_test_continuation", None)
     pre_turn = getattr(runtime, "pre_turn_checkout", False)
+    # During a turn the tool gate holds the lease-root lock around the whole call.
+    ask_before_turn = github_check(context, repository, pull_request, wait=pre_turn)
 
     def defer_busy_review(exc: RepoTestPendingRefusal | PRCheckoutBusyRefusal) -> dict | None:
         registry = getattr(context, "repo_pr_scope_registry", None)
@@ -10486,12 +10489,21 @@ def checkout_scoped_pr(
         state, stopped = known, None
     else:
         try:
-            state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+            state, stopped = ask_before_turn(remediation_checkout_preflight)(context, repository, pull_request)
         except PRRemediationDeferred as exc:
-            return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            # An unverified base has returned the attempt, and this turn may ask for it again.
+            if isinstance(exc, _UnverifiedRemediationBase) or not github_trust_unanswered(
+                    context, repository, pull_request):
+                return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            state, stopped = known, str(exc)
     if stopped is not None:
         if state is not None and state.action_scope.pinned_review:
             invalidate_pinned_review(context, state.action_scope)
+            if github_trust_unanswered(context, repository, pull_request):  # Not "nothing to remediate".
+                log_pr_checkout_lease_attestation_refused(context, state.action_scope, "github_unreachable")
+                if pre_turn:
+                    return {"status": "attestation_refused", "reason": "github_unreachable"}
+                raise LeaseAttestationRefusal("github_unreachable")
         return {
             "status": "stopped",
             "message": stopped,
@@ -10519,10 +10531,31 @@ def checkout_scoped_pr(
         and framework[0] == (str(existing.path), existing.recovery_id)
     )
 
-    def live_review_verdict() -> bool | None:
+    def live_review_verdict(*, renew: bool = True) -> bool | None:
+        """Take a live verdict and record it, with its cause, for this turn only.
+
+        A check with ``renew=False`` can take trust away but never give it.
+        Tool calls run in parallel, so the old verdict stays while GitHub is read.
+        """
+        from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
+
         if context is None or context.ifc_state is None:
             return None
-        return pr_trust_verdict(context, scope, _client(scope))
+        # Record only turn-local authority, never trust checkout metadata.
+        trust = context.ifc_state.pr_checkout_author_trust
+        causes = context.ifc_state.pr_checkout_author_trust_cause
+        _github_author_trust_cause.set(None)
+        verdict = None
+        try:
+            verdict = pr_trust_verdict(context, scope, _client(scope))
+        finally:
+            if verdict is None:
+                causes[scope.scope_id] = github_author_trust_cause() or "author_unresolved"
+            else:
+                causes.pop(scope.scope_id, None)
+            if renew or verdict is not True:
+                trust[scope.scope_id] = verdict
+        return verdict
 
     if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
@@ -10530,18 +10563,18 @@ def checkout_scoped_pr(
         try:
             with _hold_cached_pr_admission(scope, existing):
                 if scope.pinned_review:
-                    context.ifc_state.pr_checkout_author_trust[scope.scope_id] = live_review_verdict()
+                    live_review_verdict()
                     try:
                         assert_live_pr_checkout_lease(existing)
                     except (OSError, RuntimeError, ValueError) as exc:
-                        raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
+                        silent = github_trust_unanswered(context, repository, pull_request)
+                        reason = "github_unreachable" if silent else "checkout_state_mismatch"
+                        raise LeaseAttestationRefusal(reason, existing=True) from exc
                 attestation = pr_checkout_lease_attestation(context, scope, existing)
                 if not attestation.ok:
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
                 _publish_attested_lease_result(runtime, state)
         except LeaseAttestationRefusal as refusal:
-            from mimir.access_control import log_pr_checkout_lease_attestation_refused
-
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
             if scope.pinned_review:
                 invalidate_pinned_review(context, scope)
@@ -10573,20 +10606,9 @@ def checkout_scoped_pr(
         if author_resolved:
             return
         author_resolved = True
-        # Record only turn-local authority, never trust checkout metadata.
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
         context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
-        from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
-
-        _github_author_trust_cause.set(None)
-        verdict = live_review_verdict()
-        context.ifc_state.pr_checkout_author_trust[scope.scope_id] = verdict
-        if verdict is None:
-            context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = (
-                github_author_trust_cause() or "author_unresolved"
-            )
-        else:
-            context.ifc_state.pr_checkout_author_trust_cause.pop(scope.scope_id, None)
+        live_review_verdict()
 
     def attest_resume(lease: PRCheckoutLease) -> None:
         from mimir.access_control import pr_checkout_lease_attestation
@@ -10636,12 +10658,15 @@ def checkout_scoped_pr(
                 return resume_completion()  # Reports the mismatched handoff before any effect.
             with _hold_cached_pr_admission(scope, existing):
                 return resume_completion()
+        # May wait: no lock is held. Trust is recorded below, once there is a checkout.
+        if scope.pinned_review and ask_before_turn(live_review_verdict)(renew=False) is not True:
+            raise LeaseAttestationRefusal("no_author_trust")
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
-            **({"review_validator": lambda: live_review_verdict() is True,
+            **({"review_validator": lambda: live_review_verdict(renew=False) is True,
                 "review_invalidator": lambda: invalidate_pinned_review(context, scope)}
                if scope.pinned_review else {}),
             **({"from_published_head": True, "attached": existing if framework_match else None}
@@ -10678,8 +10703,10 @@ def checkout_scoped_pr(
             },
         }
     except LeaseAttestationRefusal as exc:
-        from mimir.access_control import log_pr_checkout_lease_attestation_refused
-
+        # The review validator only answers yes or no; its verdict recorded why.
+        recorded = author_trust_refusal(context, scope)
+        if exc.reason == "no_author_trust" and recorded != exc.reason:
+            exc = LeaseAttestationRefusal(recorded)
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
@@ -10699,7 +10726,7 @@ def checkout_scoped_pr(
                 **({"details": {"retained_leases": state.checkout_recovery_notices}}
                    if state.checkout_recovery_notices else {}),
             }
-        raise
+        raise exc
     except (OSError, RuntimeError, ValueError) as exc:
         if isinstance(exc, PRCheckoutBusyRefusal) and (deferred := defer_busy_review(exc)):
             return deferred
@@ -10733,9 +10760,9 @@ def checkout_scoped_pr(
                    if state.checkout_recovery_notices else {}),
             }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
-    resolve_author_trust()
+    ask_before_turn(resolve_author_trust)()
     try:
-        _publish_attested_lease_result(runtime, state)
+        ask_before_turn(_publish_attested_lease_result)(runtime, state)
     except LeaseAttestationRefusal as refusal:
         if getattr(runtime, "pre_turn_checkout", False):
             return {"status": "attestation_refused", "reason": refusal.reason}
@@ -11270,12 +11297,14 @@ async def _queue_repo_test_locked(
             result.update(evidence=True, full_suite_evidence=False)
             return result
         try:
-            live_head = await asyncio.to_thread(_live_pr_head, _client(scope), scope)
+            read_head = github_check(auth, scope.canonical_repo, scope.pr_number, wait=True)(_live_pr_head)
+            live_head = await asyncio.to_thread(read_head, _client(scope), scope, auth)
         except Exception:
             live_head = None
         snapshot_head = (job.record.get("snapshot") or {}).get("head_sha")
         if not _repo_test_head_matches(state, head, live_head, snapshot_head, observed_head):
-            result.update(stale=True, evidence=False, message="stale: head moved")
+            result.update(stale=True, evidence=False,
+                          message="stale: head moved" if live_head else "stale: head not confirmed by GitHub")
         else:
             result["evidence"] = True
             _record_remediation_test(state, prepared, executed)
