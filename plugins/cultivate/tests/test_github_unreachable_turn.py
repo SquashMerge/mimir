@@ -651,3 +651,19 @@ async def test_unanswered_lookup_of_who_wrote_the_text_is_named(turn):
     await turn.run(event)
     assert turn.results[0].content.startswith("GitHub could not be reached")
     assert len(turn.events(NOTICE)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number,refused", [(372, False), (373, True)])
+async def test_text_of_another_pull_request_is_withheld(turn, monkeypatch, number, refused):
+    """GitHub answered, but about another PR at the same head."""
+    turn.collaborators.add(turn.pr["user"]["login"])
+    read = forge.GitHubForgeClient.get_pull_request
+    monkeypatch.setattr(forge.GitHubForgeClient, "get_pull_request",
+                        lambda self, scope: replace(read(self, scope), number=number))
+    event = await deliver(turn, "request")
+    turn.tools = [("pr_metadata", TARGET)]
+    await turn.run(event)
+    [result] = turn.results
+    assert (result.status == "error") is refused, result.content
+    assert ("moved during the read; nothing was returned" in str(result.content)) is refused

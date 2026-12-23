@@ -5581,7 +5581,8 @@ def _confirm_pr_head(
         context is None or pr_trust_verdict(context, scope, client) is not True
     ):
         raise ToolPolicyRefusal(f"{tool} withheld: {_FRESH_HANDOFF}; nothing was returned")
-    read_head = read_head or (head_sha if scope.pinned_review else _live_pr_head(client, scope, context))
+    if read_head is None:
+        read_head = head_sha if scope.pinned_review else _live_pr_head(client, scope, context)
     if read_head != head_sha:
         if scope.pinned_review:
             from .repository import invalidate_pinned_review
@@ -5590,7 +5591,7 @@ def _confirm_pr_head(
         _withheld_event(tool, "pull_request", "attestation_unavailable")
         raise ToolPolicyRefusal(
             f"{tool} withheld: the pull request head "
-            f"{'moved during' if read_head else 'could not be confirmed after'} the read; nothing was returned"
+            f"{'could not be confirmed after' if read_head is None else 'moved during'} the read; nothing was returned"
         )
 
 

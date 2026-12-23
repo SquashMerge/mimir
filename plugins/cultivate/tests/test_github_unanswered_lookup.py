@@ -363,3 +363,14 @@ def test_own_push_whose_live_head_stays_unanswered_is_marked(github, monkeypatch
     with pytest.raises(forge.ToolPolicyRefusal, match="withheld: contributor attestation unavailable"):
         forge._trusted_pr_head(SimpleNamespace(context=github.context), github.scope, github.client, "pr_diff")
     assert github.unanswered() == "http_503"
+
+
+@pytest.mark.parametrize("pinned_review", [False, True])
+@pytest.mark.parametrize("read_head", ["", "c" * 40])
+def test_a_read_that_named_no_or_another_head_is_refused(pinned, monkeypatch, pinned_review, read_head):
+    """``""`` is a read's own verdict. It is not a missing head to look up again."""
+    pinned.scope.pinned_review = pinned_review
+    monkeypatch.setattr("mimir_cultivate.repository.invalidate_pinned_review", lambda *_: None)
+    with pytest.raises(forge.ToolPolicyRefusal, match="moved during the read; nothing was returned"):
+        forge._confirm_pr_head(
+            pinned.scope, pinned.client, "pr_metadata", HEAD, read_head, context=pinned.context)
