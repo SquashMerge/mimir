@@ -2485,19 +2485,15 @@ def all_mimir_tools(
     appends dynamically connected MCP tools. Dependency setters are wired
     by mimir/server.py:build_app.
 
-    ``model_spec`` lets startup authorization inspect the same provider-gated
-    surface before the agent is constructed. Runtime callers may omit it and
-    use ``MIMIR_MODEL_SPEC`` as before.
+    ``model_spec`` no longer changes the result: every model route gets the same
+    tools. Callers may still pass it.
 
     Selected-owner assembly validates local prerequisites before identity
     degradation can hide registration. Declarative inventory checks may pass
     ``require_provider_available=False`` without probing ambient CLI availability.
 
-    Web tools (Tavily ``web_search`` + ``fetch_url``) are appended
-    only when the active LLM provider is not ``claude_code`` — Claude
-    Code subprocesses ship native WebSearch/WebFetch and stacking
-    Tavily on top would duplicate the surface. See
-    ``mimir.tools.web.web_tools_enabled`` for the gating predicate.
+    Web tools (Tavily ``web_search`` + ``fetch_url``) are appended when
+    ``mimir.tools.web.web_tools_enabled`` says so.
     """
     from ..plugins.core import core_runtime_names
     from .web import web_tools_enabled
@@ -2513,7 +2509,7 @@ def all_mimir_tools(
                 and (materialize_plugins or declared.owner == "core")]
 
     tools = materialize("default")
-    web_search_on, fetch_url_on = web_tools_enabled(model_spec)
+    web_search_on, fetch_url_on = web_tools_enabled()
     if web_search_on or fetch_url_on:
         if web_search_on:
             tools.extend(materialize("web_search"))

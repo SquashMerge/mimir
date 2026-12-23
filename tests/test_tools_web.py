@@ -29,7 +29,6 @@ from mimir.tools.web import (
     FETCH_CONTENT_TYPE_FALLBACK,
     FETCH_CONTENT_TYPE_MAX_CHARS,
     _name_from_url,
-    _provider_from_model_spec,
     _sanitize_download_name,
     web_tools_enabled,
 )
@@ -39,57 +38,26 @@ from mimir.tools.fetched_content_inject import (
 )
 
 
-# ─── Provider gating ───────────────────────────────────────────────
+# ─── Gating ────────────────────────────────────────────────────────
 
 
-class TestProviderGating:
-    def test_default_blocks_when_provider_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # No spec means we fall back to claude_code; web tools off.
-        monkeypatch.delenv("MIMIR_MODEL_SPEC", raising=False)
-        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-        monkeypatch.delenv("MIMIR_FETCH_URL_DISABLED", raising=False)
-        assert web_tools_enabled() == (False, False)
-
-    def test_claude_code_blocks_both(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Even with TAVILY_API_KEY set, claude_code provider gets no web tools.
-        monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:claude-sonnet-4-6")
-        monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-        assert web_tools_enabled() == (False, False)
-
-    def test_external_provider_enables_when_key_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("MIMIR_MODEL_SPEC", "anthropic:claude-haiku-4-5")
-        monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-        monkeypatch.delenv("MIMIR_FETCH_URL_DISABLED", raising=False)
-        assert web_tools_enabled() == (True, True)
-
-    def test_external_provider_no_tavily_key_disables_search_only(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # fetch_url doesn't need Tavily; only web_search gates on the key.
-        monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-5.4-nano")
-        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-        monkeypatch.delenv("MIMIR_FETCH_URL_DISABLED", raising=False)
-        assert web_tools_enabled() == (False, True)
-
-    def test_fetch_url_disabled_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("MIMIR_MODEL_SPEC", "anthropic:claude-haiku-4-5")
-        monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-        monkeypatch.setenv("MIMIR_FETCH_URL_DISABLED", "1")
-        assert web_tools_enabled() == (True, False)
-
-    def test_explicit_model_spec_argument(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # When passed an explicit spec, env MIMIR_MODEL_SPEC is ignored.
-        monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:foo")
-        monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-        assert web_tools_enabled(model_spec="anthropic:bar") == (True, True)
-
-    def test_provider_prefix_normalization(self) -> None:
-        assert _provider_from_model_spec("claude-code:foo") == "claude_code"
-        assert _provider_from_model_spec("claude_code:foo") == "claude_code"
-        assert _provider_from_model_spec("anthropic:foo") == "anthropic"
-        assert _provider_from_model_spec("openai_compat:gpt-x") == "openai_compat"
-        assert _provider_from_model_spec("") == "claude_code"
-        assert _provider_from_model_spec(None) == "claude_code"
+@pytest.mark.parametrize("model_spec", ["claude-code:sonnet", "openai:gpt-5.4-nano", None])
+@pytest.mark.parametrize("key, disabled, expected", [
+    ("tvly-test", None, (True, True)),
+    # fetch_url doesn't need Tavily; only web_search gates on the key.
+    (None, None, (False, True)),
+    ("tvly-test", "1", (True, False)),
+])
+def test_web_tools_have_the_same_conditions_on_every_model_route(
+    monkeypatch: pytest.MonkeyPatch, model_spec, key, disabled, expected,
+) -> None:
+    for name, value in (("MIMIR_MODEL_SPEC", model_spec), ("TAVILY_API_KEY", key),
+                        ("MIMIR_FETCH_URL_DISABLED", disabled)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert web_tools_enabled() == expected
 
 
 # ─── Name normalization helpers ────────────────────────────────────
@@ -1071,16 +1039,6 @@ async def test_web_search_empty_config_connects_to_default(
 
 
 # ─── Registry conditional inclusion ────────────────────────────────
-
-
-def test_all_mimir_tools_omits_web_when_claude_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mimir.tools import all_mimir_tools
-
-    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:claude-sonnet-4-6")
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
-    names = {t.name for t in all_mimir_tools()}
-    assert "web_search" not in names
-    assert "fetch_url" not in names
 
 
 def test_all_mimir_tools_includes_web_when_external_provider(

@@ -121,7 +121,7 @@ def test_core_runtime_surface_materializes_registered_factories() -> None:
     registry = core_policy_registry()
     tools = all_mimir_tools(model_spec="openai:test")
     assert "send_message" in {tool.name for tool in tools}
-    web_search_on, fetch_url_on = web_tools_enabled("openai:test")
+    web_search_on, fetch_url_on = web_tools_enabled()
     expected = (*core_runtime_names("default"),)
     if web_search_on:
         expected += core_runtime_names("web_search")

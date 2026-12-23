@@ -219,7 +219,7 @@ def registered_tool_names(monkeypatch: pytest.MonkeyPatch) -> set[str]:
         version("mimir-cultivate")
     except PackageNotFoundError:
         pytest.skip("selected skill inventory requires installed Cultivate")
-    monkeypatch.setattr(web, "web_tools_enabled", lambda _: (True, True))
+    monkeypatch.setattr(web, "web_tools_enabled", lambda: (True, True))
     monkeypatch.setattr(mcp, "get_mcp_tools", lambda: [])
     from mimir.plugins.manager import load_plugins
 
