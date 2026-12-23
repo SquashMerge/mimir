@@ -854,6 +854,7 @@ from typing import Callable, Iterator, Sequence
 import uuid
 
 from mimir._rmtree import rmtree_missing_ok
+from mimir.github_checks import github_check, github_trust_unanswered
 from mimir.models import NormalizedPullRequestSnapshot
 from mimir.tools.refusals import ToolPolicyRefusal
 from .policy import RepoPRAction, RepoPRActionScope, RepoReviewState
@@ -1827,8 +1828,6 @@ def _create_pr_checkout_lease_locked(
         raise RuntimeError("scope does not grant PR checkout")
     if owner != scope.principal:
         raise RuntimeError("PR checkout lease owner does not match scope")
-    if scope.pinned_review and (review_validator is None or not review_validator()):
-        raise LeaseAttestationRefusal("no_author_trust")
     if ttl <= timedelta(0):
         raise ValueError("PR checkout lease ttl must be positive")
 
@@ -1956,7 +1955,7 @@ def _create_pr_checkout_lease_locked(
             "could not record the published PR head",
         )
         _assert_self_contained_checkout(staging, runner=runner)
-        if review_validator is not None and not review_validator():
+        if scope.pinned_review if review_validator is None else not review_validator():
             raise LeaseAttestationRefusal("no_author_trust")
         (staging / _METADATA).write_text(
             json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",
@@ -10413,8 +10412,9 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
+    from mimir.access_control import author_trust_refusal, log_pr_checkout_lease_attestation_refused
     from .forge import (
-        PRRemediationDeferred, _client, defer_remediation_review, pr_trust_verdict,
+        PRRemediationDeferred, _client, _UnverifiedRemediationBase, defer_remediation_review, pr_trust_verdict,
         remediation_checkout_preflight,
     )
     from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
@@ -10424,6 +10424,8 @@ def checkout_scoped_pr(
     grants = getattr(context, "scoped_pr_grants", None)
     continuation = getattr(grants, "repo_test_continuation", None)
     pre_turn = getattr(runtime, "pre_turn_checkout", False)
+    # During a turn the tool gate holds the lease-root lock around the whole call.
+    ask_before_turn = github_check(context, repository, pull_request, wait=pre_turn)
 
     def defer_busy_review(exc: RepoTestPendingRefusal | PRCheckoutBusyRefusal) -> dict | None:
         registry = getattr(context, "repo_pr_scope_registry", None)
@@ -10487,12 +10489,21 @@ def checkout_scoped_pr(
         state, stopped = known, None
     else:
         try:
-            state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+            state, stopped = ask_before_turn(remediation_checkout_preflight)(context, repository, pull_request)
         except PRRemediationDeferred as exc:
-            return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            # An unverified base has returned the attempt, and this turn may ask for it again.
+            if isinstance(exc, _UnverifiedRemediationBase) or not github_trust_unanswered(
+                    context, repository, pull_request):
+                return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            state, stopped = known, str(exc)
     if stopped is not None:
         if state is not None and state.action_scope.pinned_review:
             invalidate_pinned_review(context, state.action_scope)
+            if github_trust_unanswered(context, repository, pull_request):  # Not "nothing to remediate".
+                log_pr_checkout_lease_attestation_refused(context, state.action_scope, "github_unreachable")
+                if pre_turn:
+                    return {"status": "attestation_refused", "reason": "github_unreachable"}
+                raise LeaseAttestationRefusal("github_unreachable")
         return {
             "status": "stopped",
             "message": stopped,
@@ -10556,14 +10567,14 @@ def checkout_scoped_pr(
                     try:
                         assert_live_pr_checkout_lease(existing)
                     except (OSError, RuntimeError, ValueError) as exc:
-                        raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
+                        silent = github_trust_unanswered(context, repository, pull_request)
+                        reason = "github_unreachable" if silent else "checkout_state_mismatch"
+                        raise LeaseAttestationRefusal(reason, existing=True) from exc
                 attestation = pr_checkout_lease_attestation(context, scope, existing)
                 if not attestation.ok:
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
                 _publish_attested_lease_result(runtime, state)
         except LeaseAttestationRefusal as refusal:
-            from mimir.access_control import log_pr_checkout_lease_attestation_refused
-
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
             if scope.pinned_review:
                 invalidate_pinned_review(context, scope)
@@ -10647,6 +10658,8 @@ def checkout_scoped_pr(
                 return resume_completion()  # Reports the mismatched handoff before any effect.
             with _hold_cached_pr_admission(scope, existing):
                 return resume_completion()
+        if scope.pinned_review and ask_before_turn(live_review_verdict)() is not True:  # May wait: no lock is held.
+            raise LeaseAttestationRefusal("no_author_trust")
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
@@ -10689,10 +10702,8 @@ def checkout_scoped_pr(
             },
         }
     except LeaseAttestationRefusal as exc:
-        from mimir.access_control import author_trust_refusal, log_pr_checkout_lease_attestation_refused
-
         # The review validator only answers yes or no; its verdict recorded why.
-        recorded = author_trust_refusal(getattr(context, "ifc_state", None), scope.scope_id)
+        recorded = author_trust_refusal(context, scope)
         if exc.reason == "no_author_trust" and recorded != exc.reason:
             exc = LeaseAttestationRefusal(recorded)
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
@@ -10748,9 +10759,9 @@ def checkout_scoped_pr(
                    if state.checkout_recovery_notices else {}),
             }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
-    resolve_author_trust()
+    ask_before_turn(resolve_author_trust)()
     try:
-        _publish_attested_lease_result(runtime, state)
+        ask_before_turn(_publish_attested_lease_result)(runtime, state)
     except LeaseAttestationRefusal as refusal:
         if getattr(runtime, "pre_turn_checkout", False):
             return {"status": "attestation_refused", "reason": refusal.reason}
@@ -11285,12 +11296,14 @@ async def _queue_repo_test_locked(
             result.update(evidence=True, full_suite_evidence=False)
             return result
         try:
-            live_head = await asyncio.to_thread(_live_pr_head, _client(scope), scope)
+            read_head = github_check(auth, scope.canonical_repo, scope.pr_number, wait=True)(_live_pr_head)
+            live_head = await asyncio.to_thread(read_head, _client(scope), scope, auth)
         except Exception:
             live_head = None
         snapshot_head = (job.record.get("snapshot") or {}).get("head_sha")
         if not _repo_test_head_matches(state, head, live_head, snapshot_head, observed_head):
-            result.update(stale=True, evidence=False, message="stale: head moved")
+            result.update(stale=True, evidence=False,
+                          message="stale: head moved" if live_head else "stale: head not confirmed by GitHub")
         else:
             result["evidence"] = True
             _record_remediation_test(state, prepared, executed)

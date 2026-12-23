@@ -14,6 +14,7 @@ from mimir.pollers import (
     GithubPRReviewBinding,
 )
 
+from mimir.github_checks import asks_again, github_check, github_trust_unanswered, note_unanswered
 from mimir.models import NormalizedPullRequestSnapshot
 from .policy import RepoPRActionScope
 from .review_checks import (
@@ -601,6 +602,7 @@ class GitHubForgeClient:
             raise _ContentFreeForgeError("invalid immutable pull-request scope")
         return repository, number
 
+    @asks_again
     def _request(
         self,
         method: str,
@@ -649,6 +651,8 @@ class GitHubForgeClient:
                 "before retrying"
                 if method.upper() != "GET" else ""
             )
+            if not warning:  # A write is never sent twice.
+                note_unanswered("timeout" if isinstance(exc, requests.Timeout) else "transport")
             raise _ContentFreeGitHubRequestError(
                 f"forge transport failed: {type(exc).__name__}{warning}", retryable=True,
             ) from exc
@@ -666,6 +670,8 @@ class GitHubForgeClient:
             prefix = raw[:max_bytes - len(_FILE_TRUNCATION_MARKER.encode("utf-8"))]
             return prefix.decode("utf-8", errors="ignore") + _FILE_TRUNCATION_MARKER
         if response.status_code >= 400:
+            if method.upper() == "GET":
+                note_unanswered(response.status_code, getattr(response, "headers", None))
             retryable = response.status_code == 429 or response.status_code >= 500
             retryability = "retryable" if retryable else "not retryable"
             reasons = {
@@ -2505,11 +2511,12 @@ def revalidate_review_head_for_context(
     scope = state.action_scope
     client = _client_for_repository(scope.canonical_repo)
     if scope.pinned_review:
-        if pr_trust_verdict(context, scope, client) is not True:
+        if pr_trust_verdict(context, scope, client, wait=True) is not True:
             raise ToolPolicyRefusal(_FRESH_HANDOFF)
         return
     snapshot = _call(
-        lambda: client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number),
+        github_check(context, scope.canonical_repo, scope.pr_number, wait=True)(
+            lambda: client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number)),
         error_prefix="pull-request operation rejected: ",
     )
     if (
@@ -4559,51 +4566,61 @@ def rebind_remediation_review(
 
     Returns the new binding with its presentation, or the reason to drop the
     event. ``None`` keeps the event unchanged: the head did not move, or GitHub
-    gave no answer about the PR or its base, and a moved head is then refused at
-    checkout.
+    did not answer one of the checks, and a moved head is then refused at
+    checkout. The reads may wait for GitHub, so call this off the event loop
+    and without a lock.
     """
     from mimir.pollers import _github_author_is_trusted, _github_framework_trigger_is_trusted
 
     head, kind, recipient = binding.head, binding.event_type, binding.recipient
-    try:
-        live, _, _, pr = _read_dispatch_target(head, token)
-    except ForgeError:
-        return None
-    if pr["state"] != "open":
-        return "pr_closed"
-    for field, reason in _REBIND_IDENTITY.items():
-        if getattr(live, field) != getattr(head, field):
-            return reason
-    if live == head:
-        return None
-    hints = _offer_hints(replace(binding, head=live))
-    if binding.feedback_id is None:
-        checks = [("not_confirmed_at_current_head", _github_framework_trigger_is_trusted(
-            live.repo, hints, token, recipient, True,  # The base may have moved as well.
-        ))]
-    else:
-        del hints["source_version"]  # Present the feedback as it reads now.
-        checks = [("feedback_author_not_trusted", _github_author_is_trusted(live.repo, binding.actor, token))]
-        if _triage_owner(live, recipient, kind) is None:
-            checks.append(("pr_author_not_trusted", _github_author_is_trusted(live.repo, live.pr_author, token)))
-    for reason, trusted in checks:
-        if trusted is not True:
-            return reason if trusted is False else None
-    del hints["head_sha"]  # Bind to whichever head is live when the binding reads the PR.
-    try:
-        bound = bind_remediation_review(
-            Path(binding.home), repos, token, recipient, hints, binding.actor,
-            hints["base_sha"] != binding.base_sha, raise_unverified_base=True,
-        )
-    except _UnverifiedRemediationBase:
-        return None
-    if bound is None or replace(bound[0].head, head_sha=head.head_sha) != head:
-        return "refused_at_current_head"
-    rebound, presentation = bound
-    if binding.feedback_id is None and rebound.derived_version is None:
-        return "not_confirmed_at_current_head"
-    # The offer was made for the old head. A new event has to make a new one.
-    return replace(rebound, candidate_id=None), presentation
+    with github_check(None, head.repo, head.number, wait=True) as check:
+        try:
+            live, _, _, pr = _read_dispatch_target(head, token)
+        except ForgeError:
+            return None
+        if pr["state"] != "open":
+            return "pr_closed"
+        for field, reason in _REBIND_IDENTITY.items():
+            if getattr(live, field) != getattr(head, field):
+                return reason
+        if live == head:
+            return None
+        hints = _offer_hints(replace(binding, head=live))
+        if binding.feedback_id is None:
+            checks = [("not_confirmed_at_current_head", _github_framework_trigger_is_trusted(
+                live.repo, hints, token, recipient, True,  # The base may have moved as well.
+            ))]
+        else:
+            del hints["source_version"]  # Present the feedback as it reads now.
+            checks = [("feedback_author_not_trusted", _github_author_is_trusted(live.repo, binding.actor, token))]
+            if _triage_owner(live, recipient, kind) is None:
+                checks.append(("pr_author_not_trusted", _github_author_is_trusted(live.repo, live.pr_author, token)))
+        for reason, trusted in checks:
+            if trusted is not True:
+                return reason if trusted is False else None
+        del hints["head_sha"]  # Bind to whichever head is live when the binding reads the PR.
+        try:
+            bound = bind_remediation_review(
+                Path(binding.home), repos, token, recipient, hints, binding.actor,
+                hints["base_sha"] != binding.base_sha, raise_unverified_base=True,
+            )
+        except _UnverifiedRemediationBase:
+            return None
+        if bound is None:
+            reason = "refused_at_current_head"
+        elif replace(bound[0].head, head_sha=head.head_sha) != head:
+            return "refused_at_current_head"
+        elif binding.feedback_id is None and bound[0].derived_version is None:
+            reason = "not_confirmed_at_current_head"
+        else:
+            # The offer was made for the old head. A new event has to make a new one.
+            rebound = replace(bound[0], candidate_id=None)
+            if binding.feedback_id is not None:  # Whether the poller sends it again was decided for this event.
+                rebound = replace(rebound, discovery_complete=(
+                    binding.discovery_complete or binding.delivery_transport is not None))
+            return rebound, bound[1]
+        # These two can also mean that a read behind them went unanswered.
+        return None if check.marks else reason
 
 
 def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> tuple[dict, str]:
@@ -5004,22 +5021,30 @@ def _live_handoff(
     scope: RepoPRActionScope, token: str, *, proof: GithubPRHandoff | None = None,
 ) -> bool | None:
     """Recheck the immutable retained record and provider version, never samples."""
-    from .worklink.pr_ownership import PRControlError, protected_pr_lock
-
     proof = proof or scope.pr_handoff
     if proof is None or not token:
         return None
     if proof.expires_at <= _clock.time():
         return False
+    if _recorded_handoff(scope, proof, None) is False:
+        return False
     head = proof.head
-    target, key = f"{head.repo}#{head.number}", _handoff_key(proof)
-    home = Path(scope.pr_control_home)
     observed = _read_live_remediation_pr(head.repo, head.number, token)
     if observed is None:
         return None
     if observed[0].head != head:
         return False
     verdict = _verified_handoff_current(proof, _current_handoff_event(proof, observed[1], token), token)
+    return _recorded_handoff(scope, proof, verdict)
+
+
+def _recorded_handoff(scope: RepoPRActionScope, proof: GithubPRHandoff, verdict: bool | None) -> bool | None:
+    """Combine a live verdict with the retained record, whose recorded "no" is final."""
+    from .worklink.pr_ownership import PRControlError, protected_pr_lock
+
+    head = proof.head
+    target, key = f"{head.repo}#{head.number}", _handoff_key(proof)
+    home = Path(scope.pr_control_home)
     try:
         # Lease consumers may already hold the lease-root lock. Never wait
         # behind a legacy admission holding PR control while taking that lock.
@@ -5499,10 +5524,21 @@ def _author_verdict(
 
     if live:
         return verify()
-    return context.ifc_state.repository_author_trust.resolve(repository, author, verify)
+    return asks_again(context.ifc_state.repository_author_trust.resolve)(repository, author, verify)
 
 
 def pr_trust_verdict(
+    context: AuthContext, scope: RepoPRActionScope, client: Any, *, wait: bool | None = None,
+) -> bool | None:
+    """Return the PR's trust verdict, or None when it could not be established."""
+    with github_check(context, scope.canonical_repo, scope.pr_number, wait=wait) as check:
+        verdict = _read_pr_trust(context, scope, client)
+        if verdict is False:  # Such as a handoff that expired meanwhile.
+            check.marks.pop(check.key, None)
+        return verdict
+
+
+def _read_pr_trust(
     context: AuthContext, scope: RepoPRActionScope, client: Any,
 ) -> bool | None:
     """Attest the last contributor from pinned, identity-only GitHub facts.
@@ -5635,12 +5671,13 @@ def _publish_trusted_pr_label(
     ),))
 
 
-def _live_pr_head(client: Any, scope: RepoPRActionScope) -> str | None:
+def _live_pr_head(client: Any, scope: RepoPRActionScope, context: AuthContext | None = None) -> str | None:
     read_snapshot = getattr(client, "get_pull_request_identity", None)
     if not callable(read_snapshot):
         return None
     try:
-        identity = read_snapshot(scope.canonical_repo, scope.pr_number)
+        target = scope.canonical_repo, scope.pr_number
+        identity = github_check(context, *target)(read_snapshot)(*target)
     except ForgeError:
         return None
     head = getattr(identity, "head_sha", None)
@@ -5653,9 +5690,10 @@ def _pinned_review_result_refusal(
     """Require an exact open PR observation after the live authority checks."""
     from .repository import invalidate_pinned_review
 
-    if pr_trust_verdict(context, scope, client) is True:
+    if pr_trust_verdict(context, scope, client, wait=True) is True:
         token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
-        observed = _read_live_remediation_pr(scope.canonical_repo, scope.pr_number, token)
+        observed = github_check(context, scope.canonical_repo, scope.pr_number, wait=True)(
+            _read_live_remediation_pr)(scope.canonical_repo, scope.pr_number, token)
         head = observed[0].head if observed is not None else None
         if (
             scope.pull_request_author is not None
@@ -5667,9 +5705,11 @@ def _pinned_review_result_refusal(
         ):
             return None
         live_head = head.head_sha if head is not None else None
-    else:
+    elif github_trust_unanswered(context, scope.canonical_repo, scope.pr_number) is None:
         live_head = _live_pr_head(client, scope)
     invalidate_pinned_review(context, scope)
+    if github_trust_unanswered(context, scope.canonical_repo, scope.pr_number) is not None:
+        return "GitHub could not be reached to confirm review authority"
     return ("head moved" if live_head is not None and live_head != scope.observed_head_sha
             else "review authority revoked or unavailable")
 
@@ -5726,7 +5766,7 @@ def _trusted_pr_head(
         scope.scope_id in state.pr_content_trusted_scopes
         or state.pr_checkout_author_trust.get(scope.scope_id) is True
     ):
-        live = _live_pr_head(client, scope)
+        live = _live_pr_head(client, scope, context)
         if live is not None and was_verified_push(
             scope.canonical_repo, scope.pr_number, scope.observed_head_sha, live,
         ):
@@ -5744,15 +5784,17 @@ def _confirm_pr_head(
         context is None or pr_trust_verdict(context, scope, client) is not True
     ):
         raise ToolPolicyRefusal(f"{tool} withheld: {_FRESH_HANDOFF}; nothing was returned")
-    if (read_head if read_head is not None else
-            head_sha if scope.pinned_review else _live_pr_head(client, scope)) != head_sha:
+    if read_head is None:
+        read_head = head_sha if scope.pinned_review else _live_pr_head(client, scope, context)
+    if read_head != head_sha:
         if scope.pinned_review:
             from .repository import invalidate_pinned_review
 
             invalidate_pinned_review(context, scope)
         _withheld_event(tool, "pull_request", "attestation_unavailable")
         raise ToolPolicyRefusal(
-            f"{tool} withheld: the pull request head moved during the read; nothing was returned"
+            f"{tool} withheld: the pull request head "
+            f"{'could not be confirmed after' if read_head is None else 'moved during'} the read; nothing was returned"
         )
 
 
@@ -5771,7 +5813,8 @@ def _read_pr_content(
         from mimir.pollers import _github_author_trust_cause
 
         _github_author_trust_cause.set(None)
-        verdict = _author_verdict(runtime.context, scope, text_author, client)
+        verdict = github_check(runtime.context, scope.canonical_repo, scope.pr_number)(
+            _author_verdict)(runtime.context, scope, text_author, client)
         if verdict is not True:
             _refuse_pr_content(tool, verdict, "author")
     # The verdict, not the fetched text, decides the label, so an adapter
@@ -6800,7 +6843,9 @@ def _bind_injected_runtime(forge_tool: StructuredTool) -> StructuredTool:
     async def off_loop(*args: Any, **kwargs: Any) -> Any:
         # Explicitly offload both the forge transport and author attestation.
         # to_thread propagates the exact call's protected-provenance capture.
-        return await asyncio.to_thread(sync_function, *args, **kwargs)
+        # Reads of content may wait for GitHub, but only the trust checks inside mark the PR.
+        asking = github_check(None, kwargs.get("repository"), kwargs.get("pull_request"), wait=True)
+        return await asyncio.to_thread(asking(sync_function), *args, **kwargs)
 
     forge_tool.coroutine = off_loop
     forge_tool.args_schema = create_schema_from_function(

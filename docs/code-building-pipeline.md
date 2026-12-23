@@ -421,6 +421,44 @@ the poller reconciles and retries a failed/missing review turn up to three times
 then emits a `pr_review_request_gave_up` signal for operator attention. A review
 already submitted at the current head satisfies a later duplicate request.
 
+Before and during a review, Mimir asks GitHub who last changed the PR. When GitHub
+does not answer a read of that check (a connection error, 5xx, 429, 403 or an
+unexpected status), Mimir repeats the read up to twice, after 1 and 3 seconds, or
+after the short wait GitHub names. Failed tries and waits together may take 10
+seconds per check; after that, no failed read is repeated. Two kinds of check never
+wait: those made while a checkout lock is held, which includes every `repo_checkout`
+during a turn, and those on the event loop, such as the one before each tool call of
+a feedback or repair turn. They repeat a read that failed within a second once, at
+once. A read that was answered, even with a 404, is not repeated, with one exception:
+the lookup of an author can take two reads, and if the second gets no answer, both
+are repeated. Writes are never sent twice. If GitHub still does not answer:
+
+- **Before the turn starts,** the turn does not start and the poller offers the
+  review again. It stops after its limit for infrastructure failures and then
+  emits `pr_review_request_gave_up`. A CI follow-up, or feedback the poller has
+  already acknowledged, is not offered again, so the operator is told at once.
+- **During the turn,** the action is refused, and the refusal says that GitHub could
+  not be reached. If no later check of the same PR is answered, the turn is not run
+  again, because it may already have commented, and
+  `pr_review_github_unreachable_gave_up` tells the operator once that the review may
+  need to be requested again. The same notice reports a test result that was withheld
+  after its turn.
+
+The usual rules still apply to a turn in which a later check was answered, or in
+which only a read of the PR's content failed: it sends no notice, and if it ends
+without its review it can be offered again. Tool calls that run at the same time share
+one record per PR. One call can clear or set the record while another is being
+refused. That refusal can then name the wrong reason, or the notice can be missing.
+The refusal itself does not change.
+
+Repairs of Mimir's own PRs are the exception: their delivery queue keeps offering
+them up to its own limits, and reports the limit, before and during the turn. That
+includes the results of their tests. A base branch that could not be read does not
+use up an attempt, but has a limit of its own.
+
+The failed turn or the notice names the cause, such as `timeout` or `http_503`. A
+lasting `http_403` can mean that the token lacks a permission.
+
 Review and remediation turns use typed `repo_*` and `pr_*` tools under a
 server-issued immutable PR action scope and its active checkout lease. Repository,
 PR, observed head/base, allowed actions, and publication destination are bound by

@@ -1343,6 +1343,27 @@ def _slack_recent_message_visible(message: Message, auth_context: AuthContext) -
     return auth_context.slack_channel_type in {"im", "mpim", "group"}
 
 
+async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, started: bool) -> str:
+    """Return why GitHub left a PR check of this unattended turn unanswered, if it did, and tell
+    the operator, unless a queue offers the delivery again and so reports its own limit."""
+    from .pollers import github_delivery_returns
+
+    unanswered: dict[tuple[str, int], str] = {}
+    contexts = auth_context, event.continuation_auth_context  # A test result is checked after its turn ended.
+    for context in contexts if event.trigger in {"poller", "repo_test_complete"} else ():
+        marks = getattr(getattr(context, "ifc_state", None), "pr_trust_unanswered", {})
+        unanswered |= marks
+        marks.clear()
+    for (repository, number), cause in unanswered.items():
+        if not github_delivery_returns(event, repository, number, started=started):
+            await log_event(
+                "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
+                repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
+                detail=f"{repository}#{number}: the review may need to be requested again",
+            )
+    return ", ".join(sorted(set(unanswered.values())))
+
+
 # Default system prompt — production cutover replaces this with mimir's
 def _turn_outcome_identity(event: AgentEvent) -> dict:
     """Origin-correlation fields stamped onto the turn-outcome events
@@ -2455,6 +2476,12 @@ class Agent:
         async def report_early_failure(exc: Exception, ctx: Any, failed_turn_id: str) -> None:
             if not getattr(ctx, "outcome_emitted", False):
                 try:
+                    unanswered = await _report_github_unreachable(
+                        event, getattr(ctx, "auth_context", None), started=False)
+                    # Name GitHub only for a refused check; a ToolException wraps another checkout error.
+                    if (unanswered and str(exc).startswith("repository checkout rejected: ")
+                            and type(exc).__name__ != "ToolException"):
+                        exc = RuntimeError(f"repository checkout rejected: GitHub could not be reached ({unanswered})")
                     transient_reason, retry_after_s = _transient_provider_failure(exc)
                     provider_exc = exc
                     # Checkout wrappers preserve provider failures as causes.
@@ -3032,6 +3059,8 @@ class Agent:
                         tuple(result.get("candidate_commits") or ()),
                     )
                     ctx.prechecked_pr_leases.append(result)
+                if getattr(auth_ctx.ifc_state, "pr_trust_unanswered", None):
+                    raise RuntimeError("repository checkout rejected: github_unreachable")
             # WikiBacklinksHook pre-snapshot — capture mtimes of every
             # state/wiki/ content page BEFORE the model loop runs so the
             # finalize step can tell if any wiki page was edited this turn.
@@ -4121,6 +4150,8 @@ class Agent:
             if result_fields["result_subtype"] in (None, "success"):
                 result_fields["result_subtype"] = "error_turn"
         hard_refusals = list(getattr(ctx, "hard_boundary_denials", []) or [])
+        if github_unreachable := await _report_github_unreachable(event, ctx.auth_context, started=True):
+            hard_refusals.append({"boundary": "pr_checkout", "reason": "github_unreachable"})
         checkout_refusals = [
             {"boundary": "pr_checkout", "reason": f"lease_attestation_refused:{item['reason']}"}
             for item in getattr(ctx, "prechecked_pr_refusals", ())
@@ -4172,6 +4203,7 @@ class Agent:
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
             **({"deferred_reviews": deferred_reviews} if deferred_reviews else {}),
+            **({"github_unreachable": True} if github_unreachable else {}),
             **({"provider_limit": True} if provider_limit else {}),
         }
 

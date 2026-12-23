@@ -48,6 +48,7 @@ from urllib.parse import urlsplit, urlunsplit
 from langchain_core.tools import ToolException
 
 from .channel_registry import OPERATOR_CHANNEL_SENTINEL, resolve_deliver_channel
+from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
@@ -11921,6 +11922,7 @@ class LeaseAttestationReason(StrEnum):
     OK = "ok"
     NO_AUTHOR_TRUST = "no_author_trust"
     PR_HEAD_MOVED = "pr_head_moved"
+    GITHUB_UNREACHABLE = "github_unreachable"
     SCOPE_LEASE_MISMATCH = "scope_lease_mismatch"
     INACTIVE_LEASE = "inactive_lease"
     MISSING_EXPECTED_HEAD_OR_BRANCH = "missing_expected_head_or_branch"
@@ -12060,6 +12062,8 @@ def log_pr_checkout_lease_attestation_refused(
                     scope_id, "verdict_missing",
                 )
             fields["cause"] = bounded_github_author_cause(cause)
+        elif reason == LeaseAttestationReason.GITHUB_UNREACHABLE:
+            fields["cause"] = github_trust_unanswered(auth_context, scope.canonical_repo, scope.pr_number)
         log_event_sync("pr_checkout_lease_attestation_refused", **fields)
     except RuntimeError:
         # Standalone policy callers may not initialize the process event logger.
@@ -12095,12 +12099,16 @@ def _log_repository_result_untrusted_default(
         pass
 
 
-def author_trust_refusal(ifc_state: Any, scope_id: str | None) -> LeaseAttestationReason:
-    """Name why this turn holds no author trust; a verdict stopped by a moved head never reached the author."""
-    verdict = getattr(ifc_state, "pr_checkout_author_trust", {}).get(scope_id, False)
+def author_trust_refusal(auth_context: "AuthContext | None", scope: Any) -> LeaseAttestationReason:
+    """Name why this turn holds no author trust. An answer from GitHub outranks a mark that it was silent."""
+    ifc_state, scope_id = getattr(auth_context, "ifc_state", None), getattr(scope, "scope_id", None)
+    verdict = getattr(ifc_state, "pr_checkout_author_trust", {}).get(scope_id)
     cause = getattr(ifc_state, "pr_checkout_author_trust_cause", {}).get(scope_id)
     if verdict is None and cause == "pr_head_sha_mismatch":
-        return LeaseAttestationReason.PR_HEAD_MOVED
+        return LeaseAttestationReason.PR_HEAD_MOVED  # The check stopped before it reached the author.
+    if verdict is not False and github_trust_unanswered(
+            auth_context, getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None)):
+        return LeaseAttestationReason.GITHUB_UNREACHABLE
     return LeaseAttestationReason.NO_AUTHOR_TRUST
 
 
@@ -12110,13 +12118,17 @@ def _pr_checkout_lease_attestation(
     def verdict(ok: bool, reason: LeaseAttestationReason | None = None) -> LeaseAttestation:
         code = (LeaseAttestationReason.OK if ok else
                 reason or _lease_refusal_reason.get() or LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
+        # Every read of a pinned lease repeats the trust check, so silence can end it at any step.
+        if (not ok and getattr(scope, "pinned_review", False)
+                and author_trust_refusal(auth_context, scope) == LeaseAttestationReason.GITHUB_UNREACHABLE):
+            code = LeaseAttestationReason.GITHUB_UNREACHABLE
         return LeaseAttestation(ok, code.value)
 
     ifc_state = getattr(auth_context, "ifc_state", None)
     author_trust = getattr(ifc_state, "pr_checkout_author_trust", {})
     scope_id = getattr(scope, "scope_id", None)
     if author_trust.get(scope_id) is not True:
-        return verdict(False, author_trust_refusal(ifc_state, scope_id))
+        return verdict(False, author_trust_refusal(auth_context, scope))
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()

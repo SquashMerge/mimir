@@ -956,7 +956,14 @@ async def reconcile_failed_turns(
             entry = inflight[source_id]
             if isinstance(ts, str):
                 entry["last_outcome_at"] = ts
-            if otype == "turn_completed":
+            if rec.get("github_unreachable") is True:
+                # That turn had started, and may have commented. Only a new request starts another.
+                key = _refusal_key(entry, source_id)
+                if key.startswith("review:"):
+                    settled[key] = now_iso
+                del inflight[source_id]
+                summary["gave_up"] += 1
+            elif otype == "turn_completed":
                 summary["completed"] += 1
                 if rec.get("attempt_disposition") == "exempt_hard_refusal":
                     # Successful turns can include denied tool calls. Preserve

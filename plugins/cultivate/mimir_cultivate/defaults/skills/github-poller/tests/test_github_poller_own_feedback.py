@@ -6884,6 +6884,28 @@ async def test_queued_pr_event_still_meets_the_pollers_own_check(fork_review, qu
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_base_tip_read")
 @pytest.mark.parametrize("push", [False, True])
+async def test_only_a_turn_that_uses_the_queued_offer_counts_as_its_start(fork_review, monkeypatch, push):
+    from mimir.poller_hooks import PollerHooks
+
+    async def relevance(_event):
+        return True
+
+    api = fork_review
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    event, _ = await api.fire(_own_pr_item(api, "pr_review"), hold=True, settings=replace(
+        api.config, hooks=PollerHooks(recovery_relevance=lambda _poller: relevance)))
+    offer = api.queued_offers.pop(event.source_id)
+    if push:
+        _push(api)
+    assert await offer(event) is (None if push else True)
+    assert (offer.started is None) is push
+    [record] = _pending_repairs(api).values()
+    assert record["started"] is not push
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+@pytest.mark.parametrize("push", [False, True])
 async def test_queued_pr_event_whose_pollers_own_check_fails_still_gets_its_turn(fork_review, queued_turn, push):
     from mimir.poller_hooks import PollerHooks
 

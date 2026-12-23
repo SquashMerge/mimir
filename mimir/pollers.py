@@ -97,6 +97,7 @@ import weakref
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from .background_io import run_in_pool
+from .github_checks import asks_again, note_unanswered
 from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
 from pathlib import Path
@@ -726,6 +727,24 @@ class GithubPRReviewBinding:
     cleared_blocking_reviews: bool = False
 
 
+def github_delivery_returns(event: AgentEvent, repository: str, number: int, *, started: bool) -> bool:
+    """Whether a queue offers this PR's delivery again: the repair queue, up to its own limit, or the
+    poller, unless the turn started or it is a CI follow-up, acknowledged feedback, or a test result."""
+    bindings = event.repo_pr_action_scope
+    if event.trigger == "repo_test_complete":
+        started, state = True, getattr(event.continuation_auth_context, "repo_review_state", None)
+        bindings = (getattr(state, "dispatch_binding", None),)
+    bindings = [binding for binding in (bindings if isinstance(bindings, tuple) else ()) if binding is not None
+                and (binding.head.repo.casefold(), binding.head.number) == (repository.casefold(), number)]
+    if bindings:
+        return all(binding.delivery_transport is not None or not (started or binding.discovery_complete)
+                   for binding in bindings)
+    return not started and not any(
+        item.get("event_type") in _GITHUB_CI_REVIEW_FOLLOWUP_EVENTS
+        for item in event.extra.get("items") or () if isinstance(item, dict)
+    )
+
+
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
     return bool(
         service is not None
@@ -929,7 +948,7 @@ def _reconcile_pr_triage_presentations(
         completed = (
             outcome["type"] == "turn_completed"
             and outcome.get("attempt_disposition") != "exempt_hard_refusal"
-        )
+        ) or outcome.get("github_unreachable") is True  # Never run that turn again.
         for key in keys:
             if finished is not None and completed:
                 updates[key] = records[key]._replace(timestamp=finished.timestamp(), pending_turn=None)
@@ -1075,6 +1094,7 @@ def github_author_trust_cause() -> str | None:
     return _github_author_trust_cause.get()
 
 
+@asks_again  # Never a write: the only ``body`` is a GraphQL query. Do not send a mutation from here.
 def _github_api_attestation(
     endpoint: str,
     token: str,
@@ -1088,6 +1108,7 @@ def _github_api_attestation(
     if fire is not None:
         if fire.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL:
             _github_attestation_failure.set("budget")
+            note_unanswered("budget", {"X-RateLimit-Remaining": "0"})  # No answer either, and no use in waiting.
             return None
     started = time.monotonic()
     failed = True
@@ -1117,6 +1138,7 @@ def _github_api_attestation(
         except (OSError, json.JSONDecodeError):
             payload = None
         failed = exc.code != 404
+        note_unanswered(exc.code, exc.headers)
         return exc.code, payload
     except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
         if isinstance(exc, json.JSONDecodeError):
@@ -1128,6 +1150,7 @@ def _github_api_attestation(
         else:
             reason = "transport"
         _github_attestation_failure.set(reason)
+        note_unanswered(reason)
         return None
     finally:
         if fire is not None and (
@@ -4437,7 +4460,7 @@ async def run_poller(
                 except Exception:  # As below. The offer then counts as lost.
                     await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
             if moved or relevant is False:
-                return relevant
+                return None if relevant is True else relevant  # ``True`` would mean that the offer started.
             try:
                 return await asyncio.to_thread(
                     pr_review_backend.start_remediation_delivery, offered, _PR_TRIAGE_PROCESS,

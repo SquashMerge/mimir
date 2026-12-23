@@ -7188,9 +7188,11 @@ async def test_repo_test_refusal_conversion_parity(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("head_move", ["none", "remote", "scope", "local", "superseded", "snapshot"])
+@pytest.mark.parametrize("head_move", [
+    "none", "remote", "scope", "local", "superseded", "snapshot", "unanswered", "answered_later",
+])
 async def test_repo_test_async_head_binding(tmp_path, monkeypatch, head_move):
-    from mimir import repo_test_jobs
+    from mimir import github_checks, repo_test_jobs
     from mimir.models import AuthContext
     from mimir_cultivate import forge
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -7210,7 +7212,23 @@ async def test_repo_test_async_head_binding(tmp_path, monkeypatch, head_move):
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     monkeypatch.setattr(repository, "_state", lambda *args: state)
     monkeypatch.setattr(forge, "_client", lambda scope: object())
-    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: "b" * 40 if head_move == "remote" else head)
+    waits = []
+    if head_move in {"unanswered", "answered_later"}:
+        def request(method, url, **_):
+            answered = head_move == "answered_later" and waits
+            payload = {"number": scope.pr_number, "user": {"login": "author"}, "head": {
+                "sha": head, "ref": scope.head_ref, "repo": {"full_name": scope.head_repo},
+            }, "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": scope.canonical_repo}}, "state": "open"}
+            return SimpleNamespace(
+                status_code=200 if answered else 503, headers={"Content-Type": "application/json"},
+                close=lambda: None, iter_content=lambda chunk_size: [json.dumps(payload).encode()],
+            )
+
+        client = forge.GitHubForgeClient(token="token", session=SimpleNamespace(request=request))
+        monkeypatch.setattr(forge, "_client", lambda scope: client)
+        monkeypatch.setattr(github_checks, "_sleep", waits.append)
+    else:
+        monkeypatch.setattr(forge, "_live_pr_head", lambda *args: "b" * 40 if head_move == "remote" else head)
     monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: head_move == "superseded")
     real = repository.RepoProjectTests
     calls = []
@@ -7262,13 +7280,17 @@ async def test_repo_test_async_head_binding(tmp_path, monkeypatch, head_move):
     assert event.ifc_labels.sources[-1].resource_id == f"{scope.canonical_repo}#pull/{scope.pr_number}@{head}"
     assert "path" not in data["snapshot"]
     assert [leg["returncode"] for leg in result["legs"]] == [0, 0]
-    if head_move == "none":
+    if head_move in {"none", "answered_later"}:
         assert state.full_tested_head == head
         assert result["evidence"] is True
     else:
         assert state.full_tested_head is None
         assert result["evidence"] is False
-        assert "stale: head moved" in event.content
+        assert ("stale: head not confirmed by GitHub" if head_move == "unanswered" else
+                "stale: head moved") in event.content
+    unanswered = {(scope.canonical_repo, scope.pr_number): "http_503"} if head_move == "unanswered" else {}
+    assert runtime.context.ifc_state.pr_trust_unanswered == unanswered
+    assert waits == {"unanswered": [1.0, 3.0], "answered_later": [1.0]}.get(head_move, [])
 
 
 @pytest.mark.asyncio
