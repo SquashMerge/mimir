@@ -981,23 +981,6 @@ def _dispatch_outbox_payloads(
     return tuple(texts), plan.platforms, None
 
 
-_CLAUDE_CODE_MIMIR_TOOL_PREFIX = "mcp__langchain-tools__"
-_CLAUDE_CODE_NATIVE_PRIVACY_TOOLS = {
-    "WebFetch": "fetch_url",
-    "WebSearch": "web_search",
-    "Write": "write_file",
-    "Edit": "edit_file",
-    "MultiEdit": "multi_edit",
-}
-
-
-def _outbound_privacy_tool_name(tool_name: str) -> tuple[str, bool]:
-    """Return the descriptor name and whether this is a bridged Mimir tool."""
-    if tool_name.startswith(_CLAUDE_CODE_MIMIR_TOOL_PREFIX):
-        return tool_name.removeprefix(_CLAUDE_CODE_MIMIR_TOOL_PREFIX), True
-    return _CLAUDE_CODE_NATIVE_PRIVACY_TOOLS.get(tool_name, tool_name), False
-
-
 def _outbound_privacy_refusal(
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -1010,18 +993,17 @@ def _outbound_privacy_refusal(
     policy: Any = None,
 ) -> str | None:
     """Scan an external write and emit value-free shadow or denial evidence."""
-    descriptor_name, _ = _outbound_privacy_tool_name(tool_name)
-    descriptor = _descriptor_for_policy(descriptor_name, policy)
+    descriptor = _descriptor_for_policy(tool_name, policy)
     extractor = descriptor.sink_payload_extractor if descriptor is not None else None
     texts: tuple[str, ...] = ()
     if callable(extractor):
-        texts = extractor(descriptor_name, arguments, auth_context)
-    elif descriptor_name.startswith("mcp_"):
+        texts = extractor(tool_name, arguments, auth_context)
+    elif tool_name.startswith("mcp_"):
         from ..tool_descriptors import _string_leaf_payload
 
-        texts = _string_leaf_payload(descriptor_name, arguments, auth_context)
-    texts = (*texts, *_declared_shell_payloads(descriptor_name, arguments, auth_context))
-    if _outbox_control_write(descriptor_name, arguments):
+        texts = _string_leaf_payload(tool_name, arguments, auth_context)
+    texts = (*texts, *_declared_shell_payloads(tool_name, arguments, auth_context))
+    if _outbox_control_write(tool_name, arguments):
         _emit_hard_boundary_denied(
             tool=tool_name,
             boundary="outbound_privacy",
@@ -1034,9 +1016,9 @@ def _outbound_privacy_refusal(
             "Outbound privacy refused a model write to social-cli `config.yaml` "
             "because it controls which outbox is dispatched."
         )
-    outbox_write_texts = _outbox_write_payloads(descriptor_name, arguments)
+    outbox_write_texts = _outbox_write_payloads(tool_name, arguments)
     dispatch_texts, dispatch_platforms, dispatch_error = _dispatch_outbox_payloads(
-        descriptor_name, arguments, auth_context,
+        tool_name, arguments, auth_context,
     )
     if dispatch_error is not None:
         _emit_hard_boundary_denied(
@@ -2719,36 +2701,6 @@ def _deny_admin_tool(
         message = f"shell_exec was refused before execution ({reason})."
     message = _with_author_attestation_note(message, reason, ctx)
     return _service_shell_refusal_guidance(message, tool_name, service)
-
-
-def _check_admin_authorized(
-    tool_name: str,
-    ctx: Any | None = None,
-    target_channel: str | None = None,
-    ifc_labels: Any = None,
-    mcp_tool: Any = None,
-    arguments: dict[str, Any] | None = None,
-    *,
-    operator_shell_binding: OperatorShellBinding | None = None,
-    operator_shell_refusal: str | None = None,
-    operator_shell_request_identity: Any = None,
-    operator_shell_audit: Mapping[str, str] | None = None,
-    tool_call_id: str | None = None,
-) -> str | None:
-    _, denial = _authorize_tool_call(
-        tool_name,
-        ctx,
-        target_channel,
-        ifc_labels,
-        mcp_tool,
-        arguments,
-        operator_shell_binding=operator_shell_binding,
-        operator_shell_refusal=operator_shell_refusal,
-        operator_shell_request_identity=operator_shell_request_identity,
-        operator_shell_audit=operator_shell_audit,
-        tool_call_id=tool_call_id,
-    )
-    return denial
 
 
 def _authorize_tool_call(
