@@ -274,6 +274,42 @@ async def test_a_trust_notice_reaches_the_model_and_then_goes(agent, claude, mon
     assert len(claude.pids) == 2 and "result 1" in json.dumps(api.requests[2]["messages"])
 
 
+@pytest.mark.parametrize("full", [False, True])
+async def test_the_graph_shortens_a_long_turn_and_claude_code_does_not(agent, claude, monkeypatch, full):  # noqa: F811
+    from mimir.tools import budget_gate
+
+    monkeypatch.setattr(budget_gate, "_live_untrusted_active_ingest", lambda *_args: False)
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000")  # Claude Code would start at about 70,000 tokens
+    notice = budget_gate._INGEST_TRUST_CLEARED_INSTRUCTION
+    ran, used, steps = [], [], []
+
+    async def answer(q, runtime):
+        ran.append(q)
+        get_current_turn().trust_cleared_notice = q == "4"  # after the graph has shortened
+        return f"result {q} " + "word " * 2_000
+
+    probe(agent, answer)
+
+    def script(body):
+        sent = json.dumps(body)
+        short = "SHORTENED" in sent
+        summary = "Respond ONLY with the extracted context" in sent
+        if full and len(ran) == 4 and not short and not summary:  # it did not see this coming
+            return 400, {}, "prompt is too long: 205123 tokens > 200000 maximum"
+        api.input_tokens = 1_000 if short or full else 50_000 * (len(ran) + 1)
+        if summary:
+            return [text("SHORTENED")]
+        used.append(api.input_tokens)
+        steps.append((short, "START" in sent, notice in sent))
+        return [text("done")] if len(ran) == 5 else [use("memory_query", q=str(len(ran)))]
+
+    api = claude.script(script)
+    record = await agent.run_turn(asked("START"))
+    assert record.error is None and record.output == "done" and ran == ["0", "1", "2", "3", "4"]
+    assert steps == [(False, True, False)] * 4 + [(True, False, False), (True, False, True)]
+    assert record.usage["input_tokens"] == sum(used)  # each step once; no route counts the summary
+
+
 def test_the_turn_clock_does_not_go_stale(tmp_path):
     from mimir.prompts import TurnTimeoutDisplay
 

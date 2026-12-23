@@ -42,10 +42,11 @@ def offered(body: dict[str, Any]) -> set[str]:
 
 
 class ClaudeApi:
-    """Calls ``script(body)`` for each request; it returns the blocks of the answer, or a status and headers."""
+    """Calls ``script(body)`` for each request; it returns the blocks of the answer, or a status, headers and message."""
 
     def __init__(self, script: Any) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.input_tokens = 100
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,10 +71,14 @@ class ClaudeApi:
                 outer.requests.append(body)
                 blocks = script(body)
                 if isinstance(blocks, tuple):
-                    self.send_response(blocks[0])
-                    for name, value in {**blocks[1], "content-length": "0"}.items():
+                    status, headers, *said = blocks
+                    error = {"type": "invalid_request_error", "message": said[0]} if said else {}
+                    data = json.dumps({"type": "error", "error": error}).encode() if said else b""
+                    self.send_response(status)
+                    for name, value in {**headers, "content-length": str(len(data))}.items():
                         self.send_header(name, value)
                     self.end_headers()
+                    self.wfile.write(data)
                     return
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
@@ -81,7 +86,7 @@ class ClaudeApi:
                 self.event("message_start", message={
                     "id": f"msg_{next(_ids)}", "type": "message", "role": "assistant", "model": body["model"],
                     "content": [], "stop_reason": None, "stop_sequence": None,
-                    "usage": {"input_tokens": 100, "output_tokens": 1},
+                    "usage": {"input_tokens": outer.input_tokens, "output_tokens": 1},
                 })
                 for index, block in enumerate(blocks):
                     if block["type"] == "text":
