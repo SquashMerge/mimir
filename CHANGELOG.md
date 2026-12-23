@@ -8,6 +8,33 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc42] — 2026-12-23
+
+- Reach the opt-in starved-CI approval path: scoped reviews attempt approval, and the GitHub poller waits for the configured queue threshold and re-offers once after a queue-age refusal (#2442).
+
+- Requeue Worklink leaves after an OpenCode session admission timeout before
+  PR publication without charging a claim attempt. If the daemon cannot
+  confirm the session is gone, keep the tracker lock and let the ready poller
+  retry recovery without raising an operator incident (#2448).
+
+- Keep Worklink CI waits recoverable after transient GitHub read failures.
+  Operators can restore a previously blocked attempt with
+  `mimir worklink reconcile-ci-checkpoint ISSUE --recover-transient-block REPO` (#2449).
+
+- Fix guide links in the README seeded by `mimir setup`.
+
+- Count PR repair attempts when their turns start so a slow poller queue cannot exhaust the retry budget. A repair also carries on when its base branch moves, and gives up with an operator notice after three turns that cannot verify the base (#2478).
+
+- Fix repeat Worklink repair orders colliding with earlier mirror refs or retained checkouts for the same PR, and log why a repair launch was deferred (#2481).
+
+- **CI verify names the right reason** — `scripts/ci_verify.sh` no longer reports "no required checks started" when its overall deadline passes after checks have started; it reports "deadline reached".
+
+- Follow a pull request head that moves while its review, comment or conflict event waits for a turn: the event is checked again and bound to the current head, for review only, or dropped with the reason in `poller_delivery_stale_dropped`. Neither spends a PR repair attempt. While GitHub does not answer, the event stays as it was. A checkout refused because the head moved reports `pr_head_moved` instead of `no_author_trust`.
+
+- Ask GitHub again, briefly, when it does not answer a read that checks who changed a pull request or whether it moved, instead of treating the failure as "not trusted" or "head moved". If it still does not answer, a review that has not started is offered again on a later poll; one that has started reports `github_unreachable` and tells the operator once that the review may need to be requested again.
+
+- Update `mcp` to 2.4. A Python MCP server that runs from Mimir's own environment may now describe its tools slightly differently. Tools already approved on such a server then need approval again; until then their results count as untrusted (#549).
+
 ## [1.0.0rc41] — 2026-12-22
 
 - Suppress unchanged GitHub PR triage turns and their duplicate alerts, and queue new activity ahead of daily rechecks.
