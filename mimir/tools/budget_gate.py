@@ -3659,8 +3659,8 @@ def _name_unanswered_github(refusal: str, call: _ToolCallReview | _PreparedToolC
     target = call.arguments if isinstance(call.arguments, Mapping) else {}
     checked = ("scoped PR ", "(repo_pr_grant_denied).", "exact PR review refused", " withheld: ",
                "[inactive_checkout]", "(github_unreachable)", f"#pull/{target.get('pull_request')}@")
-    if any(text in refusal for text in checked) and github_trust_unanswered(
-            call.auth_context, target.get("repository"), target.get("pull_request")):
+    if (refusal != "scoped PR checkout grant already used" and any(text in refusal for text in checked)
+            and github_trust_unanswered(call.auth_context, target.get("repository"), target.get("pull_request"))):
         return f"GitHub could not be reached to confirm who changed this pull request.\n{refusal}"
     return refusal
 

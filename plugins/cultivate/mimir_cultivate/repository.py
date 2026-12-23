@@ -10748,7 +10748,7 @@ def checkout_scoped_pr(
         raise ToolException(f"repository checkout rejected: {detail}") from exc
     ask_before_turn(resolve_author_trust)()
     try:
-        _publish_attested_lease_result(runtime, state)
+        ask_before_turn(_publish_attested_lease_result)(runtime, state)
     except LeaseAttestationRefusal as refusal:
         if getattr(runtime, "pre_turn_checkout", False):
             return {"status": "attestation_refused", "reason": refusal.reason}

@@ -21,6 +21,7 @@ from mimir.feedback import _render_event_line, classify
 from mimir.models import AgentEvent
 from mimir.plugins.core import policy_scope
 from mimir.repo_test_jobs import RepoTestCompletion
+from mimir.tools import budget_gate
 from mimir_cultivate import ci, forge, repository
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
@@ -204,7 +205,7 @@ async def poll_again(api, event):
 SWEPT = {
     "request": (["pr_metadata", "pr_comments", "repo_status"], 8),
     "feedback": (["pr_comments", "repo_checkout", "repo_status", "pr_diff"], 60),
-    "ci": (["repo_status", "pr_diff", "pr_comment"], 39),
+    "ci": (["repo_status", "pr_diff", "pr_comment"], 41),
 }
 
 
@@ -246,9 +247,11 @@ async def test_short_silences_change_nothing(turn, monkeypatch, kind, offset):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind,first", [("request", 1), ("request", 4), ("feedback", 1), ("ci", 1)])
+@pytest.mark.parametrize("kind,first", [
+    ("request", 1), ("request", 4), ("feedback", 1), ("feedback", 17), ("feedback", 24), ("ci", 1), ("ci", 21),
+])
 async def test_a_read_that_may_wait_survives_two_failures(turn, monkeypatch, kind, first):
-    """Before the turn, and in a PR tool: the fourth read of a requested review."""
+    """Before the turn, up to the last check of its checkout, and in a PR tool: the fourth read of a request."""
     _, outcome = await _run_swept(turn, monkeypatch, kind, lambda number, _endpoint: number in {first, first + 1})
     assert turn.waits == [1.0, 3.0]
     assert outcome["attempt_disposition"] == "charge"
@@ -788,6 +791,14 @@ async def test_an_unrelated_refusal_does_not_blame_github(turn):
     unanswered, unrelated = turn.results
     assert unanswered.content.startswith("GitHub could not be reached")
     assert unrelated.status == "error" and unrelated.content.startswith("body must be non-empty text")
+
+
+def test_a_checkout_grant_that_was_used_up_does_not_blame_github():
+    context = SimpleNamespace(ifc_state=SimpleNamespace(pr_trust_unanswered={("acme/repo", 7): "http_503"}))
+    call = SimpleNamespace(auth_context=context, arguments={"repository": "acme/repo", "pull_request": 7})
+    used, lease = "scoped PR checkout grant already used", "scoped PR checkout lease is unavailable"
+    assert budget_gate._name_unanswered_github(used, call) == used
+    assert budget_gate._name_unanswered_github(lease, call).startswith("GitHub could not be reached")
 
 
 @pytest.mark.asyncio

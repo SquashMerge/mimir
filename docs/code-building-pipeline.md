@@ -429,8 +429,9 @@ seconds per check; after that, no failed read is repeated. Two kinds of check ne
 wait: those made while a checkout lock is held, which includes every `repo_checkout`
 during a turn, and those on the event loop, such as the one before each tool call of
 a feedback or repair turn. They repeat a read that failed within a second once, at
-once. Answers such as 404 are never asked again, and writes are never sent twice. If
-GitHub still does not answer:
+once. A read that was answered, even with a 404, is not repeated, with one exception:
+the lookup of an author can take two reads, and if the second gets no answer, both
+are repeated. Writes are never sent twice. If GitHub still does not answer:
 
 - **Before the turn starts,** the turn does not start and the poller offers the
   review again. It stops after its limit for infrastructure failures and then
@@ -445,7 +446,9 @@ GitHub still does not answer:
 
 The usual rules still apply to a turn in which a later check was answered, or in
 which only a read of the PR's content failed: it sends no notice, and if it ends
-without its review it can be offered again.
+without its review it can be offered again. Tool calls that run at the same time share
+one record per PR. If GitHub starts to answer again between them, a refusal can name
+the wrong reason, or the notice can be missing. The refusal itself does not change.
 
 Repairs of Mimir's own PRs are the exception: their delivery queue keeps offering
 them up to its own limits, and reports the limit, before and during the turn. That
