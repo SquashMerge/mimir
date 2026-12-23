@@ -276,6 +276,28 @@ def test_missing_success_reaches_own_deadline(ci: FakeCI, variant: str) -> None:
     ci.assert_cleanup()
 
 
+@pytest.mark.parametrize("budget", range(130, 310, 10))
+def test_deadline_after_a_check_was_seen_is_always_named(ci: FakeCI, budget: int) -> None:
+    """The clock moves ten seconds per read, so that time runs out between any two reads."""
+    checks = green_checks()
+    checks[-1].update(status="queued", conclusion=None)
+    (ci.path / "sitecustomize.py").write_text(
+        "import itertools, sys, time\n"
+        "real, ticks = time.monotonic, itertools.count()\n"
+        "def monotonic():\n"
+        "    own = sys._getframe(1).f_globals.get('__name__') == '__main__'\n"
+        "    return 10.0 * next(ticks) if own else real()\n"
+        "time.monotonic = monotonic\n"
+    )
+    ci.env.update(PYTHONPATH=str(ci.path), CI_VERIFY_TIMEOUT_SECONDS=str(budget),
+                  CI_VERIFY_START_TIMEOUT_SECONDS="1000", CI_VERIFY_POLL_SECONDS="0.001",
+                  FAKE_CI_GH_ERRORS=json.dumps([None, None, "HTTP 503", "HTTP 503"]))
+    proc = ci.run(checks)
+    assert proc.returncode == 75, proc.stderr
+    assert "Waiting for: " in proc.stderr and "deadline reached" in proc.stderr, proc.stderr
+    ci.assert_cleanup()
+
+
 def test_no_required_check_starts_within_bounded_wait(ci: FakeCI) -> None:
     ci.env["CI_VERIFY_START_TIMEOUT_SECONDS"] = "0.6"
     proc = ci.run([])
