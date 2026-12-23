@@ -1955,7 +1955,7 @@ def _create_pr_checkout_lease_locked(
             "could not record the published PR head",
         )
         _assert_self_contained_checkout(staging, runner=runner)
-        if scope.pinned_review and (review_validator is None or not review_validator()):
+        if scope.pinned_review if review_validator is None else not review_validator():
             raise LeaseAttestationRefusal("no_author_trust")
         (staging / _METADATA).write_text(
             json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",

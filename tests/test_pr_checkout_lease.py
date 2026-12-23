@@ -34,6 +34,7 @@ from mimir_cultivate.policy import (
 )
 from mimir_cultivate.repository import (
     PRCheckoutLease,
+    _default_runner,
     _foreign_candidate_head,
     _is_own_unpublished_candidate,
     _retained_candidate_head,
@@ -160,6 +161,28 @@ def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
         assert result.reclaimed and result.recovery_bundle is None, result
     assert not list(root.iterdir())
     assert not (home / "state/pr-lease-drafts").exists()
+
+
+def test_a_validator_that_says_no_refuses_an_unpinned_checkout_too(tmp_path):
+    """No caller gives an unpinned scope a validator today; one that does is obeyed."""
+    from mimir_cultivate.repository import LeaseAttestationRefusal, _create_pr_checkout_lease_locked
+
+    _, scope = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    assert not scope.pinned_review
+
+    def create(validator):
+        return _create_pr_checkout_lease_locked(
+            scope, owner=scope.principal, lease_root=root, ttl=timedelta(hours=2), review_state=None,
+            runner=_default_runner, review_validator=validator,
+        )
+
+    for unconfirmed in (lambda: False, lambda: None):
+        with pytest.raises(LeaseAttestationRefusal, match="no_author_trust"):
+            create(unconfirmed)
+        assert not list(root.iterdir())
+    assert create(None).is_active
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
