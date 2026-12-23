@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2442-starved-ci-reviews"
+GITHUB_POLLER_RELEASE = "2478-remediation-offer-execution"
 CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
 TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
 ORCHESTRATOR_RELEASE = "2448-admission-timeout-recovery"
