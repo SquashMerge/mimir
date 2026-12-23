@@ -45,25 +45,22 @@ def require_adapter() -> None:
 
 
 async def check_tools_at_startup(config: Any, scheduler: Any) -> None:
-    """Report tools that this route cannot offer, and hold PR reviews without theirs."""
+    """Stop startup without the adapter. Report tools it cannot offer, and hold PR reviews without theirs."""
     if not os.environ.get("MIMIR_MODEL_SPEC", config.model_spec).startswith("claude-code:"):
         return
     from .access_control import _deepagents_builtin_tools
     from .tools import all_mimir_tools
 
-    policy = config.plugin_manager.policy
-    try:
-        require_adapter()
-        from langchain_claude_code import define_tools
+    require_adapter()
+    from langchain_claude_code import define_tools
 
-        # Mimir's own tools, those of its plugins and MCP servers, and the file tools.
-        missing = define_tools([*all_mimir_tools(policy=policy), *_deepagents_builtin_tools()])[1]
-        scheduler.hold_pr_reviews = any(
-            name in policy.tools and policy.tools[name].owner in policy.scoped_actions
-            for name in missing
-        )
-    except ImportError as exc:
-        missing, scheduler.hold_pr_reviews = {"every tool": str(exc)}, True
+    policy = config.plugin_manager.policy
+    # Mimir's own tools, those of its plugins and MCP servers, and the file tools.
+    missing = define_tools([*all_mimir_tools(policy=policy), *_deepagents_builtin_tools()])[1]
+    scheduler.hold_pr_reviews = any(
+        name in policy.tools and policy.tools[name].owner in policy.scoped_actions
+        for name in missing
+    )
     for name, reason in missing.items():
         log.warning("Claude Code cannot be offered %s: %s", name, reason)
     if missing:

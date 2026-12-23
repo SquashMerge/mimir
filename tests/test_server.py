@@ -2566,6 +2566,26 @@ async def test_model_tools_are_checked_after_mcp_and_before_polling(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("found", ["0.1.6", None])
+async def test_the_server_does_not_start_without_a_usable_claude_code_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str | None,
+) -> None:
+    from mimir import claude_code_route
+
+    def version(name: str) -> str:
+        if found is None:
+            raise claude_code_route.metadata.PackageNotFoundError(name)
+        return found
+
+    app, control = _controlled_server_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    monkeypatch.setattr(claude_code_route.metadata, "version", version)
+    with pytest.raises(ImportError, match=r"Install it with `pip install 'mimir-agent\[claude-code\]'`"):
+        await _run_startup(app)
+    assert "scheduler:start" not in control.events
+
+
+@pytest.mark.asyncio
 async def test_bridge_attempt_is_disconnected_on_startup_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -233,7 +233,7 @@ async def test_an_interrupted_turn_leaves_no_process(claude, monkeypatch, reques
             stopped.set()
 
     probe(agent, answer)
-    api = claude.script(lambda body: [use("memory_query", q="x")])
+    api = claude.script(lambda body: [use("memory_query", q="x")] if results(body) else [use("Bash", prefix="")])
     turn = asyncio.create_task(agent.run_turn(asked("go")))
     await asyncio.wait_for(inside.wait(), 60)
     if end == "cancel":
@@ -244,7 +244,9 @@ async def test_an_interrupted_turn_leaves_no_process(claude, monkeypatch, reques
         record = await turn
         assert ("TurnTimeout" if end == "timeout" else "the tool broke") in record.error
     assert end == "tool fails" or stopped.is_set()
-    assert len(claude.pids) == 1 and not claude.running() and len(api.requests) == 1
+    assert len(claude.pids) == 1 and not claude.running() and len(api.requests) == 2
+    [event] = events(agent, "claude_code_turn")  # also reported if the turn fails
+    assert event["refused_tools"] == ["Bash"]
 
 
 async def test_a_trust_notice_reaches_the_model_and_then_goes(agent, claude, monkeypatch):  # noqa: F811
@@ -376,7 +378,7 @@ def test_an_adapter_without_the_option_is_refused(monkeypatch):
         claude_code_route.require_adapter()
 
 
-@pytest.mark.parametrize("bad, held", [("pr_metadata", True), ("other", False), (None, False), ("adapter", True)])
+@pytest.mark.parametrize("bad, held", [("pr_metadata", True), ("other", False), (None, False)])
 async def test_startup_names_tools_and_holds_pr_reviews(monkeypatch, middleware_event_logger, tmp_path, caplog, bad, held):
     policy = SimpleNamespace(
         tools={name: SimpleNamespace(owner="coding" if name == "pr_metadata" else "core") for name in ("pr_metadata", "other")},
@@ -396,15 +398,13 @@ async def test_startup_names_tools_and_holds_pr_reviews(monkeypatch, middleware_
         return made
 
     monkeypatch.setattr("mimir.tools.all_mimir_tools", tools)
-    if bad == "adapter":
-        monkeypatch.setattr(claude_code_route.metadata, "version", lambda name: "0.1.6")
     scheduler = SimpleNamespace(hold_pr_reviews=False)
     await claude_code_route.check_tools_at_startup(config, scheduler)
     assert scheduler.hold_pr_reviews is held
     said = [r.getMessage() for r in caplog.records if r.name == "mimir.claude_code_route"]
     assert len(said) == (bad is not None)
     if bad:
-        assert ("found: 0.1.6" if bad == "adapter" else f"cannot be offered {bad}: ") in said[0]
+        assert f"cannot be offered {bad}: " in said[0]
         assert "claude_code_tools_not_offered" in (tmp_path / "middleware-events.jsonl").read_text()
 
 
