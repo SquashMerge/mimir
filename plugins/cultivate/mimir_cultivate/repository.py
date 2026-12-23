@@ -10411,8 +10411,9 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
+    from mimir.access_control import log_pr_checkout_lease_attestation_refused
     from .forge import (
-        PRRemediationDeferred, _client, defer_remediation_review, pr_trust_verdict,
+        PRRemediationDeferred, _client, _UnverifiedRemediationBase, defer_remediation_review, pr_trust_verdict,
         remediation_checkout_preflight,
     )
     from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
@@ -10422,6 +10423,7 @@ def checkout_scoped_pr(
     grants = getattr(context, "scoped_pr_grants", None)
     continuation = getattr(grants, "repo_test_continuation", None)
     pre_turn = getattr(runtime, "pre_turn_checkout", False)
+    # During a turn the tool gate holds the lease-root lock around the whole call.
     ask_before_turn = github_check(context, repository, pull_request, wait=pre_turn)
 
     def defer_busy_review(exc: RepoTestPendingRefusal | PRCheckoutBusyRefusal) -> dict | None:
@@ -10488,13 +10490,18 @@ def checkout_scoped_pr(
         try:
             state, stopped = ask_before_turn(remediation_checkout_preflight)(context, repository, pull_request)
         except PRRemediationDeferred as exc:
-            if github_trust_unanswered(context, repository, pull_request):
-                raise LeaseAttestationRefusal("github_unreachable") from exc
-            return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            # An unverified base has returned the attempt, and this turn may ask for it again.
+            if (isinstance(exc, _UnverifiedRemediationBase) or known is None or not known.action_scope.pinned_review
+                    or not github_trust_unanswered(context, repository, pull_request)):
+                return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
+            state, stopped = known, str(exc)
     if stopped is not None:
         if state is not None and state.action_scope.pinned_review:
             invalidate_pinned_review(context, state.action_scope)
             if github_trust_unanswered(context, repository, pull_request):  # Not "nothing to remediate".
+                log_pr_checkout_lease_attestation_refused(context, state.action_scope, "github_unreachable")
+                if pre_turn:
+                    return {"status": "attestation_refused", "reason": "github_unreachable"}
                 raise LeaseAttestationRefusal("github_unreachable")
         return {
             "status": "stopped",
@@ -10546,8 +10553,6 @@ def checkout_scoped_pr(
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
                 _publish_attested_lease_result(runtime, state)
         except LeaseAttestationRefusal as refusal:
-            from mimir.access_control import log_pr_checkout_lease_attestation_refused
-
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
             if scope.pinned_review:
                 invalidate_pinned_review(context, scope)
@@ -10686,8 +10691,6 @@ def checkout_scoped_pr(
             },
         }
     except LeaseAttestationRefusal as exc:
-        from mimir.access_control import log_pr_checkout_lease_attestation_refused
-
         if exc.reason == "no_author_trust" and github_trust_unanswered(context, repository, pull_request):
             exc = LeaseAttestationRefusal("github_unreachable")
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)

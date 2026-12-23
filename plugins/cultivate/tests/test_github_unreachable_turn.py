@@ -28,12 +28,14 @@ _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tes
 sys.path.insert(0, str(_POLLER_TESTS))
 
 from test_github_poller_own_feedback import (  # noqa: E402
-    _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _ci_job, _review_tool, fork_review, poller,  # noqa: F401
+    _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _ci_job, _pending_repairs, _repair_hints,  # noqa: F401
+    _review_tool, fork_review, poller,  # noqa: F401
     review_only_changes,  # noqa: F401
 )
 
 TARGET = {"repository": REPO, "pull_request": 372}
 NOTICE = "pr_review_github_unreachable_gave_up"
+PULL, BASE = f"repos/{REPO}/pulls/372", f"repos/{REPO}/git/ref/heads/main"
 
 
 @pytest.fixture
@@ -697,12 +699,8 @@ async def test_a_test_result_does_not_report_the_silence_of_its_turn_again(turn)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind,answered,lease,again", [
-    ("feedback", 24, "existing lease", "error"),  # Silence ended the review's lease.
-    ("feedback", 39, "lease", "error"),
-    ("ci", 8, "lease", "success"),  # It met the preflight, which ends nothing.
-])
-async def test_checkout_during_the_turn_names_github(turn, monkeypatch, kind, answered, lease, again):
+@pytest.mark.parametrize("kind,answered,lease", [("feedback", 24, "existing lease"), ("feedback", 39, "lease"), ("ci", 9, "lease")])
+async def test_checkout_during_the_turn_names_github(turn, monkeypatch, kind, answered, lease):
     event = await deliver(turn, kind, monkeypatch)
     turn.tools = [("repo_checkout", TARGET)] * 2
     turn.before_tools = lambda: turn.reads.clear() or setattr(
@@ -713,8 +711,73 @@ async def test_checkout_during_the_turn_names_github(turn, monkeypatch, kind, an
         "GitHub could not be reached to confirm who changed this pull request.\n"
         f"repository checkout rejected: {lease} attestation refused (github_unreachable)"
     )
-    assert second.status == again and "nothing to remediate" not in second.content
-    assert turn.waits == []  # Inside a turn, a checkout never waits.
+    assert second.status == "error" and "nothing to remediate" not in second.content  # Silence ended the review.
+    [audit] = turn.events("pr_checkout_lease_attestation_refused")
+    assert audit["reason"] == "github_unreachable" and turn.context.repo_review_state.pinned_checkout_refused
+    assert turn.waits == []  # Inside a turn, the tool gate holds the lease-root lock around a checkout.
+
+
+@pytest.mark.asyncio
+async def test_checkout_that_cannot_read_the_base_is_deferred_and_ends_nothing(turn, monkeypatch):
+    """The attempt of the repair is returned, so this silence is not a refusal."""
+    event = await deliver(turn, "ci", monkeypatch)
+    turn.tools = [("repo_checkout", TARGET)]
+    turn.before_tools = lambda: setattr(turn, "silent", lambda _number, endpoint: endpoint == BASE)
+    await turn.run(event)
+    [deferred] = turn.results
+    assert deferred.status == "success" and '"status": "deferred"' in deferred.content
+    assert not turn.events("pr_checkout_lease_attestation_refused")
+    assert not turn.context.repo_review_state.pinned_checkout_refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,silent,during,starts,returned,said", [
+    # The CI repair checks its base before the turn, and the repair of a review when it asks for the work.
+    ("pr_ci_failure", BASE, False, False, True, None),
+    ("pr_ci_failure", PULL, False, False, False, None),
+    ("pr_ci_failure", BASE, True, True, True, "the current PR base tip could not be verified"),
+    ("pr_ci_failure", PULL, True, True, False, "the current PR could not be verified"),
+    ("pr_review", BASE, False, True, True, "the current PR base tip could not be verified"),
+    ("pr_review", PULL, False, False, False, None),
+    ("pr_review", PULL, True, True, False, "the current PR could not be verified"),
+])
+async def test_a_repair_that_meets_silence_comes_back_up_to_the_limit_of_its_queue(
+    turn, monkeypatch, kind, silent, during, starts, returned, said,
+):
+    """An unread base returns the attempt, any other silence uses it, and only the queue reports."""
+    [hint] = await _repair_hints(turn, monkeypatch, kind, (turn.alternate,))
+    for offer in range(1, 4):
+        turn.silent = lambda *_: False
+        event, _ = await turn.fire(hint if offer == 1 else None, expected=1)
+        turn.tools = [("worklink_run", {"pr_remediation": {
+            "candidate_id": event.repo_pr_action_scope[0].candidate_id, "decision": "code_change",
+            "requested_changes": "Fix file",
+        }})]
+        turn.results.clear()
+
+        def silence():
+            turn.silent = lambda _number, endpoint: endpoint == silent
+
+        turn.before_tools = silence
+        if not during:
+            silence()
+        with nullcontext() if starts else pytest.raises(RuntimeError, match="github_unreachable"):
+            await turn.run(event)
+        assert len(turn.model.invocations) == offer * starts
+        assert [said in result.content for result in turn.results] == [True] * starts
+        [record] = _pending_repairs(turn).values()
+        assert (record["attempts"], record["base_refusals"]) == ((0, offer) if returned else (offer, 0))
+        await poll_again(turn, event)
+        del event  # The queue sees that this turn is over.
+        turn.context = None
+        turn.now += 301
+    turn.silent = lambda *_: False
+    await turn.fire(expected=0)
+    [gave_up] = turn.events("pr_remediation_delivery_gave_up")
+    assert gave_up["reason"] == ("base_refusal_limit" if returned else "attempt_limit")
+    assert not turn.events(NOTICE)
+    refusals = turn.events("pr_checkout_lease_attestation_refused")
+    assert [refusal["reason"] for refusal in refusals] == ["github_unreachable"] * (0 if starts else 3)
 
 
 @pytest.mark.asyncio
