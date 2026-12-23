@@ -186,8 +186,10 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_MODEL_MAX_RETRIES` | int | `6` | Per-call transient (429/5xx) retry budget for non-`claude-code` providers. The `claude-code` path ignores it. |
 | `MIMIR_MODEL_MAX_TOKENS` | int | `0` | Per-call **output** token cap for non-`claude-code` providers. `0` = provider default. Raise for thinking-via-Anthropic-compat models whose reasoning counts against output. |
 | `MIMIR_MODEL_REASONING_EFFORT` | str | `""` | Reasoning effort forwarded to supported model providers. Codex-Plus accepts `none`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`; unset/`""` uses the model default. Other providers retain their provider-specific values and behavior. |
+| `MIMIR_WORKLINK_MODEL_SPEC` | str | `""` | Model of the OpenCode builders (leaves, epics, coding spawns), in the form of `MIMIR_MODEL_SPEC`. Unset or empty: they follow `MIMIR_MODEL_SPEC`. Set it in the container environment. Cultivate setup writes it when an agent with OpenCode builders moves to `claude-code:*`. |
+| `MIMIR_WORKLINK_HOST` | str | from the model | Who runs the builders: `opencode` or `claude_code`. Root images set it at build time; do not change it at runtime. When unset, `claude-code:*` agents use `claude_code` and all others `opencode`. |
 | `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for Worklink OpenCode leaf builds only. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. `none` omits `--variant`, as does an unset effort. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory runs use their declared efforts unless overridden by [operator factory profiles](#opencode-factory-profiles). |
-| `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_MODEL_SPEC` to a session model; an explicit spawn model overrides it. |
+| `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_WORKLINK_MODEL_SPEC`, else `MIMIR_MODEL_SPEC`, to a session model; an explicit spawn model overrides it. |
 | `MIMIR_EFFORT` | str | `high` | Effort level recorded on the config. |
 | `MIMIR_EMBED_MODEL` | str | `BAAI/bge-small-en-v1.5` | Embedding model id. |
 | `MIMIR_CONTEXT_1M` | bool | `true` | Opt into Anthropic's 1M-context beta header for Claude 4.x. Disable for accounts/models without the beta. |
@@ -1475,7 +1477,7 @@ These are consumed by the Docker scaffold / build (`start.sh`, Dockerfiles,
 |---|---|---|---|
 | `MIMIR_GIT_URL` | str | `https://github.com/SquashMerge/mimir.git` | `start.sh` clone URL for the runtime source (change for forks). |
 | `MIMIR_DEFAULT_BRANCH` | str | `main` | Branch `start.sh` clones. |
-| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: `1` installs the Claude Code model adapter; the CLI is operator-provided. |
+| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: `1` installs the Claude Code model adapter. Images with selected Cultivate also get the pinned CLI; otherwise it is operator-provided. |
 | `MIMIR_ENABLE_OPENCODE` | bool (`0`/`1`) | `0` | Image build arg: `1` installs pinned OpenCode and writes the root-owned installed marker. Runtime activation also requires selected trusted Cultivate; environment variables cannot override the built bit. Private daemon config is generated at service startup, never seeded from agent auth. |
 | `MIMIR_EXTRAS` | csv-list | `anthropic,discord,slack,mcp` | pip extras build arg (`mimir-agent[...]`) in the PyPI-mode Dockerfile. |
 | `MIMIR_QUOTA_POLL_ENABLED` | bool (`0`/`1`) | unset | Setup-generated compatibility marker for subscription routes. Provider-side polling is not implemented for all routes, so do not treat this marker alone as evidence that quota polling is active. |

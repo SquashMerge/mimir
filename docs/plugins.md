@@ -66,7 +66,8 @@ Source-era deployments cannot be upgraded, even with `--force`: create a new
 deployment directory and migrate operator data explicitly. An edited generated file or an active Worklink
 run or PR checkout lease prevents the upgrade unless `--force` is supplied.
 On an image change, setup prints the previous image tag and a Compose rollback
-command. Wait for running work to finish before upgrading.
+command. After the agent moves to or from Claude, it asks you to rerun setup with the
+previous model instead, because the old image needs its old settings. Wait for running work to finish before upgrading.
 Use `--no-start` to rebuild and provision without starting the agent. If it was
 running, setup checks for in-flight work and stops it before the build; if it was
 already stopped, it remains stopped. Live health and web-key checks run when you
@@ -94,7 +95,8 @@ value in argv. Setup stores only `CLAUDE_CODE_OAUTH_TOKEN` in mode-0600
 `compose.env` and removes stale `ANTHROPIC_API_KEY` entries. The default Saga
 model is `claude-code:sonnet:low`; local embeddings need no API key.
 
-This route installs the official Claude CLI **2.1.326** and
+On a **new** deployment this route also runs the builders on Claude Code. It
+installs the official Claude CLI **2.1.326** and
 `claude-code-feature-factory` **0.15.1** under `/opt/mimir-claude`, using that
 plugin's vendored factory **0.15.1** for every epic control. Worklink YAML selects
 `claude_code` and `feature_factory.host: claude_code`. Leaves use restricted,
@@ -105,10 +107,31 @@ plugin, config generation or login/readiness gate on this route.
 `MIMIR_WORKLINK_HOST=claude_code`, `MIMIR_ENABLE_CLAUDE_CODE=1` and
 `MIMIR_ENABLE_OPENCODE=0` select the matching root-image toolchain; inconsistent
 switches refuse before installation. Workspace scaffolding accepts
-`--worklink-host claude_code`. Existing deployments cannot switch routes, even
-with `--force`: use a **fresh deployment directory**. Same-route model changes
-are supported. Legacy OpenCode/Codex and API-backed setup output is preserved;
-an absent manifest `worklink_toolchain` means OpenCode.
+`--worklink-host claude_code`. Legacy OpenCode/Codex and API-backed setup output
+is preserved; an absent manifest `worklink_toolchain` means OpenCode.
+
+An **existing** deployment keeps its builders. With OpenCode builders, rerun setup
+with `--model-spec claude-code:sonnet` to move only the agent to Claude, and with a
+`codex-plus:` spec to move it back. Pass `--saga-model-spec` too: Saga may use
+`claude-code:` or `codex-plus:` with a Claude agent, and defaults to the agent's
+provider. Setup keeps the deployment's Mimir version unless you pass
+`--mimir-version`; the image build of a version without this switch fails before the
+running agent is stopped. After the switch:
+
+- The builders keep their daemon, its Codex login and their model. Setup writes that
+  model to Compose as `MIMIR_WORKLINK_MODEL_SPEC`, because the builders otherwise
+  follow `MIMIR_MODEL_SPEC`. A value of your own in `compose.env` takes precedence.
+  `MIMIR_MODEL_REASONING_EFFORT` still applies to both. Setup refuses a level that
+  Claude does not know, such as `xhigh`; to keep it for the builders, move it to
+  `MIMIR_WORKLINK_REASONING_EFFORT`.
+- The image has its own tag and adds the Claude CLI and adapter
+  (`MIMIR_ENABLE_CLAUDE_CODE=1` with `MIMIR_ENABLE_OPENCODE=1`), without the Claude factory.
+- The Claude token is requested once and kept on later runs. Moving back removes it
+  from `compose.env`, because nothing else uses it; supply it again for the next switch.
+
+A deployment whose builders run on Claude Code cannot change to another provider,
+even with `--force`: use a **fresh deployment directory**. Changing the builders'
+host of an existing deployment is not supported either.
 
 Offline verification does not prove live subscription access. After merge, the
 operator owns live agent/Saga/leaf/epic/MCP/spawn checks and deployed token-grep
@@ -143,7 +166,7 @@ tokens are single-use, and sharing one login across deployments can revoke
 the entire token family. Log in separately for **each** deployment. This is the
 agent's login: the controller also seeds the Worklink daemon's credential store.
 
-On legacy routes, Worklink uses a separate OpenCode 2.5.1 daemon, supervised by the
+With OpenCode builders, Worklink uses a separate OpenCode 2.5.1 daemon, supervised by the
 `worklink-opencode` s6 longrun as `worklink` (uid 1002). Setup starts the container
 and waits at most 60 seconds for local daemon readiness. The Mimir workload is
 gated, but the daemon remains available when login is missing. As `mimir`, the

@@ -256,16 +256,13 @@ def test_claude_token_private_file_required(tmp_path):
         installer._claude_token(argparse.Namespace(claude_token_file=str(path)))
 
 
-@pytest.mark.parametrize("existing,requested", [
-    ("opencode", "claude-code:sonnet"), ("claude_code", "openai:model"),
-])
+@pytest.mark.parametrize("requested", ["openai:model", "codex-plus:model"])
 @pytest.mark.parametrize("source", ["flag", "env"])
-def test_route_switch_refused_before_secrets_license_or_effects(tmp_path, monkeypatch, existing, requested, source):
+def test_claude_builders_refuse_another_provider_before_secrets_license_or_effects(
+        tmp_path, monkeypatch, requested, source):
     deploy = tmp_path / "deployment"
     deploy.mkdir()
-    manifest = {"mimir_install_mode": "pypi"}
-    if existing == "claude_code":
-        manifest["worklink_toolchain"] = installer._worklink_toolchain()
+    manifest = {"mimir_install_mode": "pypi", "worklink_toolchain": installer._worklink_toolchain()}
     (deploy / "manifest.json").write_text(json.dumps(manifest))
     before = (deploy / "manifest.json").read_bytes()
     for name in ("_license_gate", "_secret", "resolve_release", "_env"):
@@ -283,18 +280,14 @@ def test_route_switch_refused_before_secrets_license_or_effects(tmp_path, monkey
     assert (deploy / "manifest.json").read_bytes() == before
 
 
-@pytest.mark.parametrize("existing,requested", [
-    ("opencode", "claude-code:sonnet"), ("claude_code", "openai:model"),
-])
-def test_interactive_route_switch_refused_before_license_receipt(tmp_path, monkeypatch, existing, requested):
+@pytest.mark.parametrize("requested", ["openai:model", "codex-plus:model"])
+def test_interactive_claude_builders_refuse_another_provider_before_license_receipt(tmp_path, monkeypatch, requested):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MIMIR_CULTIVATE_DEPLOY", raising=False)
     monkeypatch.setattr(installer.sys.stdin, "isatty", lambda: True)
     deploy = tmp_path / "selected"
     deploy.mkdir()
-    manifest = {"mimir_install_mode": "pypi"}
-    if existing == "claude_code":
-        manifest["worklink_toolchain"] = installer._worklink_toolchain()
+    manifest = {"mimir_install_mode": "pypi", "worklink_toolchain": installer._worklink_toolchain()}
     (deploy / "manifest.json").write_text(json.dumps(manifest))
     prompts = []
 
@@ -394,6 +387,171 @@ def test_claude_setup_selects_subscription_toolchain_and_no_daemon(
             assert secret not in file.read_text(errors="replace")
     output = capsys.readouterr()
     assert secret not in output.out + output.err + caplog.text + repr(calls)
+
+
+@pytest.fixture
+def codex_deployment(setup_environment, tmp_path, monkeypatch):
+    """A running deployment with OpenCode builders on the agent's Codex login."""
+    deploy, args, state, calls, invoke = setup_environment
+    args.model_spec = "codex-plus:gpt-builders"
+    args.saga_model_spec = "codex-plus:gpt-5.6-luna:low"
+    args.embedding = "local"
+    args.no_start = True
+    invoke()
+    _fixture_codex_login(deploy)
+    args.no_start = False
+    invoke()
+    path = tmp_path / "oauth"
+    path.write_text("-".join(("runtime", "subscription", "oauth")))
+    path.chmod(0o600)
+    monkeypatch.setattr(installer, "_secret", lambda a, name, *rest, **kw:
+                        REAL_SECRET(a, name, *rest, **kw) if name == "claude_token" else "secret")
+    calls.clear()
+
+    def switch(model, *, token=None, saga="codex-plus:gpt-5.6-luna:low"):
+        args.model_spec, args.saga_model_spec, args.claude_token_file = model, saga, token
+        invoke()
+
+    return deploy, path, calls, switch
+
+
+def _generated(deploy):
+    return {p.relative_to(deploy).as_posix(): p.read_text() for p in deploy.rglob("*") if p.is_file()}
+
+
+def _env_file(deploy):
+    return dict(line.split("=", 1) for line in (deploy / "compose.env").read_text().splitlines())
+
+
+def _runtime_env(deploy):
+    """What the container sees: compose.env, overridden by the Compose environment."""
+    agent = yaml.safe_load((deploy / "compose.yml").read_text())["services"]["agent"]
+    return {**_env_file(deploy), **agent["environment"]}
+
+
+@pytest.mark.parametrize("saga", ["codex-plus:gpt-5.6-luna:low", "claude-code:sonnet:low"])
+def test_opencode_deployment_switches_its_agent_to_claude_and_back(codex_deployment, capsys, saga):
+    from mimir_cultivate.opencode import resolve_daemon_model
+
+    deploy, token, calls, switch = codex_deployment
+    before = _generated(deploy)
+    builders = {"providerID": "openai", "id": "gpt-builders"}
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+    capsys.readouterr()
+
+    switch("claude-code:sonnet", token=str(token), saga=saga)
+    claude = _generated(deploy)
+    output = capsys.readouterr().out
+    # The builders keep their host, daemon, login, model and files.
+    for name in ("provision.py", "build_context.py", "compose.provision.yml", "codex/auth.json", "owner-web-key"):
+        assert claude[name] == before[name], name
+    compose, old_compose = (yaml.safe_load(files["compose.yml"]) for files in (claude, before))
+    assert compose["volumes"] == old_compose["volumes"]
+    assert compose["services"]["agent"]["volumes"] == old_compose["services"]["agent"]["volumes"]
+    environment = compose["services"]["agent"]["environment"]
+    assert environment == {**old_compose["services"]["agent"]["environment"], "MIMIR_ENABLE_CLAUDE_CODE": "1",
+                           "MIMIR_WORKLINK_MODEL_SPEC": "codex-plus:gpt-builders"}
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+    probes = [argv[-1] for argv in calls]
+    assert installer._CODEX_LOGIN_PROBE in probes and installer._OPENCODE_DAEMON_PROBE in probes
+    # The agent gets its token, its CLI and its adapter.
+    assert _env_file(deploy) == {**dict(line.split("=", 1) for line in before["compose.env"].splitlines()),
+                                 "MIMIR_MODEL_SPEC": "claude-code:sonnet",
+                                 "CLAUDE_CODE_OAUTH_TOKEN": token.read_text()}
+    build = claude["build.sh"]
+    assert "MIMIR_ENABLE_OPENCODE=1" in build and "MIMIR_ENABLE_CLAUDE_CODE=1" in build
+    assert "MIMIR_WORKLINK_HOST" not in build
+    assert "MIMIR_EXTRAS=claude-code,codex-plus,local-embeddings,mcp" in build
+    # Neither variant can pick up the other one's image.
+    old_manifest, manifest = json.loads(before["manifest.json"]), json.loads(claude["manifest.json"])
+    assert "worklink_toolchain" not in manifest
+    assert manifest["agent_toolchain"] == installer._agent_toolchain()
+    assert manifest["layer_tag"] != old_manifest["layer_tag"]
+    assert compose["services"]["agent"]["image"] == manifest["layer_tag"]
+    root_tags = [argv[argv.index("-t") + 1] for argv in calls if argv[:2] == ["docker", "build"]]
+    assert not any(tag in before["build.sh"] for tag in root_tags)
+    assert "Previous agent image retained: " + old_manifest["layer_tag"] in output
+    assert "rerun setup with the previous --model-spec" in output
+    assert "Rollback (from" not in output and "Upgrading" not in output
+
+    # Later runs need no token and keep the builders' model.
+    switch("claude-code:opus", saga=saga)
+    assert _env_file(deploy)["CLAUDE_CODE_OAUTH_TOKEN"] == token.read_text()
+    assert _env_file(deploy)["MIMIR_MODEL_SPEC"] == "claude-code:opus"
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+
+    switch("codex-plus:gpt-builders")
+    after = _generated(deploy)
+    manifests = [json.loads(files.pop("manifest.json")) for files in (before, after)]
+    for manifest in manifests:
+        manifest.pop("previous_saga_model_spec")
+    assert manifests[0] == manifests[1]
+    assert after == before
+    # The builders follow the agent's model again.
+    switch("codex-plus:gpt-newer")
+    assert resolve_daemon_model(_runtime_env(deploy)) == {"providerID": "openai", "id": "gpt-newer"}
+
+
+def test_operator_builder_model_survives_the_switch_and_the_return(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    with (deploy / "compose.env").open("a") as output:
+        output.write("MIMIR_WORKLINK_MODEL_SPEC=codex-plus:gpt-pinned\n")
+    switch("claude-code:sonnet", token=str(token))
+    assert _runtime_env(deploy)["MIMIR_WORKLINK_MODEL_SPEC"] == "codex-plus:gpt-pinned"
+    # One place to edit it: Compose must not override the operator's line.
+    assert "MIMIR_WORKLINK_MODEL_SPEC" not in (deploy / "compose.yml").read_text()
+    switch("codex-plus:gpt-newer")
+    assert _runtime_env(deploy)["MIMIR_WORKLINK_MODEL_SPEC"] == "codex-plus:gpt-pinned"
+
+
+def test_switch_refuses_to_guess_the_builder_model(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    path = deploy / "compose.env"
+    path.write_text(path.read_text().replace("MIMIR_MODEL_SPEC=codex-plus:gpt-builders", "MIMIR_MODEL_SPEC=claude-code:opus"))
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="set MIMIR_WORKLINK_MODEL_SPEC in compose.env"):
+        switch("claude-code:opus", token=str(token))
+    assert _generated(deploy) == before
+
+
+def test_switch_refuses_an_effort_that_claude_does_not_know(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    path = deploy / "compose.env"
+    settings = path.read_text()
+    path.write_text(settings + "MIMIR_MODEL_REASONING_EFFORT=xhigh\n")
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="'xhigh' is not valid.*MIMIR_WORKLINK_REASONING_EFFORT"):
+        switch("claude-code:sonnet", token=str(token))
+    assert _generated(deploy) == before and not calls
+    # "none" means no level to the agent, whatever its provider.
+    path.write_text(settings + "MIMIR_MODEL_REASONING_EFFORT=none\nMIMIR_WORKLINK_REASONING_EFFORT=xhigh\n")
+    switch("claude-code:sonnet", token=str(token))
+    assert _runtime_env(deploy)["MIMIR_WORKLINK_REASONING_EFFORT"] == "xhigh"
+
+
+def test_codex_agent_keeps_an_operator_claude_token(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    with (deploy / "compose.env").open("a") as output:
+        output.write("CLAUDE_CODE_OAUTH_TOKEN=operator-value\n")
+    before = _generated(deploy)
+    switch("codex-plus:gpt-builders")
+    after = _generated(deploy)
+    assert after == before
+
+
+def test_claude_saga_still_needs_a_claude_agent(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    with pytest.raises(installer.SetupError, match="Claude Saga requires a claude-code"):
+        switch("codex-plus:gpt-builders", saga="claude-code:sonnet:low")
+
+
+def test_image_identity_tells_the_claude_variants_apart():
+    wheels = {name: {"filename": name.replace("-", "_") + "-1.0.0-py3-none-any.whl", "sha256": "a" * 64}
+              for name in ("mimir-agent", "mimir-cultivate")}
+    identities = [installer._image_identity("1.0.0", wheels, claude_toolchain=toolchain)
+                  for toolchain in (None, installer._agent_toolchain(), installer._worklink_toolchain())]
+    assert identities[0] == "1-0-0-" + "a" * 16 + "-" + "a" * 16
+    assert len(set(identities)) == 3
 
 
 def test_claude_saga_default_uses_official_adapter():

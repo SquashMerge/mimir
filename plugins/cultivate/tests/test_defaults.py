@@ -29,7 +29,7 @@ DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "moved-head-feedback"
 CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
 TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
-ORCHESTRATOR_RELEASE = "2448-admission-timeout-recovery"
+ORCHESTRATOR_RELEASE = "worklink-builder-model"
 REVIEW_RELEASE = "2389-auto-review-per-head"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.

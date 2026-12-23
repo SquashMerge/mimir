@@ -94,8 +94,9 @@ token directly and can read and exfiltrate it. `network_isolated=False` means
 network exfiltration is not prevented. Do not run mutually untrusted workloads
 or treat an epic-only launch projection as protection from another worker.
 These are contained subprocesses, not daemon sessions. Rotating a saved token
-requires explicitly reconciling the private deployment env. Switching routes
-requires a fresh deployment.
+requires explicitly reconciling the private deployment env. Changing who runs the
+builders requires a fresh deployment; an agent with OpenCode builders can switch
+between Codex and Claude, and the token is removed when it leaves Claude.
 
 | Env var / storage | Used by | Upstream regen | Verification probe |
 |---|---|---|---|

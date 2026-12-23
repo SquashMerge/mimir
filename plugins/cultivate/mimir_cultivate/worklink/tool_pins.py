@@ -122,7 +122,7 @@ DEFAULT_TOOL_PINS: tuple[ToolPin, ...] = (
         smoke="/opt/mimir-claude/bin/claude --version",
         source="npm",
         package="@anthropic-ai/claude-code",
-        install="Cultivate docker/base.sh only for MIMIR_WORKLINK_HOST=claude_code",
+        install="Cultivate docker/base.sh only when MIMIR_ENABLE_CLAUDE_CODE=1",
         risk="High: official subscription CLI; OAuth, permission grammar and stream events must remain compatible.",
     ),
     ToolPin(
