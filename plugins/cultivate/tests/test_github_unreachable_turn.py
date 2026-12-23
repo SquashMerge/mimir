@@ -14,6 +14,7 @@ from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
+from langchain_core.tools import ToolException
 
 from mimir import github_checks, github_identity, poller_recovery, pollers
 from mimir.feedback import _render_event_line, classify
@@ -130,7 +131,7 @@ def turn(fork_review, monkeypatch, tmp_path):  # noqa: F811
         with policy_scope(api.policy):
             await agent.run_turn(event)
 
-    api.run = run
+    api.run, api.agent = run, agent
     api.events_path = tmp_path / "home/logs/events.jsonl"
     api.events = lambda *kinds: [
         event for event in map(json.loads, api.events_path.read_text().splitlines()) if event["type"] in kinds
@@ -479,7 +480,7 @@ def _binding(number=372, **fields):
     ((_binding(373, delivery_transport="queue"),), [{"event_type": "pr_checks_completed"}] * 2, False, False),
 ])
 def test_operator_is_told_only_when_no_queue_brings_the_delivery_back(scope, items, before, after):
-    event = SimpleNamespace(repo_pr_action_scope=scope, extra={"items": items})
+    event = AgentEvent(trigger="poller", channel_id="c", repo_pr_action_scope=scope, extra={"items": items})
     assert pollers.github_delivery_returns(event, REPO, 372, started=False) is before
     assert pollers.github_delivery_returns(event, REPO, 372, started=True) is after
 
@@ -613,6 +614,75 @@ async def test_a_test_result_withheld_after_its_turn_sends_one_notice(turn, answ
     await turn.run(_test_result(event, queueing, withheld))
     [notice] = turn.events(NOTICE)
     assert notice["cause"] == "http_403"  # So that a missing permission can be recognised.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,notices", [("feedback", 1), ("ci", 0)])
+async def test_a_withheld_test_result_whose_own_turn_fails_is_still_reported(turn, monkeypatch, kind, notices):
+    """Nothing offers a test result again, but a repair comes back from its own queue."""
+    event = await deliver(turn, kind, monkeypatch)
+    await turn.run(event)
+    queueing = turn.context
+    turn.silent = lambda *_: True
+    with policy_scope(turn.policy):
+        withheld = forge._pinned_review_result_refusal(
+            queueing, queueing.repo_review_state.action_scope, forge._client_for_repository(REPO))
+    assert withheld == "GitHub could not be reached to confirm review authority"
+
+    async def full(_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(type(turn.agent), "_snapshot_wiki_mtimes_async", full)
+    with pytest.raises(OSError, match="No space left"):
+        await turn.run(_test_result(event, queueing, withheld))
+    assert len(turn.model.invocations) == 1
+    assert [notice["turn_started"] for notice in turn.events(NOTICE)] == [False] * notices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,named", [
+    (OSError(28, "No space left on device"), "OSError: [Errno 28] No space left on device"),
+    (ToolException("repository checkout rejected: fetch failed"), "ToolException: repository checkout rejected: fetch failed"),
+])
+async def test_a_turn_that_fails_for_another_reason_keeps_its_error(turn, monkeypatch, error, named):
+    """GitHub was silent as well, and the acknowledged feedback does not come back."""
+    event = await deliver(turn, "feedback")
+    hook = "cultivate", "pr_checkout"
+    checkout = turn.policy.turn_hooks[hook]
+
+    def fail(*args):
+        turn.silent = lambda *_: True
+        assert checkout(*args)["reason"] == "github_unreachable"
+        raise error
+
+    monkeypatch.setitem(turn.policy._turn_hooks, hook, fail)
+    with pytest.raises(type(error)):
+        await turn.run(event)
+    [outcome] = turn.events("turn_completed", "turn_failed")
+    assert (outcome["type"], outcome["error"]) == ("turn_failed", named)
+    assert [notice["cause"] for notice in turn.events(NOTICE)] == ["http_503"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger,recorded", [("poller", 1), ("saga_session_end", 1), ("user_message", 0)])
+async def test_a_failure_before_the_turn_has_a_context_keeps_its_error(turn, monkeypatch, trigger, recorded):
+    event = await deliver(turn, "request")
+    if trigger != "poller":
+        event = AgentEvent(trigger=trigger, channel_id=event.channel_id, content="hello")
+
+    def full(*_, **__):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("mimir.agent.classify_turn_interactivity", full)
+    with pytest.raises(OSError, match="No space left"):
+        await turn.run(event)
+    assert [(outcome["type"], outcome["error"]) for outcome in turn.events("turn_completed", "turn_failed")] == [
+        ("turn_failed", "OSError: [Errno 28] No space left on device")] * recorded
+    if trigger == "poller":
+        await poll_again(turn, event)
+        monkeypatch.setattr(poller, "STATE_DIR", turn.persist)
+        *_, infrastructure, _at, cause = poller._review_recovery_state(REPO, "372", head_sha=turn.head)
+        assert infrastructure == 1 and "No space left" in cause
 
 
 @pytest.mark.asyncio

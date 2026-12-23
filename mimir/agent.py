@@ -1356,7 +1356,7 @@ async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, st
         marks.clear()
     for (repository, number), cause in unanswered.items():
         if not github_delivery_returns(event, repository, number, started=started):
-            await log_event(
+            await safe_log_event(
                 "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
                 repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
                 detail=f"{repository}#{number}: the review may need to be requested again",
@@ -2476,6 +2476,12 @@ class Agent:
         async def report_early_failure(exc: Exception, ctx: Any, failed_turn_id: str) -> None:
             if not getattr(ctx, "outcome_emitted", False):
                 try:
+                    unanswered = await _report_github_unreachable(
+                        event, getattr(ctx, "auth_context", None), started=False)
+                    # Name GitHub only for a refused check; a ToolException wraps another checkout error.
+                    if (unanswered and str(exc).startswith("repository checkout rejected: ")
+                            and type(exc).__name__ != "ToolException"):
+                        exc = RuntimeError(f"repository checkout rejected: GitHub could not be reached ({unanswered})")
                     transient_reason, retry_after_s = _transient_provider_failure(exc)
                     provider_exc = exc
                     # Checkout wrappers preserve provider failures as causes.
@@ -3101,8 +3107,6 @@ class Agent:
             _turn_exc = exc
             raise
         except Exception as exc:
-            if cause := await _report_github_unreachable(event, ctx.auth_context, started=False):
-                exc = RuntimeError(f"repository checkout rejected: GitHub could not be reached ({cause})")
             _turn_exc = exc
             # chainlink #306 (+ #415): _run_turn_body's model-loop try/except emits
             # turn_failed/turn_completed only AFTER the early phase (prompt

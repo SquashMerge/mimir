@@ -728,10 +728,13 @@ class GithubPRReviewBinding:
 
 def github_delivery_returns(event: AgentEvent, repository: str, number: int, *, started: bool) -> bool:
     """Whether a queue offers this PR's delivery again: the repair queue, up to its own limit, or the
-    poller, unless the turn started or it is a CI follow-up or acknowledged feedback."""
-    bindings = event.repo_pr_action_scope if isinstance(event.repo_pr_action_scope, tuple) else ()
-    bindings = [binding for binding in bindings
-                if (binding.head.repo.casefold(), binding.head.number) == (repository.casefold(), number)]
+    poller, unless the turn started or it is a CI follow-up, acknowledged feedback, or a test result."""
+    bindings = event.repo_pr_action_scope
+    if event.trigger == "repo_test_complete":
+        started, state = True, getattr(event.continuation_auth_context, "repo_review_state", None)
+        bindings = (getattr(state, "dispatch_binding", None),)
+    bindings = [binding for binding in (bindings if isinstance(bindings, tuple) else ()) if binding is not None
+                and (binding.head.repo.casefold(), binding.head.number) == (repository.casefold(), number)]
     if bindings:
         return all(binding.delivery_transport is not None or not (started or binding.discovery_complete)
                    for binding in bindings)
