@@ -2519,7 +2519,6 @@ def revalidate_review_head_for_context(
             lambda: client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number)),
         error_prefix="pull-request operation rejected: ",
     )
-    getattr(context.ifc_state, "pr_trust_unanswered", {}).pop((scope.canonical_repo, scope.pr_number), None)
     if (
         not isinstance(snapshot.repo, str)
         or snapshot.repo.lower() != scope.canonical_repo
@@ -5500,7 +5499,6 @@ def _read_pr_trust(
     read_snapshot = getattr(client, "get_pull_request_identity", None)
     if not callable(read_snapshot):
         return unresolved("pr_identity_reader_missing")
-    context.ifc_state.pr_trust_unanswered.pop((scope.canonical_repo.casefold(), scope.pr_number), None)
     try:
         metadata = read_snapshot(scope.canonical_repo, scope.pr_number)
     except ForgeError as exc:

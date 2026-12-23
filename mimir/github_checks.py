@@ -24,6 +24,7 @@ class _Check:
     key: tuple[str, int]
     wait: bool = False
     spent: list[float] = field(default_factory=list)  # Shared with the checks inside this one.
+    asked: list[bool] = field(default_factory=list)  # Shared with those inside that keep the same marks.
     failure: tuple[str, float] | None = None
 
 
@@ -33,6 +34,8 @@ _check: ContextVar[_Check | None] = ContextVar("github_check", default=None)
 @contextmanager
 def github_check(auth_context: Any, repository: Any, number: Any, *, wait: bool | None = None) -> Iterator[Any]:
     """Repeat unanswered reads about one pull request, and mark it if one stays unanswered.
+
+    The mark describes the last check that asked GitHub something: its first read clears an older one.
 
     Only a caller off the event loop that holds no lease lock may ``wait``. Others get one more
     try, at once. A check inside another one shares its time limit and its ``wait``.
@@ -44,7 +47,8 @@ def github_check(auth_context: Any, repository: Any, number: Any, *, wait: bool 
     key, outer = (str(repository).casefold(), number), _check.get()
     if outer is None or outer.key != key:
         outer = _Check({}, key)
-    check = _Check({} if marks is None else marks, key, outer.wait if wait is None else wait, outer.spent)
+    check = _Check({} if marks is None else marks, key, outer.wait if wait is None else wait, outer.spent,
+                   outer.asked if outer.marks is marks else [])
     token = _check.set(check)
     try:
         yield check
@@ -75,6 +79,9 @@ def asks_again(read: Callable[..., Any]) -> Callable[..., Any]:
         check = _check.get()
         if check is None:
             return read(*args, **kwargs)
+        if not check.asked:
+            check.asked.append(True)
+            check.marks.pop(check.key, None)
         for pause in (*(_WAITS if check.wait else (0.0,)), float("inf")):
             check.failure, began, result, error = None, _clock(), None, None
             try:

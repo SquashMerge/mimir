@@ -659,6 +659,33 @@ async def test_an_unrelated_refusal_does_not_blame_github(turn):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change,tool,refusal", [
+    (lambda api: api.pr["head"].update(sha="f" * 40), "pr_metadata", "pr_head_sha_mismatch"),
+    (lambda api: api.collaborators.discard("text-author"), "pr_metadata", "the pull request's author is not trusted"),
+    (lambda api: None, "repo_push", "scope does not grant repo.push"),
+])
+async def test_an_answered_refusal_after_a_silence_does_not_blame_github(turn, change, tool, refusal):
+    """The head really moved, the author really has no access, or the turn may not do this at all."""
+    turn.pr["user"]["login"] = "text-author"
+    turn.collaborators.add("text-author")
+    event = await deliver(turn, "request")
+
+    class Results(list):
+        def append(self, result):
+            super().append(result)
+            if len(self) == 1:
+                turn.silent = lambda *_: False
+                change(turn)
+
+    turn.tools, turn.results = [("pr_metadata", TARGET), (tool, TARGET)], Results()
+    turn.before_tools = lambda: setattr(turn, "silent", lambda *_: True)
+    await turn.run(event)
+    unanswered, answered = turn.results
+    assert unanswered.content.startswith("GitHub could not be reached")
+    assert refusal in answered.content and "GitHub could not be reached" not in answered.content
+
+
+@pytest.mark.asyncio
 async def test_unanswered_lookup_of_who_wrote_the_text_is_named(turn):
     """The description can be by someone other than the last contributor."""
     turn.pr["user"]["login"] = "text-author"

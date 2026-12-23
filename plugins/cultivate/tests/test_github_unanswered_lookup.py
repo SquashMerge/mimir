@@ -210,6 +210,44 @@ def test_a_later_answer_replaces_the_unanswered_check(github):
     assert not github.unanswered()
 
 
+def _content(github):
+    with github_checks.github_check(None, "acme/repo", 7, wait=True):
+        github.client.get_pull_request_identity("acme/repo", 7)
+
+
+def _nothing(github):
+    with github_checks.github_check(github.context, "acme/repo", 7):
+        pass
+
+
+@pytest.mark.parametrize("later,named", [
+    # Another check, whatever GitHub says about the head or the author.
+    (lambda github: forge._live_pr_head(github.client, github.scope, github.context), False),
+    (lambda github: github.failures.update(author=iter([(404, {}, None)])) or github.verdict(), False),
+    # No check of who changed the PR, or one that asked nothing.
+    (_content, True),
+    (_nothing, True),
+])
+@pytest.mark.parametrize("inside", [False, True])
+def test_only_a_later_check_that_asked_github_replaces_the_mark(github, later, named, inside):
+    github.failures["author"] = repeat((503, {}, None))
+    assert github.verdict() is None and github.unanswered() == "http_503"
+    github.failures.clear()
+    # A tool reads the content inside a check of its own, which keeps no marks.
+    with github_checks.github_check(None, "acme/repo", 7) if inside else nullcontext():
+        later(github)
+    assert github.unanswered() == ("http_503" if named else None)
+
+
+def test_a_later_answer_of_the_same_check_does_not_hide_what_stayed_unanswered(github):
+    """The author check failed; the closing read of the head, in the same check, is answered."""
+    github.failures["author"] = repeat((503, {}, None))
+    with github_checks.github_check(github.context, "Acme/Repo", 7):
+        assert github.verdict() is None
+        assert forge._live_pr_head(github.client, github.scope, github.context) == HEAD
+    assert github.unanswered() == "http_503"
+
+
 @pytest.mark.parametrize("stored,unanswered,reason", [
     (None, True, "github_unreachable"), (None, False, "no_author_trust"), (False, True, "no_author_trust"),
 ])
