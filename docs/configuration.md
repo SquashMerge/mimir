@@ -930,6 +930,14 @@ checks must still be queued with no runner assigned and no steps run. A queued
 rerun cannot hide an earlier failure at that head. The minimum is 90 minutes
 (the default); a repository can require a longer wait.
 
+On a scoped review turn for an opted-in PR, the reviewer attempts approval if
+there are no blocking source findings, all completed checks passed, and the
+remaining checks are queued. The forge verifies the evidence; if approval is
+refused, the reviewer comments with the reason. The GitHub poller offers the
+review as soon as CI completes, or after `min_queued_minutes` plus five minutes
+of waiting. If the forge reports that a job has not been queued long enough,
+the poller can offer one extra review on that head after another such wait.
+
 The supervisor's PR conversation comment must attest that full `./tools/verify`
 passed with `CARGO_INCREMENTAL=0` under a medium heavy-run lease and name the
 full SHA of the verified qualifier commit. The existing supervisor
@@ -947,8 +955,8 @@ admin permission. The qualifier must be visible to GitHub's Compare API, which
 must confirm that it equals or descends from the exact PR head. Tree equivalence
 alone does not establish commit ancestry. An approval using the exception
 records `ci-exception: starved-attested qualifier=<sha> attestation=<comment-id>`
-in its review body. This setting governs the typed approval tool only; Worklink
-publication and GitHub's required-check and merge rules still apply.
+in its review body. Worklink publication and GitHub's required-check and merge
+rules still apply.
 
 #### Repository Formatting
 

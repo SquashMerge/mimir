@@ -8,6 +8,12 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc41] — 2026-12-22
+
+- Suppress unchanged GitHub PR triage turns and their duplicate alerts, and queue new activity ahead of daily rechecks.
+
+- PR repairs keep the changes a builder leaves uncommitted. The controller now commits them, after the same secret scan as an ordinary Worklink build, instead of reporting that the builder made no change or publishing only the merge with the base branch (#2484).
+
 ## [1.0.0rc40] — 2026-12-21
 
 - Slack admins can ask for reviews, PR comments and posts, and the agent acts in the turn that asked instead of handing off to a separate one. Automatic memory recall is limited to what the conversation's audience may see (#2460).

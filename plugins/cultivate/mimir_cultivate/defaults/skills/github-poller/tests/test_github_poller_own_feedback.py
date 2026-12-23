@@ -5591,6 +5591,9 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
     api = fork_review
     background = outcome not in {"passed", "failed"}
     if background:
+        # Exercise the checkout wrapper regardless of which helpers the host
+        # has installed. The test supplies the wrapper and mocks its execution.
+        monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(tmp_path / "no-installed-guard"))
         # Pytest's base temp may be under the runner's HOME. The host lease
         # configuration must not send that path across the worker boundary.
         lease_dir = tempfile.TemporaryDirectory(prefix="mimir-review-heavy-", dir="/tmp")

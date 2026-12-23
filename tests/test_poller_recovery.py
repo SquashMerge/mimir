@@ -1179,7 +1179,7 @@ async def test_live_refusal_settles_after_two_deliveries_per_activity(
 
 
 @pytest.mark.parametrize("event_type", [
-    "pr_review_requested", "pr_synchronize", "pr_checks_completed",
+    "pr_review_requested", "pr_synchronize", "pr_checks_completed", "pr_ci_starved_retry",
 ])
 async def test_live_review_satisfaction_requires_submitted_review_after_activity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_type: str,

@@ -231,7 +231,7 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
 ])
 def test_executor_install_excludes_local_embeddings(extras, expected):
     script = (ROOT / "plugins/cultivate/mimir_cultivate/docker/executor.sh").read_text()
-    assert "'torch==2.15.0+cpu'" in script
+    assert "'torch==2.16.0+cpu'" in script
     assert "https://download.pytorch.org/whl/cpu" in script
     # Execute the real filter and install command, replacing only pip with an
     # argv recorder. No Git, venv creation, package install or cleanup runs.
