@@ -398,7 +398,7 @@ def test_extract_reset_at_from_a_unix_time_on_the_error(resets_in, expected):
         assert provider == "claude-code" and abs((reset - now).total_seconds() - expected) < 5
 
 
-@pytest.mark.parametrize("value", [True, 1e300, float("nan"), "soon"])
+@pytest.mark.parametrize("value", [True, 1e17, 1e300, float("nan"), "soon"])
 def test_extract_reset_at_ignores_a_value_that_is_no_time(value):
     exc = Exception("rate limited")
     exc.resets_at = value
