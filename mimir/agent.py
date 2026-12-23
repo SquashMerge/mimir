@@ -1356,7 +1356,7 @@ async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, st
         marks.clear()
     for (repository, number), cause in unanswered.items():
         if not github_delivery_returns(event, repository, number, started=started):
-            await safe_log_event(
+            await log_event(
                 "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
                 repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
                 detail=f"{repository}#{number}: the review may need to be requested again",

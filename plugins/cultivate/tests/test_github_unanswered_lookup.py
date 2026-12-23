@@ -159,6 +159,7 @@ def test_a_mismatch_is_never_asked_again(github):
 
 @pytest.mark.parametrize("headers", [
     {"Retry-After": "60"}, {"Retry-After": "Tue, 22 Dec 2026 18:00:00 GMT"}, {"X-RateLimit-Remaining": "0"},
+    {"Retry-After": "\u00b2"},  # A digit, but no number.
 ])
 @pytest.mark.parametrize("stage,status", [("identity", 429), ("author", 429), ("author", 403)])
 def test_a_long_rate_limit_is_not_waited_out(github, stage, status, headers):
