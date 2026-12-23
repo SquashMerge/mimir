@@ -12125,10 +12125,9 @@ def _pr_checkout_lease_attestation(
             return LeaseAttestationReason.GITHUB_UNREACHABLE
         return reason
 
-    stored = author_trust.get(scope_id)
-    if stored is not True:
+    if author_trust.get(scope_id) is not True:
         reason = LeaseAttestationReason.NO_AUTHOR_TRUST
-        return verdict(False, reason if stored is False else unless_unanswered(reason))
+        return verdict(False, reason if author_trust.get(scope_id) is False else unless_unanswered(reason))
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()
