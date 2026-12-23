@@ -48,6 +48,7 @@ async def check_tools_at_startup(config: Any, scheduler: Any) -> None:
     """Report tools that this route cannot offer, and hold PR reviews without theirs."""
     if not os.environ.get("MIMIR_MODEL_SPEC", config.model_spec).startswith("claude-code:"):
         return
+    from .access_control import _deepagents_builtin_tools
     from .tools import all_mimir_tools
 
     policy = config.plugin_manager.policy
@@ -55,7 +56,8 @@ async def check_tools_at_startup(config: Any, scheduler: Any) -> None:
         require_adapter()
         from langchain_claude_code import define_tools
 
-        missing = define_tools(all_mimir_tools(policy=policy))[1]
+        # Mimir's own tools, those of its plugins and MCP servers, and the file tools.
+        missing = define_tools([*all_mimir_tools(policy=policy), *_deepagents_builtin_tools()])[1]
         scheduler.hold_pr_reviews = any(
             name in policy.tools and policy.tools[name].owner in policy.scoped_actions
             for name in missing

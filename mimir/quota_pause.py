@@ -614,12 +614,22 @@ def _codex_window_reset(rate_limits: Any, now: datetime) -> datetime | None:
     return None
 
 
+def _from_unix(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError, OSError, ValueError):
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+    return None
+
+
 def extract_reset_at(exc: BaseException) -> tuple[datetime | None, str | None]:
     """Best-effort: parse a real ``reset_at`` datetime from a 429
     exception. Returns ``(reset_at, provider_label)`` — ``reset_at`` is
     ``None`` when no authoritative reset could be parsed.
 
     Strategy:
+    0. The Claude Code adapter puts ``resets_at`` (Unix time) on its error,
+       only if a usage limit of the subscription is used up. Without it the
+       429 is a short rate limit.
     1. If the exception carries an ``httpx.Response`` (anthropic /
        openai SDKs do), check its headers for a reset timestamp or
        ``Retry-After`` seconds value.
@@ -634,6 +644,8 @@ def extract_reset_at(exc: BaseException) -> tuple[datetime | None, str | None]:
        is what the old ``now + _DEFAULT_PAUSE_HOURS`` default did.
     """
     now = datetime.now(tz=timezone.utc)
+    if (reset := _from_unix(getattr(exc, "resets_at", None))) is not None:
+        return _clamp_reset_at(reset, now), "claude-code"
     raw = getattr(exc, "raw", None)
     error = raw.get("error", raw) if isinstance(raw, dict) else None
     if (
@@ -642,16 +654,11 @@ def extract_reset_at(exc: BaseException) -> tuple[datetime | None, str | None]:
         and (getattr(exc, "type", None) or error.get("type")) == "usage_limit_reached"
     ):
         raw_reset = error.get("resets_at")
-        reset: datetime | None = None
+        reset = _from_unix(raw_reset)
         if isinstance(raw_reset, str):
             try:
                 reset = datetime.fromisoformat(raw_reset.replace("Z", "+00:00"))
             except ValueError:
-                reset = None
-        elif isinstance(raw_reset, (int, float)) and not isinstance(raw_reset, bool):
-            try:
-                reset = datetime.fromtimestamp(raw_reset, tz=timezone.utc)
-            except (OverflowError, OSError, ValueError):
                 reset = None
         reset_seconds = error.get("resets_in_seconds")
         if reset is None and isinstance(reset_seconds, (int, float)) and not isinstance(reset_seconds, bool):

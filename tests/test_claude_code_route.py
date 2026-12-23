@@ -6,6 +6,8 @@ import asyncio
 import itertools
 import json
 import re
+import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -283,6 +285,30 @@ def test_the_turn_clock_does_not_go_stale(tmp_path):
     assert TurnTimeoutDisplay(0, 0.0, "m", 0, 0, lambda: 5.0, live=False).render() == "Turn timeout: disabled."
 
 
+@pytest.mark.parametrize("used_up", [True, False])
+async def test_a_used_up_limit_pauses_until_it_resets(agent, claude, monkeypatch, used_up):  # noqa: F811
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake")  # only a subscription has these limits
+    now = int(time.time())
+    status, used = ("rejected", "1") if used_up else ("allowed", "0.3")
+    limits = {
+        "status": status, "representative-claim": "five_hour", "reset": now + 7200,
+        "5h-status": status, "5h-utilization": used, "5h-reset": now + 7200,
+    }
+    headers = {f"anthropic-ratelimit-unified-{name}": str(value) for name, value in limits.items()}
+    claude.script(lambda body: (429, headers) if results(body) else [
+        use("write_todos", todos=[{"content": "x", "status": "pending"}])])
+    record = await agent.run_turn(asked("go"))
+
+    assert "ClaudeCodeError" in record.error
+    [event] = events(agent, "quota_exhausted")
+    wait = datetime.fromisoformat(event["reset_at"]).timestamp() - now
+    if used_up:
+        assert event["pause_reason"] == "quota_exhausted" and wait == 7200
+    else:  # a short limit on requests
+        assert event["pause_reason"] == "rate_limited_backoff" and 60 <= wait < 180
+
+
 def test_an_overloaded_api_counts_as_a_provider_failure():
     from langchain_claude_code import ClaudeCodeError
 
@@ -344,6 +370,32 @@ async def test_startup_names_tools_and_holds_pr_reviews(monkeypatch, middleware_
     if bad:
         assert ("found: 0.1.6" if bad == "adapter" else f"cannot be offered {bad}: ") in said[0]
         assert "claude_code_tools_not_offered" in (tmp_path / "middleware-events.jsonl").read_text()
+
+
+async def test_startup_checks_mcp_and_file_tools_and_reviews_go_on(monkeypatch, middleware_event_logger, caplog):
+    import langchain_claude_code
+
+    from mimir.plugins.core import core_policy_registry
+    from mimir.tools import mcp
+
+    async def find() -> str:
+        return ""
+
+    tool = StructuredTool.from_function(coroutine=find, name="mcp_notes_find", description="Find.")
+    tool.args_schema = {"title": "find", "type": "object", "oneOf": [{"type": "object"}]}
+    monkeypatch.setattr(mcp, "_mcp_tools", [])
+    mcp.set_mcp_tools([tool])
+    checked, define_tools = [], langchain_claude_code.define_tools
+    monkeypatch.setattr(langchain_claude_code, "define_tools", lambda tools: (checked.extend(tools), define_tools(tools))[1])
+    policy = core_policy_registry()
+    scheduler = SimpleNamespace(hold_pr_reviews=None)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    await claude_code_route.check_tools_at_startup(
+        SimpleNamespace(model_spec="", plugin_manager=SimpleNamespace(policy=policy)), scheduler)
+    assert {"send_message", "mcp_notes_find", "read_file", "write_todos", "task"} <= {tool.name for tool in checked}
+    said = [r.getMessage() for r in caplog.records if r.name == "mimir.claude_code_route"]
+    assert said == ["Claude Code cannot be offered mcp_notes_find: its arguments are a choice between schemas"]
+    assert scheduler.hold_pr_reviews is False
 
 
 async def test_startup_checks_nothing_on_other_routes(monkeypatch):

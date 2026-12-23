@@ -42,7 +42,7 @@ def offered(body: dict[str, Any]) -> set[str]:
 
 
 class ClaudeApi:
-    """Calls ``script(body)`` for each request; it returns the blocks of the answer."""
+    """Calls ``script(body)`` for each request; it returns the blocks of the answer, or a status and headers."""
 
     def __init__(self, script: Any) -> None:
         self.requests: list[dict[str, Any]] = []
@@ -62,13 +62,20 @@ class ClaudeApi:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
-                self.send_response(200)
                 if not self.path.startswith("/v1/messages") or "count_tokens" in self.path:
+                    self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b'{"input_tokens": 1}')
                     return
                 outer.requests.append(body)
                 blocks = script(body)
+                if isinstance(blocks, tuple):
+                    self.send_response(blocks[0])
+                    for name, value in {**blocks[1], "content-length": "0"}.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    return
+                self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
                 self.event("message_start", message={
