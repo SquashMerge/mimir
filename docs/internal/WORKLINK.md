@@ -1201,6 +1201,12 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 
 Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
 
+**Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
+- An offer lost before its turn starts is offered again without a charge, up to three losses.
+- A base that moves while the offer waits, or during the turn, does not stop the repair. Admission requires the live tip to descend from the offered one, derives the source again there and records that tip. A CI order records the base of its edit limit instead; Worklink merges the live tip before it builds.
+- A turn that cannot verify the live base (unreadable or rewritten) is refunded, up to three refusals. Between turns, a poll that cannot read the base just asks again at the next poll, and a verified rewrite retires reviewer feedback.
+- Reaching a limit, or the 24-hour expiry, ends the delivery with one operator-visible `pr_remediation_delivery_gave_up` event. Its `reason` is `attempt_limit`, `lost_offer_limit`, `base_refusal_limit` or `expired`.
+
 **Keeping PRs current (owner decision D6).** Mergeability triage covers the bot's own PRs and PRs that Worklink published under `MIMIR_FACTORY_PUBLISHING_IDENTITY`. Who does what:
 
 | Step | Actor | What it does |

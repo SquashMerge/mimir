@@ -723,7 +723,6 @@ class GithubPRReviewBinding:
     delivery_transport: str | None = None
     checkout_deferred: bool = False
     cleared_blocking_reviews: bool = False
-    offer_base_sha: str | None = None  # Live tip at ingress, distinct from a retained feedback ancestry anchor.
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -4402,8 +4401,7 @@ async def run_poller(
                     log.warning("poller delivery relevance check failed open for %s", event.source_id)
             try:
                 return await asyncio.to_thread(
-                    pr_review_backend.start_remediation_delivery, event.repo_pr_action_scope[0],
-                    env.get("GITHUB_TOKEN", ""), _PR_TRIAGE_PROCESS,
+                    pr_review_backend.start_remediation_delivery, event.repo_pr_action_scope[0], _PR_TRIAGE_PROCESS,
                 )
             except Exception:  # A dispatcher relevance check would otherwise fail open.
                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
