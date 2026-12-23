@@ -1080,7 +1080,7 @@ def github_author_trust_cause() -> str | None:
     return _github_author_trust_cause.get()
 
 
-@asks_again
+@asks_again  # Never a write: the only ``body`` is a GraphQL query. Do not send a mutation from here.
 def _github_api_attestation(
     endpoint: str,
     token: str,

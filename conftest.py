@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 from _pytest.mark.structures import NOTSET
 
@@ -11,10 +9,8 @@ from _pytest.mark.structures import NOTSET
 @pytest.fixture(autouse=True)
 def _no_wait_between_github_tries():
     """Repeat an unanswered GitHub read at once; tests of the waits use a fake clock."""
-    checks = sys.modules.get("mimir.github_checks")
     with pytest.MonkeyPatch.context() as patch:
-        if checks is not None:
-            patch.setattr(checks, "_sleep", lambda _seconds: None)
+        patch.setattr("mimir.github_checks._sleep", lambda _seconds: None)
         yield
 
 
