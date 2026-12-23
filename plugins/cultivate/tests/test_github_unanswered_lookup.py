@@ -238,6 +238,7 @@ def test_only_a_later_check_that_asked_github_replaces_the_mark(github, later, n
     github.failures.clear()
     # A tool reads the content inside a check of its own, which keeps no marks.
     with github_checks.github_check(None, "acme/repo", 7) if inside else nullcontext():
+        github.client.get_pull_request_identity("acme/repo", 7)
         later(github)
     assert github.unanswered() == ("http_503" if named else None)
 
