@@ -401,9 +401,10 @@ def derive_result_fields(
         }
 
     # On the last answer of a turn, ChatClaudeCode puts what Claude Code
-    # reports about the whole turn into ``response_metadata``: the cost, the
-    # turn count and is_error. Its usage is in ``usage_metadata``, like that of
-    # the native langchain providers, handled above.
+    # reports about its last process, normally the whole turn, into
+    # ``response_metadata``: the cost, the turn count and is_error. Its usage is
+    # in ``usage_metadata``, like that of the native langchain providers,
+    # handled above.
     cc_usage = md.get("usage")
     if usage is None and cc_usage:
         usage = cc_usage
