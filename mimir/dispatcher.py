@@ -43,7 +43,8 @@ _denial_hints_seen: collections.OrderedDict[tuple[str, str | None], None] = coll
 _denial_hints_lock = threading.Lock()
 
 TurnRunner = Callable[[AgentEvent], Awaitable[object]]
-RelevanceCheck = Callable[[AgentEvent], Awaitable[bool | None]]
+# ``False``, or a mapping of fields for the drop record, drops the event.
+RelevanceCheck = Callable[[AgentEvent], Awaitable[bool | dict[str, object] | None]]
 InjectCallback = Callable[[AgentEvent], Awaitable[None]]
 NoticeSender = Callable[[str, str], Awaitable["SendResult"]]
 # Best-effort observer fired (fire-and-forget) for each enqueued inbound
@@ -789,12 +790,13 @@ class Dispatcher:
                                     exc,
                                 )
                                 relevant = None
-                            if relevant is False:
+                            if relevant is False or isinstance(relevant, dict):
                                 await log_event(
                                     "poller_delivery_stale_dropped",
                                     poller=event.extra.get("poller_name"),
                                     channel_id=channel_id,
                                     source_id=event.source_id,
+                                    **(relevant or {}),
                                 )
                                 continue
                         if self._run_turn is None:

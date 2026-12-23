@@ -741,6 +741,15 @@ def github_pr_review_candidate(item: dict) -> bool:
     )
 
 
+def _review_binding_fields(binding: GithubPRReviewBinding) -> dict[str, Any]:
+    head = binding.head
+    return dict(
+        repo=head.repo, number=head.number, head_sha=head.head_sha, head_repo=head.head_repo,
+        head_ref=head.head_ref, base_sha=binding.base_sha, base_ref=binding.base_ref,
+        **({"state": binding.feedback_state} if binding.feedback_state is not None else {}),
+    )
+
+
 def github_feedback_locator(item: dict) -> tuple[str, int] | None:
     """Parse a provider locator, not the PR identity or an authorization decision."""
     url = item.get("url")
@@ -3378,10 +3387,32 @@ async def run_poller(
         else None
     )
 
+    async def follow_live_head(event: AgentEvent) -> bool | dict[str, Any] | None:
+        """Bind a queued review to the PR's live head just before its turn starts."""
+        [binding], [item] = event.repo_pr_action_scope, event.extra["items"]
+        rebound = await run_in_pool(
+            _ATTESTATION_POOL, review_in_fire, pr_review_backend.rebind_remediation_review,
+            binding, env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""), fire=_GithubFireAttestation(),
+        )
+        if isinstance(rebound, str):
+            return {"reason": rebound, "repo": binding.head.repo, "number": binding.head.number}
+        if rebound is not None:
+            binding, presentation = rebound
+            fields = _redact_poller_payload(_review_binding_fields(binding), env, explicit_env_redact_keys)
+            content = _redact_poller_env_values(presentation, env, explicit_env_redact_keys)
+            # Nothing may fail from here on: a half-updated event would still start a turn.
+            item.update(fields)
+            event.content, event.repo_pr_action_scope = content[:poller.prompt_chars], (binding,)
+        return None if relevance_check is None else await relevance_check(event)
+
     async def enqueue_for_delivery(event: AgentEvent) -> bool:
-        if relevance_check is None:
+        # Only a batch of one can carry an offer, and the shipped poller has no other kind.
+        check = follow_live_head if (
+            event.repo_pr_action_scope and len(event.extra["items"]) == 1
+        ) else relevance_check
+        if check is None:
             return await enqueue(event)
-        return await enqueue(event, relevance_check=relevance_check)
+        return await enqueue(event, relevance_check=check)
 
     async def enqueue_recovered(event: AgentEvent) -> bool:
         items = event.extra.get("items")
@@ -4574,17 +4605,10 @@ async def run_poller(
                             )
                         item["review_binding"] = binding
                         item["review_presentation"] = presentation
-                        item_extras.update(
-                            repo=binding.head.repo, number=binding.head.number,
-                            head_sha=binding.head.head_sha, head_repo=binding.head.head_repo,
-                            head_ref=binding.head.head_ref, base_sha=binding.base_sha,
-                            base_ref=binding.base_ref,
-                        )
+                        item_extras.update(_review_binding_fields(binding))
                         if binding.feedback_id is not None:
                             fragment = _GITHUB_FEEDBACK_FRAGMENTS[binding.event_type]
                             item_extras["url"] += f"#{fragment}{binding.feedback_id}"
-                        if binding.feedback_state is not None:
-                            item_extras["state"] = binding.feedback_state
                     else:
                         await asyncio.to_thread(
                             _log_pr_remediation_refusal, poller.name, persist_dir, item_extras,

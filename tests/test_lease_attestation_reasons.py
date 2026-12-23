@@ -127,6 +127,8 @@ def test_verified_lease_base_relation_requires_policy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case,reason", [
     ("trust", "no_author_trust"),
+    ("moved_head", "pr_head_moved"),
+    ("moved_head_untrusted", "no_author_trust"),
     ("lease", "scope_lease_mismatch"),
     ("scope", "scope_lease_mismatch"),
     ("repo", "scope_lease_mismatch"),
@@ -153,6 +155,10 @@ def test_lease_verdict_branch(attested, monkeypatch, case, reason):
     auth, scope, lease = attested
     if case == "trust":
         auth.ifc_state.pr_checkout_author_trust.clear()
+    elif case in {"moved_head", "moved_head_untrusted"}:
+        # A false verdict is about the author, whatever cause an earlier read left.
+        auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = None if case == "moved_head" else False
+        auth.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "pr_head_sha_mismatch"
     elif case == "lease":
         lease = None
     elif case == "scope":
@@ -448,7 +454,7 @@ def test_reason_codes_are_closed_against_source_and_cases():
     names = {name.value for name in ac.LeaseAttestationReason.__members__.values()}
     assert len(declared) == len(ac.LeaseAttestationReason.__members__) == len(names)
     used = set()
-    for fn in (ac._pr_checkout_lease_attestation, ac._lease_has_clean_lineage,
+    for fn in (ac._pr_checkout_lease_attestation, ac.author_trust_refusal, ac._lease_has_clean_lineage,
                ac._observed_checkout_state, ac._lease_head_is_author_attested,
                ac._lease_git_ok, ac._lease_ancestor_ok, ac._lease_exception_reason):
         for node in ast.walk(ast.parse(inspect.getsource(fn))):
@@ -530,13 +536,14 @@ def test_no_author_trust_lease_diagnostic_carries_bounded_cause(
     monkeypatch.setattr(event_logger, "log_event_sync",
                         lambda name, **fields: events.append((name, fields)))
     result = ac.pr_checkout_lease_attestation(auth, scope, lease)
-    assert result.ok is False and result.reason == "no_author_trust"
+    reason = "pr_head_moved" if cause == "pr_head_sha_mismatch" else "no_author_trust"
+    assert result.ok is False and result.reason == reason
     ac.log_pr_checkout_lease_attestation_refused(auth, scope, result.reason)
     assert events == [("pr_checkout_lease_attestation_refused", {
-        "scope_id": scope.scope_id, "reason": "no_author_trust", "cause": expected,
+        "scope_id": scope.scope_id, "reason": reason, "cause": expected,
     })]
     assert "owner/repo" not in str(events) and str(lease.path) not in str(events)
-    with pytest.raises(AssertionError, match="no_author_trust"):
+    with pytest.raises(AssertionError, match=reason):
         assert_lease_attested(auth, scope, lease)
 
 

@@ -1,0 +1,1 @@
+- Follow a pull request head that moves while its review, comment or conflict event waits for a turn: the event is checked again and bound to the current head, for review only, or dropped with the reason in `poller_delivery_stale_dropped`. A checkout refused because the head moved reports `pr_head_moved` instead of `no_author_trust`.
