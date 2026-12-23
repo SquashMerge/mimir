@@ -1354,8 +1354,8 @@ async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, st
         marks = getattr(getattr(context, "ifc_state", None), "pr_trust_unanswered", {})
         unanswered |= marks
         marks.clear()
-    if unanswered and not github_delivery_returns(event, started=started):
-        for (repository, number), cause in unanswered.items():
+    for (repository, number), cause in unanswered.items():
+        if not github_delivery_returns(event, repository, number, started=started):
             await log_event(
                 "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
                 repository=repository, pull_request=number, cause=cause, source_id=event.source_id,

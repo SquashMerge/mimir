@@ -726,11 +726,13 @@ class GithubPRReviewBinding:
     cleared_blocking_reviews: bool = False
 
 
-def github_delivery_returns(event: AgentEvent, *, started: bool) -> bool:
-    """Whether a queue offers this delivery again: the repair queue, up to its own limit, or the
+def github_delivery_returns(event: AgentEvent, repository: str, number: int, *, started: bool) -> bool:
+    """Whether a queue offers this PR's delivery again: the repair queue, up to its own limit, or the
     poller, unless the turn started or it is a CI follow-up or acknowledged feedback."""
-    bindings = event.repo_pr_action_scope
-    if isinstance(bindings, tuple) and bindings:
+    bindings = event.repo_pr_action_scope if isinstance(event.repo_pr_action_scope, tuple) else ()
+    bindings = [binding for binding in bindings
+                if (binding.head.repo.casefold(), binding.head.number) == (repository.casefold(), number)]
+    if bindings:
         return all(binding.delivery_transport is not None or not (started or binding.discovery_complete)
                    for binding in bindings)
     return not started and not any(

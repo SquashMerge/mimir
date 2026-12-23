@@ -459,8 +459,9 @@ async def test_only_unattended_turns_send_the_notice(turn, trigger, notices):
     assert len(turn.events(NOTICE)) == notices
 
 
-def _binding(**fields):
-    return SimpleNamespace(**{"delivery_transport": None, "discovery_complete": False} | fields)
+def _binding(number=372, **fields):
+    return SimpleNamespace(**{"delivery_transport": None, "discovery_complete": False} | fields,
+                           head=SimpleNamespace(repo="Owner/Repo", number=number))
 
 
 @pytest.mark.parametrize("scope,items,before,after", [
@@ -471,11 +472,28 @@ def _binding(**fields):
     ((_binding(),), [{}], True, False),
     ((_binding(discovery_complete=True),), [{}], False, False),
     ((_binding(delivery_transport="queue", discovery_complete=True),), [{}], True, True),
+    # Another PR of the same batch does not decide.
+    ((_binding(delivery_transport="queue"), _binding(373, discovery_complete=True)), [{}] * 2, True, True),
+    ((_binding(discovery_complete=True), _binding(373, delivery_transport="queue")), [{}] * 2, False, False),
+    ((_binding(373, delivery_transport="queue"),), [{"event_type": "pr_review_requested"}] * 2, True, False),
+    ((_binding(373, delivery_transport="queue"),), [{"event_type": "pr_checks_completed"}] * 2, False, False),
 ])
 def test_operator_is_told_only_when_no_queue_brings_the_delivery_back(scope, items, before, after):
     event = SimpleNamespace(repo_pr_action_scope=scope, extra={"items": items})
-    assert pollers.github_delivery_returns(event, started=False) is before
-    assert pollers.github_delivery_returns(event, started=True) is after
+    assert pollers.github_delivery_returns(event, REPO, 372, started=False) is before
+    assert pollers.github_delivery_returns(event, REPO, 372, started=True) is after
+
+
+@pytest.mark.asyncio
+async def test_a_batch_reports_only_the_pull_request_that_no_queue_brings_back(turn):
+    """Both PRs went unanswered; the repair queue brings one of them back."""
+    turn.tools = []
+    turn.before_tools = lambda: turn.context.ifc_state.pr_trust_unanswered.update(
+        {(REPO, 372): "http_503", (REPO, 373): "timeout"})
+    event = AgentEvent(trigger="poller", channel_id="channel", content="review", extra={"items": []},
+                       repo_pr_action_scope=(_binding(delivery_transport="queue"), _binding(373)))
+    await turn.run(event)
+    assert [(notice["pull_request"], notice["cause"]) for notice in turn.events(NOTICE)] == [(373, "timeout")]
 
 
 @pytest.mark.asyncio
