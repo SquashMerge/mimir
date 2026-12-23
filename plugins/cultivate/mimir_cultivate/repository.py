@@ -10491,8 +10491,8 @@ def checkout_scoped_pr(
             state, stopped = ask_before_turn(remediation_checkout_preflight)(context, repository, pull_request)
         except PRRemediationDeferred as exc:
             # An unverified base has returned the attempt, and this turn may ask for it again.
-            if (isinstance(exc, _UnverifiedRemediationBase) or known is None or not known.action_scope.pinned_review
-                    or not github_trust_unanswered(context, repository, pull_request)):
+            if isinstance(exc, _UnverifiedRemediationBase) or not github_trust_unanswered(
+                    context, repository, pull_request):
                 return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
             state, stopped = known, str(exc)
     if stopped is not None:
