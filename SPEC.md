@@ -1194,12 +1194,11 @@ Tool-result `content` is truncated at 4KB (`MAX_TOOL_RESULT_BYTES`); input at 2K
 
 ### 10.3 LangChain-native event extraction
 
-Post-deepagents migration (PR #181), mimir uses LangGraph natively and `turn_logger.py` walks `langchain_core.messages` objects directly — the same direction as open-strix. Three message shapes are supported:
+Post-deepagents migration (PR #181), mimir uses LangGraph natively and `turn_logger.py` walks `langchain_core.messages` objects directly — the same direction as open-strix. Two message shapes are supported:
 
 | Shape | Source | How it appears |
 |---|---|---|
-| `AIMessage.tool_calls` + `ToolMessage` | langchain-anthropic, langchain-openai | Standard LangGraph tool-call roundtrip |
-| `AIMessage.response_metadata["internal_tool_calls"]` + `["tool_results"]` | ChatClaudeCode / Max OAuth subprocess | Built-in Claude Code tool results captured via SDK hooks |
+| `AIMessage.tool_calls` + `ToolMessage` | Every provider, also `claude-code:*` | Standard LangGraph tool-call roundtrip |
 | `AIMessage` text-only (no tool_calls) | Final assistant message | Appended to `output` |
 
 Mapping to the event list schema:

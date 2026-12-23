@@ -400,18 +400,10 @@ def derive_result_fields(
             "cache_creation_input_tokens": agg_cache_create,
         }
 
-    # ChatClaudeCode is the LangChain provider that wraps the Claude
-    # Code CLI subprocess. It mirrors the CLI's final ResultMessage
-    # into ``response_metadata`` — pick up the cost, turn count,
-    # usage, and is_error signals it surfaces there. The native
-    # langchain providers (anthropic / openai) populate
-    # ``usage_metadata`` instead, handled above.
-    #
-    # Streaming-path note (``ChatClaudeCode._astream``): the maintained
-    # ``langchain-claude-code-mimir`` adapter preserves ``stop_reason`` /
-    # ``num_turns`` / ``is_error`` in generation_info. The fallbacks below are
-    # defense-in-depth for older/stale adapter shapes that only emit binary
-    # ``finish_reason`` (``"stop"`` / ``"error"``).
+    # On the last answer of a turn, ChatClaudeCode puts what Claude Code
+    # reports about the whole turn into ``response_metadata``: the cost, the
+    # turn count and is_error. Its usage is in ``usage_metadata``, like that of
+    # the native langchain providers, handled above.
     cc_usage = md.get("usage")
     if usage is None and cc_usage:
         usage = cc_usage
@@ -419,9 +411,7 @@ def derive_result_fields(
     cc_total_cost = md.get("total_cost_usd")
     cc_is_error = md.get("is_error")
     if cc_is_error is None:
-        # Streaming path collapses ``msg.is_error`` into
-        # ``finish_reason``. Recover the binary signal — granular
-        # error categories are lost without the patch above.
+        # Other providers report only a ``finish_reason``.
         fr = md.get("finish_reason")
         if fr == "error":
             cc_is_error = True
@@ -430,9 +420,7 @@ def derive_result_fields(
 
     # num_turns fallback chain:
     #   1. ``response_metadata["num_turns"]`` — populated by
-    #      ``ChatClaudeCode`` (both call modes; non-streaming directly
-    #      and streaming via the maintained adapter metadata path).
-    #      This is the SDK's per-request model-turn count.
+    #      ``ChatClaudeCode``: how many answers its process gave.
     #   2. ``count(AIMessage in messages)`` — fallback for native
     #      providers (langchain-anthropic / -openai) which don't emit
     #      ``num_turns`` in response_metadata. Counts how many model

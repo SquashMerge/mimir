@@ -761,7 +761,7 @@ def test_github_private_term_shadows_then_enforces(
     "tool_name",
     [
         "mcp_remote_publish",
-        "mcp__langchain-tools__mcp_github_create_issue",
+        "mcp_github_create_issue",
     ],
 )
 def test_nested_external_mcp_credential_is_refused(

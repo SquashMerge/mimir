@@ -705,8 +705,7 @@ def extract_reset_at(exc: BaseException) -> tuple[datetime | None, str | None]:
             return _clamp_reset_at(now + timedelta(seconds=ra), now), "codex-plus"
 
     # Fallback parse: scrape the exception message for an ISO-ish
-    # timestamp. ChatClaudeCode surfaces 429s as plain text from the
-    # subprocess; a regex-fallback covers that path opportunistically.
+    # timestamp. Some providers give the reset only there.
     msg = str(exc)
     m = re.search(
         r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
