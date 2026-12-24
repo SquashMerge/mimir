@@ -110,7 +110,7 @@ Agent home (volume-mounted at `MIMIR_HOME`, defaults to `/mimir-home`):
 ├── messages/
 │   └── chat_history.jsonl        # global append-only log; replayed into in-memory deques (§5.4)
 ├── memory/
-│   ├── INDEX.md                  # auto-generated, lists everything under memory/ except core/
+│   ├── INDEX.md                  # auto-generated, lists everything under memory/
 │   ├── core/                     # always-in-context blocks (loaded each turn)
 │   │   ├── 00-identity.md
 │   │   ├── 05-non-goals.md
@@ -203,7 +203,7 @@ Verbatim bulk content. Read directly with `read_file` if you know the path; use 
 - transcripts/kickoff.md — Jotted observations from the kickoff session.
 ```
 
-Files without a `<!-- desc: -->` comment still appear, but the entry is prefixed with `[auto]` and the description is pulled from the first sentence — making oversights visible to the agent in the next turn's system prompt so it can self-correct.
+Files without a `<!-- desc: -->` comment still appear, but the entry is prefixed with `[auto]` and the description is pulled from the first sentence — making oversights visible to the agent, so it can self-correct. A `memory/` entry is in the system prompt only while there is room for it.
 
 Both INDEX.md files are *never* hand-edited; mimir overwrites them.
 

@@ -12,7 +12,8 @@ Three indexes:
 All three rebuild end-of-turn (debounced — N writes in one turn collapse
 to one tree walk per dirty scope). Files without an explicit
 ``<!-- desc: -->`` comment render with an ``[auto]`` prefix so the agent
-sees its own omissions in the next turn's prompt and can self-correct.
+can see its own omissions and self-correct. An entry of the memory index is
+in the prompt only while there is room for it.
 The wiki regen replaces the previously hand-curated wiki/index.md
 (chainlink #31 #38) — hand-edits are overwritten same way the other two
 indexes already worked.
@@ -26,8 +27,9 @@ import os
 import re
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ._paths import live_loader_path_allowed
 from .core_blocks import _prompt_file_is_trusted, describe_file, read_text_lossy
@@ -41,9 +43,15 @@ MEMORY_INDEX_PROMPT_MAX_BYTES = 30 * 1024
 _PROMPT_DESCRIPTION_MAX_CHARS = 200
 # The prompt only counts these: review queues, history and per-channel notes.
 _PROMPT_COUNTED_FOLDERS = frozenset({"channels/", "learnings-inbox/", "learnings-pending/"})
-# More folders than this share one count, so that the counts are limited too.
+# More folders and longer names share one count, so that the counts are limited too.
 _PROMPT_MAX_FOLDERS = 40
-_MEMORY_INDEX_LINE = re.compile(r"(- (.+?\.md)( `\[core\]`)? — )(.*)")
+_PROMPT_FOLDER_MAX_BYTES = 100
+# Line breaks, other control characters and surrogates, which UTF-8 cannot encode.
+_NOT_IN_INDEX_LINES = r"\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff"
+_MEMORY_INDEX_LINE = re.compile(
+    rf"^- ([^{_NOT_IN_INDEX_LINES}]+?\.md)(?: `\[core\]`)? — ([^{_NOT_IN_INDEX_LINES}]*)$",
+    re.MULTILINE,
+)
 
 # Matches the PID embedded in ``_unique_tmp``'s suffix: ``.tmp.<pid>.<8-hex>``.
 _ORPHAN_TMP_PAT = re.compile(r"\.tmp\.(\d+)\.[0-9a-f]{8}$")
@@ -149,13 +157,22 @@ _MEMORY_INDEX_HEADER = (
 )
 
 
+def _escape_controls(line: str) -> str:
+    return re.sub(
+        f"[{_NOT_IN_INDEX_LINES}]",
+        lambda match: match[0].encode("unicode_escape").decode("ascii"),
+        line,
+    )
+
+
 def render_memory_index(entries: list[IndexEntry]) -> str:
     """Render the memory/INDEX.md body.
 
     Core blocks are listed with a ``[core]`` tag. They're already
     inlined in every system prompt under ``## Core memory``, but the
     index needs to know they exist so the agent can edit them when
-    it wants to (the index is the agent's "where do I edit X?" map)."""
+    it wants to (the index is the agent's "where do I edit X?" map).
+    Control characters are escaped, so that an entry is always one line."""
     if not entries:
         return _MEMORY_INDEX_HEADER + "(none)\n"
     # Core first (numeric prefix order), then non-core. Within each
@@ -173,18 +190,18 @@ def render_memory_index(entries: list[IndexEntry]) -> str:
         prefix = "[auto] " if e.is_auto else ""
         body = e.description or "(no description)"
         lines.append(f"- {e.rel_path} — {prefix}{body}")
-    return _MEMORY_INDEX_HEADER + "\n".join(lines) + "\n"
+    return _MEMORY_INDEX_HEADER + "\n".join(map(_escape_controls, lines)) + "\n"
 
 
-def _render_unlisted_counts(folders: list[str]) -> str:
-    if not folders:
-        return ""
-    counts = Counter(folders)
-    return (
-        "\nFiles not listed above, by folder. Find them by topic with "
-        "``file_search`` or by name with ``ls``.\n"
-        + "".join(f"- {folder} — {counts[folder]} not listed\n" for folder in sorted(counts))
-    )
+def _memory_file_mtime(memory_root: Path, path: str) -> int | None:
+    """Return None if an index entry's path does not name a file in memory/."""
+    clean = PurePosixPath(path)
+    if clean.is_absolute() or ".." in clean.parts or str(clean) != path:
+        return None
+    try:
+        return (memory_root / clean).stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def limit_memory_index(body: str, memory_root: Path) -> tuple[str, int]:
@@ -193,51 +210,64 @@ def limit_memory_index(body: str, memory_root: Path) -> tuple[str, int]:
     The second value is the number of entries that did not fit. Core blocks and
     the live learnings buffer come first, then the files changed last. Only the
     files decide, so a turn that changes none leaves the prompt cache intact.
+
+    ``body`` is not trusted to be well-formed: this must not raise, because the
+    prompt would then lose its core memory, and an entry that does not name a
+    file is only counted.
     """
-    lines: list[str] = []
-    paths: list[str] = []
-    first: list[bool] = []
-    for raw in body.split("\n"):
-        if not raw.startswith("- "):
+    folders: list[str] = []  # one per entry, for the counts
+    lines: dict[int, str] = {}
+    priority: dict[int, tuple[bool, int, int]] = {}
+    for line in body.split("\n"):
+        if not line.startswith("- "):
             continue
-        match = _MEMORY_INDEX_LINE.match(raw)
-        head, path, core, text = match.groups() if match else ("- ", "", None, raw[2:])
-        if len(text) > _PROMPT_DESCRIPTION_MAX_CHARS:
-            text = text[:_PROMPT_DESCRIPTION_MAX_CHARS - 1] + "…"
-        lines.append(f"{head}{text}\n")
-        paths.append(path)
-        first.append(bool(core) or path == "learnings-pending.md")
-    if not lines:
+        folder = line[2:line.find("/") + 1]
+        if folder in _PROMPT_COUNTED_FOLDERS:
+            folders.append(folder)
+            continue
+        match = _MEMORY_INDEX_LINE.fullmatch(line)
+        changed = _memory_file_mtime(memory_root, match[1]) if match else None
+        if changed is None:
+            folders.append("damaged or outdated entries")
+            continue
+        path, description = match.groups()
+        if len(description) > _PROMPT_DESCRIPTION_MAX_CHARS:
+            line = line[:match.start(2) + _PROMPT_DESCRIPTION_MAX_CHARS - 1] + "…"
+        first = path.startswith("core/") or path == "learnings-pending.md"
+        i = len(folders)
+        folders.append(path[:path.find("/") + 1] or "top level")
+        lines[i] = line + "\n"
+        priority[i] = (not first, -changed, i)
+    if not folders:
         return _MEMORY_INDEX_HEADER + "(none)\n", 0
 
-    folders = [path[:path.find("/") + 1] or "top level" for path in paths]
-    named = {folder for folder, _ in Counter(folders).most_common(_PROMPT_MAX_FOLDERS)}
-    labels = [folder if folder in named else "other folders" for folder in folders]
+    short = Counter(name for name in folders if len(name.encode()) <= _PROMPT_FOLDER_MAX_BYTES)
+    named = {name for name, _ in short.most_common(_PROMPT_MAX_FOLDERS)} | _PROMPT_COUNTED_FOLDERS
+    labels = [name if name in named else "other folders" for name in folders]
 
-    def priority(i: int) -> tuple[bool, int, int]:
-        try:
-            changed = (memory_root / paths[i]).stat().st_mtime_ns
-        except OSError:
-            changed = 0
-        return not first[i], -changed, i
+    def render(listed: Iterable[int]) -> str:
+        listed = sorted(listed)
+        text = _MEMORY_INDEX_HEADER + "".join(lines[i] for i in listed)
+        counts = Counter(labels) - Counter(labels[i] for i in listed)
+        if counts:
+            text += (
+                "\nFiles not listed above, by folder. Find them by topic with "
+                "``file_search`` or by name with ``ls``.\n"
+            )
+        return text + "".join(f"- {name} — {counts[name]} not listed\n" for name in sorted(counts))
 
-    candidates = [i for i in range(len(lines)) if folders[i] not in _PROMPT_COUNTED_FOLDERS]
+    text = render(lines)
+    if len(text.encode()) <= MEMORY_INDEX_PROMPT_MAX_BYTES:
+        return text, 0
     # Set room aside for the counts of all folders; the real ones are never longer.
-    room = MEMORY_INDEX_PROMPT_MAX_BYTES - len(
-        (_MEMORY_INDEX_HEADER + _render_unlisted_counts(labels)).encode()
-    )
-    listed: set[int] = set()
-    for i in sorted(candidates, key=priority):
+    room = MEMORY_INDEX_PROMPT_MAX_BYTES - len(render([]).encode())
+    listed: list[int] = []
+    for i in sorted(lines, key=priority.__getitem__):
         room -= len(lines[i].encode())
         if room < 0:
             break
-        listed.add(i)
-    text = (
-        _MEMORY_INDEX_HEADER
-        + "".join(lines[i] for i in sorted(listed))
-        + _render_unlisted_counts([label for i, label in enumerate(labels) if i not in listed])
-    )
-    return text, len(candidates) - len(listed)
+        listed.append(i)
+    return render(listed), len(lines) - len(listed)
 
 
 # Section-grouped wiki layout. Order matters — Entities first (the
@@ -477,11 +507,11 @@ class IndexGenerator:
     def read_memory_index(self) -> str:
         """Return the system prompt's index, limited in size.
 
-        The source is the file if it is trusted, else a new index from the
-        trusted memory files.
+        The source is the file if it is trusted and has a readable entry, else
+        a new index from the trusted memory files.
         """
         path = self._home / "memory" / "INDEX.md"
-        body = None
+        body = ""
         if (
             live_loader_path_allowed(path, self._home)
             and path.is_file()
@@ -491,6 +521,6 @@ class IndexGenerator:
                 body = read_text_lossy(path)
             except OSError:
                 pass
-        if body is None:
+        if not _MEMORY_INDEX_LINE.search(body):
             body = build_memory_index(self._home)
         return limit_memory_index(body, self._home / "memory")[0]

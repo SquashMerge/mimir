@@ -57,7 +57,7 @@ budget for everything else.
 To insert at position N, name the file `N-<topic>.md`. To re-order, `mv` the
 files. The first line should be `<!-- desc: short description -->`; if absent,
 `memory/INDEX.md` falls back to the first sentence and prefixes the entry
-with `[auto]` so you can see your own oversight next turn.
+with `[auto]` so you can see your own oversight.
 
 #### Changing `memory/core/` or `prompts/` — propose, don't write
 

@@ -9,8 +9,8 @@ single map of what skills exist and how to invoke them.
 Wired into the ``mimir`` CLI as ``mimir skills catalog`` (writes to
 the path passed in, defaulting to stdout). The catalog file lives at
 ``memory/skills-catalog.md`` by convention so the indexer surfaces
-its ``<!-- desc: -->`` line in the prompt's memory index
-(tier 7 in memory/SKILL.md's visibility hierarchy) — the catalog is
+its ``<!-- desc: -->`` line in the prompt's memory index while there is
+room (tier 7 in memory/SKILL.md's visibility hierarchy) — the catalog is
 high-signal-per-byte enough to earn that prompt cost as a description.
 
 Auto-extracted trigger phrase rule:
@@ -278,7 +278,8 @@ def add_argparse(parser) -> None:
         help="Output file path (default: stdout). "
              "Recommended target: memory/skills-catalog.md under "
              "MIMIR_HOME — landing there surfaces the catalog's "
-             "<!-- desc: --> line in the prompt's memory index.",
+             "<!-- desc: --> line in the prompt's memory index "
+             "while there is room.",
     )
     parser.add_argument(
         "--skills-root",
