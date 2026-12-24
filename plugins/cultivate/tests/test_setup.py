@@ -183,7 +183,7 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
                                   "if new_key:\n    from mimir.identities_populator import _default_web_key")
     refusals = owner + symlink + "new_key = m['rotate'] or not key_file.exists()\n" + kept.replace(
         "if key_file.exists() and not m['rotate']:", "if not new_key:").removesuffix("else:\n")
-    saga = installer._PROVISION[installer._PROVISION.index("# The last refusals:"):]
+    saga = installer._PROVISION[installer._PROVISION.index("# Up to here the previous agent"):]
     saga = saga[:saga.index("for skill, state in skills:")]
     anchor = "for skill, state in skills:\n    if state == 'not installed':"
     assert provision.count(anchor) == 1
@@ -193,7 +193,7 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
         "optional = {'worklink_base', 'review_tests', 'auto_review', 'worklink_gate', 'quick_gate_command', 'test_suites'}")
     expected["provision.py"]["text"] = provision
     expected["manifest.json"]["text"] = expected["manifest.json"]["text"].replace(
-        '"previous_saga_model_spec": null', '"unrecorded_saga_model_spec": null')
+        '"previous_saga_model_spec": null', '"saga_model_history": []')
     manifest = json.loads(expected["manifest.json"]["text"])
     # Match the new field's insertion position without relaxing the byte oracle.
     pairs = list(manifest.items())
@@ -521,7 +521,12 @@ def test_opencode_deployment_switches_its_agent_to_claude_and_back(codex_deploym
     switch("codex-plus:gpt-builders")
     output = capsys.readouterr().out
     assert "rerun setup with the previous --model-spec" in output and "Rollback (from" not in output
-    assert _generated(deploy) == before
+    after = _generated(deploy)
+    manifests = [json.loads(files.pop("manifest.json")) for files in (before, after)]
+    for manifest in manifests:
+        manifest.pop("saga_model_history")
+    assert manifests[0] == manifests[1]
+    assert after == before
     # The builders follow the agent's model again.
     switch("codex-plus:gpt-newer")
     assert resolve_daemon_model(_runtime_env(deploy)) == {"providerID": "openai", "id": "gpt-newer"}
@@ -4838,12 +4843,19 @@ def provisioned_deployment(codex_deployment, setup_environment, provisioned_skil
     return deploy, home, args, state, run
 
 
-def _make_unrecorded(deploy, home):
-    """As a setup without the record left it."""
+def _make_unrecorded(deploy, home, **models):
+    """As a setup without the list of models left it."""
     (home / ".mimir/saga-setup-models").unlink()
     manifest = json.loads((deploy / "manifest.json").read_text())
-    del manifest["unrecorded_saga_model_spec"]
-    (deploy / "manifest.json").write_text(json.dumps(manifest))
+    del manifest["saga_model_history"]
+    (deploy / "manifest.json").write_text(json.dumps({**manifest, "previous_saga_model_spec": None, **models}))
+
+
+def _edit_saga_model(path):
+    edited = re.sub(r'(?m)^model = "(gpt-5.6-luna|gpt-other|sonnet)"$', 'model = "gpt-mine"', path.read_text())
+    assert edited != path.read_text()
+    path.write_text(edited)
+    return edited
 
 
 @contextlib.contextmanager
@@ -4898,9 +4910,7 @@ def test_failed_runs_do_not_hide_an_operator_saga_edit(provisioned_deployment, m
     path = home / "saga.toml"
     with _failing(state, monkeypatch, step, error), pytest.raises(error):
         run(NEW_SAGA)
-    edited = re.sub(r'(?m)^model = "(gpt-5.6-luna|sonnet)"$', 'model = "gpt-mine"', path.read_text())
-    assert edited != path.read_text()
-    path.write_text(edited)
+    edited = _edit_saga_model(path)
     for saga in (OLD_SAGA, THIRD_SAGA):
         with pytest.raises(installer.SetupError):
             run(saga)
@@ -4915,6 +4925,59 @@ def test_saga_model_of_an_older_setup_in_between_is_not_an_operator_edit(provisi
     (home / ".mimir/saga-setup-models").write_text(record)
     run(NEW_SAGA)
     assert tomllib.loads((home / "saga.toml").read_text())["llm"]["provider"] == "claude_code"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("retry", [OLD_SAGA, NEW_SAGA, THIRD_SAGA])
+def test_manifest_of_a_failed_older_setup_names_both_saga_models(provisioned_deployment, retry, edited):
+    deploy, home, args, state, run = provisioned_deployment
+    path = home / "saga.toml"
+    # With --force, before its Saga step: the manifest is new and saga.toml is not.
+    _make_unrecorded(deploy, home, saga_model_spec=THIRD_SAGA, previous_saga_model_spec=OLD_SAGA)
+    if edited:
+        before = _edit_saga_model(path)
+        with pytest.raises(installer.SetupError):
+            run(retry)
+        assert "[llm] conflicts" in state["provision_errors"][-1] and path.read_text() == before
+    else:
+        run(retry)
+        assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(retry, "local")["llm"]
+
+
+@pytest.mark.parametrize("damage", [
+    b"codex-plus:gpt-5.6-luna:low\ncodex-pl", b"\ncodex-plus:gpt-5.6-luna:low", b"codex-plus:gpt-5.6-luna:low\n\0\0",
+    b"", b"codex-plus:gpt-5.6-luna:low\n\xff", None],
+    ids=["cut line", "blank line", "NUL", "empty", "not UTF-8", "unreadable"])
+def test_damaged_list_of_saga_models_is_ignored_and_repaired(provisioned_deployment, damage):
+    deploy, home, args, state, run = provisioned_deployment
+    path, record = home / "saga.toml", home / ".mimir/saga-setup-models"
+
+    def spoil():
+        if damage is None:
+            record.chmod(0)
+        else:
+            record.write_bytes(damage)
+
+    for saga in (OLD_SAGA, NEW_SAGA, THIRD_SAGA):
+        spoil()
+        run(saga)
+        assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(saga, "local")["llm"]
+        assert {OLD_SAGA, saga} <= set(record.read_text().splitlines()) <= {OLD_SAGA, NEW_SAGA, THIRD_SAGA}
+    edited = _edit_saga_model(path)
+    for saga in (OLD_SAGA, NEW_SAGA, THIRD_SAGA):
+        spoil()
+        with pytest.raises(installer.SetupError):
+            run(saga)
+        assert "[llm] conflicts" in state["provision_errors"][-1] and path.read_text() == edited
+
+
+def test_unchanged_list_of_saga_models_is_not_written_again(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    run(THIRD_SAGA)
+    before = (home / ".mimir/saga-setup-models").stat()
+    run(OLD_SAGA)
+    after = (home / ".mimir/saga-setup-models").stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
 
 
 @pytest.mark.parametrize("reembed", [False, True])

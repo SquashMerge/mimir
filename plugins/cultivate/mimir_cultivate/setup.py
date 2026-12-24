@@ -2699,8 +2699,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                    "rotate": bool(args.rotate_web_key),
                   "force": bool(getattr(args, "force", False)),
                   "saga_model_spec": saga_spec, "embedding": embedding, "reembed": bool(args.reembed),
-                   # For a saga.toml from before provisioning kept its own record.
-                   "unrecorded_saga_model_spec": previous.get("unrecorded_saga_model_spec", previous.get("saga_model_spec")),
+                   # Provisioning has its own list, but it can be lost, or missing after an older setup.
+                   "saga_model_history": list(dict.fromkeys(filter(None, [
+                       *previous.get("saga_model_history", [previous.get("previous_saga_model_spec")]),
+                       previous.get("saga_model_spec")]))),
                    "system_packages": system_packages, "heavy_lock_dir": heavy_lock_dir,
                    "heavy_lock_timeout": heavy_lock_timeout,
                    "operator_alert_adapter": alert_adapter, "operator_alert_channel_id": alert_channel_id,
@@ -3041,18 +3043,29 @@ if not new_key:
     key_file.chmod(0o600)
     if person is None or hash_web_key(key_file.read_text().strip()) not in person.get('aliases', []):
         raise RuntimeError('owner web-key file no longer matches identities; rotate explicitly')
-# The last refusals: up to here the previous agent can restart with its own Saga
-# models and skills. Setup replaces only [llm] sections of models that it has
-# used, also in failed runs; any other section is an operator's edit.
+# Up to here the previous agent can restart with its own Saga models and skills.
+# Setup replaces only [llm] sections of models that it has been asked for, also
+# in failed runs; any other section is an operator's edit.
 saga = home / 'saga.toml'
 llm = tomllib.loads(saga.read_text()).get('llm') if saga.is_file() and not saga.is_symlink() else None
 record = home / '.mimir' / 'saga-setup-models'
-models = {m['saga_model_spec'], m.get('unrecorded_saga_model_spec') or m['saga_model_spec'],
-          *(record.read_text().splitlines() if record.is_file() else ())}
-record.parent.mkdir(exist_ok=True)
-record.write_text('\\n'.join(sorted(models)))
+try:
+    recorded = record.read_text().splitlines()
+except (OSError, UnicodeDecodeError):
+    recorded = []
+sections = {}
+for spec in (*recorded, *m.get('saga_model_history', ()), m['saga_model_spec']):
+    try:
+        sections[spec] = _saga_settings(spec, m['embedding'])['llm']
+    except Exception:
+        pass  # A damaged line; the list is written again without it.
+if list(sections) != recorded:
+    record.parent.mkdir(exist_ok=True)
+    temporary = record.with_suffix('.tmp')
+    temporary.write_text('\\n'.join(sections))
+    temporary.replace(record)
 changed = _provision_saga(home, m['saga_model_spec'], m['embedding'], m['reembed'], previous_spec=next(
-    (spec for spec in models if _saga_settings(spec, m['embedding'])['llm'] == llm), None)) or changed
+    (spec for spec, section in sections.items() if section == llm), None)) or changed
 for skill, state in skills:
     if state == 'not installed':
         install_skill(home, skill)
