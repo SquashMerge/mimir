@@ -2517,7 +2517,7 @@ async def test_pr_remediation_review_rechecks_ordinary_fork_contributor(fork_rev
 
 
 @contextmanager
-def _review_turn(auth, priority=None):
+def _review_turn(auth, priority="normal"):  # As the agent does for a poller turn without a stamp.
     from mimir._context import get_current_turn, is_same_turn_auth_carrier, reset_current_turn, set_current_turn
     from mimir.models import TurnContext
 
@@ -4997,9 +4997,9 @@ async def test_pr_remediation_shed_repair_waits_without_a_charge(fork_review, mo
     event, auth = await api.fire(hint, expected=1, hold=True)
     delivery = auth.repo_review_state.dispatch_binding.delivery_id
     [queued] = _pending_repairs(api).values()
-    # A delivery that pressure did not touch keeps the format of the releases before this one.
+    # Pressure adds its fields only to a delivery that it parks.
     assert queued.keys() == {
-        "item", "delivery", "last_offer", "last_read", "expires", "proof", "source_proof", "ci_jobs", "actor",
+        "item", "delivery", "last_offer", "last_read", "expires", "proof", "source_proof", "reviewed_base", "ci_jobs", "actor",
         "recipient", "attempts", "transport", "offer_process", "started", "lost", "base_refusals", "indeterminate",
         "noticed",
     }
@@ -5046,6 +5046,98 @@ async def test_pr_remediation_shed_repair_waits_without_a_charge(fork_review, mo
     await api.fire(expected=0)
     assert list(_pending_repairs(api).values()) == [shed]
     assert not _gave_up(api) and not read_pr_ledger(api.home)["deliveries"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours", [25, 72])
+@pytest.mark.parametrize("kind", _REPAIR_KINDS)
+async def test_pr_remediation_shed_repair_returns_after_days(fork_review, monkeypatch, pressure, kind, hours):
+    from mimir.billing import Severity
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, kind, (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    reviewed_at = api.now
+    pressure.severity = Severity.TIGHT
+    if kind == "pr_ci_failure":
+        await _establish_ci_failure_relevance(api, auth)
+    shed = await _shed(api, event, auth)
+    for _ in range(17):
+        api.now += 900
+        await api.fire(expected=0)
+    # The sampled heads around the review are gone after 16 polls already.
+    samples = json.loads((api.control / forge._HEAD_SAMPLES).read_text())["records"][f"{REPO}#372"]
+    assert min(sample["started_at"] for sample in samples) > reviewed_at
+    api.now = reviewed_at + hours * 3600
+    await api.fire(expected=0)
+    assert list(_pending_repairs(api).values()) == [shed]
+
+    pressure.severity = Severity.CLEAR
+    for _ in range(2):  # Also when a turn ends without settling it.
+        _, auth = await api.fire(expected=1)
+        [offered] = _pending_repairs(api).values()
+        assert offered["delivery"] == shed["delivery"]
+        assert offered["expires"] == shed["expires"] + hours * 3600
+        api.now += 301
+    if kind == "pr_ci_failure":
+        await _establish_ci_failure_relevance(api, auth)
+    result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix file")
+    assert result.status == "success", result.content
+    assert read_pr_ledger(api.home)["deliveries"][shed["delivery"]]["status"] == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("samples", ["kept", "gone"])
+async def test_pr_remediation_change_request_recorded_without_its_base(fork_review, monkeypatch, samples):
+    """A delivery that an earlier release recorded can prove its base only from the samples."""
+    from mimir_cultivate import forge
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_changes_requested_stale", (api.alternate,))
+    await api.fire(hint, expected=1)
+    path = api.control / forge._REMEDIATION_DELIVERIES
+    pending = json.loads(path.read_text())
+    [record] = pending["records"].values()
+    del record["reviewed_base"]
+    path.write_text(json.dumps(pending))
+    api.now += 301
+    if samples == "gone":
+        (api.control / forge._HEAD_SAMPLES).unlink()
+    await api.fire(expected=int(samples == "kept"))
+    [record] = _pending_repairs(api).values()
+    assert record.get("reviewed_base") == (["main", api.alternate] if samples == "kept" else None)
+    assert record["attempts"] == (2 if samples == "kept" else 1)
+    assert "pr_remediation_pending_unavailable" not in (api.home.parent / "events.jsonl").read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["head", "reviews", "diff"])
+async def test_pr_remediation_shed_change_request_ends_when_it_changed(fork_review, monkeypatch, pressure, change):
+    from mimir.billing import Severity
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_changes_requested_stale", (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    pressure.severity = Severity.TIGHT
+    shed = await _shed(api, event, auth)
+    api.now += 25 * 3600
+    if change == "head":
+        api.pr["head"]["sha"] = api.alternate
+    elif change == "reviews":
+        api.review_rows[0]["body"] = "Different instructions"
+    else:
+        # The base was rewritten, so the PR no longer has the reviewed diff.
+        api.base_tip = "e" * 40
+        api.records[f"repos/{REPO}/compare/{api.base_tip}...{api.head}"] = {
+            "behind_by": 0, "base_commit": {"sha": api.base_tip}, "merge_base_commit": {"sha": api.base_tip},
+        }
+        _diff_tree(api, api.base_tip, "7" * 40, {"file.txt": "3" * 40})
+    pressure.severity = Severity.CLEAR
+    await api.fire(expected=0)
+    assert read_pr_ledger(api.home)["deliveries"][shed["delivery"]]["status"] == "refused_stale"
 
 
 @pytest.mark.asyncio
@@ -5158,6 +5250,37 @@ async def test_pr_remediation_shed_does_not_reset_the_other_limits(fork_review, 
     await api.fire(expected=0)
     [notice] = _gave_up(api)
     assert notice["reason"] == limit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tight", [False, True])
+async def test_pr_remediation_test_completion_turn_cannot_settle_or_park(fork_review, monkeypatch, pressure, tight):
+    from mimir.agent import _create_turn_auth_context
+    from mimir.billing import Severity
+    from mimir.models import AgentEvent, InformationFlowLabels
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_review", (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    before = _pending_repairs(api)
+    completion = AgentEvent(
+        trigger="repo_test_complete", channel_id=event.channel_id, extra={"job_id": "rt_one"},
+        continuation_auth_context=auth, autonomous_priority=event.autonomous_priority,
+    )
+    with policy_scope(api.policy):
+        followup = _create_turn_auth_context(
+            completion, None, policy_version=None, enforce=True, ifc_labels=InformationFlowLabels(),
+        )
+    assert followup.repo_review_state.dispatch_binding == auth.repo_review_state.dispatch_binding
+    pressure.severity = Severity.TIGHT if tight else Severity.CLEAR
+    with _review_turn(followup, completion.autonomous_priority):
+        result, _ = await _dispatch_tool(api, followup, "code_change", requested_changes="Fix file")
+    assert result.status == "error" and "no authorized current-turn PR candidate" in result.content
+    assert _pending_repairs(api) == before
+    # The delivery is offered again after the turn that got it.
+    api.now += 301
+    pressure.severity = Severity.CLEAR
+    await api.fire(expected=1)
 
 
 @pytest.mark.asyncio

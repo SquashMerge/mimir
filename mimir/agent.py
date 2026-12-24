@@ -57,7 +57,9 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain.agents.middleware.types import ModelRequest
 
+from .billing import Priority
 from .channel_registry import (
+    INTERACTIVE_TRIGGERS,
     ChannelRegistry,
     classify_turn_interactivity,
     post_job_failure_notice,
@@ -2830,7 +2832,9 @@ class Agent:
                 turn_id=turn_id,
                 session_id=session_id,
                 trigger=event.trigger,
-                autonomous_priority=event.autonomous_priority,
+                autonomous_priority=event.autonomous_priority or (
+                    None if event.trigger in INTERACTIVE_TRIGGERS else Priority.NORMAL
+                ),
                 channel_id=event.channel_id,
                 started_at=t_total_start,
                 agent_id=self._config.agent_id,
@@ -4823,7 +4827,8 @@ class Agent:
         # authority must never deliver another owner's output.
         auth = event.continuation_auth_context
         key = (event.trigger, event.channel_id, getattr(auth, "canonical_principal", None),
-               getattr(auth, "is_service", None), getattr(auth, "roles", None))
+               getattr(auth, "is_service", None), getattr(auth, "roles", None),
+               event.autonomous_priority)
         if event.trigger == "repo_test_complete":
             # A durable result is acknowledged only after its own enqueue, not
             # after joining an unacknowledged shell batch.
@@ -5049,6 +5054,7 @@ class Agent:
             },
             ifc_labels=_shell_completion_labels(job),
             continuation_auth_context=getattr(job, "auth_context", None),
+            autonomous_priority=getattr(job, "autonomous_priority", None),
         )
         event._shell_job = job
         if Agent._completion_output_observed(self, event):

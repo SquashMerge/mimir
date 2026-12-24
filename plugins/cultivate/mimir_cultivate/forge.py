@@ -166,6 +166,7 @@ class _RemediationSource:
     proof: str | None = None
     ci_jobs: tuple[GithubCIFailureJob, ...] = ()
     ci_listing_version: str | None = None
+    reviewed_base: tuple[str, str] | None = None
 
 
 class ForgeResponseTooLarge(ForgeError):
@@ -2750,6 +2751,7 @@ def claim_remediation_delivery(
             "last_read": now,
             "expires": fixed_expiry, "proof": proof,
             "source_proof": binding.source_proof,
+            "reviewed_base": binding.reviewed_base,
             "ci_jobs": ci_jobs,
             "actor": binding.actor, "recipient": binding.recipient,
             "attempts": previous["attempts"] if previous else 0, "transport": transport,
@@ -3082,6 +3084,7 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                         _remediation_proof(record.get("source_proof"), "the original reviewed diff proof is unavailable")
                     current = _derived_remediation_source(
                         home, kind, head, base_ref, oid, record["recipient"], pr, token, _client_for_repository(head.repo),
+                        reviewed_base=record.get("reviewed_base"),
                     )
                     stale = not _same_derived_source(
                         kind, current, version, record.get("source_proof"), base_moved=oid != base_sha,
@@ -4270,12 +4273,19 @@ def _reviewed_pr_base(home: Path, head: GithubPRHead, reviewed: str, review: dic
 
 def _reviewed_diff_proof(
     home: Path, head: GithubPRHead, base_ref: str, base_sha: str, review: dict, token: str,
-) -> str:
+    reviewed_base: tuple[str, str] | None,
+) -> tuple[str, tuple[str, str]]:
+    """Prove that the PR still has the reviewed diff; also return the base at the time of the review.
+
+    ``reviewed_base`` is that base as an earlier offer proved it. Its head
+    samples can be gone by now.
+    """
     reviewed = review.get("commit_id")
     if not isinstance(reviewed, str) or not _SHA.fullmatch(reviewed):
         raise PRRemediationDeferred("newest blocking review has no verified commit")
-    reviewed_ref, reviewed_base = _remediation_proof(
-        _reviewed_pr_base(home, head, reviewed, review), "the original review base could not be verified",
+    reviewed_ref, reviewed_oid = _remediation_proof(
+        _reviewed_pr_base(home, head, reviewed, review) or reviewed_base,
+        "the original review base could not be verified",
     )
     if _remediation_base_tip(head.repo, base_ref, token) != base_sha:
         raise PRRemediationDeferred("the live PR diff base could not be verified")
@@ -4289,7 +4299,7 @@ def _reviewed_diff_proof(
     def tree_at(oid: str) -> dict[str, tuple[str, str]] | None:
         return _remediation_commit_tree(head.repo, oid, token)
 
-    original = _remediation_pr_diff(reviewed_base, reviewed, compare, tree_at)
+    original = _remediation_pr_diff(reviewed_oid, reviewed, compare, tree_at)
     current = _remediation_pr_diff(base_sha, head.head_sha, compare, tree_at)
     # A difference is meaningful only after both complete diffs are bound.
     _remediation_proof(original, "the reviewed PR diff could not be verified")
@@ -4297,14 +4307,16 @@ def _reviewed_diff_proof(
     if original != current:
         raise _ChangedReviewedDiff("the published diff changed since the newest blocking review")
     # Equal diffs can survive a base rewrite; require the sampled tip in the live base's history.
-    if _remediation_base_descends(head.repo, reviewed_base, base_sha, token) is not True:
+    if _remediation_base_descends(head.repo, reviewed_oid, base_sha, token) is not True:
         raise PRRemediationDeferred("the original review base could not be verified")
-    return hashlib.sha256(json.dumps((reviewed_ref, reviewed_base, reviewed, original), sort_keys=True).encode()).hexdigest()
+    proof = hashlib.sha256(json.dumps((reviewed_ref, reviewed_oid, reviewed, original), sort_keys=True).encode()).hexdigest()
+    return proof, (reviewed_ref, reviewed_oid)
 
 
 def _derived_remediation_source(
     home: Path, kind: str, head: GithubPRHead, base_ref: str, base_sha: str, recipient: str,
     pr: dict, token: str, client: ForgeClient, *, review_hint: str | None = None,
+    reviewed_base: tuple[str, str] | None = None,
 ) -> _RemediationSource:
     from mimir.pollers import _github_author_is_trusted
     from .repository import RepositoryInventory
@@ -4341,10 +4353,10 @@ def _derived_remediation_source(
         version = remediation_review_version(blocking)
         if review_hint is not None and review_hint != version:
             raise PRRemediationDeferred("the hinted review generation could not be verified")
-        return _RemediationSource(
-            version, tuple(blocking),
-            _reviewed_diff_proof(home, head, base_ref, base_sha, blocking[0], token),
+        proof, reviewed_base = _reviewed_diff_proof(
+            home, head, base_ref, base_sha, blocking[0], token, reviewed_base,
         )
+        return _RemediationSource(version, tuple(blocking), proof, reviewed_base=reviewed_base)
     if blocking:
         raise _StaleRemediationSource("mergeability repair is no longer eligible")
     try:
@@ -4454,16 +4466,15 @@ def bind_remediation_review(
     feedback_text = ""
     actionable = True
     complete = False
-    resumed_expiry = None
+    offered = {}
+    if retry_source is not None:
+        with protected_pr_lock(home, create=False) as files:
+            offered = _control_records(files, _REMEDIATION_DELIVERIES).get(retry_source, {}) if files else {}
     checkout_deferred = item.get("checkout_deferred_review") is not None
     if kind in GITHUB_PR_FEEDBACK_TYPES:
         if not actor or actor == recipient:
             return None
-        retained_at = None
-        if retry_source is not None:
-            with protected_pr_lock(home, create=False) as files:
-                offered = _control_records(files, _REMEDIATION_DELIVERIES).get(retry_source, {}) if files else {}
-            retained_at, resumed_expiry = offered.get("pressure_feedback_at"), offered.get("expires")
+        retained_at = offered.get("pressure_feedback_at")
         feedback = _feedback_record(head, item, actor, token, retained_at=retained_at)
         if feedback is None:
             return None
@@ -4541,7 +4552,7 @@ def bind_remediation_review(
     if kind not in GITHUB_PR_FEEDBACK_TYPES and item.get("base_sha") != base_sha:
         return None
     expiry = int(min(
-        resumed_expiry or feedback_fields.get("feedback_at", _clock.time()) + _HANDOFF_LIFETIME,
+        offered.get("expires") or feedback_fields.get("feedback_at", _clock.time()) + _HANDOFF_LIFETIME,
         proof.expires_at if proof else float("inf"),
     ))
     derived = None
@@ -4553,7 +4564,7 @@ def bind_remediation_review(
             mergeable = _dispatch_mergeability(kind, pr)
             derived = _derived_remediation_source(
                 home, kind, head, base_ref, base_sha, login, pr, token, _client_for_repository(repo),
-                review_hint=item.get("source_version", ""),
+                review_hint=item.get("source_version", ""), reviewed_base=offered.get("reviewed_base"),
             )
         except _StaleRemediationSource as exc:
             actionable = False
@@ -4592,6 +4603,7 @@ def bind_remediation_review(
         candidate_id=candidate_id, delivery_id=delivery_id, expires_at=expiry,
         derived_version=derived_version, ordinary_author=ordinary_author,
         discovery_complete=complete or actionable and configured is False, source_proof=source_proof,
+        reviewed_base=derived.reviewed_base if derived else None,
         ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
         checkout_deferred=checkout_deferred, cleared_blocking_reviews=cleared_reviews, **feedback_fields,
     )
@@ -4806,7 +4818,7 @@ def _observed_dispatch_review(
         else:
             current = _derived_remediation_source(
                 Path(binding.home), binding.event_type, binding.head, binding.base_ref,
-                base_sha, binding.recipient, pr, token, client,
+                base_sha, binding.recipient, pr, token, client, reviewed_base=binding.reviewed_base,
             )
             if not _same_derived_source(
                 binding.event_type, current, binding.derived_version, binding.source_proof,

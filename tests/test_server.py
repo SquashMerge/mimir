@@ -3985,6 +3985,17 @@ class TestHandleEvent:
             HTTP_EVENT_INGRESS_EXTRA_KEY: HTTP_EVENT_INGRESS_EXTRA_VALUE,
         }
 
+    @pytest.mark.asyncio
+    async def test_event_ignores_a_client_asserted_priority(self) -> None:
+        app, stub = _event_app_authed(SimpleNamespace(canonical="admin", display_name=None), is_admin=True)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/event", json={
+                "channel_id": "c", "trigger": "poller", "autonomous_priority": "high",
+                "extra": {"autonomous_priority": "high"},
+            })
+        assert resp.status == 200
+        assert stub.enqueue.call_args.args[0].autonomous_priority is None
+
     async def test_event_strips_client_asserted_saga_session_id(self) -> None:
         from mimir.http_ingress import (
             HTTP_EVENT_INGRESS_EXTRA_KEY,

@@ -146,6 +146,9 @@ def test_worklink_resume_is_exact_spawn_capability() -> None:
 @pytest.mark.parametrize(("trigger", "priority", "shed"), [
     ("scheduled_tick", "high", False),
     ("scheduled_tick", "normal", True),
+    ("shell_job_complete", "normal", True),
+    ("repo_test_complete", "high", False),
+    ("shell_job_complete", None, False),
     ("user_message", None, False),
 ])
 async def test_worklink_resume_dispatches_exact_scope_detached(
@@ -195,7 +198,7 @@ async def test_worklink_resume_dispatches_exact_scope_detached(
         output = await worklink_resume.coroutine(runtime=_retained_runtime(scope))
     finally:
         reset_current_turn(turn)
-    assert calls == ([priority] if trigger == "scheduled_tick" else [])
+    assert calls == ([priority] if priority else [])
     if shed:
         assert "shed: resource pressure TIGHT (priority=normal)" in output
         assert launches == []

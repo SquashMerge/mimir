@@ -11419,6 +11419,7 @@ async def _queue_repo_test_locked(
             starting_turn_id=starting_turn_id,
             auth=auth, labels=labels, run=run, grant_binding=binding,
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
+            autonomous_priority=getattr(ctx, "autonomous_priority", None),
         )
         handed_off = True
         if not retained:

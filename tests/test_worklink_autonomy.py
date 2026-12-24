@@ -10,6 +10,7 @@ ready-queue poller's discovery/dispatch (cap-respecting, detached).
 from __future__ import annotations
 
 import ast
+import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 import importlib.util
@@ -26,6 +27,7 @@ from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Sequence
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -3583,14 +3585,84 @@ async def test_worklink_run_interactive_bypasses_pressure(_tool_env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_worklink_run_without_a_trigger_priority_counts_as_normal(_tool_env) -> None:
+@pytest.mark.parametrize("completion", ["shell_job_complete", "repo_test_complete"])
+@pytest.mark.parametrize(("starter", "priority", "severity", "asked", "launched"), [
+    ("poller", "high", Severity.BLOCKED, "high", False),
+    ("poller", "high", Severity.TIGHT, "high", True),
+    ("scheduled_tick", "low", Severity.ELEVATED, "low", False),
+    ("poller", None, Severity.TIGHT, "normal", False),
+    ("scheduled_tick", None, Severity.TIGHT, "normal", False),
+    ("upgrade", None, Severity.TIGHT, "normal", False),
+    ("user_message", None, Severity.BLOCKED, None, True),
+])
+async def test_worklink_run_gates_completion_turns_as_their_starter(
+    _tool_env, tmp_path, monkeypatch, completion, starter, priority, severity, asked, launched,
+) -> None:
+    """The turn that starts a job, the turn of its completion, and the completion of the job that one starts."""
+    from mimir._context import get_current_turn
+    from mimir.billing import priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.models import AgentEvent, InformationFlowLabels
+    from mimir.repo_test_jobs import RepoTestJobRegistry
+    from mimir.shell_jobs import ShellJobRegistry
+    from mimir.tools import shell_async
+    from tests.test_agent import _FakeAgent, _build_agent
+
     registry, dispatched, *_ = _tool_env
-    arbiter = _FakeArbiter(fire=False)
-    registry.set_arbiter(arbiter)
-    with _worklink_turn("scheduled_tick"):
-        out = await registry.worklink_run.ainvoke({"issue_id": 443})
-    assert "shed" in out and dispatched == []
-    assert arbiter.calls == ["normal"]
+    calls: list[str] = []
+
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, severity), "test quota", severity, priority)
+
+    registry.set_arbiter(SimpleNamespace(should_fire=should_fire))
+    turns: list[tuple[str, str]] = []
+
+    class Model(_FakeAgent):
+        async def astream(self, state, **kwargs):
+            turn = get_current_turn()
+            turns.append((turn.trigger, await registry.worklink_run.ainvoke({"issue_id": 443})))
+            if len(turns) < 3:
+                await start_job(turn)
+            async for chunk in super().astream(state, **kwargs):
+                yield chunk
+
+    async def start_job(turn):
+        if completion == "shell_job_complete":
+            out = await shell_async._spawn_shell_job("true", runtime=SimpleNamespace(context=turn.auth_context))
+            assert out.startswith("Spawned job"), out
+        else:
+            test_jobs.enqueue(
+                repository="o/r", pull_request=7, head_sha="a" * 40, suite="focused", selectors=(),
+                channel_id=turn.channel_id, starting_turn_id=turn.turn_id, auth=turn.auth_context,
+                labels=InformationFlowLabels(), run=AsyncMock(return_value={"ok": True}),
+                autonomous_priority=turn.autonomous_priority,
+            )
+
+    agent = _build_agent(tmp_path, fake_agent=Model([]))
+    queue: asyncio.Queue[AgentEvent] = asyncio.Queue()
+
+    async def enqueue(event):
+        await queue.put(event)
+        return True
+
+    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=lambda _: [])
+    agent._shell_completion_batch_seconds = 0
+    agent._shell_jobs = ShellJobRegistry(tmp_path / "shell-jobs")
+    monkeypatch.setattr(shell_async, "_REGISTRY", agent._shell_jobs)
+    monkeypatch.setattr(shell_async, "_ON_COMPLETE", agent._handle_shell_job_complete)
+    test_jobs = RepoTestJobRegistry(tmp_path / "test-jobs", agent._on_repo_test_complete)
+
+    await agent.run_turn(AgentEvent(
+        trigger=starter, channel_id="channel", content="start", author="operator", autonomous_priority=priority,
+    ))
+    for _ in range(2):
+        await agent.run_turn(await asyncio.wait_for(queue.get(), 30))
+    assert [trigger for trigger, _ in turns] == [starter, completion, completion]
+    assert calls == ([] if asked is None else [asked] * 3)
+    for _, out in turns:
+        assert ("completed" if launched else f"shed: resource pressure {severity.name} (priority={asked})") in out
+    assert len(dispatched) == (3 if launched else 0)
 
 
 @pytest.mark.asyncio

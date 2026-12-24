@@ -166,9 +166,9 @@ Safety properties (do not bypass these in the poller):
 - **Shedding under pressure**: the poller declares `priority: high` in
   `pollers.json`, so the scheduler's arbiter suppresses the whole fire only at
   BLOCKED. `pollers-overrides.yaml` can lower it. In a poller or scheduled turn,
-  `worklink_run` consults the arbiter at that trigger's priority; in an
-  interactive turn it does not, and the operator CLI (`mimir worklink run`)
-  bypasses both — it always proceeds.
+  and in the completion turn of a job that it started, `worklink_run` consults
+  the arbiter at that trigger's priority; in an interactive turn it does not, and
+  the operator CLI (`mimir worklink run`) bypasses both — it always proceeds.
 - **Stale recovery**: a worker that dies leaves a claim; the Cultivate TTL reaper
   (`MIMIR_WORKLINK_REAPER_CRON`) steals it back to `worklink:ready` (or
   `worklink:blocked` once attempts are spent).

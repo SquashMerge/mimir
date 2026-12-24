@@ -720,6 +720,7 @@ class GithubPRReviewBinding:
     ordinary_author: bool = False
     discovery_complete: bool = False
     source_proof: str | None = None
+    reviewed_base: tuple[str, str] | None = None
     ci_jobs: tuple[GithubCIFailureJob, ...] = ()
     source_stale: bool = False
     delivery_transport: str | None = None

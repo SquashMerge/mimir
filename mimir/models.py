@@ -1109,7 +1109,8 @@ class AgentEvent:
     source_session_acl: "SessionACL | None" = None
     # Set by the Slack message bridge; generic ingress never copies it.
     slack_channel_type: str | None = None
-    # Server-owned priority resolved for this poller fire or scheduled tick.
+    # Server-owned priority of the poller or scheduled tick that started this
+    # work. A job's completion event carries it on from the turn that started it.
     autonomous_priority: str | None = None
 
 
@@ -1598,6 +1599,7 @@ class TurnContext:
     # single-active-turn heuristics.
     auth_context: AuthContext | None = None
     plugin_slots: tuple[tuple[str, Any], ...] = field(default=(), repr=False)
+    # None only for interactive work, which resource pressure does not gate.
     autonomous_priority: str | None = None
 
     def __post_init__(self) -> None:

@@ -244,18 +244,17 @@ def _submit_pr_remediation(
 
 async def _worklink_pressure_refusal(tool_name: str) -> FireDecision | None:
     from mimir._context import get_current_turn
-    from mimir.billing import Priority
     from mimir.tools import registry as core_tools
 
     turn = get_current_turn()
-    if turn is None or turn.trigger not in ("poller", "scheduled_tick"):
+    if turn is None or turn.autonomous_priority is None:
         return None
     arbiter = core_tools._STATE.get("arbiter")
     if arbiter is None:
         return None
     try:
         decision = await asyncio.to_thread(
-            arbiter.should_fire, priority=turn.autonomous_priority or Priority.NORMAL,
+            arbiter.should_fire, priority=turn.autonomous_priority,
             event_loop=asyncio.get_running_loop(),
         )
     except Exception as exc:
