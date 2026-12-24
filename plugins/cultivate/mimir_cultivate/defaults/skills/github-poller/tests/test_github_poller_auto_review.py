@@ -1088,6 +1088,22 @@ def test_feedback_read_twice_does_not_make_a_newer_review_older(monkeypatch, tmp
     assert tick(30, reviews=[theirs, question], **passes, **CI_GREEN) == []
 
 
+def test_feedback_read_twice_holds_the_followup_again(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+    pr["created_at"] = SINCE
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    theirs = {**_activity("pr_review", "Looks odd"), "id": 501, "commit_id": "new"}
+    passes = dict(kind="pr_review_comment", reply_items=[])
+    tick(heads={"42": "new"}, reviews=[theirs], **passes, **CI_PENDING)
+    cursor = json.loads(poller.CURSOR_FILE.read_text())
+    poller.CURSOR_FILE.write_text(json.dumps({**cursor, "last_checked": SINCE}))
+    review = _submitted(at="2026-10-27T18:36:00Z", body=poller.ci_pending_review_marker(REPO, 42, "new", BOT))
+    repeated, = tick(15, reviews=[theirs, review], **passes, **CI_GREEN)
+    assert repeated["event_type"] == "pr_review"
+    followup, = tick(30, reviews=[theirs, review], **passes, **CI_GREEN)
+    assert followup["event_type"] == "pr_checks_completed"
+
+
 @pytest.mark.parametrize("extra", [{}, {"starved_retry_offered": True}, {"reviewed_at": "2026-10-27T18:36:00+00:00"}])
 def test_only_a_head_known_from_feedback_alone_excuses_a_missing_marker(extra):
     entry = {"feedback_since": "2026-10-27T18:40:00+00:00", "feedback_turns": {"source": "2026-10-27T18:40:00+00:00"}}

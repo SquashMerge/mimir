@@ -4663,7 +4663,9 @@ def bind_remediation_review(
             ci_pending_review_marker(repo, number, head.head_sha, recipient)
         ) + (
             " If your latest review of this head is COMMENTED and you now have a finding or a "
-            "question, submit a new review without that line. A reply alone does not stop the approval."
+            "question, submit a new review without that line. If its findings and questions are "
+            "settled and CI alone prevents approval, submit a new review with that line. "
+            "A reply alone changes neither."
         )
     return binding, (
         f"Review-only triage for {repo}#{number} at {head.head_sha}. "
