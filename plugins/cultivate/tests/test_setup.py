@@ -4833,12 +4833,15 @@ def provisioned_deployment(codex_deployment, setup_environment, provisioned_skil
 
     def provision():
         program = _provision_script((deploy / "provision.py").read_text(), deploy / "manifest.json", home)
+        output = io.StringIO()
         try:
-            exec(compile(program, "provision.py", "exec"), {"__name__": "__main__"})
+            with redirect_stdout(output):
+                exec(compile(program, "provision.py", "exec"), {"__name__": "__main__"})
         except Exception as exc:  # As `_run` reports it; Ctrl-C passes through.
             state["provision_errors"].append(str(exc))
             raise installer._CommandFailed("docker failed", str(exc)) from None
-        return "SETUP_CHANGED=1"
+        state["program_output"] = output.getvalue()
+        return output.getvalue()
 
     state["provision"] = provision
 
@@ -4932,6 +4935,19 @@ def test_saga_model_of_an_older_setup_in_between_is_not_an_operator_edit(provisi
     (home / ".mimir/saga-setup-models").write_text(record)
     run(NEW_SAGA)
     assert tomllib.loads((home / "saga.toml").read_text())["llm"]["provider"] == "claude_code"
+
+
+def test_program_reports_changes_before_and_in_the_saga_step(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    run(OLD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=0\n"
+    run(THIRD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=1\n"
+    inventory = yaml.safe_load((home / "repositories.yaml").read_text())
+    inventory["allowed_roots"].pop()
+    (home / "repositories.yaml").write_text(yaml.safe_dump(inventory, sort_keys=False))
+    run(THIRD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=1\n"
 
 
 @pytest.mark.parametrize("edited", [False, True])
