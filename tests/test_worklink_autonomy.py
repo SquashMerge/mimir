@@ -2267,13 +2267,24 @@ def test_worklink_repo_accepts_backcompat_alias(
     assert autonomy.worklink_repo() == str(tmp_path)
 
 
-def test_legacy_worklink_priority_is_ignored_and_warns_once(tmp_path: Path, caplog) -> None:
+async def test_legacy_worklink_priority_is_ignored_and_warns_only_at_startup(tmp_path: Path, caplog) -> None:
+    from mimir_cultivate.server import validate_worklink
+
     _write_worklink_yaml(tmp_path, priority="high")
     config = WorklinkConfig.load(tmp_path / "worklink.yaml")
-    assert config == WorklinkConfig.load(tmp_path / "worklink.yaml")
     assert not hasattr(config.defaults, "priority")
-    [notice] = [record.message for record in caplog.records if "defaults.priority" in record.message]
-    assert "ignored" in notice and "pollers-overrides.yaml" in notice and "scheduler.yaml" in notice
+    # Each poll of the ready queue is a new process that loads this file.
+    assert not caplog.records
+    log_event = AsyncMock()
+    await validate_worklink(tmp_path, log_event)
+    [notice] = [record.message for record in caplog.records]
+    assert "defaults.priority is ignored" in notice
+    assert "pollers-overrides.yaml" in notice and "scheduler.yaml" in notice
+    log_event.assert_not_awaited()  # The configuration is valid.
+    caplog.clear()
+    _write_worklink_yaml(tmp_path)
+    await validate_worklink(tmp_path, log_event)
+    assert not caplog.records
 
 
 def test_worklink_shipped_poller_priorities_and_override(

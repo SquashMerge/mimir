@@ -2812,6 +2812,15 @@ def _current_remediation_offer(records: dict, binding: GithubPRReviewBinding) ->
     return None
 
 
+def _remediation_was_parked(binding: GithubPRReviewBinding) -> bool:
+    """Whether pressure ever parked this delivery, also earlier in this turn."""
+    from .worklink.pr_ownership import protected_pr_lock
+
+    with protected_pr_lock(Path(binding.home), create=False) as files:
+        records = _control_records(files, _REMEDIATION_DELIVERIES) if files else {}
+    return bool(records.get(_triage_source(binding), {}).get("pressure_feedback_at"))
+
+
 def start_remediation_delivery(binding: GithubPRReviewBinding, process: str) -> bool:
     """Commit one charge at dequeue, before granting the turn dispatch authority.
 
@@ -2883,7 +2892,7 @@ def defer_remediation_pressure(binding: GithubPRReviewBinding, priority: str) ->
         if record is None or not record.get("started"):
             return False
         _refund_remediation_offer(records, binding)  # Nothing is left to return after an unverified base.
-        if "pressure_deferral" not in record:
+        if (record.get("pressure_deferral") or {}).get("since") is None:
             # The next poll can offer it immediately once pressure allows.
             now = int(_clock.time())
             due = now - _TRIAGE_RETRY_INTERVAL
@@ -2964,14 +2973,20 @@ def pending_remediation_deliveries(
                     changed = True
                     continue
                 if (pressure := record.get("pressure_deferral")) is not None:
+                    # The delivery clock stands still while pressure refuses, until
+                    # a claim replaces the record. A delegated handoff has its own
+                    # authority deadline, which we cannot renew.
+                    since = pressure["since"]
                     if pressure_refuses():
+                        if since is None:
+                            pressure["since"] = now
+                            changed = True
                         continue
-                    # The delivery clock stood still. A delegated handoff has
-                    # its own authority deadline, which we cannot renew.
-                    if record["proof"] is None:
-                        record["expires"] += max(0, now - pressure["since"])
-                    del record["pressure_deferral"]
-                    changed = True
+                    if since is not None:
+                        if record["proof"] is None:
+                            record["expires"] += max(0, now - since)
+                        pressure["since"] = None
+                        changed = True
                 expired = record["expires"] <= now
                 due_at = max(record["last_offer"], record["last_read"]) + _TRIAGE_RETRY_INTERVAL
                 if (transport := record["transport"]) is not None:
@@ -3067,12 +3082,12 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
         if not stale:
             try:
                 if feedback:
-                    _dispatch_feedback(
-                        head, item, record["actor"], item.get("source_version"), token,
-                        retained_at=record.get("pressure_feedback_at"),
+                    retained_at = record.get("pressure_feedback_at")
+                    raw = _dispatch_feedback(
+                        head, item, record["actor"], item.get("source_version"), token, retained_at=retained_at,
                     )
-                    if deferral:
-                        stale = not _deferred_review_is_current(head, deferral["review_id"], record["recipient"], token)
+                    if deferral or retained_at and raw.get("state") == "CHANGES_REQUESTED":
+                        stale = not _deferred_review_is_current(head, raw["id"], record["recipient"], token)
                 elif kind == "pr_ci_failure" and owned:
                     _require_current_ci(
                         _live_remediation_ci(head, token), record.get("source_proof"),
@@ -4233,6 +4248,10 @@ def review_only_presentation_version(binding: GithubPRReviewBinding, token: str)
 
 
 def _deferred_review_is_current(head: GithubPRHead, review_id: int, recipient: str, token: str) -> bool:
+    """Whether a request for changes that waited is still its author's last word.
+
+    A later approval does not change the row of the request itself.
+    """
     reviews = _remediation_pr_rows(head, "reviews", token)
     return any(
         row["id"] == review_id and row.get("commit_id") == head.head_sha
@@ -4492,7 +4511,7 @@ def bind_remediation_review(
                 head_bound = _feedback_head_bound(home, live, at, _source_key(head, kind, raw["id"], version))
         matched = version is not None and item.get("source_version", version) == version
         actionable = matched and head_bound is True
-        if actionable and checkout_deferred:
+        if actionable and (checkout_deferred or retained_at and raw.get("state") == "CHANGES_REQUESTED"):
             try:
                 actionable = _deferred_review_is_current(head, raw["id"], recipient, token)
             except PRRemediationDeferred:
@@ -4803,9 +4822,10 @@ def _observed_dispatch_review(
             raw = _dispatch_feedback(binding.head, {
                 "event_type": binding.event_type, "url": binding.feedback_url,
             }, binding.actor, binding.feedback_version, token, retained_at=binding.feedback_at)
-            if binding.checkout_deferred and not _deferred_review_is_current(
-                binding.head, binding.feedback_id, binding.recipient, token,
-            ):
+            if (
+                binding.checkout_deferred
+                or raw.get("state") == "CHANGES_REQUESTED" and _remediation_was_parked(binding)
+            ) and not _deferred_review_is_current(binding.head, binding.feedback_id, binding.recipient, token):
                 raise _StaleRemediationSource("the deferred changes-requested review is no longer current")
             sources.append((binding.event_type, raw))
         elif not owned:

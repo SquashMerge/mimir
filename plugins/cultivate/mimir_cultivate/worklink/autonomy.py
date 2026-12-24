@@ -13,10 +13,11 @@ the thin *autonomous-dispatch* layer they don't need on their own:
 * small config reads (cap, reaper TTL) from ``<home>/worklink.yaml``.
 
 Arbiter gating (``HomeostaticArbiter.should_fire``) lives at the call sites
-that can reach an arbiter — the ``worklink_run`` tool and the scheduler's
-poller-fire path — not here, so this module stays import-light and trivially
-testable with a fake chainlink runner. The operator CLI deliberately uses
-neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
+that can reach an arbiter — the ``worklink_run`` and ``worklink_resume`` tools,
+the scheduler's poller-fire path, and the check of parked PR repairs before
+they are offered again — not here, so this module stays import-light and
+trivially testable with a fake chainlink runner. The operator CLI deliberately
+uses neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 """
 
 from __future__ import annotations

@@ -8,7 +8,6 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Lock
 from typing import Any, Mapping
 
 import yaml
@@ -34,8 +33,6 @@ from .claude_code import ClaudeCodeBackend
 
 
 log = logging.getLogger(__name__)
-_priority_warning_lock = Lock()
-_priority_warned_paths: set[Path] = set()
 
 
 def valid_repository_slug(value: object) -> bool:
@@ -284,6 +281,7 @@ class WorklinkConfig:
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     operator_overrides: Mapping[str, Any] = field(default_factory=dict)
     factory_profiles: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    sets_retired_priority: bool = False
 
     @property
     def project_tool_env(self) -> dict[str, str]:
@@ -343,17 +341,6 @@ class WorklinkConfig:
         defaults_data = data.get("defaults") or {}
         if not isinstance(defaults_data, dict):
             raise ValueError("worklink defaults must be a mapping")
-        if "priority" in defaults_data:
-            config_path = path.absolute()
-            with _priority_warning_lock:
-                warn = config_path not in _priority_warned_paths
-                _priority_warned_paths.add(config_path)
-            if warn:
-                log.warning(
-                    "Worklink config %s: defaults.priority is ignored; set priority on the "
-                    "triggering poller (pollers.json or pollers-overrides.yaml) or tick (scheduler.yaml).",
-                    config_path,
-                )
         category_defaults = defaults_data.get("backend_by_category") or defaults_data.get(
             "category_defaults"
         ) or {}
@@ -509,6 +496,7 @@ class WorklinkConfig:
             publication=publication,
             tracker=tracker,
             factory_profiles=factory_profiles,
+            sets_retired_priority="priority" in defaults_data,
         )
         validate_test_env(opencode_settings.get("test_env", {}), config.project_tool_env)
         return config

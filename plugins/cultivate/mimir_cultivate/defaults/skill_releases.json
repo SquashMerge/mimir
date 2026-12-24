@@ -2993,7 +2993,7 @@
       "tests/test_github_poller_event_coalescing.py": "7084f7b365393939aa0439935341d2e9bcd40f7ee8cb359594910d80cdf89569",
       "tests/test_github_poller_issue_notices.py": "9f8c68ea1085ea17b0759f32cb10c23e9bf9ce91c07853666f7d3f05b3a38819",
       "tests/test_github_poller_mergeability.py": "0cd55f93a1c5c05dc4b44b5a29ed43d425f067cc41c3c43663e56cb229e06bad",
-      "tests/test_github_poller_own_feedback.py": "a2e10aee7fa9923f1add0be1629a1f4319329cf3df4da340967a6a5064c5744e",
+      "tests/test_github_poller_own_feedback.py": "31144e91089060d723a79a47e04b81082a86cffbbf754f03e09983be9494c71e",
       "tests/test_github_poller_pr_pushes.py": "32800354728f69dd5fb18a0937b91ddec06430a92c30713210bd82f98569b547",
       "tests/test_github_poller_pr_scope_snapshot.py": "616e22aa5f67bef5ff51493c9e6b17bc3388c18125b34ca1d1d9970e92080700",
       "tests/test_github_poller_pr_trust.py": "6f355b079ff51fffc327989433964c0e25c4e8a8129b1882ceb16ddc5f67787f",

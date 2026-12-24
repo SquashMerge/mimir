@@ -4637,16 +4637,15 @@ async def _repair_hints(api, monkeypatch, kind, bases):
     api.now += 10
     feedback, endpoint = api.feedback("pr_review")
     api.records[endpoint]["state"] = feedback["state"] = "CHANGES_REQUESTED"
+    api.review_rows = [api.records[endpoint]] if kind in ("pr_review", "pr_changes_requested_stale") else []
     if kind == "pr_review":
         return [feedback] * len(bases)
-    api.review_rows = []
     if kind == "pr_ci_failure":
         monkeypatch.setattr(github_identity, "confirm_github_identity", lambda *_: BOT)
         monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (_pytest_job_log("file.txt"), ""))
         api.checks = [_ci_job(api)]
         versions = [forge.remediation_check_version(api.checks)] * len(bases)
     elif kind == "pr_changes_requested_stale":
-        api.review_rows = [api.records[endpoint]]
         _diff_tree(api, api.alternate, "5" * 40, {"file.txt": "1" * 40})
         _diff_tree(api, api.head, "6" * 40, {"file.txt": "2" * 40})
         versions = [forge.remediation_review_version(api.review_rows)] * len(bases)
@@ -5103,8 +5102,93 @@ async def test_pr_remediation_shed_repair_keeps_its_deadline_when_the_clock_step
     pressure.severity = Severity.CLEAR
     await api.fire(expected=0)
     [record] = _pending_repairs(api).values()
-    assert "pressure_deferral" not in record
+    assert record["pressure_deferral"]["since"] is None
     assert record["expires"] == shed["expires"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable_hours", [1, 25])
+async def test_pr_remediation_shed_repair_pauses_again_before_it_is_offered(
+    fork_review, monkeypatch, pressure, unreadable_hours,
+):
+    from mimir.billing import Severity
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_review", (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    pressure.severity = Severity.TIGHT
+    shed = await _shed(api, event, auth)
+    api.now += 10 * 3600
+    # Pressure allows it, but GitHub does not answer. This time counts.
+    pressure.severity = Severity.CLEAR
+    api.pr_available = False
+    await api.fire(expected=0)
+    api.now += unreadable_hours * 3600
+    await api.fire(expected=0)
+    if unreadable_hours == 25:
+        [notice] = _gave_up(api)
+        assert (notice["reason"], notice["attempts"]) == ("expired", 0)
+        return
+
+    pressure.severity = Severity.TIGHT
+    for _ in range(2):
+        api.now += 301
+        await api.fire(expected=0)
+    api.now += 30 * 3600
+    await api.fire(expected=0)
+    pressure.severity = Severity.CLEAR
+    api.pr_available = True
+    await api.fire(expected=1)
+    [offered] = _pending_repairs(api).values()
+    assert "pressure_deferral" not in offered
+    assert offered["expires"] == shed["expires"] + 10 * 3600 + 301 + 30 * 3600
+    assert not _gave_up(api)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("when", "change"), [
+    ("parked", "approved"), ("parked", "new_request"), ("parked", "dismissed"), ("parked", None),
+    ("offered", "approved"), ("offered", "new_request"), ("same_turn", "approved"), ("same_turn", None),
+])
+async def test_pr_remediation_shed_change_request_ends_when_its_reviewer_moved_on(
+    fork_review, monkeypatch, pressure, when, change,
+):
+    from mimir.billing import Severity
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_review", (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    pressure.severity = Severity.TIGHT
+    shed = await _shed(api, event, auth)
+    api.now += 60 if when == "same_turn" else 25 * 3600
+
+    def review_again():
+        if change == "dismissed":
+            api.review_rows[0]["state"] = "DISMISSED"
+        elif change is not None:  # The row of the older request stays as it is.
+            state = "APPROVED" if change == "approved" else "CHANGES_REQUESTED"
+            api.review_rows.append(dict(api.review_rows[0], id=102, state=state, submitted_at=api.stamp(api.now)))
+
+    if when == "parked":
+        review_again()
+    pressure.severity = Severity.CLEAR
+    if when == "same_turn":
+        review_again()
+    elif when == "parked" and change is not None:
+        await api.fire(expected=0)
+        assert read_pr_ledger(api.home)["deliveries"][shed["delivery"]]["status"] == "refused_stale"
+        return
+    else:
+        _, auth = await api.fire(expected=1)
+        if when == "offered":
+            review_again()
+    result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix file")
+    if change is None:
+        assert result.status == "success", result.content
+    else:
+        assert result.status == "error" and "no longer current" in result.content
+        assert not read_pr_ledger(api.home)["deliveries"]
 
 
 @pytest.mark.asyncio
@@ -5182,6 +5266,14 @@ async def test_pr_remediation_shed_turn_keeps_its_delivery_until_it_ends(fork_re
         assert (record["transport"], record["attempts"], record["expires"]) == (
             shed["transport"], 0, shed["expires"] + 301)  # Only the time under pressure is added, and only once.
         api.now += 301
+    pressure.severity = Severity.TIGHT
+    again = await _shed(api, event, auth)
+    assert again["pressure_deferral"]["since"] == int(api.now)  # The pause does not wait for a poll.
+    api.now += 100
+    pressure.severity = Severity.CLEAR
+    await api.fire(expected=0)
+    [record] = _pending_repairs(api).values()
+    assert record["expires"] == shed["expires"] + 401
     result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix file")
     assert result.status == "success", result.content
     [delivery] = read_pr_ledger(api.home)["deliveries"].values()
@@ -5327,6 +5419,44 @@ async def test_pr_remediation_only_a_running_offer_can_be_shed(fork_review, monk
     before = _pending_repairs(api)
     assert not forge.defer_remediation_pressure(binding, "normal")
     assert _pending_repairs(api) == before
+    assert not forge._remediation_was_parked(binding)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parked", "state", "ends"), [
+    (True, "CHANGES_REQUESTED", True), (True, "COMMENTED", False), (False, "CHANGES_REQUESTED", False),
+])
+async def test_pr_remediation_later_approval_ends_only_a_parked_change_request(
+    fork_review, monkeypatch, pressure, parked, state, ends,
+):
+    from mimir import pollers
+    from mimir.billing import Severity
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_review", (api.alternate,))
+    hint["state"] = api.review_rows[0]["state"] = state
+    event, auth = await api.fire(hint, expected=1)
+    if parked:
+        pressure.severity = Severity.TIGHT
+        await _shed(api, event, auth)
+        pressure.severity = Severity.CLEAR
+    api.review_rows.append(dict(api.review_rows[0], id=102, state="APPROVED", submitted_at=api.stamp(api.now)))
+    api.now += 301
+    [source] = _pending_repairs(api)
+    binding = auth.repo_review_state.dispatch_binding
+    assert forge._remediation_was_parked(binding) is parked
+
+    def poll():
+        forge.pending_remediation_deliveries(api.home, pollers._PR_TRIAGE_PROCESS, lambda _: False, "normal")
+
+    poll()
+    forge.settle_stale_remediation_retry(api.home, source, "offline-provider-token")
+    assert bool(read_pr_ledger(api.home)["deliveries"]) is ends
+    poll()  # The queue forgets a settled delivery.
+    assert (not _pending_repairs(api)) is ends
+    assert forge._remediation_was_parked(binding) is (parked and not ends)
 
 
 @pytest.mark.asyncio
