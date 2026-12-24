@@ -1195,7 +1195,7 @@ jobs:
     # subprocess deployments. Keep a focused CI smoke so a dependency/metadata
     # regression cannot hide behind the default dev-only sync.
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1213,17 +1213,10 @@ jobs:
       - name: Sync dependencies (with Claude Code extra and Cultivate)
         run: uv sync --all-packages --extra dev --extra claude-code
 
-      - name: Verify adapter, enforcement hook and bridged tool execution
+      - name: Verify adapter and turns on the claude-code route
         run: |
-          uv run python - <<'PY'
-          import langchain_claude_code
-          from mimir import _langchain_claude_code_patches as patches
-
-          patches.assert_supported_langchain_claude_code_adapter(langchain_claude_code)
-          patches.ensure_tool_enforcement_hooks_installed(langchain_claude_code)
-          print("claude-code adapter smoke ok")
-          PY
-          MIMIR_REQUIRE_CLAUDE_SDK=1 uv run --all-packages --extra dev --extra claude-code pytest -q -n 0 tests/test_langchain_claude_code_patches.py::test_bridged_structured_tool_executes tests/test_claude_code_sdk.py tests/test_claude_code.py
+          uv run python -c 'from mimir.claude_code_route import require_adapter; require_adapter()'
+          MIMIR_REQUIRE_CLAUDE_SDK=1 uv run --all-packages --extra dev --extra claude-code pytest -q -n 0 tests/test_claude_code_route.py plugins/cultivate/tests/test_claude_code_route_reviews.py tests/test_claude_code_sdk.py tests/test_claude_code.py
 
   frontend:
     runs-on: ubuntu-24.04

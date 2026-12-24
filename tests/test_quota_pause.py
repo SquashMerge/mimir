@@ -385,6 +385,29 @@ def test_extract_reset_at_fallback_returns_none(tmp_path):
     assert provider is None
 
 
+@pytest.mark.parametrize("resets_in, expected", [(7200, 7200), (30 * 86400, 7 * 86400), (-60, 1), (None, None)])
+def test_extract_reset_at_from_a_unix_time_on_the_error(resets_in, expected):
+    """The Claude Code adapter names the reset of a used-up limit; the usual clamps hold."""
+    now = datetime.now(tz=timezone.utc)
+    exc = Exception("You've hit your 5-hour limit")
+    exc.resets_at = None if resets_in is None else int(now.timestamp()) + resets_in
+    reset, provider = extract_reset_at(exc)
+    if expected is None:
+        assert (reset, provider) == (None, None)
+    else:
+        assert provider == "claude-code" and abs((reset - now).total_seconds() - expected) < 5
+
+
+@pytest.mark.parametrize("value", [True, 1e17, 1e300, float("nan"), "soon"])
+def test_extract_reset_at_ignores_a_value_that_is_no_time(value):
+    exc = Exception("rate limited")
+    exc.resets_at = value
+    assert extract_reset_at(exc) == (None, None)
+    exc.resets_at, exc.status_code, exc.type = None, 429, "usage_limit_reached"
+    exc.raw = {"error": {"resets_at": value}}  # as a Codex subscription reports it
+    assert extract_reset_at(exc)[0] is None
+
+
 def test_extract_reset_at_from_exception_message():
     """ChatClaudeCode subprocess errors arrive as plain text strings.
     Best-effort regex pulls an ISO-ish timestamp out of the message."""

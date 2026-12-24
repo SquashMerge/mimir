@@ -198,6 +198,8 @@ def _render_event_line(rule_kind: str, ev: dict) -> str:
             f"{ev.get('error') or '(no detail)'}"
         )
     if rule_kind == "poller_suppressed":
+        if "severity" not in ev:  # not a decision of the arbiter
+            return f"poller {ev.get('poller') or '?'} held: {ev.get('reason') or '(no reason)'}"
         return (
             f"poller {ev.get('poller') or '?'} suppressed by arbiter "
             f"(severity={ev.get('severity') or '?'}, "
