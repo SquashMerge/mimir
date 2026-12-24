@@ -943,6 +943,8 @@ def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, ca
     assert "submit a new review without it" in instruction
     assert "No blocking findings" in quoted and "#comment-123" in quoted
     assert "@collaborator" in feedback["prompt"] and "#42 " in feedback["prompt"]
+    if kind == "pr_review":
+        assert f"PR #42 (A PR) on {REPO}. If CI alone" in instruction
 
     review = _submitted(at="2026-10-27T18:36:00Z", body=f"No findings.\n{marker}")
     assert tick(15, reviews=[review], **CI_PENDING) == []
@@ -1044,6 +1046,27 @@ def test_ordinary_review_waits_for_a_feedback_turn(monkeypatch, tmp_path, capsys
     _write_recovery(tmp_path, entries=[])  # The turn completed with a reply only.
     event, = tick(30, **CI_GREEN)
     assert event["event_type"] == "pr_opened"
+
+
+@pytest.mark.parametrize("retried", [False, True], ids=["first-run", "retried"])
+@pytest.mark.parametrize("waiting", ["pr_opened", "pr_review_requested", "pr_checks_completed"])
+def test_lost_feedback_turn_holds_reviews_back_for_two_hours(monkeypatch, tmp_path, capsys, waiting, retried):
+    pr = _pr()
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    context = dict(reviews=[] if waiting == "pr_opened" else [_ci_pending_review(tick)])
+    feedback, = tick(75, kind="issue_comment", item=_later_comment(), **context, **CI_PENDING)
+    if waiting == "pr_review_requested":
+        pr["requested_reviewers"] = [{"login": BOT}]
+        context["timeline"] = [_request("2026-10-27T20:00:00+00:00")]
+    # A shutdown cancelled the turn, so the framework never records an outcome.
+    minutes = 105 if retried else 75
+    queued = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=minutes)).isoformat()
+    lost = _recovery_entry(feedback, enqueued_at=queued,
+                           **({"at": "2026-10-27T20:00:00+00:00"} if retried else {}))
+    _write_recovery(tmp_path, entries=[lost])
+    assert tick(minutes + 119, **context, **CI_GREEN) == []
+    event, = tick(minutes + 120, **context, **CI_GREEN)
+    assert event["event_type"] == waiting
 
 
 def test_review_of_a_draft_keeps_the_ci_followup_once_ready(monkeypatch, tmp_path, capsys):

@@ -202,6 +202,9 @@ REVIEW_REQUEST_INFRA_BACKOFF_CAP = timedelta(hours=2)
 # Give the framework time to stash a newly emitted event. A rejected handoff
 # becomes eligible again without charging a model attempt.
 REVIEW_ENQUEUE_GRACE = timedelta(minutes=5)
+# A feedback turn that a shutdown cancelled leaves no outcome. Do not let it hold
+# back the reviews of its head until the framework expires it after 48 hours.
+FEEDBACK_TURN_MAX_WAIT = timedelta(hours=2)
 
 _RECOVERY_STATE_FILE = ".recovery.json"
 _CI_REVIEW_FOLLOWUP_EVENTS = frozenset({"pr_checks_completed", "pr_ci_starved_retry"})
@@ -694,6 +697,7 @@ def _review_recovery_state(
     head_sha: str = "",
     base_sha: str = "",
     request_at: str | None = None,
+    enqueued_after: datetime | None = None,
 ) -> tuple[int, bool, bool, list[str], str, list[str], int, int, str, str] | None:
     """Return charged/pending/refusal details from framework recovery state.
 
@@ -747,6 +751,10 @@ def _review_recovery_state(
         outcome_at = entry.get("last_outcome_at")
         # A scheduled transport retry still owns the head; do not race it.
         enqueued_at = entry.get("enqueued_at")
+        if enqueued_after is not None and isinstance(enqueued_at, str):
+            queued = _parse_utc_datetime(enqueued_at)
+            if queued is not None and queued <= enqueued_after:
+                continue
         auto_review = event_types in (_REVIEW_TURN_EVENT_TYPES, _FEEDBACK_TURN_EVENT_TYPES)
         if not outcome_at or (auto_review and (
             entry.get("transient_due_at") or (
@@ -831,6 +839,7 @@ def _feedback_has_pending_turn(repo: str, number: int, head: str, entry: dict, n
         return True  # The framework may not have recorded the turn yet.
     recovery = _review_recovery_state(
         repo, str(number), head_sha=head, event_types=_FEEDBACK_TURN_EVENT_TYPES,
+        enqueued_after=now - FEEDBACK_TURN_MAX_WAIT,
     )
     return bool(recovery is not None and recovery[1])
 
