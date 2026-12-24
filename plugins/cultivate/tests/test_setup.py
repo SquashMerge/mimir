@@ -4760,11 +4760,19 @@ def test_existing_env_never_overwrites_operator_secrets(tmp_path):
     assert (tmp_path / "compose.env").read_bytes() == before
 
 
+def _provision_env(monkeypatch, tmp_path):
+    """The program sets both itself; this also puts them back after the test."""
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "user/.cache"))
+
+
 def _provision_script(program, manifest, home):
     """The provisioning program, with its container paths moved into the test's directory."""
     workspace = home.parent
     return (program
             .replace('/opt/cultivate-manifest.json', str(manifest))
+            .replace("'/home/mimir'", repr(str(workspace / 'user')))
+            .replace("'/home/mimir/.cache'", repr(str(workspace / 'user/.cache')))
             .replace('/home/mimir/agent', str(home))
             .replace("Path('/workspace')", 'Path(' + repr(str(workspace)) + ')')
             .replace("Path('/workspace/worklink/base')", 'Path(' + repr(str(workspace / 'worklink/base')) + ')'))
@@ -4776,8 +4784,7 @@ def provisioned_skills(tmp_path, monkeypatch):
     from mimir.plugins import skills
 
     monkeypatch.setenv('MIMIR_PLUGINS', 'cultivate')
-    monkeypatch.setenv('HOME', '/home/mimir')
-    monkeypatch.setenv('XDG_CACHE_HOME', '/home/mimir/.cache')
+    _provision_env(monkeypatch, tmp_path)
     home = tmp_path / 'home'
     (home / 'state').mkdir(parents=True)
     repo = tmp_path / 'repo'
@@ -5291,8 +5298,7 @@ def test_provision_keeps_current_skill_and_installs_missing(provisioned_skills, 
 @pytest.mark.parametrize('review_tests', ['targeted', 'full', 'none'])
 @pytest.mark.parametrize('toolchain', ['rust', 'python'])
 def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monkeypatch, capsys, caplog, review_tests, toolchain):
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     home = tmp_path / "home"
     repo = tmp_path / "repo"
     state = home / "state"
@@ -5305,11 +5311,7 @@ def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monk
                                       "test": "npm run verify", "review_tests": review_tests, "auto_review": "requested-only", "rotate": False,
                                       "worklink_gate": "ci", "quick_gate_command": "npm run smoke",
                                       "saga_model_spec": "openai:gpt-5.4-nano", "embedding": "local", "reembed": False}))
-    script = (installer._PROVISION
-              .replace("/opt/cultivate-manifest.json", str(manifest))
-              .replace("/home/mimir/agent", str(home))
-              .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-              .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+    script = _provision_script(installer._PROVISION, manifest, home)
     import mimir.plugins.skills as skills
 
     monkeypatch.setattr(skills, "resolve_skill", lambda name, core_names: SimpleNamespace(dirname=name.split(":")[1]))
@@ -6535,8 +6537,7 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
     from mimir.saga.embeddings import LocalProvider
 
     monkeypatch.setattr(LocalProvider, "_load_model", lambda self: None)
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     monkeypatch.setattr(installer, "_installed_license", lambda: (b"license", "1.0"))
     parser = argparse.ArgumentParser()
     installer.add_argparse(parser.add_subparsers(dest="command"))
@@ -6611,11 +6612,7 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
         if "compose.provision.yml" in argv:
             home.mkdir(exist_ok=True)
             manifest = deploy / "manifest.json"
-            script = ((deploy / "provision.py").read_text()
-                      .replace("/opt/cultivate-manifest.json", str(manifest))
-                      .replace("/home/mimir/agent", str(home))
-                      .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-                      .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+            script = _provision_script((deploy / "provision.py").read_text(), manifest, home)
             output = io.StringIO()
             with redirect_stdout(output):
                 try:
@@ -6663,8 +6660,7 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
     from mimir.saga.embeddings import LocalProvider
 
     monkeypatch.setattr(LocalProvider, "_load_model", lambda self: None)
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     monkeypatch.setattr(installer, "_installed_license", lambda: (b"license", "1.0"))
     monkeypatch.setenv("MIMIR_CULTIVATE_GITHUB_TOKEN", "fixture-token")
     monkeypatch.setenv("MIMIR_CULTIVATE_MODEL_KEY", "fixture-model-key")
@@ -6732,11 +6728,7 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
             return subprocess.CompletedProcess(argv, 0)
         if "compose.provision.yml" in argv:
             home.mkdir(exist_ok=True)
-            script = ((deploy / "provision.py").read_text()
-                      .replace("/opt/cultivate-manifest.json", str(deploy / "manifest.json"))
-                      .replace("/home/mimir/agent", str(home))
-                      .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-                      .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+            script = _provision_script((deploy / "provision.py").read_text(), deploy / "manifest.json", home)
             output = io.StringIO()
             with redirect_stdout(output):
                 try:
