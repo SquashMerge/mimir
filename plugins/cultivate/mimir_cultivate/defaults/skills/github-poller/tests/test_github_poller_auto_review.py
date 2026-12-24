@@ -1072,6 +1072,29 @@ def test_review_between_two_feedback_turns_needs_the_marker(monkeypatch, tmp_pat
     assert tick(30, reviews=[review], **CI_GREEN) == []
 
 
+def test_feedback_read_twice_does_not_make_a_newer_review_older(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+    pr["created_at"] = SINCE
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    theirs = {**_activity("pr_review", "Looks odd"), "id": 501, "commit_id": "new"}
+    passes = dict(kind="pr_review_comment", reply_items=[])  # Keeps the real review pass enabled.
+    feedback, = tick(heads={"42": "new"}, reviews=[theirs], **passes, **CI_PENDING)
+    assert feedback["event_type"] == "pr_review"
+    cursor = json.loads(poller.CURSOR_FILE.read_text())
+    poller.CURSOR_FILE.write_text(json.dumps({**cursor, "last_checked": SINCE}))  # The poll was truncated.
+    question = _submitted(at="2026-10-27T18:36:00Z", body="Why is this needed?")
+    repeated, = tick(15, reviews=[theirs, question], **passes, **CI_PENDING)
+    assert repeated["event_type"] == "pr_review"
+    assert tick(30, reviews=[theirs, question], **passes, **CI_GREEN) == []
+
+
+@pytest.mark.parametrize("extra", [{}, {"starved_retry_offered": True}, {"reviewed_at": "2026-10-27T18:36:00+00:00"}])
+def test_only_a_head_known_from_feedback_alone_excuses_a_missing_marker(extra):
+    entry = {"feedback_since": "2026-10-27T18:40:00+00:00", "feedback_turns": {"source": "2026-10-27T18:40:00+00:00"}}
+    review = _submitted(at="2026-10-27T18:36:00Z", body="Waiting for CI.")
+    assert poller._review_predates_feedback({**entry, **extra}, review) is not bool(extra)
+
+
 @pytest.mark.parametrize("outcome", ["turn_completed", "turn_failed", "poller_delivery_stale_dropped"])
 def test_ci_followup_waits_for_a_feedback_turn(monkeypatch, tmp_path, capsys, outcome):
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)

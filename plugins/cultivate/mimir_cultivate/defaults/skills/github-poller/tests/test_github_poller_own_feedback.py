@@ -1050,7 +1050,7 @@ async def test_feedback_turn_gets_the_ci_marker_and_holds_the_followup(
         f"If CI alone prevents approval and you submit COMMENTED, put {marker} on its own line in the "
         "review body. Do not include it for unresolved code findings or questions."
     ) in instruction
-    assert "submit a new review without it" in instruction
+    assert "submit a new review without that line" in instruction
     assert record["body"] in quoted and record["body"] not in instruction
 
     assert list(heads) == [f"372:{head}"]

@@ -2438,8 +2438,10 @@ def _record_feedback_turn(
     """
     if not head or not reviewer or type(feedback_id) is not int:
         return
-    turns = review_heads.setdefault(f"{number}:{head}", {}).setdefault("feedback_turns", {})
-    turns[pr_triage_presentation_source(repo, number, kind, feedback_id)] = _utc_now_iso()
+    entry, now = review_heads.setdefault(f"{number}:{head}", {}), _utc_now_iso()
+    # A truncated poll reads the same feedback again, so the first time is kept apart.
+    entry.setdefault("feedback_since", now)
+    entry.setdefault("feedback_turns", {})[pr_triage_presentation_source(repo, number, kind, feedback_id)] = now
 
 
 def _review_pr_head(
@@ -2760,8 +2762,8 @@ def _review_predates_feedback(entry: dict, review: dict) -> bool:
 
     Nothing asked such a review for the CI marker.
     """
-    return entry.keys() == {"feedback_turns"} and all(
-        _activity_postdates_review(emitted, review) for emitted in entry["feedback_turns"].values()
+    return entry.keys() == {"feedback_since", "feedback_turns"} and _activity_postdates_review(
+        entry["feedback_since"], review,
     )
 
 
