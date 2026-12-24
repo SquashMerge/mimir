@@ -210,10 +210,10 @@ DEFAULT_ISSUES_README = dedent(
     matching a fresh symptom against a stored entry.
 
     Each entry's first-line `<!-- desc: ... -->` surfaces in the
-    every-turn `memory/INDEX.md` description list, so the title +
-    one-line desc need to make hash-lookup against a future symptom
-    obvious. Body covers what triggered it, what the failure looked
-    like, and the runbook fix.
+    system prompt's memory index (if that is full, only for the files
+    changed last), so the title + one-line desc need to make
+    hash-lookup against a future symptom obvious. Body covers what
+    triggered it, what the failure looked like, and the runbook fix.
 
     ## What goes elsewhere
 

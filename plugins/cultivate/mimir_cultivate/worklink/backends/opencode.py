@@ -18,6 +18,7 @@ from mimir._reasoning_effort import validate_effort
 from mimir.config import model_spec_at_call_time
 from mimir_cultivate.opencode import (
     OpenCodeConfigError,
+    builder_model_spec,
     opencode_model_from_agent_spec,
     resolve_daemon_model,
     redact_daemon_output,
@@ -179,7 +180,7 @@ class OpenCodeBackend:
             "model": model,
             "variant": reference.get("variant"),
             "variant_source": ("none" if "variant" not in reference else
-                               "model_spec" if "#" in values["MIMIR_MODEL_SPEC"] else
+                               "model_spec" if "#" in builder_model_spec(values) else
                                "worklink_override" if values.get("MIMIR_WORKLINK_REASONING_EFFORT") else "agent"),
             "test_env": test_env,
             "pass_env": tuple(test_env),

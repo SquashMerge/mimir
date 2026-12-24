@@ -1178,8 +1178,54 @@ async def test_live_refusal_settles_after_two_deliveries_per_activity(
     assert len(notices) == 1
 
 
+@pytest.mark.parametrize("outcome_type", ["turn_completed", "turn_failed"])
+@pytest.mark.parametrize("disposition", ["exempt_hard_refusal", "transient_provider", "charge"])
+@pytest.mark.parametrize("recovery_key", ["request-on-a", None])
+async def test_started_turn_that_met_a_silent_github_is_settled_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome_type: str, disposition: str,
+    recovery_key: str | None,
+) -> None:
+    events = tmp_path / "events.jsonl"
+    notices = []
+
+    async def record(kind, **fields):
+        notices.append(kind)
+
+    monkeypatch.setattr(poller_recovery, "log_event", record)
+    item = {"event_type": "pr_review_requested", "repo": "o/r", "number": 42, "recovery_key": recovery_key}
+    channel = "poller:github-activity"
+
+    async def reconcile():
+        return await poller_recovery.reconcile_failed_turns(
+            poller_name="github-activity", channel_id=channel, persist_dir=tmp_path,
+            events_path=events, enqueue=_FakeEnqueue(), recover_failed_turns=False,
+        )
+
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, _make_event("started", channel_id=channel, items=[item]), enqueued_at=_ts(20),
+    )
+    _write_outcome(
+        events, type_=outcome_type, channel_id=channel, source_id="started", ts=_ts(18),
+        attempt_disposition=disposition, github_unreachable=True,
+    )
+    assert (await reconcile())["gave_up"] == 1
+    state = poller_recovery._load_state(tmp_path)
+    assert state["inflight"] == {}
+    assert set(state["settled_refusals"]) == ({"review:request-on-a"} if recovery_key else set())
+    # The turn itself told the operator, so settling it stays quiet.
+    assert notices == []
+
+    # A new request is new work, even when the same outcome is read again.
+    newer = {**item, "recovery_key": "request-on-b"}
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, _make_event("new-request", channel_id=channel, items=[newer]),
+    )
+    await reconcile()
+    assert list(poller_recovery._load_state(tmp_path)["inflight"]) == ["new-request"]
+
+
 @pytest.mark.parametrize("event_type", [
-    "pr_review_requested", "pr_synchronize", "pr_checks_completed",
+    "pr_review_requested", "pr_synchronize", "pr_checks_completed", "pr_ci_starved_retry",
 ])
 async def test_live_review_satisfaction_requires_submitted_review_after_activity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_type: str,

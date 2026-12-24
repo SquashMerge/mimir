@@ -554,6 +554,29 @@ async def test_poller_delivery_relevance_non_actionable_subject_is_dropped(
 
 
 @pytest.mark.asyncio
+async def test_poller_delivery_relevance_records_the_reason_of_a_drop(tmp_path: Path):
+    delivered: list[str | None] = []
+
+    async def runner(event: AgentEvent) -> None:
+        delivered.append(event.source_id)
+
+    async def closed(event: AgentEvent) -> dict[str, object]:
+        return {"reason": "pr_closed", "number": 7}
+
+    disp = Dispatcher(_make_config(tmp_path), runner)
+    assert await disp.enqueue(_poller_event("closed"), relevance_check=closed)
+    await disp.drain()
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "logs" / "events.jsonl").read_text().splitlines()
+    ]
+    [drop] = [row for row in records if row["type"] == "poller_delivery_stale_dropped"]
+    assert delivered == []
+    assert (drop["source_id"], drop["reason"], drop["number"]) == ("closed", "pr_closed", 7)
+
+
+@pytest.mark.asyncio
 async def test_poller_delivery_relevance_indeterminate_fails_open(tmp_path: Path):
     """This guards the branch where fail-closed behavior would lose real work."""
     delivered: list[str | None] = []

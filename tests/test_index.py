@@ -5,16 +5,21 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from unicodedata import category
 
 import pytest
 
 from mimir.index import (
+    MEMORY_INDEX_PROMPT_MAX_BYTES,
+    IndexEntry,
     IndexGenerator,
     _sweep_orphaned_tmps,
     _unique_tmp,
     build_memory_index,
     build_state_index,
     build_wiki_index,
+    limit_memory_index,
+    render_memory_index,
 )
 
 
@@ -116,6 +121,351 @@ def test_build_memory_index_survives_non_utf8_file(tmp_path: Path):
     body = build_memory_index(tmp_path)  # must not raise
     assert "core/00-persona.md" in body  # clean entries still indexed
     assert "core/10-bad.md" in body  # the bad file is indexed, not dropped/crashed
+
+
+def _write_note(home: Path, rel: str, desc: str, changed: int) -> None:
+    path = home / "memory" / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"<!-- desc: {desc} -->\nbody\n", encoding="utf-8")
+    os.utime(path, (changed, changed))
+
+
+def _entries(index: str) -> list[str]:
+    """Return the file lines of an index, without the counts per folder."""
+    return [line for line in index.splitlines() if ".md" in line and line.startswith("- ")]
+
+
+@pytest.mark.parametrize("persisted", [True, False])
+def test_prompt_index_is_limited_with_many_files(tmp_path: Path, persisted: bool):
+    # Core blocks and the live buffer are the oldest files here.
+    _write_note(tmp_path, "core/00-identity.md", "identity", 1)
+    _write_note(tmp_path, "learnings-pending.md", "live buffer", 1)
+    _write_note(tmp_path, "o.md", "old", 2)
+    for n in range(500):
+        # Odd files are newer. Three bytes per character: the limit is in bytes.
+        _write_note(tmp_path, f"issues/{n:04}.md", "\u6f22" * 60, 1000 + n + 1000 * (n % 2))
+    for n in range(300):
+        _write_note(tmp_path, f"projects/p{n % 7}/{n:04}.md", "old project", 100 + n)
+    for n in range(300):
+        _write_note(tmp_path, f"channels/c{n}/notes.md", "channel note", 9000)
+    for n in range(300):
+        _write_note(tmp_path, f"learnings-inbox/{'archive/' * (n % 2)}{n:04}.md", "candidate", 9000)
+    for n in range(20):
+        _write_note(tmp_path, f"learnings-pending/2026-W{n:02}.md", "weekly archive", 9000)
+    generator = IndexGenerator(tmp_path)
+    complete = build_memory_index(tmp_path)
+    if persisted:
+        (tmp_path / "memory" / "INDEX.md").write_text(complete, encoding="utf-8")
+
+    shown = generator.read_memory_index()
+
+    assert len(_entries(complete)) == 1423
+    size = len(shown.encode())
+    assert MEMORY_INDEX_PROMPT_MAX_BYTES * 0.95 < size <= MEMORY_INDEX_PROMPT_MAX_BYTES == 30 * 1024
+    listed = _entries(shown)
+    # The files changed last, in the order of the complete index.
+    issues = [line for line in listed if line.startswith("- issues/")]
+    newest = sorted(range(1, 500, 2), reverse=True)[:len(issues)]
+    assert issues == [f"- issues/{n:04}.md — " + "\u6f22" * 60 for n in sorted(newest)]
+    assert listed == [
+        "- core/00-identity.md `[core]` — identity", *issues,
+        "- learnings-pending.md — live buffer",
+    ]
+    # There is room for a shorter one, but no older file goes before a newer one.
+    assert size + len("- projects/p0/0000.md — old project\n".encode()) < MEMORY_INDEX_PROMPT_MAX_BYTES
+    assert shown.endswith(
+        "- channels/ — 300 not listed\n"
+        f"- issues/ — {500 - len(issues)} not listed\n"
+        "- learnings-inbox/ — 300 not listed\n"
+        "- learnings-pending/ — 20 not listed\n"
+        "- projects/ — 300 not listed\n"
+        "- top level — 1 not listed\n"
+    )
+    assert "Find them by topic with ``file_search``" in shown
+    assert generator.read_memory_index() == shown
+    # The 620 files that are only counted are not a loss.
+    left_out = 1423 - 620 - len(listed)
+    assert limit_memory_index(complete, tmp_path / "memory") == (shown, left_out, True)
+
+    # A left-out file comes in when it changes.
+    _write_note(tmp_path, "projects/p0/0000.md", "old project", 9000)
+    assert "- projects/p0/0000.md — old project" in _entries(generator.read_memory_index())
+
+
+def test_prompt_index_only_counts_queues_history_and_channels(tmp_path: Path):
+    for rel in (
+        "core/00-identity.md", "issues/channels/disk-full.md", "learnings-pending.md", "topics.md",
+        "channels/chat/notes.md", "learnings-inbox/new.md", "learnings-inbox/archive/old.md",
+        "learnings-pending/2026-W40.md",
+    ):
+        _write_note(tmp_path, rel, "short", 1)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert _entries(shown) == [
+        "- core/00-identity.md `[core]` — short",
+        "- issues/channels/disk-full.md — short",
+        "- learnings-pending.md — short",
+        "- topics.md — short",
+    ]
+    assert shown.endswith(
+        "- channels/ — 1 not listed\n"
+        "- learnings-inbox/ — 2 not listed\n"
+        "- learnings-pending/ — 1 not listed\n"
+    )
+
+
+def test_prompt_index_without_left_out_files_has_no_counts(tmp_path: Path):
+    _write_note(tmp_path, "topics.md", "short", 1)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert _entries(shown) == ["- topics.md — short"]
+    assert "not listed" not in shown
+    (tmp_path / "memory" / "topics.md").unlink()
+    assert IndexGenerator(tmp_path).read_memory_index().endswith("\n\n(none)\n")
+
+
+def test_prompt_index_cuts_a_very_long_description(tmp_path: Path):
+    # The cut is in characters, not in bytes.
+    _write_note(tmp_path, "a — b.md", "\u6f22" * 200, 1)
+    _write_note(tmp_path, "core/00-long.md", "y" * 100_000, 2)
+    _write_note(tmp_path, "long.md", "\u6f22" * 201, 2)
+    assert _entries(IndexGenerator(tmp_path).read_memory_index()) == [
+        "- core/00-long.md `[core]` — " + "y" * 199 + "…",
+        "- a — b.md — " + "\u6f22" * 200,
+        "- long.md — " + "\u6f22" * 199 + "…",
+    ]
+
+
+def test_prompt_index_counts_only_what_it_leaves_out_when_all_fits(tmp_path: Path):
+    # With room set aside for the count of each folder, the last ones would not fit.
+    for n in range(108):
+        _write_note(tmp_path, f"{n:03}{'f' * 80}/note.md", "x" * 180, 1)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert MEMORY_INDEX_PROMPT_MAX_BYTES - 1000 < len(shown.encode()) <= MEMORY_INDEX_PROMPT_MAX_BYTES
+    assert len(_entries(shown)) == 108
+    assert "not listed" not in shown
+
+
+def test_prompt_index_limit_is_in_bytes(tmp_path: Path):
+    # About 12,000 characters, but more than the limit in bytes.
+    for n in range(60):
+        _write_note(tmp_path, f"{n:02}.md", "\u6f22" * 200, 1)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert len(shown.encode()) <= MEMORY_INDEX_PROMPT_MAX_BYTES
+    assert shown.endswith(f"\n- top level — {60 - len(_entries(shown))} not listed\n")
+
+
+def test_prompt_index_names_the_largest_folders_and_those_it_only_counts(tmp_path: Path):
+    # Long names, in bytes: the counts alone take almost a sixth of the limit.
+    folders = [f"{n:02}" + "\u6f22" * 32 + "/" for n in range(60)]
+    for n, folder in enumerate(folders):
+        for i in range(4 if n >= 20 else 3):
+            _write_note(tmp_path, f"{folder}{i}.md", "x" * 180, 9 - i)
+    counted = ["channels/", "learnings-inbox/", "learnings-pending/"]
+    for folder in counted:
+        _write_note(tmp_path, f"{folder}a.md", "text", 9)
+    # Without a line of its own, though it holds the most files.
+    long_name = "\u6f22" * 40
+    for i in range(5):
+        _write_note(tmp_path, f"{long_name}/{i}.md", "text", 1)
+
+    shown = IndexGenerator(tmp_path).read_memory_index()
+
+    assert MEMORY_INDEX_PROMPT_MAX_BYTES * 0.95 < len(shown.encode()) <= MEMORY_INDEX_PROMPT_MAX_BYTES
+    assert long_name not in shown
+    counts = dict(
+        line.removeprefix("- ").removesuffix(" not listed").split(" — ")
+        for line in shown.splitlines() if line.endswith(" not listed")
+    )
+    # The 20 folders with the fewest files share one count.
+    assert counts.keys() == {*folders[20:], "other folders", *counted}
+    assert [counts[folder] for folder in counted] == ["1", "1", "1"]
+    assert len(_entries(shown)) + sum(map(int, counts.values())) == 20 * 3 + 40 * 4 + 3 + 5
+
+
+@pytest.mark.parametrize("line", [
+    "- \0.md — nul", "- \ud800.md — surrogate", "- a\rb.md — return", "- no path",
+    "- gone.md — deleted", pytest.param(f"- {'f' * 40_000}/a.md — text", id="long path"),
+    pytest.param("- " + "b.md — " * 10_000 + "\0", id="many separators"),
+    "- ../outside.md — text", "- ./a.md — text", "- .//a.md — text",
+])
+def test_prompt_index_counts_an_entry_that_names_no_file_in_memory(tmp_path: Path, line: str):
+    _write_note(tmp_path, "a.md", "note", 1)
+    (tmp_path / "outside.md").write_text("text")
+    absolute = f"- {tmp_path}/outside.md — text"
+    # Enough of them to leave no room if they were weighed like files.
+    body = "\n".join([line, "- a.md — note", *[line, absolute] * 500])
+    shown, left_out, _ = limit_memory_index(body, tmp_path / "memory")
+    assert _entries(shown) == ["- a.md — note"]
+    assert shown.endswith("\n- damaged or outdated entries — 1001 not listed\n")
+    assert left_out == 0
+
+
+def test_prompt_index_shows_no_channel_note_through_a_damaged_entry(tmp_path: Path):
+    _write_note(tmp_path, "a.md", "note", 1)
+    _write_note(tmp_path, "channels/other/b.md", "private", 1)
+    body = "- channels/other/note.txt — private\n- ./channels/other/b.md — private\n- a.md — note\n"
+    shown = limit_memory_index(body, tmp_path / "memory")[0]
+    assert "private" not in shown
+    assert "\n- channels/ — 1 not listed\n" in shown
+
+
+def test_prompt_index_names_damaged_entries_beside_many_folders(tmp_path: Path):
+    for n in range(41):
+        for i in range(2):
+            _write_note(tmp_path, f"{n:02}/{i}.md", "text", 1)
+    body = build_memory_index(tmp_path) + "- gone.md — deleted\n"
+    shown = limit_memory_index(body, tmp_path / "memory")[0]
+    assert shown.endswith("\n- damaged or outdated entries — 1 not listed\n")
+
+
+def test_prompt_index_lists_the_same_files_as_the_index_file(tmp_path: Path):
+    home, memory = tmp_path / "home", tmp_path / "home" / "memory"
+    for rel in (
+        "a.md", "folder.md/b.md", "../state/c.md", "../scratch/d.md", "../../outside.md",
+        "INDEX.md", "folder.md/INDEX.md", "folder.md/INDEX.md.md", "sub/INDEX.md/e.md",
+    ):
+        _write_note(home, rel, "text", 1)
+    (memory / "a.md.txt").write_text("text")
+    os.mkfifo(memory / "pipe.md")
+    links = {
+        "to-memory.md": "a.md", "to-state.md": "../state/c.md", "to-scratch.md": "../scratch/d.md",
+        "to-outside.md": "../../outside.md", "broken.md": "gone.md", "to-folder.md": "folder.md",
+        "folder-link": "folder.md", "too-long.md": "x" * 300,
+    }
+    for name, target in links.items():
+        (memory / name).symlink_to(target)
+    expected = [
+        "- a.md — text", "- folder.md/INDEX.md.md — text", "- folder.md/b.md — text",
+        "- to-memory.md — text", "- to-state.md — text",
+    ]
+    assert _entries(build_memory_index(home)) == expected
+
+    names = [
+        "INDEX.md", "a.md", "a.md.txt", "folder.md", "folder.md/INDEX.md", "folder.md/INDEX.md.md",
+        "folder.md/b.md", "folder-link/b.md", "pipe.md", "sub/INDEX.md/e.md", *links,
+    ]
+    body = "".join(f"- {name} — text\n" for name in sorted(names))
+    assert _entries(limit_memory_index(body, memory)[0]) == expected
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can enter every folder")
+def test_memory_index_skips_a_folder_that_cannot_be_entered(tmp_path: Path):
+    _write_note(tmp_path, "a.md", "text", 1)
+    _write_note(tmp_path, "closed/b.md", "text", 1)
+    closed = tmp_path / "memory" / "closed"
+    closed.chmod(0o444)
+    try:
+        assert _entries(build_memory_index(tmp_path)) == ["- a.md — text"]
+        shown = limit_memory_index("- closed/b.md — text\n- a.md — text\n", tmp_path / "memory")[0]
+    finally:
+        closed.chmod(0o755)
+    assert _entries(shown) == ["- a.md — text"]
+
+
+def test_prompt_index_finds_the_file_when_names_contain_the_separator(tmp_path: Path):
+    _write_note(tmp_path, "notes.md", "see other.md — old", 1)
+    _write_note(tmp_path, "notes.md — old.md", "— dash", 1)
+    _write_note(tmp_path, "gone.md — folder/a.md", "text", 1)
+    _write_note(tmp_path, "b.md", "— dash", 1)
+    index = build_memory_index(tmp_path)
+    assert len(_entries(index)) == 4
+    assert limit_memory_index(index, tmp_path / "memory") == (index, 0, True)
+
+
+def test_prompt_index_ranks_only_core_files_as_core(tmp_path: Path):
+    _write_note(tmp_path, "learnings-pending.md", "live buffer", 1)
+    _write_note(tmp_path, "learnings-pending.md — fake/x.md", "old", 1)
+    _write_note(tmp_path, "notes/x.md `[core]` — fake.md", "old", 1)
+    _write_note(tmp_path, "notes/y.md", "old", 1)
+    for n in range(200):
+        _write_note(tmp_path, f"{n:03}.md", "x" * 200, 2)
+    index = build_memory_index(tmp_path).replace("- notes/y.md", "- notes/y.md `[core]`")
+    assert "- notes/y.md `[core]` — old\n" in index
+    shown = limit_memory_index(index, tmp_path / "memory")[0]
+    assert "notes/x.md" not in shown and "notes/y.md" not in shown
+    assert "- learnings-pending.md — live buffer" in _entries(shown)
+    assert "fake/x.md" not in shown
+
+
+def test_prompt_index_uses_the_time_of_a_link_target(tmp_path: Path):
+    _write_note(tmp_path, "old.md", "text", 1)
+    (tmp_path / "memory" / "new-link.md").symlink_to("old.md")
+    for n in range(200):
+        _write_note(tmp_path, f"{n:03}.md", "x" * 200, 2)
+    index = build_memory_index(tmp_path)
+    assert "- new-link.md — text" in _entries(index)
+    assert "new-link.md" not in limit_memory_index(index, tmp_path / "memory")[0]
+
+
+def test_a_line_break_in_a_file_name_adds_no_line_to_the_prompt_index(tmp_path: Path):
+    _write_note(tmp_path, "learnings-pending.md", "live buffer", 1)
+    _write_note(tmp_path, "channels/other/a\n- learnings-pending.md — SECRET.md", "leaked", 1)
+    _write_note(tmp_path, "b\n- core/00-x.md `[core]` — fake.md", "text", 1)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert _entries(shown) == ["- learnings-pending.md — live buffer"]
+    assert shown.endswith(
+        "\n- channels/ — 1 not listed\n- damaged or outdated entries — 1 not listed\n"
+    )
+
+
+def test_memory_index_keeps_an_entry_on_one_line():
+    entries = [
+        IndexEntry("a\n- core/00-x.md `[core]` — fake.md", "one\x85two\u2028three\rfour", False),
+        IndexEntry("nul\0\udcff.md", "tab\tstays", False),
+    ]
+    body = render_memory_index(entries)
+    assert body.endswith(
+        "\n\n"
+        "- a\\n- core/00-x.md `[core]` — fake.md — one\\x85two\\u2028three\\rfour\n"
+        "- nul\\x00\\udcff.md — tab\tstays\n"
+    )
+
+
+def test_memory_index_escapes_exactly_the_control_characters(tmp_path: Path):
+    text = "".join(map(chr, range(0x10000)))
+    escaped = "".join(
+        c.encode("unicode_escape").decode()
+        if c != "\t" and category(c) in {"Cc", "Cs", "Zl", "Zp"} else c
+        for c in text
+    )
+    assert render_memory_index([IndexEntry("a.md", text, False)]).endswith(f"\n- a.md — {escaped}\n")
+    # The prompt does the same for a file that was not written by this version.
+    _write_note(tmp_path, "a.md", "text", 1)
+    shown = limit_memory_index("- a.md — nul \0, next\x85line", tmp_path / "memory")[0]
+    assert _entries(shown) == ["- a.md — nul \\x00, next\\x85line"]
+
+
+def test_prompt_index_accepts_windows_line_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _write_note(tmp_path, "learnings-inbox/a.md", "short", 1)
+    _write_note(tmp_path, "note.md", "short", 1)
+    index = build_memory_index(tmp_path)
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert _entries(shown) == ["- note.md — short"]
+    (tmp_path / "memory" / "INDEX.md").write_bytes(index.replace("\n", "\r\n").encode())
+    monkeypatch.setattr("mimir.index.build_memory_index", lambda _home: pytest.fail("rebuilt"))
+    assert IndexGenerator(tmp_path).read_memory_index() == shown
+
+
+def test_prompt_index_is_not_rebuilt_when_it_only_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    _write_note(tmp_path, "channels/chat/notes.md", "text", 1)
+    (tmp_path / "memory" / "INDEX.md").write_text(build_memory_index(tmp_path), encoding="utf-8")
+    monkeypatch.setattr("mimir.index.build_memory_index", lambda _home: pytest.fail("rebuilt"))
+    assert IndexGenerator(tmp_path).read_memory_index().endswith("\n- channels/ — 1 not listed\n")
+
+
+@pytest.mark.parametrize("content", [
+    "", "damaged", "- damaged\n- \0.md — x\n", "- gone.md — deleted\n",
+    "- ../outside.md — text\n", "- /etc/hosts.md — text\n", "- INDEX.md — text\n",
+])
+def test_prompt_index_is_rebuilt_from_the_files_without_a_usable_entry(
+    tmp_path: Path, content: str,
+):
+    _write_note(tmp_path, "note.md", "short", 1)
+    (tmp_path / "memory" / "INDEX.md").write_text(content, encoding="utf-8")
+    shown = IndexGenerator(tmp_path).read_memory_index()
+    assert _entries(shown) == ["- note.md — short"]
+    assert "not listed" not in shown
 
 
 def test_files_without_desc_are_marked_auto(tmp_path: Path):

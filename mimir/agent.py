@@ -85,7 +85,7 @@ from .skill_visibility import (
 from .history import Message, MessageBuffer
 from .harness_egress import harness_sink_allowed
 from .index import IndexGenerator
-from . import _langchain_claude_code_patches as _lcc_patches
+from . import claude_code_route
 from ._langchain_codex_plus_patches import (
     reset_codex_plus_stream_buffering,
     set_codex_plus_stream_buffering,
@@ -157,14 +157,6 @@ _deepagents_patches.install_deepagents_grep_context_tool()
 # DeepAgents deliberately treats history-offload failures as non-fatal. Keep
 # summarization progressing, but retain the swallowed exception's traceback.
 install_offload_traceback_logging_patch()
-# Register PreToolUse/PostToolUse/PostToolUseFailure SDK hooks so every
-# tool invocation (built-in Bash/Read/Edit/etc, bridged langchain tools,
-# MCP tools) is captured into ``generation_info["tool_events"]`` as an
-# ordered list paired by ``tool_use_id``. Without this patch, built-in
-# tools never surface results, and bridged-tool calls/results can't be
-# paired (call uses the prefixed name, result the bare name). No-op
-# when claude-code extra not installed.
-_lcc_patches.install_tool_event_hooks()
 from .sagatools import (
     _atom_ids_from_response,
     _atoms_in_payload,
@@ -1132,13 +1124,7 @@ def _resolve_model(
                 "Anthropic Max subscription auth, not Anthropic API spend. "
                 f"{auth_status.reason}. {auth_status.remediation}"
             )
-        # chainlink #426/#735: Claude Code executes built-in, bridged
-        # LangChain, and MCP tools inside the Claude SDK subprocess path, not
-        # through LangGraph's tool middleware. Keep this provider fail-closed
-        # unless the adapter exposes the PreToolUse hook surface Mimir uses to
-        # run the same budget/prohibited-action guards before execution.
         try:
-            import langchain_claude_code as _lcc  # type: ignore[import-untyped]
             from langchain_claude_code import ChatClaudeCode  # type: ignore[import-untyped]
         except ImportError as exc:
             raise ImportError(
@@ -1152,23 +1138,16 @@ def _resolve_model(
                 "running `claude --version`, `claude -p 'ping'`, and "
                 "`mimir setup --home <home> --subscription`."
             ) from exc
-        _lcc_patches.assert_supported_langchain_claude_code_adapter(_lcc)
-        _lcc_patches.ensure_tool_enforcement_hooks_installed(_lcc)
+        claude_code_route.require_adapter()
         model_name = spec.split(":", 1)[1]
-        # ``permission_mode="bypassPermissions"`` matches SDK-era
-        # mimir's ClaudeAgentOptions setting — without it the claude
-        # CLI subprocess gates Write/Bash on user approval and the
-        # agent reports "the Write tool is pending approval" instead
-        # of actually writing. There's no human in the loop for any
-        # mimir deployment (bench / production mimirbot / future
-        # daemons), so the approval gate is pure friction. Match the
-        # SDK invariant.
+        # The adapter hands tool calls back: the graph runs them, and Claude
+        # Code gets none of its own tools, settings, hooks or MCP servers.
         # Thread reasoning effort when set to a real level; "none"/unset →
         # omit it so Claude keeps its adaptive default. Needs the maintained
         # langchain-claude-code-mimir adapter's ``effort`` field.
         cc_kwargs: dict[str, Any] = {
             "model": model_name,
-            "permission_mode": "bypassPermissions",
+            "hand_back_tools": True,
         }
         _cc_eff = (reasoning_effort or "").strip()
         if _cc_eff and _cc_eff != "none":
@@ -1341,6 +1320,27 @@ def _slack_recent_message_visible(message: Message, auth_context: AuthContext) -
             and message.slack_public_bridge == auth_context.bridge_instance
         )
     return auth_context.slack_channel_type in {"im", "mpim", "group"}
+
+
+async def _report_github_unreachable(event: AgentEvent, auth_context: Any, *, started: bool) -> str:
+    """Return why GitHub left a PR check of this unattended turn unanswered, if it did, and tell
+    the operator, unless a queue offers the delivery again and so reports its own limit."""
+    from .pollers import github_delivery_returns
+
+    unanswered: dict[tuple[str, int], str] = {}
+    contexts = auth_context, event.continuation_auth_context  # A test result is checked after its turn ended.
+    for context in contexts if event.trigger in {"poller", "repo_test_complete"} else ():
+        marks = getattr(getattr(context, "ifc_state", None), "pr_trust_unanswered", {})
+        unanswered |= marks
+        marks.clear()
+    for (repository, number), cause in unanswered.items():
+        if not github_delivery_returns(event, repository, number, started=started):
+            await log_event(
+                "pr_review_github_unreachable_gave_up", operator_visible=True, turn_started=started,
+                repository=repository, pull_request=number, cause=cause, source_id=event.source_id,
+                detail=f"{repository}#{number}: the review may need to be requested again",
+            )
+    return ", ".join(sorted(set(unanswered.values())))
 
 
 # Default system prompt — production cutover replaces this with mimir's
@@ -2163,7 +2163,7 @@ class Agent:
                 build_file_tool_routes,
                 FileToolRouter,
             )
-            from .access_control import worklink_retained_checkout_root
+            from .access_control import checkout_file_tool_roots
             from .tools import all_mimir_tools
 
             # Per-directory write-permission enforcement (Config.folders).
@@ -2184,16 +2184,7 @@ class Agent:
                 guard_outside_root=True,
             )
             roots = getattr(self._config, "file_tool_roots", ()) or ()
-            lease_root = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "").strip()
-            if lease_root:
-                candidate = Path(lease_root)
-                if candidate.is_absolute() and candidate.is_dir() and not candidate.is_symlink():
-                    roots = (*roots, (str(candidate.resolve()), "rw"))
-            retained_root = worklink_retained_checkout_root()
-            if retained_root is not None:
-                # The exact retained route overrides even an operator-declared
-                # writable parent; retained effects require a live lease.
-                roots = (*roots, (str(retained_root.resolve(strict=False)), "retained"))
+            roots = (*roots, *checkout_file_tool_roots())
             routes = build_file_tool_routes(roots) if roots else {}
             if routes:
                 self._backend = FileToolRouter(default=home_backend, routes=routes)
@@ -2455,6 +2446,12 @@ class Agent:
         async def report_early_failure(exc: Exception, ctx: Any, failed_turn_id: str) -> None:
             if not getattr(ctx, "outcome_emitted", False):
                 try:
+                    unanswered = await _report_github_unreachable(
+                        event, getattr(ctx, "auth_context", None), started=False)
+                    # Name GitHub only for a refused check; a ToolException wraps another checkout error.
+                    if (unanswered and str(exc).startswith("repository checkout rejected: ")
+                            and type(exc).__name__ != "ToolException"):
+                        exc = RuntimeError(f"repository checkout rejected: GitHub could not be reached ({unanswered})")
                     transient_reason, retry_after_s = _transient_provider_failure(exc)
                     provider_exc = exc
                     # Checkout wrappers preserve provider failures as causes.
@@ -2797,8 +2794,7 @@ class Agent:
             # This carrier is immutable - authority derives ONLY from this carrier,
             # NOT from model session_id, ContextVar fallback, or single-active-turn
             # heuristics. LangGraph carries it through ordinary, built-in, and
-            # wrapped MCP tool requests; Claude SDK hooks fail closed while their
-            # API lacks an exact runtime carrier (chainlink #864).
+            # wrapped MCP tool requests.
             auth_ctx = initial_auth_context
             if event_ingress is not None:
                 auth_ctx = create_auth_context(
@@ -3033,6 +3029,8 @@ class Agent:
                         tuple(result.get("candidate_commits") or ()),
                     )
                     ctx.prechecked_pr_leases.append(result)
+                if getattr(auth_ctx.ifc_state, "pr_trust_unanswered", None):
+                    raise RuntimeError("repository checkout rejected: github_unreachable")
             # WikiBacklinksHook pre-snapshot — capture mtimes of every
             # state/wiki/ content page BEFORE the model loop runs so the
             # finalize step can tell if any wiki page was edited this turn.
@@ -3041,21 +3039,8 @@ class Agent:
             # invariant from the SDK build. Empty dict when the wiki dir
             # doesn't exist; finalize early-returns in that case.
             ctx.wiki_mtime_snapshot = await self._snapshot_wiki_mtimes_async()
-            # Populate the module-global current_channel_id as a fallback
-            # for the claude-code path. ChatClaudeCode dispatches tools
-            # via the ClaudeSDKClient subprocess; the SDK round-trips back
-            # through ``_langchain_claude_code_patches`` which calls
-            # ``tool._arun(**args, config=RunnableConfig())`` — a fresh
-            # empty config. The RunnableConfig route added in 181-B
-            # therefore can't see ``configurable["channel_id"]`` on that
-            # path, and send_message / react / fetch_channel_history would
-            # fail with "no channel_id and no current channel" when the
-            # model omits the arg. Setting _STATE here closes the gap; the
-            # helper still prefers configurable when present, so direct
-            # LangGraph tool dispatch (anthropic/openai providers) keeps
-            # the race-free route. The dispatcher serializes turns per-
-            # channel, so the cross-channel race Mimir originally flagged
-            # is constrained to the moment between set and reset here.
+            # Fallback for tool code that runs without the graph's config; tools
+            # prefer ``configurable["channel_id"]``.
             from .tools.registry import (
                 set_current_channel_id as _set_cid,
                 reset_current_channel_id as _reset_cid,
@@ -3873,7 +3858,7 @@ class Agent:
         # the finally, and marked deferred=true in injected_inputs below.
         deferred_records: list[tuple[AgentEvent, str]] = []
         try:
-            async with _timeout_ctx:
+            async with _timeout_ctx, claude_code_route.turn_scope(self._agent_model, turn_id):
                 # An injected display clock supplies both samples. The actual
                 # timeout still uses asyncio's deadline and event-loop clock.
                 display_clock = self._turn_timeout_display_clock
@@ -3895,6 +3880,7 @@ class Agent:
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
                     clock=display_clock,
+                    live=not claude_code_route.hands_tools_back(self._agent_model),
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is
@@ -4122,6 +4108,8 @@ class Agent:
             if result_fields["result_subtype"] in (None, "success"):
                 result_fields["result_subtype"] = "error_turn"
         hard_refusals = list(getattr(ctx, "hard_boundary_denials", []) or [])
+        if github_unreachable := await _report_github_unreachable(event, ctx.auth_context, started=True):
+            hard_refusals.append({"boundary": "pr_checkout", "reason": "github_unreachable"})
         checkout_refusals = [
             {"boundary": "pr_checkout", "reason": f"lease_attestation_refused:{item['reason']}"}
             for item in getattr(ctx, "prechecked_pr_refusals", ())
@@ -4173,6 +4161,7 @@ class Agent:
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
             **({"deferred_reviews": deferred_reviews} if deferred_reviews else {}),
+            **({"github_unreachable": True} if github_unreachable else {}),
             **({"provider_limit": True} if provider_limit else {}),
         }
 
@@ -5126,6 +5115,15 @@ class Agent:
     # System prompt assembly
     # ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _report_prompt_failure(reason: str, exc: Exception) -> None:
+        try:
+            log_event_sync(
+                "core_prompt_degraded", reason=reason, error_type=type(exc).__name__,
+            )
+        except Exception:
+            log.exception("core_prompt_degraded event emission failed")
+
     def _build_system_prompt(self, *, emit_health_events: bool = True) -> str:
         """Assemble the per-turn system prompt: persona + core memory +
         memory index + operator alert channel + skill catalog. Rebuilt
@@ -5139,7 +5137,8 @@ class Agent:
 
         Falls back to the minimal default prompt on any failure — a
         broken core-block read or skill-catalog crash should NEVER
-        prevent a turn from running."""
+        prevent a turn from running. A failure in the memory index
+        costs only that section."""
         try:
             from .core_blocks import check_core_blocks_health, load_core
             from .prompts import build_system_prompt
@@ -5161,10 +5160,15 @@ class Agent:
                     block_count=len(core_blocks),
                 )
 
-            memory_index_body = (
-                self._indexes.read_memory_index()
-                if self._indexes is not None else None
-            )
+            memory_index_body = None
+            if self._indexes is not None:
+                try:
+                    memory_index_body = self._indexes.read_memory_index()
+                except Exception as exc:  # noqa: BLE001 — must not cost the core memory
+                    log.exception("memory index failed; the prompt goes without it")
+                    memory_index_body = "(index unavailable; use ``ls`` and ``file_search``)"
+                    if emit_health_events:
+                        self._report_prompt_failure("memory_index", exc)
             # Skill catalog rendering moved to deepagents' SkillsMiddleware
             # (wired via ``create_deep_agent(skills=...)``). build_system_prompt
             # no longer composes a skill_block — the middleware injects
@@ -5191,14 +5195,7 @@ class Agent:
         except Exception as exc:
             log.exception("_build_system_prompt failed; using minimal default")
             if emit_health_events:
-                try:
-                    log_event_sync(
-                        "core_prompt_degraded",
-                        reason="assembly_fallback",
-                        error_type=type(exc).__name__,
-                    )
-                except Exception:
-                    log.exception("core_prompt_degraded event emission failed")
+                self._report_prompt_failure("assembly_fallback", exc)
             # Keep conventions even when the full prompt builder itself fails.
             from .prompts import _DEFAULT_CONVENTIONS
 
@@ -5947,6 +5944,8 @@ class Agent:
         use_plugins("commitments")
         self_state_block = use(self_state_source)
         use_plugins("self_state")
+        if uses_github_activity_brief(event):
+            use_plugins("github_review_exceptions")
         saga_block, saga_labels = saga_result
         # chainlink #783: slash-command chat skills resolve only through the
         # injected registry + the server-owned serialized invocation stored in

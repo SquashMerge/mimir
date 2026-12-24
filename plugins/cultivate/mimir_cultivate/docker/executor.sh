@@ -32,7 +32,7 @@ if [ "${MIMIR_INSTALL_MODE:-}" = pypi ]; then
     /opt/mimir-worklink/venv/bin/pip install --no-cache-dir --upgrade pip
     # Match the controller's CPU-only local embeddings dependency.
     case ",${MIMIR_EXTRAS}," in *,local-embeddings,*)
-        /opt/mimir-worklink/venv/bin/pip install --no-cache-dir 'torch==2.15.0+cpu' \
+        /opt/mimir-worklink/venv/bin/pip install --no-cache-dir 'torch==2.16.0+cpu' \
             --extra-index-url https://download.pytorch.org/whl/cpu ;;
     esac
     /opt/mimir-worklink/venv/bin/pip install --no-cache-dir --no-deps 'uv==0.11.12'

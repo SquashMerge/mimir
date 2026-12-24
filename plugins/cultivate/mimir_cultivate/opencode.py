@@ -48,8 +48,14 @@ def opencode_available() -> bool:
     return shutil.which("opencode") is not None
 
 
+def worklink_host() -> str:
+    """Who runs the builders: the image's choice, else the one the agent's model implies."""
+    claude = os.environ.get("MIMIR_MODEL_SPEC", "").startswith("claude-code:")
+    return os.environ.get("MIMIR_WORKLINK_HOST") or ("claude_code" if claude else "opencode")
+
+
 def startup_prerequisites() -> tuple[str, ...]:
-    if os.environ.get("MIMIR_MODEL_SPEC", "").startswith("claude-code:"):
+    if worklink_host() == "claude_code":
         from .claude_code import CLAUDE_EXECUTABLE
         return () if os.access(CLAUDE_EXECUTABLE, os.X_OK) else (
             "the managed Claude CLI is not installed",
@@ -270,11 +276,16 @@ def _provider_from_model(model: str) -> str:
     return provider
 
 
+def builder_model_spec(env: Mapping[str, str]) -> str:
+    """The builders' own model, else the agent's."""
+    return env.get("MIMIR_WORKLINK_MODEL_SPEC") or env.get("MIMIR_MODEL_SPEC", DEFAULT_MODEL_SPEC)
+
+
 def resolve_daemon_model(env: Mapping[str, str], explicit_model: str | None = None) -> dict[str, str]:
     """Resolve the session model without opening provider or agent auth files."""
     from mimir._reasoning_effort import validate_effort
 
-    selected = (explicit_model or opencode_model_from_agent_spec(env.get("MIMIR_MODEL_SPEC", DEFAULT_MODEL_SPEC))).strip()
+    selected = (explicit_model or opencode_model_from_agent_spec(builder_model_spec(env))).strip()
     model, separator, variant = selected.partition("#")
     provider = _provider_from_model(model)
     if any(not char.isprintable() or char.isspace() for char in selected):

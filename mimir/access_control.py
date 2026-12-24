@@ -48,6 +48,7 @@ from urllib.parse import urlsplit, urlunsplit
 from langchain_core.tools import ToolException
 
 from .channel_registry import OPERATOR_CHANNEL_SENTINEL, resolve_deliver_channel
+from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
@@ -681,6 +682,22 @@ def worklink_retained_checkout_root() -> Path | None:
     if hooks is not None:
         return Path(hooks.retained_checkout_root())
     return None
+
+
+def checkout_file_tool_roots() -> tuple[tuple[str, str], ...]:
+    """Return the roots that the file router has beside the configured ones, with their mode."""
+    roots: list[tuple[str, str]] = []
+    lease_root = os.environ.get(_PR_CHECKOUT_LEASE_ROOT_ENV, "").strip()
+    if lease_root:
+        candidate = Path(lease_root)
+        if candidate.is_absolute() and candidate.is_dir() and not candidate.is_symlink():
+            roots.append((str(candidate.resolve()), "rw"))
+    retained_root = worklink_retained_checkout_root()
+    if retained_root is not None:
+        # Last, so that the exact retained route overrides even an operator-declared
+        # writable parent; retained effects require a live lease.
+        roots.append((str(retained_root.resolve(strict=False)), "retained"))
+    return tuple(roots)
 
 
 def _is_registered_retained_scope(scope: object) -> bool:
@@ -1430,6 +1447,7 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
             continue
         if pinned_issuer and item.get("event_type") not in (
             "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
+            "pr_ci_starved_retry",
         ):
             continue  # This issuer has no route to legacy write scopes.
         if item.get("event_type") in {
@@ -5623,6 +5641,20 @@ def _is_service_protected_read_path(
     )
 
 
+def _routed_file_tool_target(raw: str) -> Path | None:
+    """Return the path that a file tool opens for ``raw``, after its own spelling rules."""
+    from deepagents.backends.utils import validate_path
+
+    try:
+        # validate_path keeps a leading "//", which would hide an external root.
+        routed = "/" + validate_path(raw).lstrip("/")
+    except ValueError:
+        return None
+    return _resolve_file_tool_target(
+        routed, physical_roots=[Path(root) for root, _mode in checkout_file_tool_roots()],
+    )
+
+
 def _trigger_service_read_target_is_allowed(
     service: ServicePrincipal,
     tool_name: str,
@@ -5635,7 +5667,6 @@ def _trigger_service_read_target_is_allowed(
     from .read_policy import (
         _has_protected_read_name,
         file_contains_secret,
-        is_own_missing_channel_memory_path,
         is_memory_read_path,
         is_memory_read_path_allowed,
         is_operator_secret_read_path,
@@ -5663,15 +5694,19 @@ def _trigger_service_read_target_is_allowed(
             candidate == home_root or candidate.is_relative_to(home_root)
         ):
             memory_candidate = home_root / raw.lstrip("/")
+        missing = False
         try:
             resolved_memory_candidate = memory_candidate.resolve(strict=True)
-        except FileNotFoundError:
-            if (
-                tool_name in {"read_file", "aread"}
-                and is_own_missing_channel_memory_path(memory_candidate, auth_context)
-            ):
-                return True
-            resolved_memory_candidate = None
+        except (FileNotFoundError, NotADirectoryError):
+            # The checks below judge a missing target like an existing one, so the
+            # backend can answer "not found". That holds only if the tool will open
+            # this path: the file tools may route it to an external root, and to a
+            # shell /memory is not the home's memory.
+            used = candidate if shell_roots else _routed_file_tool_target(raw)
+            missing = used == memory_candidate
+            resolved_memory_candidate = (
+                Path(os.path.realpath(memory_candidate)) if missing else None
+            )
         except (OSError, RuntimeError):
             resolved_memory_candidate = None
         if (
@@ -5686,7 +5721,7 @@ def _trigger_service_read_target_is_allowed(
                 resolved_memory_candidate.relative_to(home_root / "memory")
             ) or is_operator_secret_read_path(resolved_memory_candidate):
                 return False
-            return not (
+            return missing or not (
                 tool_name in {"read_file", "aread"}
                 and (
                     not resolved_memory_candidate.is_file()
@@ -11919,6 +11954,8 @@ _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 class LeaseAttestationReason(StrEnum):
     OK = "ok"
     NO_AUTHOR_TRUST = "no_author_trust"
+    PR_HEAD_MOVED = "pr_head_moved"
+    GITHUB_UNREACHABLE = "github_unreachable"
     SCOPE_LEASE_MISMATCH = "scope_lease_mismatch"
     INACTIVE_LEASE = "inactive_lease"
     MISSING_EXPECTED_HEAD_OR_BRANCH = "missing_expected_head_or_branch"
@@ -12045,7 +12082,7 @@ def log_pr_checkout_lease_attestation_refused(
 
     try:
         fields = dict(scope_id=scope_id, reason=reason)
-        if reason == LeaseAttestationReason.NO_AUTHOR_TRUST:
+        if reason in (LeaseAttestationReason.NO_AUTHOR_TRUST, LeaseAttestationReason.PR_HEAD_MOVED):
             from .pollers import bounded_github_author_cause
 
             verdicts = getattr(ifc_state, "pr_checkout_author_trust", {})
@@ -12058,6 +12095,8 @@ def log_pr_checkout_lease_attestation_refused(
                     scope_id, "verdict_missing",
                 )
             fields["cause"] = bounded_github_author_cause(cause)
+        elif reason == LeaseAttestationReason.GITHUB_UNREACHABLE:
+            fields["cause"] = github_trust_unanswered(auth_context, scope.canonical_repo, scope.pr_number)
         log_event_sync("pr_checkout_lease_attestation_refused", **fields)
     except RuntimeError:
         # Standalone policy callers may not initialize the process event logger.
@@ -12093,19 +12132,36 @@ def _log_repository_result_untrusted_default(
         pass
 
 
+def author_trust_refusal(auth_context: "AuthContext | None", scope: Any) -> LeaseAttestationReason:
+    """Name why this turn holds no author trust. An answer from GitHub outranks a mark that it was silent."""
+    ifc_state, scope_id = getattr(auth_context, "ifc_state", None), getattr(scope, "scope_id", None)
+    verdict = getattr(ifc_state, "pr_checkout_author_trust", {}).get(scope_id)
+    cause = getattr(ifc_state, "pr_checkout_author_trust_cause", {}).get(scope_id)
+    if verdict is None and cause == "pr_head_sha_mismatch":
+        return LeaseAttestationReason.PR_HEAD_MOVED  # The check stopped before it reached the author.
+    if verdict is not False and github_trust_unanswered(
+            auth_context, getattr(scope, "canonical_repo", None), getattr(scope, "pr_number", None)):
+        return LeaseAttestationReason.GITHUB_UNREACHABLE
+    return LeaseAttestationReason.NO_AUTHOR_TRUST
+
+
 def _pr_checkout_lease_attestation(
     auth_context: "AuthContext | None", scope: Any, lease: Any,
 ) -> LeaseAttestation:
     def verdict(ok: bool, reason: LeaseAttestationReason | None = None) -> LeaseAttestation:
         code = (LeaseAttestationReason.OK if ok else
                 reason or _lease_refusal_reason.get() or LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
+        # Every read of a pinned lease repeats the trust check, so silence can end it at any step.
+        if (not ok and getattr(scope, "pinned_review", False)
+                and author_trust_refusal(auth_context, scope) == LeaseAttestationReason.GITHUB_UNREACHABLE):
+            code = LeaseAttestationReason.GITHUB_UNREACHABLE
         return LeaseAttestation(ok, code.value)
 
     ifc_state = getattr(auth_context, "ifc_state", None)
     author_trust = getattr(ifc_state, "pr_checkout_author_trust", {})
     scope_id = getattr(scope, "scope_id", None)
     if author_trust.get(scope_id) is not True:
-        return verdict(False, LeaseAttestationReason.NO_AUTHOR_TRUST)
+        return verdict(False, author_trust_refusal(auth_context, scope))
     if (lease is None or scope_id != getattr(lease, "scope_id", None)
         or getattr(scope, "canonical_repo", "").lower()
         != getattr(lease, "canonical_repo", "").lower()
@@ -14489,7 +14545,7 @@ def assert_capability_matrix_complete() -> None:
         )
 
 
-def _deepagents_builtin_tool_names() -> tuple[str, ...]:
+def _deepagents_builtin_tools() -> tuple[Any, ...]:
     """Return the tools injected by the DeepAgents middleware stack."""
     from deepagents.backends import StateBackend
     from deepagents.middleware import SubAgentMiddleware
@@ -14511,7 +14567,11 @@ def _deepagents_builtin_tool_names() -> tuple[str, ...]:
             }],
         ),
     )
-    return tuple(tool.name for item in middleware for tool in item.tools)
+    return tuple(tool for item in middleware for tool in item.tools)
+
+
+def _deepagents_builtin_tool_names() -> tuple[str, ...]:
+    return tuple(tool.name for tool in _deepagents_builtin_tools())
 
 
 @scoped_policy_call(lambda bound: bound.arguments.get("policy"))

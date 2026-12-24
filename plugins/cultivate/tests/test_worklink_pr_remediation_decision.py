@@ -162,9 +162,19 @@ async def test_worklink_run_validates_nullable_payload_before_refusing_unauthori
         "worklink_run deferred: the current PR could not be verified", True, id="fixed-deferral",
     ),
     pytest.param(
-        forge._StaleRemediationSource("the bound PR base moved"),
-        "worklink_run refused: the bound PR base moved", True, id="fixed-stale-refusal",
+        forge._StaleRemediationSource("the scoped feedback generation changed"),
+        "worklink_run refused: the scoped feedback generation changed", True, id="fixed-stale-refusal",
     ),
+    pytest.param(
+        forge._StaleRemediationSource("the PR remediation offer is no longer current"),
+        "worklink_run refused: the PR remediation offer is no longer current", True, id="ended-offer",
+    ),
+    *(pytest.param(
+        forge._UnverifiedRemediationBase(reason), f"worklink_run deferred: {reason}", True, id=case,
+    ) for case, reason in (
+        ("rewritten-base", "the live PR base is not a verified descendant of the offered base"),
+        ("moving-base", "the PR base tip kept moving during verification"),
+    )),
     pytest.param(
         forge.PRRemediationDeferred("the current PR could not be verified: provider diagnostic"),
         "worklink_run deferred: the current PR could not be verified: provider diagnostic", False,
@@ -202,7 +212,12 @@ async def test_pr_remediation_attests_only_fixed_visible_errors(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_pressure_refusal_attests_only_server_diagnostic(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("deferral", "message"), [
+    (True, "worklink_run shed: resource pressure TIGHT (priority=normal)"),
+    (False, "worklink_run refused: the PR remediation offer is no longer current"),
+    (PermissionError("not for display"), "worklink_run deferred: could not record the resource pressure deferral"),
+], ids=["recorded", "ended_offer", "store_error"])
+async def test_pr_remediation_pressure_refusal_attests_only_server_diagnostic(tmp_path, monkeypatch, deferral, message):
     from mimir._context import reset_current_turn, set_current_turn
     from mimir.billing import Severity
     from mimir.budget import FireDecision
@@ -214,11 +229,17 @@ async def test_pr_remediation_pressure_refusal_attests_only_server_diagnostic(tm
         def should_fire(self, *, priority, event_loop):
             return FireDecision(False, "not for display", Severity.TIGHT, priority)
 
+    def defer(bound, priority):
+        assert (bound, priority) == (binding, "normal")
+        if isinstance(deferral, Exception):
+            raise deferral
+        return deferral
+
     binding = object()
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setitem(registry._STATE, "arbiter", Arbiter())
     monkeypatch.setattr(registration, "_submit_pr_remediation", lambda *args, **kwargs: binding)
-    monkeypatch.setattr(forge, "defer_remediation_pressure", lambda bound, priority: bound is binding)
+    monkeypatch.setattr(forge, "defer_remediation_pressure", defer)
     turn = set_current_turn(TurnContext("test", "test", "poller", "test", 0, autonomous_priority="normal"))
     capture = begin_protected_result_capture()
     try:
@@ -235,5 +256,5 @@ async def test_pr_remediation_pressure_refusal_attests_only_server_diagnostic(tm
         reset_current_turn(turn)
 
     assert result.status == "error"
-    assert result.content == "worklink_run shed: resource pressure TIGHT (priority=normal)"
+    assert result.content == message
     assert provenance == ProtectedResultProvenance((), content_free_error=result.content)

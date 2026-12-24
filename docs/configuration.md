@@ -11,7 +11,8 @@ external process.
 [`.env.example`](../.env.example) is a copy-paste starter that covers the common
 ones; this file is the exhaustive reference.
 
-**Not included** (owned/documented elsewhere, and on the test's allowlist):
+**Not included** (owned/documented elsewhere; those that core reads are on the
+test's allowlist):
 standard OS vars (`HOME`); environment injected by the harness into poller/tool
 subprocesses (`STATE_DIR`, `POLLER_NAME`, `ROOT_DIR`); and locators for external
 CLIs mimir shells out to, defined by those tools (`CODEX_HOME`,
@@ -186,8 +187,10 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_MODEL_MAX_RETRIES` | int | `6` | Per-call transient (429/5xx) retry budget for non-`claude-code` providers. The `claude-code` path ignores it. |
 | `MIMIR_MODEL_MAX_TOKENS` | int | `0` | Per-call **output** token cap for non-`claude-code` providers. `0` = provider default. Raise for thinking-via-Anthropic-compat models whose reasoning counts against output. |
 | `MIMIR_MODEL_REASONING_EFFORT` | str | `""` | Reasoning effort forwarded to supported model providers. Codex-Plus accepts `none`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`; unset/`""` uses the model default. Other providers retain their provider-specific values and behavior. |
+| `MIMIR_WORKLINK_MODEL_SPEC` | str | `""` | Model of the OpenCode builders (leaves, epics, coding spawns), in the form of `MIMIR_MODEL_SPEC`. Unset or empty: they follow `MIMIR_MODEL_SPEC`. Set it in the container environment. Cultivate setup writes it when an agent with OpenCode builders moves to `claude-code:*`. |
+| `MIMIR_WORKLINK_HOST` | str | from the model | Who runs the builders: `opencode` or `claude_code`. Root images set it at build time; do not change it at runtime. When unset, `claude-code:*` agents use `claude_code` and all others `opencode`. |
 | `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for Worklink OpenCode leaf builds only. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. `none` omits `--variant`, as does an unset effort. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory runs use their declared efforts unless overridden by [operator factory profiles](#opencode-factory-profiles). |
-| `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_MODEL_SPEC` to a session model; an explicit spawn model overrides it. |
+| `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_WORKLINK_MODEL_SPEC`, else `MIMIR_MODEL_SPEC`, to a session model; an explicit spawn model overrides it. |
 | `MIMIR_EFFORT` | str | `high` | Effort level recorded on the config. |
 | `MIMIR_EMBED_MODEL` | str | `BAAI/bge-small-en-v1.5` | Embedding model id. |
 | `MIMIR_CONTEXT_1M` | bool | `true` | Opt into Anthropic's 1M-context beta header for Claude 4.x. Disable for accounts/models without the beta. |
@@ -599,7 +602,7 @@ Failed canaries leave the pause intact; the recorded reset remains the fallback.
 | `MIMIR_FILE_TOOL_ROOTS` | csv `/absolute/path[:ro\|:rw]` | `""` | Legacy projection of `repositories.yaml` repository and allowed roots. When the YAML inventory is declared, an omitted value is derived and a disagreeing value is a startup error. Without that inventory, it retains the legacy behavior. `/tmp` is always derived as `rw`. See [file-tool access](../README.md#file-tool-access-outside-the-home). |
 | `MIMIR_PR_CHECKOUT_LEASE_ROOT` | absolute path | unset | Existing, non-symlink directory writable by the runtime user, on the same filesystem as the repository root for hardlinks. Not created automatically. GitHub activity receives write authority only for its active lease path, not this root generally or the live source checkout. |
 | `MIMIR_PR_CHECKOUT_LEASE_REAPER_CRON` | cron | `*/15 * * * *` | Expired PR checkout lease reclamation cadence. Each lease's recorded `expires_at` determines eligibility; an empty value disables the scheduled sweep. |
-| `MIMIR_FETCH_URL_DISABLED` | bool | off | Truthy disables the `fetch_url` tool on non-`claude-code` providers. |
+| `MIMIR_FETCH_URL_DISABLED` | bool | off | Truthy disables the `fetch_url` tool. |
 | `MIMIR_BACKGROUND_WRITE_TODOS` | bool | off | Include the `write_todos` tool and its planning prompt on poller and heartbeat turns. Interactive turns retain their plan UI regardless of this flag. |
 | `MIMIR_OUTBOUND_PII_JEV` | bool | off | Opts locally clean outbound text into TypeSafe Jev PII classification when `JEV_KEY` is also set. |
 | `JEV_KEY` | string | `""` | TypeSafe API bearer key used only when `MIMIR_OUTBOUND_PII_JEV` is enabled. |
@@ -619,7 +622,7 @@ authenticate transport only; they do not create a named requester.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `MIMIR_ACCESS_CONTROL_ENFORCED` | bool | `false` | Enforce tool, sink and IFC policy; also keeps the bridge author gate closed even if `MIMIR_OPEN_BRIDGE=true`. Compatible with the default `MIMIR_MODEL_SPEC`. Claude Code subprocess hooks receive the exact per-invocation authorization context through a server-owned carrier, so `claude-code:*` is also enforcement-compatible. |
+| `MIMIR_ACCESS_CONTROL_ENFORCED` | bool | `false` | Enforce tool, sink and IFC policy; also keeps the bridge author gate closed even if `MIMIR_OPEN_BRIDGE=true`. Compatible with every `MIMIR_MODEL_SPEC` provider: on `claude-code:*` too, Mimir runs every tool call itself. |
 | `MIMIR_OPEN_BRIDGE` | bool | `false` | Explicit opt-out of the default `identities.yaml` author gate for external `user_message` and generic HTTP `/event` intake when access control enforcement is off. Unknown, missing and non-allowlisted authors are otherwise refused before queueing; trusted internal sources and other triggers keep their existing behavior. Does not change tool, sink or IFC enforcement. |
 | `MIMIR_OUTBOUND_PRIVACY_ENFORCE` | bool | `false` | Refuse external-sink writes containing an exact operator term from `<MIMIR_HOME>/private-terms.txt`. When false, private-term matches are shadow-logged and proceed. Credential matches are always refused independently of this flag and `MIMIR_ACCESS_CONTROL_ENFORCED`. |
 | `MIMIR_EGRESS_APPROVED_URLS` | URL or JSON array | `""` | URLs approved for application network egress. A URL without a wildcard is exact. Use an explicit trailing `/*` to approve a path prefix such as `https://arxiv.org/abs/*`; scheme and host are matched exactly and path prefixes match only at the `/` segment boundary. Exact/session-approved `fetch_url` destinations remain available after untrusted active ingest, while scope-only destinations are turn-taint gated because their path and query suffixes are model-selected. Configure multiple entries as a JSON array, for example `["https://hooks.example/a", "https://arxiv.org/abs/*"]`; comma-separated URL lists are not supported. |
@@ -930,6 +933,14 @@ checks must still be queued with no runner assigned and no steps run. A queued
 rerun cannot hide an earlier failure at that head. The minimum is 90 minutes
 (the default); a repository can require a longer wait.
 
+On a scoped review turn for an opted-in PR, the reviewer attempts approval if
+there are no blocking source findings, all completed checks passed, and the
+remaining checks are queued. The forge verifies the evidence; if approval is
+refused, the reviewer comments with the reason. The GitHub poller offers the
+review as soon as CI completes, or after `min_queued_minutes` plus five minutes
+of waiting. If the forge reports that a job has not been queued long enough,
+the poller can offer one extra review on that head after another such wait.
+
 The supervisor's PR conversation comment must attest that full `./tools/verify`
 passed with `CARGO_INCREMENTAL=0` under a medium heavy-run lease and name the
 full SHA of the verified qualifier commit. The existing supervisor
@@ -947,8 +958,8 @@ admin permission. The qualifier must be visible to GitHub's Compare API, which
 must confirm that it equals or descends from the exact PR head. Tree equivalence
 alone does not establish commit ancestry. An approval using the exception
 records `ci-exception: starved-attested qualifier=<sha> attestation=<comment-id>`
-in its review body. This setting governs the typed approval tool only; Worklink
-publication and GitHub's required-check and merge rules still apply.
+in its review body. Worklink publication and GitHub's required-check and merge
+rules still apply.
 
 #### Repository Formatting
 
@@ -1471,7 +1482,7 @@ These are consumed by the Docker scaffold / build (`start.sh`, Dockerfiles,
 |---|---|---|---|
 | `MIMIR_GIT_URL` | str | `https://github.com/SquashMerge/mimir.git` | `start.sh` clone URL for the runtime source (change for forks). |
 | `MIMIR_DEFAULT_BRANCH` | str | `main` | Branch `start.sh` clones. |
-| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: `1` installs the Claude Code model adapter; the CLI is operator-provided. |
+| `MIMIR_ENABLE_CLAUDE_CODE` | bool (`0`/`1`) | `0` | Build arg: `1` installs the Claude Code model adapter. The root image also gets the pinned CLI and needs either `MIMIR_ENABLE_OPENCODE=1` or `MIMIR_WORKLINK_HOST=claude_code` with it. A workspace scaffolded with `--worklink-host claude_code` gets the CLI too; in all other scaffolded images it is operator-provided. |
 | `MIMIR_ENABLE_OPENCODE` | bool (`0`/`1`) | `0` | Image build arg: `1` installs pinned OpenCode and writes the root-owned installed marker. Runtime activation also requires selected trusted Cultivate; environment variables cannot override the built bit. Private daemon config is generated at service startup, never seeded from agent auth. |
 | `MIMIR_EXTRAS` | csv-list | `anthropic,discord,slack,mcp` | pip extras build arg (`mimir-agent[...]`) in the PyPI-mode Dockerfile. |
 | `MIMIR_QUOTA_POLL_ENABLED` | bool (`0`/`1`) | unset | Setup-generated compatibility marker for subscription routes. Provider-side polling is not implemented for all routes, so do not treat this marker alone as evidence that quota polling is active. |

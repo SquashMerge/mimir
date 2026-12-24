@@ -99,6 +99,10 @@ def add_argparse(
     )
     reconcile_p.add_argument("issue_id", type=int)
     reconcile_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+    reconcile_p.add_argument(
+        "--recover-transient-block", type=Path, metavar="REPO",
+        help="Restore a retired CI wait blocked by the old transient-read policy, using this Worklink base repo.",
+    )
 
     admission_p = worklink_sub.add_parser(
         "reconcile-admission",
@@ -203,6 +207,9 @@ def add_argparse(
             "instead of re-claiming and re-running from scratch. Used by the "
             "startup reconcile; no-op (exit 1) if no run state exists for the issue."
         ),
+    )
+    run_p.add_argument(
+        "--reconcile-admission-timeout", action="store_true", help=argparse.SUPPRESS,
     )
     run_p.add_argument(
         "--autonomous",
@@ -329,14 +336,17 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.worklink_action == "reconcile-ci-checkpoint":
         from mimir.event_logger import init_logger
-        from .worklink.ci_recovery import reconcile_checkpoint
+        from .worklink.ci_recovery import reconcile_checkpoint, recover_transient_block
 
         home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
         if args.issue_id < 1:
             print("reconcile-ci-checkpoint refused: positive issue id required", file=sys.stderr)
             return 1
         init_logger(home / "logs/events.jsonl", session_id=f"worklink-ci-reconcile-{args.issue_id}")
-        result = asyncio.run(reconcile_checkpoint(home, args.issue_id))
+        if args.recover_transient_block is not None:
+            result = recover_transient_block(home, args.issue_id, args.recover_transient_block.resolve())
+        else:
+            result = asyncio.run(reconcile_checkpoint(home, args.issue_id))
         print(f"worklink #{args.issue_id}: {result.status}" + (f": {result.reason}" if result.reason else ""))
         return 1 if result.status in {"refused", "failed", "blocked"} else 0
 
@@ -397,12 +407,13 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         # deterministic Chainlink/git state transition.
         pass
     try:
-        if args.reattach:
+        if args.reattach or args.reconcile_admission_timeout:
             result = run_worklink_reattach(
                 home=home,
                 repo=repo,
                 issue_id=args.issue_id,
                 autonomous=args.autonomous,
+                admission_timeout_only=args.reconcile_admission_timeout,
             )
         else:
             result = run_worklink(

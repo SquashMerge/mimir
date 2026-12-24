@@ -343,6 +343,11 @@ def test_deployment_model_matches_the_epic_resolution():
     assert deployment_model(env) == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
 
 
+def test_deployment_model_is_the_builders_own_model():
+    env = {"MIMIR_MODEL_SPEC": "claude-code:opus", "MIMIR_WORKLINK_MODEL_SPEC": "codex-plus:gpt-6.1-sol"}
+    assert deployment_model(env) == {"providerID": "openai", "id": "gpt-6.1-sol"}
+
+
 def test_deployment_model_reads_the_home_spec_when_env_has_none(tmp_path, monkeypatch):
     from mimir import config as mimir_config
     seen = []

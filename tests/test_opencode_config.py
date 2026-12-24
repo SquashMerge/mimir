@@ -53,6 +53,15 @@ def test_explicit_model_and_effort_precedence():
     assert "variant" not in opencode.resolve_daemon_model({}, "openai/chosen#none")
 
 
+def test_builder_model_is_independent_of_the_agent_model():
+    env = {"MIMIR_MODEL_SPEC": "claude-code:sonnet", "MIMIR_WORKLINK_MODEL_SPEC": "codex-plus:gpt-builders"}
+    assert opencode.resolve_daemon_model(env) == {"providerID": "openai", "id": "gpt-builders"}
+    assert opencode.resolve_daemon_model(env, "openai/chosen")["id"] == "chosen"
+    # An empty setting is no setting.
+    assert opencode.resolve_daemon_model({"MIMIR_MODEL_SPEC": "codex-plus:gpt-agent",
+                                          "MIMIR_WORKLINK_MODEL_SPEC": ""})["id"] == "gpt-agent"
+
+
 @pytest.mark.parametrize("path", [".config/opencode/opencode.json", ".local/share/opencode/auth.json",
                                    "../auth.json", "/tmp/auth.json"])
 def test_retired_worker_home_documents_are_refused(path):

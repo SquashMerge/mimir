@@ -1180,11 +1180,11 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
   GitHub poller revalidates the review before re-offering it. The `repo_test` completion
   turn wakes the poller on exit, regardless of the test outcome.
   Settled deliveries and reviews superseded by a new published head are not re-offered.
-- If the arbiter refuses a new remediation order, the queue refunds the exact
-  offer and waits until the refused priority is allowed. It then revalidates
-  the PR and feedback before re-offering, without counting time under pressure
-  toward the delivery's 24-hour expiry. Delegated handoff authority still expires
-  on its own deadline.
+- If the arbiter refuses a new remediation order, the turn gets its attempt back and the
+  protected triage queue parks the delivery until the arbiter allows the priority of the
+  poller that offers it. The GitHub poller then revalidates the PR and the feedback before
+  re-offering it. Time under pressure does not count toward the delivery's 24-hour expiry,
+  but a delegated handoff keeps its own deadline.
 - CI evidence passes one proof gate (`forge.observe_remediation_ci`):
   - Actions jobs are identified by every run attempt's own job inventory;
   - cancellation is read per attempt;
@@ -1205,6 +1205,15 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 - parks for hosted CI on that exact SHA, which is trusted only with the recorded attestation.
 
 Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
+
+**Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
+- An offer lost before its turn starts is offered again without a charge, up to three losses. An offer that the channel queue or the poller's turn budget refuses was never queued, so it is offered again and counts nowhere.
+- A base that moves while the offer waits, or during the turn, does not stop the repair. Admission requires the live tip to descend from the offered one, derives the source again there and records that tip. A CI order records the base of its edit limit instead; Worklink merges the live tip before it builds. One exception: if the base moves while `pr_changes_requested_stale` reads its diff, that call is deferred and the attempt stays charged. A second call in the same turn uses the new base.
+- A head that moves while the offer waits ends that offer. The turn follows the PR to its new head for review only, or the event is dropped with a reason. Either way the offer is returned: it spends no attempt and is not a lost offer, and a later poll retires the delivery as `refused_stale`. A read that GitHub does not answer is repeated up to twice, after 1 and 3 seconds; failed tries and waits together may take 10 seconds. If GitHub still does not answer, the event keeps its old head and the attempt is charged. If GitHub answers again by the checkout before the turn, that checkout and `worklink_run` are refused because the head moved; if not, the turn ends before the model runs, with `github_unreachable`. A later poll that can read the PR retires that delivery too.
+- A turn that cannot verify the live base (unreadable or rewritten), in `worklink_run` or in the checkout of a CI repair, gets its attempt back and counts one refusal, up to three. After a refused `worklink_run`, the same turn can try again once the base can be read. After a refused checkout it cannot, because a turn gets one checkout: the delivery is offered again instead. Between turns, a poll that cannot read the base just asks again at the next poll, and a verified rewrite retires reviewer feedback.
+- A turn that resource pressure sheds gets its attempt back and counts nowhere, however often it asks. It keeps the delivery until it ends, so it can still settle it: with `no_job` or `attach_only` at any time, or with `code_change` once pressure allows. After that turn, no poll offers the delivery or gives it up while pressure would shed it again. One exception: `pr_changes_requested_stale` needs the head samples from around the review, which are kept for 24 hours at most. If pressure lasts longer than they do, that delivery is not offered again and ends as `expired`.
+- After a rewrite that keeps the offered base, an admitted CI order continues while a review order is refused; a rewritten base makes `pr_changes_requested_stale` wait for the 24-hour expiry.
+- Reaching a limit, or the 24-hour expiry, ends the delivery with one operator-visible `pr_remediation_delivery_gave_up` event. Its `reason` is `attempt_limit`, `lost_offer_limit`, `base_refusal_limit` or `expired`.
 
 **Keeping PRs current (owner decision D6).** Mergeability triage covers the bot's own PRs and PRs that Worklink published under `MIMIR_FACTORY_PUBLISHING_IDENTITY`. Who does what:
 
@@ -1894,6 +1903,31 @@ the tracker comment. The issue receives `worklink:ci-runner-starved`, not
 still advance. The PR's draft/ready state, body, and branch are left unchanged.
 After capacity recovers, the operator can rerun CI on the existing PR and decide
 how to resume review or rearm the leaf.
+
+### Transient GitHub reads during hosted CI
+
+Worklink backs off and re-queries inconclusive GitHub reads within the current
+head's CI wait. If the wait expires or the consecutive transient-read limit is
+reached, the same attempt parks as `worklink:ci-waiting` (or retains its
+runner-starvation hold). The scheduled reaper rechecks live CI on the published
+PR; parking starts no new attempt.
+
+If an older controller left a leaf `worklink:blocked` with a reason ending in
+`operator action required: restore forge access and retry CI`, run on that
+controller's Worklink home after upgrading:
+
+```bash
+mimir worklink reconcile-ci-checkpoint <issue-id> --home "$MIMIR_HOME" \
+  --recover-transient-block "$WORKLINK_REPO"
+```
+
+Use the Worklink base repository for the affected PR. The command verifies the
+latest quiescent attempt, the recorded transient block, and the protected
+PR/head binding before restoring `worklink:ci-waiting`. The next reaper tick
+rechecks that PR; omit `--recover-transient-block` to request an immediate
+recheck. Recovery does not grant a new attempt or reopen the PR. The retired
+controller's private publication capture and Actions rerun allowance are not
+recreated; if checks fail, investigate or rerun them on the existing PR.
 
 ## 8. Configuration (`<home>/worklink.yaml`)
 

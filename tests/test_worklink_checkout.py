@@ -339,6 +339,31 @@ def test_pr_remediation_gate_refuses_wrong_tree_and_never_reuses_path(tmp_path, 
         create_pr_gate_checkout(repo, candidate_tree=tree, **{**args, "gate_sequence": 0})
 
 
+@pytest.mark.parametrize("kind", ["remediation", "gate"])
+def test_pr_checkout_owner_scopes_reused_sequences(tmp_path, exact_pr_root, kind):
+    repo = _repo_with_main(tmp_path)
+    oid, tree = (_git(repo, "rev-parse", ref) for ref in ("HEAD", "HEAD^{tree}"))
+    args = dict(repo_slug="acme/widget", pr_number=85)
+    if kind == "remediation":
+        allocate = checkout_module.create_pr_remediation_checkout
+        args.update(launch_sequence=11, reviewed_head=oid, head_ref="refs/heads/fix")
+    else:
+        allocate = create_pr_gate_checkout
+        args.update(gate_sequence=11, candidate_oid=oid, candidate_tree=tree)
+
+    # A stale legacy allocation and an earlier owner's allocation remain intact.
+    legacy = allocate(repo, **args)
+    first = allocate(repo, owner_id="delivery/first", **args)
+    second = allocate(repo, owner_id="delivery/second", **args)
+    leases = (legacy, first, second)
+    assert len({lease.path for lease in leases}) == 3
+    for lease in leases:
+        assert (lease.issue_id, lease.attempt, lease.path.name) == (85, 11, "85-11")
+        assert len(lease.path.relative_to(exact_pr_root.root).parts) == 2
+        lease.verify()
+        lease.retire()
+
+
 def test_pr_remediation_gate_refuses_nontraversable_root_before_effects(tmp_path, exact_pr_root):
     # Other users can traverse; the worker's matching group cannot.
     root = exact_pr_root.root

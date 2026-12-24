@@ -283,6 +283,13 @@ def test_run_state_roundtrip(tmp_path: Path) -> None:
         test_command="echo ok",
         started_at="2026-06-18T16:00:00+00:00",
     )
+    payload = state.to_json()
+    assert "admission_timeout_lock" not in payload
+    legacy_payload = {**payload, "version": 1}
+    restored = WorklinkRunState.from_json(legacy_payload)
+    assert restored == replace(state, version=1)
+    assert restored.to_json() == legacy_payload
+
     path = save_run_state(tmp_path, state)
     assert path.exists()
     assert load_run_state(tmp_path, 561) == state

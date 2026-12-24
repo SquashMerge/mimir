@@ -1786,7 +1786,8 @@ def _run(
     env = filter_otlp_env(os.environ)
     for name, value in network_retry_environment().items():
         env.setdefault(name, value)
-    env.pop("MIMIR_MODEL_SPEC", None)
+    for name in ("MIMIR_MODEL_SPEC", "MIMIR_WORKLINK_MODEL_SPEC", "MIMIR_WORKLINK_HOST"):
+        env.pop(name, None)
     if isinstance(args, str):
         # Shell syntax supports configured commands and the report env prefix.
         # Configuration must be trusted; checkout code still gets a bounded env.

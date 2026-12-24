@@ -44,6 +44,7 @@ from .backends import (
     checkout_shape_for_backend,
 )
 from .backends.opencode import OpenCodeBackend
+from .backends.base import SessionAdmissionTimeoutError
 from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
     ComputeLaunchError,
@@ -58,7 +59,7 @@ from .claims import (
     ChainlinkClaims, ClaimRecord, ClaimResult, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
     SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
     SESSION_NOT_ADMITTED_PREFIX, WORKLINK_EPIC_LABEL, record_clean_park,
-    _LockTableUnavailable, claim_records_from_comments,
+    _LockTableUnavailable, claim_records_from_comments, record_admission_timeout_credit,
 )
 from .control import operator_stop_requested
 from .autonomy import (
@@ -96,6 +97,7 @@ from .planning import (
     uses_strict_leaf_validation,
 )
 from .run_state import (
+    LEAF_ADMISSION_TIMEOUT,
     WorklinkRunState,
     clear_run_state,
     load_run_state,
@@ -1715,16 +1717,20 @@ class WorklinkRunner:
                 terminal_release.release_before_launch = None
                 launch_pending = False
 
-            def persist_worker(handle: LaunchHandle, *, first_launch: bool = False) -> None:
-                _persist_run_state(
+            def persist_worker(
+                handle: LaunchHandle, *, first_launch: bool = False,
+                admission_timeout_lock: dict[str, str] | None = None,
+            ) -> WorklinkRunState:
+                return _persist_run_state(
                     self.home, issue=issue, attempt=record.attempt, backend_name=selected_name,
                     compute=compute, handle=handle, lease=lease, repo=self.repo,
                     repo_url=repo_url, test_command=test_cmd, started_at=started,
                     test_env=spec.backend_config.get("test_env", {}),
                     persist=handoff if first_launch else None,
+                    admission_timeout_lock=admission_timeout_lock,
                 )
 
-            async def invoke_backend() -> ComputeResult:
+            async def invoke_backend() -> ComputeResult | WorklinkRunResult:
                 nonlocal retain_session, session_handle, builder_timeout, launch_pending
                 from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
                 from .compute import ComputeCleanupError
@@ -1748,6 +1754,18 @@ class WorklinkRunner:
                     if recovery is None and exc.uncertain and exc.launch_generation is not None:
                         recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
                     session_handle = recovery
+                    if isinstance(exc, SessionAdmissionTimeoutError) and recovery is not None:
+                        retain_session = True
+                        state = persist_worker(
+                            recovery, first_launch=True,
+                            admission_timeout_lock=_require_admission_timeout_lock(claims, issue_id),
+                        )
+                        terminal_release.retain_for_recovery = True  # Timeout recovery owns release.
+                        result = await self._reconcile_leaf_admission_timeout(
+                            state, claims, error=exc, autonomous=autonomous,
+                        )
+                        retain_session = load_run_state(self.home, issue_id) is not None
+                        return result
                     if exc.quiescent:
                         record_ordinary_launch_quiescence(self.home, claims, record)
                         launch_pending = False
@@ -1814,6 +1832,9 @@ class WorklinkRunner:
                     _trigger_ready_scan_after_release(self.home)
                 return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_deferred")
             compute_result = await invoke_backend()
+            if isinstance(compute_result, WorklinkRunResult):
+                preserve_reason = compute_result.reason
+                return compute_result
             # Gates (including reruns) can outlast the claim TTL independently
             # of the backend. Keep the claim alive through publication as well.
             result = await _heartbeat_while(
@@ -2348,6 +2369,25 @@ class WorklinkRunner:
             try:
                 try:
                     handle = await compute.launch(continuation_spec)
+                except SessionAdmissionTimeoutError as exc:
+                    # This continuation is still pre-publication. CI repairs below
+                    # keep their separate, PR-bound recovery path.
+                    recovery = exc.handle or LaunchHandle(
+                        "opencode_daemon", "admission", launch_generation=exc.launch_generation,
+                    )
+                    terminal_release.retain_for_recovery = True
+                    if on_session_state is not None:
+                        on_session_state(recovery, True)
+                    state = _persist_run_state(
+                        self.home, issue=issue, attempt=attempt, backend_name=selected_name,
+                        compute=compute, handle=recovery, lease=lease, repo=self.repo,
+                        repo_url=spec.repo_url, test_command=test_cmd, started_at=started,
+                        admission_timeout_lock=_require_admission_timeout_lock(claims, issue.issue_id),
+                    )
+                    result = await self._reconcile_leaf_admission_timeout(state, claims, error=exc, autonomous=autonomous)
+                    if on_session_state is not None and load_run_state(self.home, issue.issue_id) is None:
+                        on_session_state(None, False)
+                    return result
                 except BaseException as exc:
                     from .compute import ComputeCleanupError
                     from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
@@ -3845,7 +3885,7 @@ class WorklinkRunner:
                 terminal_release()
 
     async def reattach(
-        self, issue_id: int, *, autonomous: bool = False
+        self, issue_id: int, *, autonomous: bool = False, admission_timeout_only: bool = False,
     ) -> WorklinkRunResult:
         with factory_issue_resource_lock_status(self.home, issue_id) as lock_status:
             if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:
@@ -3853,21 +3893,35 @@ class WorklinkRunner:
                     issue_id, None, "refused", reason="issue resource lock unavailable",
                     resource_lock_status=lock_status,
                 )
+            if admission_timeout_only:
+                state = load_run_state(self.home, issue_id)
+                if state is None or state.phase != LEAF_ADMISSION_TIMEOUT:
+                    return WorklinkRunResult(issue_id, None, "refused", reason="no pending session admission timeout")
             recovered = self._recover_leaf_admission(issue_id, reattaching=True)
             if recovered is not None:
                 return recovered
+            state = load_run_state(self.home, issue_id)
+            if state is not None and state.phase == LEAF_ADMISSION_TIMEOUT:
+                if state.issue_id != issue_id:
+                    return WorklinkRunResult(issue_id, None, "refused", reason="retained timeout belongs to another issue")
+                return await self._reconcile_leaf_admission_timeout(
+                    state, self._admission_recovery_claims(), autonomous=autonomous,
+                )
             recovered = self._recover_leaf_open(issue_id)
             if recovered is not None:
                 return recovered
             return await self._reattach_under_issue_lock(issue_id, autonomous=autonomous)
 
-    def _recover_leaf_admission(self, issue_id: int, *, reattaching: bool = False) -> WorklinkRunResult | None:
+    def _admission_recovery_claims(self) -> ChainlinkClaims:
         runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
-        claims = ChainlinkClaims(
+        return ChainlinkClaims(
             chainlink_bin=self.chainlink_bin, agent_id=self.agent_id,
             runner=_list_runner(runner), home_path=self.home,
             max_attempts=WorklinkConfig.load(self.home / "worklink.yaml").defaults.max_claim_attempts,
         )
+
+    def _recover_leaf_admission(self, issue_id: int, *, reattaching: bool = False) -> WorklinkRunResult | None:
+        claims = self._admission_recovery_claims()
         try:
             outcome = reconcile_ordinary_admission(self.home, claims, issue_id)
             if outcome == "settled":
@@ -3880,6 +3934,81 @@ class WorklinkRunner:
             return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required",
                                      next=recovery)
         return None
+
+    async def _reconcile_leaf_admission_timeout(
+        self, state: WorklinkRunState, claims: ChainlinkClaims, *,
+        autonomous: bool, error: SessionAdmissionTimeoutError | None = None,
+    ) -> WorklinkRunResult:
+        """Retire an uncertain pre-publication launch under the issue resource lock."""
+        from .autonomy import _locked_tracker_claims
+        from .ci_recovery import latest_ci_claim, same_ci_claim
+        from .compute import OpenCodeDaemonComputeBackend
+        from .dispatch_failures import dispatch_failure_state_dir, load_failure_state, terminal_error
+        from .worker_client import WorkerClient
+
+        issue_id, attempt = state.issue_id, state.attempt
+
+        def verify_reservation() -> tuple[ClaimRecord, bool]:
+            claim = latest_ci_claim(claims, issue_id)
+            if claim is None or claim.attempt != attempt:
+                raise WorklinkError("retained timeout no longer matches the latest claim")
+            held = issue_id in claims._active_worklink_lock_ids(require_identity=True)
+            if held and claim_lock_identity(claims, issue_id) != state.admission_timeout_lock:
+                raise WorklinkError("retained timeout no longer matches its reservation")
+            return claim, held
+
+        evidence = None
+        reason = "OpenCode session admission timed out"
+        status = "refused"
+        try:
+            if Path(state.repo).resolve() != self.repo.resolve():
+                raise WorklinkError("retained timeout belongs to another repository")
+            with _locked_tracker_claims(self.home):
+                claim, _ = verify_reservation()
+                record_admission_timeout_credit(self.home, claim)
+                prior = load_failure_state(dispatch_failure_state_dir(self.home))["issues"].get(str(issue_id))
+                if (error is not None or not isinstance(prior, dict)
+                        or (prior.get("attempt"), prior.get("failure_kind")) != (attempt, "session_not_admitted")):
+                    _record_run_failure(
+                        home=self.home, issue_id=issue_id, attempt=attempt, error=error or reason,
+                        exit_status=1, autonomous=True, failure_kind="session_not_admitted",
+                        preserved_ref=state.branch, work_path=state.checkout,
+                    )
+            if error is not None:
+                evidence = _write_session_failure(
+                    self.home, issue_id, attempt, state.backend, state.branch, state.checkout,
+                    _state_session_handle(state), error,
+                )
+            if error is None or not error.quiescent:
+                compute = OpenCodeDaemonComputeBackend(client=WorkerClient.for_path_checkout(
+                    Path(state.checkout), issue_id=issue_id, attempt=attempt,
+                    run_uid=get_identities().worklink_uid, report_home=self.home,
+                ))
+                # This observation shares the daemon's create/retire lock.
+                # An absent record covers never-created and already-retired sessions.
+                handle = await compute.recover_admission(state.launch_generation)
+                if handle is not None:
+                    await _cleanup_leaf_compute(compute, handle, None)
+            with _locked_tracker_claims(self.home):
+                current_claim, held = verify_reservation()
+                if not same_ci_claim(current_claim, claim):
+                    raise WorklinkError("claim identity changed during session admission recovery")
+                stopped = operator_stop_requested(self.home, issue_id, attempt)
+                claims.transition_issue(issue_id, status="stopped" if stopped else "refused", review_ready=False,
+                                        attempt=attempt if stopped else None)
+                if held and not claims.release_issue(issue_id):
+                    raise WorklinkError("session admission timeout reservation release unconfirmed")
+                run_state_path(self.home, issue_id).unlink(missing_ok=True)
+            if autonomous and not stopped:
+                _trigger_ready_scan_after_release(self.home)
+            status = "stopped" if stopped else "refused"
+            reason = "stopped by operator" if stopped else "session_not_admitted"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            reason = "session admission timeout recovery pending; next poll rechecks"
+            _log_event("worklink_admission_recovery_wait", issue_id=issue_id, attempt=attempt,
+                       reason=terminal_error(exc))
+        return WorklinkRunResult(issue_id, attempt, status, reason=reason, evidence_path=evidence,
+                                 checkout=Path(state.checkout), branch=state.branch)
 
     def _recover_leaf_open(self, issue_id: int) -> WorklinkRunResult | None:
         """Re-observe a protected attempt before a replacement may publish."""
@@ -5495,7 +5624,8 @@ class WorklinkRunner:
             env={
                 "MIMIR_HOME": str(self.home),
                 "MIMIR_WORK_ITEM_JSON": work_item_json,
-                **{key: source[key] for key in ("MIMIR_MODEL_SPEC", "MIMIR_MODEL_REASONING_EFFORT",
+                **{key: source[key] for key in ("MIMIR_MODEL_SPEC", "MIMIR_WORKLINK_MODEL_SPEC",
+                                               "MIMIR_MODEL_REASONING_EFFORT",
                                                "MIMIR_WORKLINK_REASONING_EFFORT") if key in source},
                 **github_env,
                 "GIT_AUTHOR_NAME": git_name,
@@ -8193,7 +8323,7 @@ def _trigger_ready_scan_after_release(home: Path) -> None:
 
 
 def run_worklink_reattach(
-    *, home: Path, repo: Path, issue_id: int, autonomous: bool = False
+    *, home: Path, repo: Path, issue_id: int, autonomous: bool = False, admission_timeout_only: bool = False,
 ) -> WorklinkRunResult:
     """Resume one in-flight run after a controller restart (#561)."""
     os.umask(0o022)
@@ -8214,7 +8344,7 @@ def run_worklink_reattach(
             WorklinkRunner(
                 home=home, repo=repo, _incident_owner=incident_owner
             ).reattach(
-                issue_id, autonomous=autonomous
+                issue_id, autonomous=autonomous, admission_timeout_only=admission_timeout_only,
             )
         )
     except BaseException as exc:
@@ -8399,6 +8529,13 @@ def _state_session_handle(state: WorklinkRunState) -> LaunchHandle | None:
                         launch_generation=state.launch_generation)
 
 
+def _require_admission_timeout_lock(claims: ChainlinkClaims, issue_id: int) -> dict[str, str]:
+    lock = claim_lock_identity(claims, issue_id)
+    if lock is None:
+        raise ClaimAdmissionUncommitted("cannot bind admission timeout to its tracker reservation")
+    return lock
+
+
 def _write_session_failure(
     home: Path, issue_id: int, attempt: int, backend: str, branch: str, checkout: str,
     handle: LaunchHandle | None, error: BaseException | str, *, status: str = "failed",
@@ -8439,44 +8576,51 @@ def _persist_run_state(
     test_env: Mapping[str, str] | None = None,
     session_handle: LaunchHandle | None = None,
     persist: Callable[[WorklinkRunState], None] | None = None,
-) -> None:
+    admission_timeout_lock: dict[str, str] | None = None,
+) -> WorklinkRunState:
     """Record the worker handle so a fresh controller can reattach (#561).
 
     A failed write is fatal to this launch: the caller cancels the worker rather
     than allowing a claimed run with no operator-visible liveness record."""
     write = persist if persist is not None else lambda state: save_run_state(home, state)
-    write(
-        WorklinkRunState(
-            issue_id=issue.issue_id,
-            attempt=attempt,
-            backend=backend_name,
-            compute_name=handle.substrate if compute.name == "opencode_daemon" else compute.name,
-            handle_substrate=handle.substrate,
-            opencode_session_id=(session_handle or handle).opencode_session_id,
-            launch_generation=(session_handle or handle).launch_generation,
-            handle_identifier=handle.identifier,
-            branch=lease.branch,
-            base_ref=lease.base_ref,
-            local_base=lease.local_base or lease.base_ref,
-            repo=str(repo),
-            repo_url=repo_url or "",
-            test_command=test_command,
-            started_at=started_at.astimezone(UTC).isoformat(),
-            checkout=str(lease.path),
-            process_start_ticks=handle.process_start_ticks,
-            shim_pid=handle.shim_pid,
-            executor_instance_id=(
-                compute.worker_executor_instance_id(handle)
-                if hasattr(compute, "worker_executor_instance_id") else None
-            ),
-            executor_process_epoch=(
-                compute.worker_executor_process_epoch(handle)
-                if hasattr(compute, "worker_executor_process_epoch") else None
-            ),
-            phase="admission_uncertain" if handle.substrate == "opencode_daemon" and handle.opencode_session_id is None else "spawned",
-            test_env=dict(test_env or {}),
+    phase = "spawned"
+    if admission_timeout_lock is not None:
+        phase = LEAF_ADMISSION_TIMEOUT
+    elif handle.substrate == "opencode_daemon" and handle.opencode_session_id is None:
+        phase = "admission_uncertain"
+    state = WorklinkRunState(
+        issue_id=issue.issue_id,
+        attempt=attempt,
+        backend=backend_name,
+        compute_name=handle.substrate if compute.name == "opencode_daemon" else compute.name,
+        handle_substrate=handle.substrate,
+        opencode_session_id=(session_handle or handle).opencode_session_id,
+        launch_generation=(session_handle or handle).launch_generation,
+        handle_identifier=handle.identifier,
+        branch=lease.branch,
+        base_ref=lease.base_ref,
+        local_base=lease.local_base or lease.base_ref,
+        repo=str(repo),
+        repo_url=repo_url or "",
+        test_command=test_command,
+        started_at=started_at.astimezone(UTC).isoformat(),
+        checkout=str(lease.path),
+        process_start_ticks=handle.process_start_ticks,
+        shim_pid=handle.shim_pid,
+        executor_instance_id=(
+            compute.worker_executor_instance_id(handle)
+            if hasattr(compute, "worker_executor_instance_id") else None
         ),
+        executor_process_epoch=(
+            compute.worker_executor_process_epoch(handle)
+            if hasattr(compute, "worker_executor_process_epoch") else None
+        ),
+        phase=phase,
+        test_env=dict(test_env or {}),
+        admission_timeout_lock=admission_timeout_lock,
     )
+    write(state)
+    return state
 
 
 def _persist_leaf_retirement(
@@ -9147,7 +9291,7 @@ def _gate_checkout_snapshot(
 
 def _commit_checkout_changes(
     checkout: Path,
-    issue: IssueContext,
+    issue: IssueContext | None,
     *,
     runner: Runner,
     publication: ControllerGitPublication | None = None,
@@ -9156,8 +9300,9 @@ def _commit_checkout_changes(
     max_new_untracked_files: int = 200,
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
+    reclaimed: bool = False,
 ) -> None:
-    if publication is not None:
+    if publication is not None and not reclaimed:
         failed = publication.reclaim_checkout()
         if failed:
             raise WorklinkError("checkout reclaim failed: " + ", ".join(failed))
@@ -9168,6 +9313,8 @@ def _commit_checkout_changes(
         return runner(["git", "-C", str(checkout), *args])
 
     if subject is None:
+        if issue is None:
+            raise ValueError("a commit without an issue needs a subject")
         subject = _read_commit_subject(checkout, issue.title, issue_id=issue.issue_id)
     if attribution is None:
         attribution = _publication_attribution(WorklinkPublication(), "unknown", None)

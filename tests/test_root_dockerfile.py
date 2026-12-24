@@ -231,7 +231,7 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
 ])
 def test_executor_install_excludes_local_embeddings(extras, expected):
     script = (ROOT / "plugins/cultivate/mimir_cultivate/docker/executor.sh").read_text()
-    assert "'torch==2.15.0+cpu'" in script
+    assert "'torch==2.16.0+cpu'" in script
     assert "https://download.pytorch.org/whl/cpu" in script
     # Execute the real filter and install command, replacing only pip with an
     # argv recorder. No Git, venv creation, package install or cleanup runs.
@@ -1257,7 +1257,7 @@ def test_claude_code_build_arg_installs_managed_official_cli_and_adapter() -> No
     assert "git+https://github.com/jasoncarreira/langchain-claude-code" not in text
 
 
-def _run_toolchain_script(tmp_path, host, opencode, claude):
+def _run_toolchain_script(tmp_path, host, opencode, claude, cli_version="2.1.326"):
     """Execute the actual installer with fixture-owned, offline command boundaries."""
     import json
 
@@ -1275,8 +1275,9 @@ def _run_toolchain_script(tmp_path, host, opencode, claude):
     prefix = tmp_path / "opt"
     cli = prefix / "mimir-claude/bin/claude"
     cli.parent.mkdir(parents=True)
-    cli.write_text("#!/bin/sh\nprintf '2.1.326 (Claude Code)\\n'\n")
+    cli.write_text(f"#!/bin/sh\nprintf '{cli_version} (Claude Code)\\n'\n")
     cli.chmod(0o755)
+    (prefix / "mimir-opencode/bin").mkdir(parents=True)
     source = (ROOT / "plugins/cultivate/mimir_cultivate/docker/base.sh").read_text()
     source = source.replace("/opt/", str(prefix) + "/").replace(
         "/var/lib/apt/lists/*", str(tmp_path / "apt-lists") + "/*").replace("-o root -g root ", "")
@@ -1297,6 +1298,26 @@ def test_claude_route_does_not_install_opencode(tmp_path):
                          "@anthropic-ai/claude-code@2.1.326", f"claude-code-feature-factory@{FACTORY_VERSION}"]]
     assert any(argv[0] == "node" and "vendor/feature-factory" in argv[-1] for argv in commands)
     assert not any("opencode" in " ".join(argv) for argv in commands)
+
+
+def test_claude_agent_with_opencode_builders_gets_the_cli_without_its_factory(tmp_path):
+    result, commands = _run_toolchain_script(tmp_path, "opencode", "1", "1")
+    assert result.returncode == 0, result.stderr
+    installs = [argv for argv in commands if argv[0] == "npm"]
+    assert len(installs) == 3 and all(str(tmp_path / "opt/mimir-opencode") in argv for argv in installs[:2])
+    assert installs[2] == ["npm", "install", "--global", "--prefix", str(tmp_path / "opt/mimir-claude"),
+                           "@anthropic-ai/claude-code@2.1.326"]
+    # The OpenCode image has only this directory of the two on its PATH.
+    found = shutil.which("claude", path=str(tmp_path / "opt/mimir-opencode/bin"))
+    assert found is not None and Path(found).resolve() == (tmp_path / "opt/mimir-claude/bin/claude").resolve()
+    assert (tmp_path / "opt/cultivate-docker/worklink-host").read_text() == "opencode\n"
+    assert (tmp_path / "opt/cultivate-docker/opencode-enabled").read_text() == "1\n"
+
+
+@pytest.mark.parametrize("host,opencode", [("opencode", "1"), ("claude_code", "0")])
+def test_installed_claude_cli_must_have_the_pinned_version(tmp_path, host, opencode):
+    result, _ = _run_toolchain_script(tmp_path, host, opencode, "1", cli_version="2.1.325")
+    assert result.returncode != 0
 
 
 @pytest.mark.parametrize("package", [

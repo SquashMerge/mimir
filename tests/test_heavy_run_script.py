@@ -2504,8 +2504,10 @@ def test_owner_process_gone_never_probes_init_groups_or_bools(monkeypatch, pid, 
 def _hold_job(start, tmp_path: Path, name: str, **extra: str):
     """A leased job that records its helper's pid on entry and blocks until released."""
     entered, release = tmp_path / f"{name}-in", tmp_path / f"{name}-go"
-    payload = (f"import os; from pathlib import Path; Path({str(entered)!r}).write_text(str(os.getppid()))\n"
-               + _blocking_payload(release))
+    # Rename the record into place: a waiter that sees it must be able to read the pid.
+    payload = (f"import os; from pathlib import Path; entered = Path({str(entered)!r}); "
+               "partial = entered.with_suffix('.partial'); partial.write_text(str(os.getppid())); "
+               "partial.replace(entered)\n" + _blocking_payload(release))
     child = start(sys.executable, "-c", payload, **extra)
     return child, entered, release
 

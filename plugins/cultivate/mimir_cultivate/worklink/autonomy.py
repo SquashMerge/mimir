@@ -10,8 +10,7 @@ the thin *autonomous-dispatch* layer they don't need on their own:
 * the TTL-reaper entry point the scheduler callable runs to recover claims
   whose worker died (delegates to the already-tested
   :meth:`ChainlinkClaims.reap_home`);
-* small config reads (autonomous priority, cap, reaper TTL) from
-  ``<home>/worklink.yaml``.
+* small config reads (cap, reaper TTL) from ``<home>/worklink.yaml``.
 
 Arbiter gating (``HomeostaticArbiter.should_fire``) lives at the call sites
 that can reach an arbiter — the ``worklink_run`` tool and the scheduler's
@@ -56,6 +55,7 @@ from .claims import (
     _ChainlinkContentionExhausted,
     _LockTableUnavailable,
     _is_git_contention,
+    admission_timeout_credited,
     worklink_lock_claimant,
 )
 from .pr_ownership import (
@@ -79,6 +79,7 @@ from .factory_state import (
     retained_factory_record_for_attempt,
 )
 from .run_state import (
+    LEAF_ADMISSION_TIMEOUT,
     OrphanBlockRecord,
     WorklinkRunState,
     clear_orphan_block_record,
@@ -429,7 +430,8 @@ def _admission_retained(home: Path, issue_id: int) -> bool:
                     return True
     except (OSError, PRControlError):
         return True
-    return False
+    state = load_run_state(home, issue_id)
+    return state is not None and state.phase == LEAF_ADMISSION_TIMEOUT
 
 
 def _retire_admission_journal(files: ProtectedPRFiles, issue_id: int) -> None:
@@ -551,7 +553,8 @@ def commit_ordinary_worker(
         _require_active_admission(claims, record, receipt)
         if (receipt["stage"] != "launching" or _admission_pointer(home, issue_id) != receipt["launch_run"]
                 or (worker.issue_id, worker.attempt) != (issue_id, record.attempt)
-                or worker.phase not in {"spawned", "admission_uncertain"}):
+                or worker.phase not in {"spawned", "admission_uncertain", LEAF_ADMISSION_TIMEOUT}
+                or (worker.phase == LEAF_ADMISSION_TIMEOUT and worker.admission_timeout_lock != receipt["lock"])):
             raise ClaimAdmissionUncommitted("worker state does not match the protected launch")
         receipt = {**receipt, "stage": "worker", "worker": WorklinkRunState.from_json(worker.to_json()).to_json()}
         files.replace_json(name, receipt)
@@ -1585,6 +1588,10 @@ def reap_stale_claims_for_home(
 
         if _admission_retained(home, record.issue_id):
             raise ClaimAdmissionUncommitted("protected admission requires recovery")
+        # The timeout reconciler can release the lock and remove its pointer
+        # after the TTL reaper reads in-progress. Its credit outlives that race.
+        if admission_timeout_credited(home, record.issue_id, record.attempt, record.agent_id, record.claimed_at):
+            raise ClaimAdmissionUncommitted("session admission timeout owns this claim's recovery")
         state = load_run_state(home, record.issue_id)
         heartbeat = record.heartbeat_at or record.claimed_at
         record_failure(

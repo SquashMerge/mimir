@@ -275,10 +275,11 @@ class DaemonConfiguration:
 def deployment_model(environ: Mapping[str, object]) -> dict[str, str] | None:
     """Resolve the deployment's daemon model exactly as an epic launch does.
 
-    ``MIMIR_MODEL_SPEC`` (else the agent home's configured spec) plus the
-    reasoning-effort variables, through ``resolve_daemon_model``. ``None`` when it
-    cannot be resolved: an epic resolves the same model before it can create a
-    session, so no factory specialist can run without it.
+    ``MIMIR_WORKLINK_MODEL_SPEC``, else ``MIMIR_MODEL_SPEC`` (else the agent
+    home's configured spec) plus the reasoning-effort variables, through
+    ``resolve_daemon_model``. ``None`` when it cannot be resolved: an epic
+    resolves the same model before it can create a session, so no factory
+    specialist can run without it.
     """
     from pathlib import Path
 

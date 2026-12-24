@@ -95,10 +95,10 @@ _CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
     "report the evidence limitation and leave remediation pending",
     "reviewer trust unavailable",
     "the CI relevance or scope authorization changed",
+    "the PR base tip kept moving during verification",
+    "the PR remediation offer is no longer current",
     "the PR target changed while observing its base",
     "the PR's merge-queue state could not be verified",
-    "the base moved; re-establish the published PR diff before triage",
-    "the bound PR base moved",
     "the bound feedback version is unavailable",
     "the branch update requirement could not be verified",
     "the candidate does not bind a CI failure",
@@ -106,6 +106,7 @@ _CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
     "the current PR base tip could not be verified",
     "the current PR could not be verified",
     "the deferred changes-requested review is no longer current",
+    "the live PR base is not a verified descendant of the offered base",
     "the live PR diff base could not be verified",
     "the live PR diff could not be verified",
     "the original feedback or its author is no longer eligible",
@@ -144,8 +145,8 @@ def _submit_pr_remediation(
     from mimir.access_control import _canonical_repo_binding_resolution
 
     from .forge import (
-        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _UnverifiedRemediationBase, _remediation_proof,
-        prepare_pr_remediation_delivery, refund_remediation_base_attempt,
+        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof,
+        prepare_pr_remediation_delivery,
     )
     from .policy import pr_remediation_dispatch_state
     from .repository import GitDiff, GitRefusal, ProjectTestRefusal, RepoGitTools, hold_pr_checkout_lease
@@ -187,15 +188,11 @@ def _submit_pr_remediation(
             if result.code != "ci_failure_unrelated":
                 raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
-        try:
-            order, base_oid = prepare_pr_remediation_delivery(
-                context, state, requested_changes=decision.requested_changes,
-                code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
-                reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
-            )
-        except _UnverifiedRemediationBase:
-            refund_remediation_base_attempt(binding)
-            raise
+        order, base_oid = prepare_pr_remediation_delivery(
+            context, state, requested_changes=decision.requested_changes,
+            code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
+            reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
+        )
         # Preserve the middleware SPAWN veto and recheck the live turn at the
         # last effect boundary after the provider and lease reads.
         if pr_remediation_dispatch_state(context, decision.candidate_id, home) is not state:
@@ -308,7 +305,7 @@ async def worklink_run(
                     "worklink_run deferred: could not record the resource pressure deferral",
                 ) from exc
             if not deferred:
-                raise _pr_remediation_refusal("worklink_run refused: PR triage offer is no longer current")
+                raise _pr_remediation_reason_error("refused", "the PR remediation offer is no longer current")
             raise _pr_remediation_refusal(
                 f"worklink_run shed: resource pressure {pressure.severity.name} (priority={pressure.priority})",
             )
