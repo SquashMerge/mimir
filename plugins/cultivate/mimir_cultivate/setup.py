@@ -548,9 +548,41 @@ def _worklink_host(previous: dict, spec: str) -> str:
 
 
 def _compose_value(env: dict[str, str], name: str) -> str:
-    """A compose.env value as Compose reads it: trimmed, without matching quotes."""
+    """A compose.env value as Compose reads it: what the quotes hold, or the text before a comment."""
     value = env.get(name, "").strip()
-    return value[1:-1] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else value
+    quoted = re.match(r"""(["'])(.*?)\1""", value)
+    return quoted.group(2) if quoted else value.partition(" #")[0].rstrip()
+
+
+def _deployment_env(deploy: Path) -> tuple[str, dict[str, str]]:
+    path = deploy / "compose.env"
+    text = path.read_text() if path.is_file() else ""
+    return text, dict(line.split("=", 1) for line in text.splitlines() if re.match(r"^[A-Z_][A-Z0-9_]*=", line))
+
+
+def _kept_builder_model(previous: dict, env: dict[str, str]) -> str:
+    """The model that OpenCode builders keep under a Claude agent; refuse what cannot work."""
+    agent = _compose_value(env, "MIMIR_MODEL_SPEC")
+    builders = (_compose_value(env, "MIMIR_WORKLINK_MODEL_SPEC")
+                or str(previous.get("worklink_model_spec") or agent))
+    # Provider API keys would be dropped, and the way back would be refused.
+    other = agent.split(":")[0] not in {"", "codex-plus", "claude-code"}
+    if other or not re.fullmatch(r"codex-plus:[A-Za-z0-9_.-]+(#[a-z]+)?", builders):
+        raise SetupError(
+            "Nothing was changed. A Claude agent with OpenCode builders needs builders on a codex-plus:* model and "
+            f"the deployment's Codex login. In compose.env MIMIR_MODEL_SPEC is {agent!r}, and the builders' model is "
+            f"{builders!r}. " + ("Only a codex-plus:* agent can switch, not one with an API key." if other else
+                                 "If the builders do use the Codex login, set MIMIR_WORKLINK_MODEL_SPEC="
+                                 "codex-plus:<model> there before retrying."))
+    effort = _compose_value(env, "MIMIR_MODEL_REASONING_EFFORT")
+    if effort != "none":
+        # The agent refuses to start with a level its provider does not know.
+        try:
+            validate_effort("claude-code", effort)
+        except ValueError as exc:
+            raise SetupError(f"Nothing was changed. MIMIR_MODEL_REASONING_EFFORT in compose.env: {exc}. OpenCode "
+                             "builders use it too; keep their level with MIMIR_WORKLINK_REASONING_EFFORT.") from None
+    return builders
 
 
 def _route_preflight(args: argparse.Namespace) -> tuple[Path, dict, str | None]:
@@ -569,7 +601,8 @@ def _route_preflight(args: argparse.Namespace) -> tuple[Path, dict, str | None]:
     if not isinstance(previous, dict):
         raise SetupError("Invalid manifest.json; reconcile it before retrying.")
     spec = _field(args, "model_spec", "Model spec: claude-code:model, codex-plus:model, openai:model or anthropic:model.")
-    _worklink_host(previous, spec)
+    if _worklink_host(previous, spec) == "opencode" and spec.startswith("claude-code:"):
+        _kept_builder_model(previous, _deployment_env(deploy)[1])
     return deploy, previous, spec
 
 
@@ -2385,32 +2418,13 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     agent_toolchain = _agent_toolchain() if claude and host == "opencode" else None
     if deploy.exists() and (not deploy.is_dir() or deploy.is_symlink()):
         raise SetupError("Deployment directory must be a real directory; choose a new --deploy path.")
-    existing_env = (deploy / "compose.env").read_text() if (deploy / "compose.env").is_file() else ""
-    prior = dict(line.split("=", 1) for line in existing_env.splitlines() if re.match(r"^[A-Z_][A-Z0-9_]*=", line))
+    existing_env, prior = _deployment_env(deploy)
     builder_spec = None
     if agent_toolchain:
         # The builders followed the agent's model so far; let them keep that one.
-        agent_spec = _compose_value(prior, "MIMIR_MODEL_SPEC")
-        pinned = _compose_value(prior, "MIMIR_WORKLINK_MODEL_SPEC")
-        builders = pinned or str(previous.get("worklink_model_spec") or agent_spec)
-        # Provider API keys would be dropped, and the way back would be refused.
-        if (agent_spec.split(":")[0] not in {"", "codex-plus", "claude-code"}
-                or not re.fullmatch(r"codex-plus:[A-Za-z0-9_.-]+(#[a-z]+)?", builders)):
-            raise SetupError(
-                "Nothing was changed. A Claude agent with OpenCode builders needs builders on a codex-plus:* model and "
-                "the deployment's Codex login; API-key deployments cannot switch. In compose.env MIMIR_MODEL_SPEC is "
-                f"{agent_spec!r}, and the builders' model is {builders!r}. If the builders do use the Codex login, "
-                "set MIMIR_WORKLINK_MODEL_SPEC=codex-plus:<model> there before retrying.")
-        builder_spec = None if pinned else builders
+        builders = _kept_builder_model(previous, prior)
+        builder_spec = None if _compose_value(prior, "MIMIR_WORKLINK_MODEL_SPEC") else builders
         print("Worklink builders keep the model " + builders)
-    effort = _compose_value(prior, "MIMIR_MODEL_REASONING_EFFORT")
-    if agent_toolchain and effort != "none":
-        # The agent refuses to start with a level its provider does not know.
-        try:
-            validate_effort(provider, effort)
-        except ValueError as exc:
-            raise SetupError(f"MIMIR_MODEL_REASONING_EFFORT in compose.env: {exc}. OpenCode builders use it too; "
-                             "keep their level with MIMIR_WORKLINK_REASONING_EFFORT.") from None
     tracing_env, tracing_manifest = _tracing_settings(args, previous, prior, repo.lower())
     alert_adapter, alert_channel_id, alert_env = _alert_settings(args, owner, previous, prior)
     print("Operator alerts: " + alert_adapter + (" (" + alert_channel_id + ")" if alert_channel_id else ""))
@@ -2685,7 +2699,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                    "rotate": bool(args.rotate_web_key),
                   "force": bool(getattr(args, "force", False)),
                   "saga_model_spec": saga_spec, "embedding": embedding, "reembed": bool(args.reembed),
-                   "previous_saga_model_spec": previous.get("saga_model_spec"),
+                   # For a saga.toml from before provisioning kept its own record.
+                   "unrecorded_saga_model_spec": previous.get("unrecorded_saga_model_spec", previous.get("saga_model_spec")),
                    "system_packages": system_packages, "heavy_lock_dir": heavy_lock_dir,
                    "heavy_lock_timeout": heavy_lock_timeout,
                    "operator_alert_adapter": alert_adapter, "operator_alert_channel_id": alert_channel_id,
@@ -2737,8 +2752,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         raise SetupError("Cannot assemble verified wheel Docker context; check released wheel resources.") from None
     if agent_toolchain and "opencode:1:1" not in (
             context / "plugins/cultivate/mimir_cultivate/docker/base.sh").read_text():
-        raise SetupError(f"Nothing was changed. Mimir {mimir_version} cannot run a Claude agent with OpenCode builders; "
-                         "pass --mimir-version with a release that can.")
+        raise SetupError(f"The deployment was not changed. Mimir {mimir_version} cannot run a Claude agent with "
+                         "OpenCode builders; pass --mimir-version with a release that can.")
 
     rollback_stack = stack.enter_context(ExitStack())
     if old_image and not getattr(args, "force", False):
@@ -2883,6 +2898,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 import uuid
 import yaml
 from mimir.identities_populator import add_identity_alias, issue_web_key
@@ -2890,23 +2906,13 @@ from mimir.identities import hash_web_key
 from mimir.plugins.skills import (resolve_skill, selected_skills, install_skill, skill_state, skill_inventory,
                                    previous_skill_inventories, upgrade_command)
 from mimir.skill_install import _file_hashes
-from mimir_cultivate.setup import _provision_saga, _provision_worklink, rust_focused_test_suites
+from mimir_cultivate.setup import _provision_saga, _provision_worklink, _saga_settings, rust_focused_test_suites
 
 m = json.loads(Path('/opt/cultivate-manifest.json').read_text())
 changed = False
 home = Path('/home/mimir/agent')
 os.environ['HOME'] = '/home/mimir'
 os.environ['XDG_CACHE_HOME'] = '/home/mimir/.cache'
-saga = home / 'saga.toml'
-old_saga = saga.read_text() if saga.is_file() else ''
-new_saga = ''
-changed = _provision_saga(home, m['saga_model_spec'], m['embedding'], m['reembed'],
-                          previous_spec=m.get('previous_saga_model_spec'))
-if changed and old_saga and not m['reembed']:
-    # A refusal below restarts the previous agent, so publish its new models last.
-    # After a re-embed the database already needs them.
-    new_saga = saga.read_text()
-    saga.write_text(old_saga)
 repo = Path('/workspace') / m['slug'].split('/')[1]
 origin = 'https://github.com/' + m['slug'] + '.git'
 # Persist only the helper program, never the token. Git runs it for future
@@ -3022,6 +3028,31 @@ for skill, state in skills:
         new_release = next((version for version, files in releases.items()
                             if files == inventory), 'packaged')
         upgrades[skill.name] = (old_release, new_release)
+identities = home / 'state' / 'identities.yaml'
+doc = yaml.safe_load(identities.read_text()) if identities.exists() else {}
+person = next((p for p in (doc or {}).get('people', []) if p.get('canonical') == m['owner']), None)
+if person is not None and not {'user', 'admin'}.issubset(set(person.get('access', {}).get('roles', []))):
+    raise RuntimeError('owner exists without admin+user roles; reconcile explicitly')
+key_file = home / 'owner-web-key'
+if key_file.is_symlink():
+    raise RuntimeError('owner web key path must not be a symlink')
+new_key = m['rotate'] or not key_file.exists()
+if not new_key:
+    key_file.chmod(0o600)
+    if person is None or hash_web_key(key_file.read_text().strip()) not in person.get('aliases', []):
+        raise RuntimeError('owner web-key file no longer matches identities; rotate explicitly')
+# The last refusals: up to here the previous agent can restart with its own Saga
+# models and skills. Setup replaces only [llm] sections of models that it has
+# used, also in failed runs; any other section is an operator's edit.
+saga = home / 'saga.toml'
+llm = tomllib.loads(saga.read_text()).get('llm') if saga.is_file() and not saga.is_symlink() else None
+record = home / '.mimir' / 'saga-setup-models'
+models = {m['saga_model_spec'], m.get('unrecorded_saga_model_spec') or m['saga_model_spec'],
+          *(record.read_text().splitlines() if record.is_file() else ())}
+record.parent.mkdir(exist_ok=True)
+record.write_text('\\n'.join(sorted(models)))
+changed = _provision_saga(home, m['saga_model_spec'], m['embedding'], m['reembed'], previous_spec=next(
+    (spec for spec in models if _saga_settings(spec, m['embedding'])['llm'] == llm), None)) or changed
 for skill, state in skills:
     if state == 'not installed':
         install_skill(home, skill)
@@ -3031,22 +3062,10 @@ for skill, state in skills:
         install_skill(home, skill, restore=True)
         print('Upgraded skill ' + skill.label + ' (' + old_release + ' -> ' + new_release + ')')
         changed = True
-identities = home / 'state' / 'identities.yaml'
-doc = yaml.safe_load(identities.read_text()) if identities.exists() else {}
-person = next((p for p in (doc or {}).get('people', []) if p.get('canonical') == m['owner']), None)
-if person is not None and not {'user', 'admin'}.issubset(set(person.get('access', {}).get('roles', []))):
-    raise RuntimeError('owner exists without admin+user roles; reconcile explicitly')
 if person is None:
     add_identity_alias(home, m['owner'], 'email:' + m['email'], m['display'])
     changed = True
-key_file = home / 'owner-web-key'
-if key_file.is_symlink():
-    raise RuntimeError('owner web key path must not be a symlink')
-if key_file.exists() and not m['rotate']:
-    key_file.chmod(0o600)
-    if person is None or hash_web_key(key_file.read_text().strip()) not in person.get('aliases', []):
-        raise RuntimeError('owner web-key file no longer matches identities; rotate explicitly')
-else:
+if new_key:
     from mimir.identities_populator import _default_web_key
     import os
     raw = _default_web_key()
@@ -3056,7 +3075,5 @@ else:
     issue_web_key(home, m['owner'], roles=['user', 'admin'] if person is None else None,
                   label='cultivate-setup', rotate=m['rotate'], key_factory=lambda: raw)
     changed = True
-if new_saga:
-    saga.write_text(new_saga)
 print('SETUP_CHANGED=' + ('1' if changed else '0'))
 '''
