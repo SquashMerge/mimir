@@ -2,7 +2,7 @@
 
 Phase 2 wires in:
 - ``## Core memory`` — every ``memory/core/*.md`` block, lexicographic order
-- ``## Memory index`` — ``memory/INDEX.md`` body (NOT the state index)
+- ``## Memory index`` — ``memory/INDEX.md``, limited in size (NOT the state index)
 - ``## Recent activity`` — within-channel + cross-channel author pull (§5.4)
 
 Tool catalog and skills catalog (§9.1 ``## Available tools`` / ``## Available

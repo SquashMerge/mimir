@@ -1250,6 +1250,15 @@ def test_non_utf8_home_file_is_negative_and_renders_actionably():
     assert "UTF-8" in line
 
 
+def test_core_prompt_degraded_renders_its_reason():
+    from mimir.feedback.renderers import _render_event_line
+
+    kind = "core_prompt_degraded"
+    assert _render_event_line(kind, {"reason": "memory_index"}) == f"{kind}: memory_index"
+    assert _render_event_line(kind, {"reason": "two\nlines"}) == f"{kind}: two lines"
+    assert _render_event_line(kind, {"issues": ["stub"]}) == kind
+
+
 def test_claude_code_oauth_feedback_labels_subscription_not_api_spend():
     from mimir.feedback.renderers import _render_event_line
 

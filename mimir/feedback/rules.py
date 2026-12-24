@@ -281,6 +281,7 @@ _EVENT_RULES: dict[str, tuple[Polarity, str]] = {
     # continues running on a stripped-down prompt that may be missing persona,
     # values, or filing rules. Negative so the algedonic block makes the
     # degradation visible every turn until the operator can restore the files.
+    # With the reason ``memory_index``, only the memory index is missing.
     "core_prompt_degraded": ("negative", "core_prompt_degraded"),
     # A home file read into the system prompt (core block / memory index) has a
     # non-UTF-8 byte. read_text_lossy keeps the turn alive by replacement-decoding,

@@ -12,7 +12,7 @@ The name is from Norse myth — Mímir, the keeper of memory and counsel.
 ## 1. Design principles
 
 1. **Plain markdown for everything.** No YAML frontmatter. Files are human-readable and human-editable. Ordering and metadata are conveyed by filename and a single first-line HTML comment.
-2. **Auto-populated indexes.** Two of them: `memory/INDEX.md` (in the system prompt every turn) lists everything under `memory/` outside `core/`. `state/INDEX.md` (NOT in the prompt — read on demand) lists everything under `state/`. Both rebuild at end-of-turn (debounced) plus a 60s sweep.
+2. **Auto-populated indexes.** Two of them: `memory/INDEX.md` (limited in size, in the system prompt every turn) lists everything under `memory/`. `state/INDEX.md` (NOT in the prompt — read on demand) lists everything under `state/`. Both rebuild at end-of-turn (debounced) plus a 60s sweep.
 3. **One in-context location.** `memory/core/` is the only always-in-context tier. Anything else the agent wants to keep — under `memory/` or `state/` — it organizes however it likes; both are reached through search or direct read.
 4. **Searchable bulk content.** All non-core memory and state files are embedded into a local SQLite + fastembed index. The agent reaches them through a single `file_search` skill.
 5. **Search/SAGA/indexing ship as skills, not inline tools.** A skill is a folder with `SKILL.md` + a Python module; at the model's interface a skill that exposes a function is still a tool. The distinction is packaging — skills are filesystem-installable and can be added without redeploying. Inline tools stay minimal — bash, file ops, channel messaging, scheduling, web.
@@ -110,7 +110,7 @@ Agent home (volume-mounted at `MIMIR_HOME`, defaults to `/mimir-home`):
 ├── messages/
 │   └── chat_history.jsonl        # global append-only log; replayed into in-memory deques (§5.4)
 ├── memory/
-│   ├── INDEX.md                  # auto-generated, lists everything under memory/ except core/
+│   ├── INDEX.md                  # auto-generated, lists everything under memory/
 │   ├── core/                     # always-in-context blocks (loaded each turn)
 │   │   ├── 00-identity.md
 │   │   ├── 05-non-goals.md
@@ -118,7 +118,7 @@ Agent home (volume-mounted at `MIMIR_HOME`, defaults to `/mimir-home`):
 │   │   └── ...                   # (numeric-prefix ordered; agent manages)
 │   ├── channels/                 # per-channel agent-written notes
 │   │   └── <channel_id>/
-│   └── issues/                   # operational-gotcha fingerprints (every-turn INDEX)
+│   └── issues/                   # operational-gotcha fingerprints (in the memory index)
 ├── state/
 │   ├── INDEX.md                  # auto-generated, lists everything under state/
 │   ├── wiki/                     # synthesized knowledge (concepts/, topics/, entities/)
@@ -176,15 +176,16 @@ Anything under `memory/` outside `memory/core/` is the agent's to organize. Subd
 
 Both rebuild at end-of-turn (debounced — N writes in one turn = one rebuild) plus a 60s sweep to catch out-of-band edits.
 
-Only `memory/INDEX.md` is injected into the system prompt (§9.1). `state/INDEX.md` is not in the prompt — it's an overview the agent reads on demand via `read_file <home>/state/INDEX.md` or reaches per-file via `file_search`.
+Only `memory/INDEX.md` is injected into the system prompt (§9.1), cut to 30 KB: core blocks and `learnings-pending.md` first, then the files changed last. Files left out are counted per folder; `channels/`, `learnings-inbox/` and `learnings-pending/` are always only counted. `state/INDEX.md` is not in the prompt — it's an overview the agent reads on demand via `read_file <home>/state/INDEX.md` or reaches per-file via `file_search`.
 
-**`<home>/memory/INDEX.md`** — non-core memory only:
+**`<home>/memory/INDEX.md`** — everything under `memory/`, core blocks first:
 
 ```markdown
 # Memory Index
 
-Files under memory/ that aren't in core/. Read directly with `read_file` if you know the path; use `file_search` to find by topic.
+Files under memory/. Core blocks are tagged `[core]`. Read directly with `read_file` if you know the path; use `file_search` to find by topic.
 
+- core/00-identity.md `[core]` — who the agent is
 - bluesky/author-A.md — notes on author A's posting style
 - bluesky/author-B.md — notes on author B's vocabulary and tone
 - topics/quantum.md — quantum-mechanics references seen so far
@@ -202,7 +203,7 @@ Verbatim bulk content. Read directly with `read_file` if you know the path; use 
 - transcripts/kickoff.md — Jotted observations from the kickoff session.
 ```
 
-Files without a `<!-- desc: -->` comment still appear, but the entry is prefixed with `[auto]` and the description is pulled from the first sentence — making oversights visible to the agent in the next turn's system prompt so it can self-correct.
+Files without a `<!-- desc: -->` comment still appear, but the entry is prefixed with `[auto]` and the description is pulled from the first sentence — making oversights visible to the agent, so it can self-correct. A `memory/` entry is in the system prompt only while there is room for it.
 
 Both INDEX.md files are *never* hand-edited; mimir overwrites them.
 
@@ -456,7 +457,7 @@ Rendered into the system prompt under a single `## Core memory` section, in lexi
 
 Anything under `memory/` outside `memory/core/`. Not in the prompt. Discoverable via:
 
-1. **`memory/INDEX.md`** — name + one-line description, dumped into every system prompt
+1. **`memory/INDEX.md`** — name + one-line description; every system prompt gets a version limited in size (§3.4)
 2. **`file_search`** MCP tool — semantic + keyword hybrid retrieval (also covers `state/`)
 3. **`read_file`** or **`shell_exec`** — direct read once the path is known
 
@@ -995,7 +996,7 @@ MIMIR_HOME={home_dir}
 {each memory/core/*.md, in numeric-prefix order, separated by ---}
 
 ## Memory index
-{<home>/memory/INDEX.md content}
+{<home>/memory/INDEX.md content, limited to 30 KB (§3.4)}
 
 {conventions block — inline, from _DEFAULT_CONVENTIONS}
 
@@ -1566,7 +1567,7 @@ Total: ~15.5 working days for a first benchmarkable build (Phase 4 expanded by 0
 2. **Embedder upgrade path.** Likely target: `text-embedding-3-large` or a stronger open model. Decision deferred; v1 ships fastembed bge-small. Voyage AI embeddings explored as alternative (see `memory/issues/voyage-embedding-input-type-required.md`).
 3. **SAGA auto-store cadence.** SAGA's own atom extractor decides when to store from message content; mimir doesn't impose a separate cadence. Revisit if extraction is too noisy.
 4. **Subagent recursion.** [Resolved] Coding-tool subprocesses use shared recursion and rate caps.
-5. **Index regeneration cost.** With end-of-turn debounce (§3.4, §6.3) regeneration is one tree-walk per turn regardless of how many writes happened. Cheap for ~50 files; revisit if either tree crosses ~500 — at that point add a `MIMIR_INDEX_MAX_ENTRIES` cap on what `memory/INDEX.md` renders into the prompt and let the rest live behind `file_search`.
+5. **Index regeneration cost.** With end-of-turn debounce (§3.4, §6.3) regeneration is one tree-walk per turn regardless of how many writes happened. Cheap for ~50 files; revisit if either tree crosses ~500. What `memory/INDEX.md` renders into the prompt is limited (§3.4); the rest lives behind `file_search`.
 6. **Renumbering pressure.** With 10-spacing, gaps close after ~10 inserts at a single position. Add a maintenance scheduled job ("renumber memory/core/ if gaps closed") in Phase 5.
 7. **SAGA decay/forget cadence.** Mimir runs periodic consolidation (§5.6) but leaves `/v1/decay` and `/v1/forget` to SAGA's internal defaults. Revisit if working memory grows unbounded or stale atoms degrade retrieval.
 8. **Git audit/rollback layer.** [Resolved: shipped] Agent home (`/mimir-home`) is tracked via git in the `mimirbot-state` repo — commits happen via post-turn hooks. Per-turn rollback is available via `git revert`. See `memory/issues/git-credential-store-erase-on-auth-failure.md` for the main operational gotcha.

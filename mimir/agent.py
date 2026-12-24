@@ -5114,6 +5114,15 @@ class Agent:
     # System prompt assembly
     # ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _report_prompt_failure(reason: str, exc: Exception) -> None:
+        try:
+            log_event_sync(
+                "core_prompt_degraded", reason=reason, error_type=type(exc).__name__,
+            )
+        except Exception:
+            log.exception("core_prompt_degraded event emission failed")
+
     def _build_system_prompt(self, *, emit_health_events: bool = True) -> str:
         """Assemble the per-turn system prompt: persona + core memory +
         memory index + operator alert channel + skill catalog. Rebuilt
@@ -5127,7 +5136,8 @@ class Agent:
 
         Falls back to the minimal default prompt on any failure — a
         broken core-block read or skill-catalog crash should NEVER
-        prevent a turn from running."""
+        prevent a turn from running. A failure in the memory index
+        costs only that section."""
         try:
             from .core_blocks import check_core_blocks_health, load_core
             from .prompts import build_system_prompt
@@ -5149,10 +5159,15 @@ class Agent:
                     block_count=len(core_blocks),
                 )
 
-            memory_index_body = (
-                self._indexes.read_memory_index()
-                if self._indexes is not None else None
-            )
+            memory_index_body = None
+            if self._indexes is not None:
+                try:
+                    memory_index_body = self._indexes.read_memory_index()
+                except Exception as exc:  # noqa: BLE001 — must not cost the core memory
+                    log.exception("memory index failed; the prompt goes without it")
+                    memory_index_body = "(index unavailable; use ``ls`` and ``file_search``)"
+                    if emit_health_events:
+                        self._report_prompt_failure("memory_index", exc)
             # Skill catalog rendering moved to deepagents' SkillsMiddleware
             # (wired via ``create_deep_agent(skills=...)``). build_system_prompt
             # no longer composes a skill_block — the middleware injects
@@ -5179,14 +5194,7 @@ class Agent:
         except Exception as exc:
             log.exception("_build_system_prompt failed; using minimal default")
             if emit_health_events:
-                try:
-                    log_event_sync(
-                        "core_prompt_degraded",
-                        reason="assembly_fallback",
-                        error_type=type(exc).__name__,
-                    )
-                except Exception:
-                    log.exception("core_prompt_degraded event emission failed")
+                self._report_prompt_failure("assembly_fallback", exc)
             # Keep conventions even when the full prompt builder itself fails.
             from .prompts import _DEFAULT_CONVENTIONS
 

@@ -26,8 +26,9 @@ def _make_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Agent:
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True, exist_ok=True)
     (home / "memory").mkdir(parents=True, exist_ok=True)
+    (home / "memory" / "initial.md").touch()
     (home / "memory" / "INDEX.md").write_text(
-        "# Memory Index\n\n- initial", encoding="utf-8"
+        "# Memory Index\n\n- initial.md — first", encoding="utf-8"
     )
     _write_core(home, "<!-- desc: test -->\n# Test\n\nINITIAL CORE BODY\n")
     init_logger(home / "logs" / "events.jsonl", session_id="test")
@@ -468,7 +469,7 @@ async def test_build_agent_rebuilds_when_memory_index_changes(
 
     await agent._build_agent_if_needed()
     (agent._config.home / "memory" / "INDEX.md").write_text(
-        "# Memory Index\n\n- UPDATED INDEX ENTRY", encoding="utf-8"
+        "# Memory Index\n\n- initial.md — UPDATED INDEX ENTRY", encoding="utf-8"
     )
     await agent._build_agent_if_needed()
 
@@ -627,3 +628,29 @@ def test_real_graph_binds_only_the_mimir_system_prompt(tmp_path: Path) -> None:
         if isinstance(message, SystemMessage)
     ]
     assert system_prompts == [sentinel]
+
+
+@pytest.mark.parametrize("source", ["index file", "file name"])
+def test_a_damaged_index_does_not_cost_the_prompt_its_core_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    from mimir import index
+
+    monkeypatch.delenv("MIMIR_SYSTEM_PROMPT_OVERRIDE", raising=False)
+    agent = _make_agent(tmp_path, monkeypatch)
+    index_file = agent._config.home / "memory" / "INDEX.md"
+    notes = [index.IndexEntry("initial.md", "a real file", False)]
+    if source == "index file":
+        index_file.write_text(
+            "- nul\0.md — x\n" + index.render_memory_index(notes), encoding="utf-8",
+        )
+    else:
+        # Linux allows a name that is not UTF-8; not every file system does.
+        index_file.unlink()
+        notes.insert(0, index.IndexEntry("bad\udcff.md", "odd name", False))
+        monkeypatch.setattr(index, "_build_entries", lambda *_args: notes)
+
+    prompt = agent._build_system_prompt()
+
+    assert "INITIAL CORE BODY" in prompt
+    assert "- initial.md — a real file" in prompt.encode().decode()
