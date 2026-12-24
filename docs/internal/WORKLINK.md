@@ -1087,12 +1087,17 @@ content verbatim into acceptance criteria.
 
 ## 6. Mimir integrations
 
-- **Quota arbitration.** A backend whose `quota_pool` matches the
-  agent's own provider shares real quota. Autonomous dispatch (poller/tool) consults
-  `HomeostaticArbiter.should_fire(priority=<worklink priority>)` —
-  default `normal`, configurable — so worker launches shed under TIGHT
-  with everything else. Operator-invoked `mimir worklink run` always
-  proceeds.
+- **Quota arbitration.** A backend whose `quota_pool` matches the agent's own
+  provider shares real quota. `worklink_run` and `worklink_resume` check the
+  arbiter at the priority of the poller that fired (including overrides) or
+  the scheduled tick. The Worklink ready queue and GitHub activity/CI pollers
+  ship at `high`, which rides through TIGHT; BLOCKED sheds every priority.
+  The completion turn of a background shell job or `repo_test` keeps the priority of
+  the turn that started the job (for `repo_test` also after a restart). Every other
+  automated turn counts as `normal`, and so does every turn that an HTTP `/event`
+  call starts, whatever its trigger. Interactive turns (chat and editor sessions), the
+  completions of jobs that they started, and operator-invoked `mimir worklink run`
+  bypass the arbiter.
 - **Events.** Leaf and epic runs share `worklink_autonomous_refused`,
   `worklink_attempts_exhausted`, `worklink_claim_failed`, `worklink_claimed`,
   `worklink_transition`, and `worklink_run_failed`. Epic-only admission failures
@@ -1180,6 +1185,11 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
   GitHub poller revalidates the review before re-offering it. The `repo_test` completion
   turn wakes the poller on exit, regardless of the test outcome.
   Settled deliveries and reviews superseded by a new published head are not re-offered.
+- If the arbiter refuses a new remediation order, the turn gets its attempt back and the
+  protected triage queue parks the delivery until the arbiter allows the priority of the
+  poller that offers it. The GitHub poller then revalidates the PR and the feedback before
+  re-offering it. Time under pressure does not count toward the delivery's 24-hour expiry,
+  but a delegated handoff keeps its own deadline.
 - CI evidence passes one proof gate (`forge.observe_remediation_ci`):
   - Actions jobs are identified by every run attempt's own job inventory;
   - cancellation is read per attempt;
@@ -1206,6 +1216,7 @@ Red CI readmits a new generation, up to three; anything unproven waits for the p
 - A base that moves while the offer waits, or during the turn, does not stop the repair. Admission requires the live tip to descend from the offered one, derives the source again there and records that tip. A CI order records the base of its edit limit instead; Worklink merges the live tip before it builds. One exception: if the base moves while `pr_changes_requested_stale` reads its diff, that call is deferred and the attempt stays charged. A second call in the same turn uses the new base.
 - A head that moves while the offer waits ends that offer. The turn follows the PR to its new head for review only, or the event is dropped with a reason. Either way the offer is returned: it spends no attempt and is not a lost offer, and a later poll retires the delivery as `refused_stale`. A read that GitHub does not answer is repeated up to twice, after 1 and 3 seconds; failed tries and waits together may take 10 seconds. If GitHub still does not answer, the event keeps its old head and the attempt is charged. If GitHub answers again by the checkout before the turn, that checkout and `worklink_run` are refused because the head moved; if not, the turn ends before the model runs, with `github_unreachable`. A later poll that can read the PR retires that delivery too.
 - A turn that cannot verify the live base (unreadable or rewritten), in `worklink_run` or in the checkout of a CI repair, gets its attempt back and counts one refusal, up to three. After a refused `worklink_run`, the same turn can try again once the base can be read. After a refused checkout it cannot, because a turn gets one checkout: the delivery is offered again instead. Between turns, a poll that cannot read the base just asks again at the next poll, and a verified rewrite retires reviewer feedback.
+- A turn that resource pressure sheds gets its attempt back and counts nowhere, however often it asks. It keeps the delivery until it ends, so it can still settle it until the expiry that its offer had: with `no_job` or `attach_only`, or with `code_change` once pressure allows. After that turn, no poll offers the delivery or gives it up while pressure would shed it again. The 24-hour clock stands still under pressure, up to the next claimed offer: a poll that sees no pressure starts it again, also if it cannot offer the delivery, and a later poll under pressure stops it again. A parked request for changes ends as `refused_stale`, or its order is refused, once the same reviewer has approved the head or requested changes again, or the request was dismissed. The delivery keeps the base that its first offer proved for a requested change, so the repair does not depend on how long the head samples from around the review are kept.
 - After a rewrite that keeps the offered base, an admitted CI order continues while a review order is refused; a rewritten base makes `pr_changes_requested_stale` wait for the 24-hour expiry.
 - Reaching a limit, or the 24-hour expiry, ends the delivery with one operator-visible `pr_remediation_delivery_gave_up` event. Its `reason` is `attempt_limit`, `lost_offer_limit`, `base_refusal_limit` or `expired`.
 
@@ -1374,7 +1385,6 @@ defaults:
   backend: opencode
   compute_backend: local_subprocess  # the only built-in compute substrate (#832)
   timeout_s: 1800
-  priority: normal
   test_command: "uv run pytest -q"
   base_branch: main          # checkouts cut from + PRs target this branch
 
@@ -1955,7 +1965,6 @@ defaults:
   backend: opencode
   compute_backend: local_subprocess # the only built-in Worklink compute substrate (#832)
   timeout_s: 1800
-  priority: normal          # arbiter priority for autonomous dispatch (low|normal|high)
   max_concurrent: 2         # cap on concurrent autonomous claims (poller + tool); CLI uncapped
   reaper_ttl_s: 86400       # >= 2 * timeout_s; backend + gates heartbeat; lower values warn + clamp
   factory_resumable_retention_s: 86400 # >= reaper_ttl_s; grace since last durable factory observation
@@ -2130,8 +2139,8 @@ tool_pins:
 3. **Slice 2 — planner.** `mimir_cultivate/prompt_templates/decompose.md` +
    `chainlink-orchestrator` skill + executor template-refusal test.
 4. **Slice 3 — autonomy (#444, shipped).** Ready-queue poller
-   (`chainlink-orchestrator` skill `pollers.json`/`scripts/poller.py`, `priority: normal`
-   so the scheduler sheds it under TIGHT; dispatches detached `mimir worklink
+   (`chainlink-orchestrator` skill `pollers.json`/`scripts/poller.py`, `priority: high`
+   so the scheduler sheds it at BLOCKED; dispatches detached `mimir worklink
    run` up to `defaults.max_concurrent`, default 2), `worklink_run` core tool
    (arbiter-gated via `HomeostaticArbiter.should_fire` + cap; operator CLI
    bypasses both), and a TTL reaper scheduler callable (`worklink-reaper`,

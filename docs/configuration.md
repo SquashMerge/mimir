@@ -1216,7 +1216,6 @@ bypass that gate; the default Python suite remains required.
 |---|---|---|---|---|
 | `defaults.backend` | backend name | `opencode` | Selects the tool backend when no route or category override matches. | `backend: opencode` |
 | `defaults.timeout_s` | int | `1800` | Maximum seconds allowed for the backend/compute run. | `timeout_s: 3600` |
-| `defaults.priority` | str | `normal` | Priority supplied to the autonomous arbiter. | `priority: low` |
 | `defaults.test_command` | command string | `uv run pytest -q` | Command Worklink uses for observed test evidence. Granting the typed `repo_test` capability lets a remediation turn run this same configured command, shell-free, in its authorized PR checkout lease. | `test_command: "/usr/bin/npm test"` |
 | `defaults.gate_rerun_max_failures` | nonnegative int | `10` | Maximum failed pytest node IDs eligible for one serial rerun per gate observation; `0` disables reruns. Above the bound, unsupported commands, collection errors, or incomplete rerun reports retain the failed gate. A complete rerun separates `flaky_tests` from persistent `failed_tests` and emits `worklink_gate_flaky_tests`. Both pre-commit and post-commit gate observations retain their evidence. | `gate_rerun_max_failures: 10` |
 | `defaults.backend_by_category` | mapping | `{}` | Selects a backend by tool category after no route matches. | `backend_by_category: {coding-cli: opencode}` |
@@ -1232,6 +1231,14 @@ bypass that gate; the default Python suite remains required.
 | `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_review_retries: 3` |
 | `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_claim_attempts: 5` |
 | `defaults.tiered_review` | mapping | framework defaults | Compatibility-only parsed review classifier; its child keys are described below. | `tiered_review: {multi_vote_reviewer_count: 5}` |
+
+Worklink dispatch from a poller or scheduled tick uses that trigger's priority.
+`worklink-ready-queue`, `github-activity`, and `github-ci-watch` ship at `high`.
+Use `pollers-overrides.yaml` to retune them, or `scheduler.yaml` to set a tick's
+priority. A turn that continues after a background job keeps the priority of the
+turn that started the job. A turn started by an HTTP `/event` call counts as
+`normal`. Interactive turns (chat and editor sessions) and the operator CLI bypass
+quota arbitration.
 
 `defaults.trusted_test_retries` is **retired**, not an operator setting in
 0.15.1. It belonged to the removed distributed trusted-test runner. A value in

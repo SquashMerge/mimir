@@ -251,9 +251,10 @@ def _save_state(persist_dir: Path, state: dict) -> None:
 def _event_to_stash(event: AgentEvent) -> dict[str, Any]:
     """Return a JSON-native event payload without stringifying IFC sets."""
     payload = asdict(replace(event, continuation_auth_context=None))
-    # Authority is never persisted in the poller-writable recovery file. The
-    # live scheduler reattaches its immutable manifest grant on re-enqueue.
+    # Authority and priority are never persisted in the poller-writable recovery
+    # file. The live scheduler attaches its own of both on re-enqueue.
     payload.pop("service_authority", None)
+    payload.pop("autonomous_priority", None)
     labels = event.ifc_labels
     if isinstance(labels, InformationFlowLabels):
         payload["ifc_labels"] = {
@@ -402,6 +403,7 @@ def _event_from_stash(d: Any) -> AgentEvent | None:
         payload = dict(d)
         payload.pop("audience_provider", None)
         payload.pop("owner_attestation", None)
+        payload.pop("autonomous_priority", None)
         payload["continuation_auth_context"] = None
         raw_labels = payload.get("ifc_labels")
         if isinstance(raw_labels, dict):

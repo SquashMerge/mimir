@@ -4,6 +4,7 @@
       "name": "github-ci-watch",
       "command": "python3 scripts/poller.py",
       "cron": "*/15 * * * *",
+      "priority": "high",
       "authority": {
         "profile": "github",
         "tier": "code-execution",

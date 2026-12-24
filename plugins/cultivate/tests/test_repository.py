@@ -8936,6 +8936,7 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
     ))
     queue_turn = _ifc_turn(auth)
     queue_turn.turn_id = "queue-A"
+    queue_turn.autonomous_priority = "high"
     turn_token = set_current_turn(queue_turn)
     try:
         with pytest.raises(repository.ToolPolicyRefusal, match="test_suite_unavailable"):
@@ -9000,6 +9001,7 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
         await job.task
     assert job.record["result"]["evidence"] is True, json.dumps(job.record["result"])
     event = owner._dispatcher.enqueue.call_args.args[0]
+    assert event.autonomous_priority == "high"
     # Like the model, recover the target from the queued follow-up, not extra,
     # turn history, channel state, or the test's remembered scope.
     content = json.loads(event.content.split("\n\n", 1)[1])

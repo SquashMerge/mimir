@@ -138,7 +138,6 @@ class TieredReviewConfig:
 class WorklinkDefaults:
     backend: str = "opencode"
     timeout_s: int = 1800
-    priority: str = "normal"
     test_command: str = "uv run pytest -q"
     gate_rerun_max_failures: int = 10
     max_ci_repair_rounds: int = 3
@@ -282,6 +281,7 @@ class WorklinkConfig:
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     operator_overrides: Mapping[str, Any] = field(default_factory=dict)
     factory_profiles: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    sets_retired_priority: bool = False
 
     @property
     def project_tool_env(self) -> dict[str, str]:
@@ -368,7 +368,6 @@ class WorklinkConfig:
         defaults = WorklinkDefaults(
             backend=backend_name,
             timeout_s=timeout_s,
-            priority=str(defaults_data.get("priority", default_values.priority)),
             test_command=str(
                 defaults_data.get("test_command", default_values.test_command)
             ),
@@ -497,6 +496,7 @@ class WorklinkConfig:
             publication=publication,
             tracker=tracker,
             factory_profiles=factory_profiles,
+            sets_retired_priority="priority" in defaults_data,
         )
         validate_test_env(opencode_settings.get("test_env", {}), config.project_tool_env)
         return config

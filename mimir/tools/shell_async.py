@@ -387,6 +387,7 @@ async def _spawn_shell_job(
         if ctx is not None and getattr(ctx, "turn_id", None) and ctx.channel_id == channel_id:
             spawn_kwargs["starting_turn_id"] = ctx.turn_id
             spawn_kwargs["completion_chain_id"] = getattr(ctx, "completion_chain_id", None) or ctx.turn_id
+            spawn_kwargs["autonomous_priority"] = getattr(ctx, "autonomous_priority", None)
             spawn_kwargs["ifc_labels"] = (
                 auth_context.ifc_state.current(auth_context.ifc_labels)
                 if auth_context is not None else getattr(ctx, "ifc_labels", None)

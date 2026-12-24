@@ -10,6 +10,8 @@ ready-queue poller's discovery/dispatch (cap-respecting, detached).
 from __future__ import annotations
 
 import ast
+import asyncio
+from contextlib import contextmanager
 from dataclasses import replace
 import importlib.util
 import inspect
@@ -25,6 +27,7 @@ from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Sequence
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -61,7 +64,12 @@ from mimir_cultivate.worklink.dispatch_failures import (
     resolve_failure_if_current,
     save_failure_state,
 )
-from mimir.pollers import _write_delivery_receipt
+from mimir._context import reset_current_turn, set_current_turn
+from mimir.billing import Severity
+from mimir.budget import HomeostaticArbiter, SeverityAssessment
+from mimir.models import TurnContext
+from mimir.pollers import PollerConfig, _write_delivery_receipt, discover_pollers, run_poller
+from mimir.rate_limits import RateLimitStore
 
 
 def cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -2204,15 +2212,16 @@ def _write_worklink_yaml(
     home: Path,
     *,
     max_concurrent: int = 2,
-    priority: str = "normal",
+    priority: str | None = None,
     timeout_s: int = 1800,
     reaper_ttl_s: int = 86400,
     factory_resumable_retention_s: int = 86400,
 ) -> None:
     home.mkdir(parents=True, exist_ok=True)
+    priority_line = f"  priority: {priority}\n" if priority is not None else ""
     (home / "worklink.yaml").write_text(
         "defaults:\n"
-        f"  priority: {priority}\n"
+        f"{priority_line}"
         f"  max_concurrent: {max_concurrent}\n"
         f"  timeout_s: {timeout_s}\n"
         f"  reaper_ttl_s: {reaper_ttl_s}\n"
@@ -2258,10 +2267,49 @@ def test_worklink_repo_accepts_backcompat_alias(
     assert autonomy.worklink_repo() == str(tmp_path)
 
 
-def test_worklink_priority_from_config(tmp_path: Path) -> None:
-    _write_worklink_yaml(tmp_path, priority="high")
-    assert autonomy.worklink_priority(tmp_path) == "high"
+async def test_legacy_worklink_priority_is_ignored_and_warns_only_at_startup(tmp_path: Path, caplog) -> None:
+    from mimir_cultivate.server import validate_worklink
 
+    _write_worklink_yaml(tmp_path, priority="high")
+    config = WorklinkConfig.load(tmp_path / "worklink.yaml")
+    assert not hasattr(config.defaults, "priority")
+    # Each poll of the ready queue is a new process that loads this file.
+    assert not caplog.records
+    log_event = AsyncMock()
+    await validate_worklink(tmp_path, log_event)
+    [notice] = [record.message for record in caplog.records]
+    assert "defaults.priority is ignored" in notice
+    assert "pollers-overrides.yaml" in notice and "scheduler.yaml" in notice
+    log_event.assert_not_awaited()  # The configuration is valid.
+    caplog.clear()
+    _write_worklink_yaml(tmp_path)
+    await validate_worklink(tmp_path, log_event)
+    assert not caplog.records
+
+
+def test_worklink_shipped_poller_priorities_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir.plugins.manager import load_plugins
+    from mimir.plugins.skills import install_skill, skills_for_candidates
+
+    names = {"worklink-ready-queue", "github-activity", "github-ci-watch"}
+    policy = load_plugins(enable="cultivate").policy
+    monkeypatch.setenv("WORKLINK_REPO", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    for skill in skills_for_candidates(policy.selected_plugin_candidates):
+        if skill.name in {"github-poller", "github-ci-watch"}:
+            install_skill(tmp_path, skill)
+    skills = tmp_path / "skills"
+    overrides = tmp_path / "pollers-overrides.yaml"
+
+    def priorities():
+        return {poller.name: poller.priority for poller in
+                discover_pollers(skills, policy=policy, overrides_path=overrides) if poller.name in names}
+
+    assert priorities() == dict.fromkeys(names, "high")
+    overrides.write_text(json.dumps({name: {"priority": "normal"} for name in names}), encoding="utf-8")
+    assert priorities() == dict.fromkeys(names, "normal")
 
 
 def test_prune_stale_attempt_checkouts_for_home_uses_worklink_repo_env(
@@ -3409,6 +3457,17 @@ class _FakeArbiter:
         return _FakeDecision(self._fire, priority=priority)
 
 
+@contextmanager
+def _worklink_turn(trigger, priority=None):
+    token = set_current_turn(TurnContext(
+        "test-turn", "channel", trigger, "channel", 0, autonomous_priority=priority,
+    ))
+    try:
+        yield
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.fixture
 def _tool_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if not cultivate_selected():
@@ -3462,7 +3521,7 @@ from mimir_cultivate.worklink import orchestrator
 original = orchestrator.run_worklink
 result = pytest.main([
     "-q", "-o", "addopts=", "--basetemp", sys.argv[1],
-    "tests/test_worklink_autonomy.py::test_worklink_run_sheds_under_tight",
+    "tests/test_worklink_autonomy.py::test_worklink_run_interactive_bypasses_pressure",
     "tests/test_worklink_orchestrator.py::test_interrupted_claim_is_reapable",
 ])
 from mimir_cultivate import commands
@@ -3485,14 +3544,212 @@ raise SystemExit(result)
 
 
 @pytest.mark.asyncio
-async def test_worklink_run_sheds_under_tight(_tool_env) -> None:
-    registry, dispatched, _repo, provider_autonomy, provider_orchestrator = _tool_env
-    arbiter = _FakeArbiter(fire=False)  # severity TIGHT → should_fire False
+@pytest.mark.parametrize(("priority", "legacy_priority", "severity", "should_launch"), [
+    ("high", "normal", Severity.TIGHT, True),
+    ("normal", "high", Severity.TIGHT, False),
+    ("high", "high", Severity.BLOCKED, False),
+])
+async def test_worklink_run_uses_poller_priority(
+    _tool_env, monkeypatch, priority, legacy_priority, severity, should_launch,
+) -> None:
+    from mimir import event_logger
+
+    registry, dispatched, repo, *_ = _tool_env
+    _write_worklink_yaml(repo.parent, priority=legacy_priority)
+    home = repo.parent
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(home / "events.jsonl", "priority"))
+    arbiter = HomeostaticArbiter(home, RateLimitStore(home / "rate_limits.json"), home / "turns.jsonl")
+    arbiter.assess = lambda **_: SeverityAssessment(severity, "test quota")
     registry.set_arbiter(arbiter)
-    out = await registry.worklink_run.ainvoke({"issue_id": 443})
-    assert "shed" in out and "TIGHT" in out
-    assert dispatched == []          # provably no launch under TIGHT
-    assert arbiter.calls == ["normal"]
+    events = []
+
+    async def enqueue(event):
+        events.append(event)
+        return True
+
+    await run_poller(PollerConfig(
+        name="worklink-priority-test", command="""echo '{"prompt": "ready"}'""",
+        cron="* * * * *", skill_dir=home, env={}, priority=priority,
+    ), enqueue=enqueue, home=home)
+    [event] = events
+    assert event.autonomous_priority == priority
+    with _worklink_turn(event.trigger, event.autonomous_priority):
+        out = await registry.worklink_run.ainvoke({"issue_id": 443})
+    if should_launch:
+        assert "completed" in out
+        assert [d["issue_id"] for d in dispatched] == [443]
+    else:
+        assert f"shed: resource pressure {severity.name} (priority={priority})" in out
+        assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_worklink_run_interactive_bypasses_pressure(_tool_env) -> None:
+    registry, dispatched, *_ = _tool_env
+    arbiter = _FakeArbiter(fire=False)
+    registry.set_arbiter(arbiter)
+    with _worklink_turn("user_message"):
+        out = await registry.worklink_run.ainvoke({"issue_id": 443})
+    assert "completed" in out
+    assert [d["issue_id"] for d in dispatched] == [443]
+    assert arbiter.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion", ["shell_job_complete", "repo_test_complete"])
+@pytest.mark.parametrize(("starter", "priority", "severity", "asked", "launched"), [
+    ("poller", "high", Severity.BLOCKED, "high", False),
+    ("poller", "high", Severity.TIGHT, "high", True),
+    ("scheduled_tick", "low", Severity.ELEVATED, "low", False),
+    ("poller", None, Severity.TIGHT, "normal", False),
+    ("scheduled_tick", None, Severity.TIGHT, "normal", False),
+    ("upgrade", None, Severity.TIGHT, "normal", False),
+    ("user_message", None, Severity.BLOCKED, None, True),
+    ("http_event", None, Severity.TIGHT, "normal", False),
+])
+async def test_worklink_run_gates_completion_turns_as_their_starter(
+    _tool_env, tmp_path, monkeypatch, completion, starter, priority, severity, asked, launched,
+) -> None:
+    """The turn that starts a job, the turn of its completion, and the completion of the job that one starts."""
+    from mimir._context import get_current_turn
+    from mimir.billing import priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.models import AgentEvent, InformationFlowLabels
+    from mimir.repo_test_jobs import RepoTestJobRegistry
+    from mimir.shell_jobs import ShellJobRegistry
+    from mimir.tools import shell_async
+    from tests.test_agent import _FakeAgent, _build_agent
+
+    registry, dispatched, *_ = _tool_env
+    calls: list[str] = []
+
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, severity), "test quota", severity, priority)
+
+    registry.set_arbiter(SimpleNamespace(should_fire=should_fire))
+    turns: list[tuple[str, str]] = []
+
+    class Model(_FakeAgent):
+        async def astream(self, state, **kwargs):
+            turn = get_current_turn()
+            turns.append((turn.trigger, await registry.worklink_run.ainvoke({"issue_id": 443})))
+            if len(turns) < 3:
+                await start_job(turn)
+            async for chunk in super().astream(state, **kwargs):
+                yield chunk
+
+    async def start_job(turn):
+        if completion == "shell_job_complete":
+            out = await shell_async._spawn_shell_job("true", runtime=SimpleNamespace(context=turn.auth_context))
+            assert out.startswith("Spawned job"), out
+        else:
+            test_jobs.enqueue(
+                repository="o/r", pull_request=7, head_sha="a" * 40, suite="focused", selectors=(),
+                channel_id=turn.channel_id, starting_turn_id=turn.turn_id, auth=turn.auth_context,
+                labels=InformationFlowLabels(), run=AsyncMock(return_value={"ok": True}),
+                autonomous_priority=turn.autonomous_priority,
+            )
+
+    agent = _build_agent(tmp_path, fake_agent=Model([]))
+    queue: asyncio.Queue[AgentEvent] = asyncio.Queue()
+
+    async def enqueue(event):
+        await queue.put(event)
+        return True
+
+    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=lambda _: [])
+    agent._shell_completion_batch_seconds = 0
+    agent._shell_jobs = ShellJobRegistry(tmp_path / "shell-jobs")
+    monkeypatch.setattr(shell_async, "_REGISTRY", agent._shell_jobs)
+    monkeypatch.setattr(shell_async, "_ON_COMPLETE", agent._handle_shell_job_complete)
+    test_jobs = RepoTestJobRegistry(tmp_path / "test-jobs", agent._on_repo_test_complete)
+
+    if starter == "http_event":
+        starter = "user_message"
+        event = await _http_event(starter)
+    else:
+        event = AgentEvent(
+            trigger=starter, channel_id="channel", content="start", author="operator", autonomous_priority=priority,
+        )
+    await agent.run_turn(event)
+    for _ in range(2):
+        await agent.run_turn(await asyncio.wait_for(queue.get(), 30))
+    assert [trigger for trigger, _ in turns] == [starter, completion, completion]
+    assert calls == ([] if asked is None else [asked] * 3)
+    for _, out in turns:
+        assert ("completed" if launched else f"shed: resource pressure {severity.name} (priority={asked})") in out
+    assert len(dispatched) == (3 if launched else 0)
+
+
+async def _http_event(trigger):
+    from aiohttp.test_utils import TestClient, TestServer
+    from tests.test_server import _event_app_authed
+
+    app, dispatcher = _event_app_authed(SimpleNamespace(canonical="operator", display_name=None), is_admin=True)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post("/event", json={"channel_id": "channel", "content": "start", "trigger": trigger})
+        assert response.status == 200
+    return dispatcher.enqueue.call_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", [Severity.TIGHT, Severity.BLOCKED])
+@pytest.mark.parametrize(("source", "trigger", "gated"), [
+    ("http", "user_message", True),
+    ("http", "shell_job_complete", True),
+    ("http", "repo_test_complete", True),
+    ("slack", "user_message", False),
+    ("discord", "user_message", False),
+    ("web", "user_message", False),
+    ("acp", "user_message", False),
+])
+async def test_worklink_run_gates_http_events_but_not_people(_tool_env, tmp_path, source, trigger, gated, severity) -> None:
+    from mimir.billing import priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.models import AgentEvent
+    from tests.test_agent import _FakeAgent, _build_agent
+
+    registry, dispatched, *_ = _tool_env
+    calls: list[str] = []
+    results: list[str] = []
+
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, severity), "test quota", severity, priority)
+
+    registry.set_arbiter(SimpleNamespace(should_fire=should_fire))
+
+    class Model(_FakeAgent):
+        async def astream(self, state, **kwargs):
+            results.append(await registry.worklink_run.ainvoke({"issue_id": 443}))
+            async for chunk in super().astream(state, **kwargs):
+                yield chunk
+
+    # No bridge serves the channel, as in an editor session.
+    event = await _http_event(trigger) if source == "http" else AgentEvent(
+        trigger=trigger, channel_id="channel", content="start", author="operator", source=source,
+        extra={"channel_visibility": "private", "bridge_instance": source},
+    )
+    await _build_agent(tmp_path, fake_agent=Model([])).run_turn(event)
+    [result] = results
+    assert calls == (["normal"] if gated else [])
+    assert (f"shed: resource pressure {severity.name} (priority=normal)" if gated else "completed") in result
+    assert len(dispatched) == (0 if gated else 1)
+
+
+@pytest.mark.asyncio
+async def test_worklink_run_dispatches_when_the_pressure_check_fails(_tool_env) -> None:
+    registry, dispatched, *_ = _tool_env
+
+    def fail(**_):
+        raise OSError("quota state is unavailable")
+
+    registry.set_arbiter(SimpleNamespace(should_fire=fail))
+    with _worklink_turn("poller", "normal"):
+        out = await registry.worklink_run.ainvoke({"issue_id": 443})
+    assert "completed" in out
+    assert [d["issue_id"] for d in dispatched] == [443]
 
 
 @pytest.mark.asyncio
@@ -3528,9 +3785,8 @@ async def test_worklink_run_arbiter_gate_does_not_block_loop(_tool_env) -> None:
                 finished.set()
 
     registry.set_arbiter(SlowArbiter())
-    run_task = asyncio.create_task(
-        registry.worklink_run.ainvoke({"issue_id": 443})
-    )
+    with _worklink_turn("scheduled_tick", "normal"):
+        run_task = asyncio.create_task(registry.worklink_run.ainvoke({"issue_id": 443}))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         # The loop itself releases the worker only after proving progress.
