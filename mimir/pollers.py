@@ -4830,6 +4830,14 @@ async def run_poller(
             await acknowledge_producer(producer_keys)
             continue
         batch = retained
+        if remediation_receipt is not None and batch[0]["review_binding"].feedback_id is not None:
+            # A repair is deduplicated by its own ledger. The poller script still
+            # has to see that a turn about this feedback is queued or running, so
+            # this record names the one delivery and never counts as a repeat.
+            binding = batch[0]["review_binding"]
+            fingerprints[pr_triage_presentation_source(
+                binding.head.repo, binding.head.number, binding.event_type, binding.feedback_id,
+            )] = hashlib.sha256(remediation_receipt[1].encode()).hexdigest()
         review_bindings = tuple(item["review_binding"] for item in batch if "review_binding" in item)
         review_presentations = [item["review_presentation"] for item in batch if "review_presentation" in item]
 
@@ -4919,7 +4927,7 @@ async def run_poller(
         delivery_event = dataclasses.replace(event, repo_pr_action_scope=review_bindings) if review_bindings else event
         dispatch = (
             delivery_event, enqueued_at, batch_idx,
-            remediation_receipt, producer_keys, fingerprints, len(fingerprints) == len(batch),
+            remediation_receipt, producer_keys, fingerprints, review_only_batch and len(fingerprints) == len(batch),
             start_offer,
         )
         if recheck_count == len(batch):

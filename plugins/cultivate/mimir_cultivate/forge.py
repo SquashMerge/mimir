@@ -19,7 +19,8 @@ from mimir.models import NormalizedPullRequestSnapshot
 from .policy import RepoPRActionScope
 from .review_checks import (
     ApprovalDecision, LocalVerifyAttestation, StarvedCIReview,
-    approval_blocker, approval_decision, local_verify_qualifier,
+    approval_blocker, approval_decision, ci_pending_review_guidance, ci_pending_review_marker,
+    local_verify_qualifier,
 )
 
 if TYPE_CHECKING:
@@ -4654,10 +4655,22 @@ def bind_remediation_review(
                     ' No live Worklink job owns this PR; use decision "code_change" '
                     "if settling a candidate that needs code changes."
                 )
+    ci_guidance = ""
+    if kind in GITHUB_PR_FEEDBACK_TYPES and head.pr_author.casefold() != recipient:
+        # A review from this turn settles the head. Without the marker nothing
+        # asks for the verdict once CI completes.
+        ci_guidance = ci_pending_review_guidance(
+            ci_pending_review_marker(repo, number, head.head_sha, recipient)
+        ) + (
+            " If your latest review of this head is COMMENTED and you now have a finding or a "
+            "question, submit a new review without that line. If that review lacks the line, all "
+            "your findings and questions on this head are settled, and CI alone prevents approval, "
+            "submit a new review with it. A reply alone neither stops nor starts the approval."
+        )
     return binding, (
         f"Review-only triage for {repo}#{number} at {head.head_sha}. "
         f"Start with `repo_checkout` before scoped PR reads. {goal} "
-        f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{feedback_text}"
+        f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{ci_guidance}{feedback_text}"
     )
 
 

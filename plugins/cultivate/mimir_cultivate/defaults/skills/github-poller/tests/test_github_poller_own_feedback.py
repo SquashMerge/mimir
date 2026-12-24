@@ -994,6 +994,90 @@ async def test_review_only_repeat_is_suppressed_across_fires(review_only_changes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repairs", [False, True], ids=["review-only", "repair-candidate"])
+@pytest.mark.parametrize(("kind", "check"), [
+    ("issue_comment", "_check_issue_comments"),
+    ("pr_review_comment", "_check_pr_review_comments"),
+    ("pr_review", "_check_pr_reviews"),
+])
+async def test_feedback_turn_gets_the_ci_marker_and_holds_the_followup(
+    fork_review, monkeypatch, capsys, kind, check, repairs,
+):
+    """Follow the script's own output into the turn, and the turn's record back to the script."""
+    from mimir import event_logger
+
+    api = fork_review
+    if repairs:  # Worklink works on this repository, so feedback can become a repair.
+        monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    log = event_logger.EventLogger(api.home / "logs" / "events.jsonl", "test")
+    monkeypatch.setattr(event_logger, "_logger", log)
+    monkeypatch.setattr(poller, "STATE_DIR", api.persist)
+    api.collaborators.add("teammate")
+    api.pr["user"]["login"] = "teammate"
+    api.pr["head"]["repo"]["full_name"] = REPO
+    await api.fire()
+    api.now += 10
+    _, endpoint = api.feedback(kind)
+    record = api.records[endpoint]
+
+    def read(url, token, **_):
+        if url.startswith(f"repos/{REPO}/pulls?"):
+            return [api.pr]
+        if url == f"repos/{REPO}/pulls/372":
+            return api.pr
+        if url == f"repos/{REPO}/issues/372":
+            return {"number": 372, "state": "open", "pull_request": {"url": PR_URL}}
+        if "/comments?" in url or kind == "pr_review" and url.startswith(f"repos/{REPO}/pulls/372/reviews"):
+            return [record]
+        assert url.startswith(f"repos/{REPO}/pulls/372/reviews"), url
+        return []
+
+    monkeypatch.setattr(poller, "_gh_api", read)
+    monkeypatch.setattr(poller, "_github_author_is_trusted", lambda *args: True)
+    monkeypatch.setattr(poller, "_github_api_attestation", lambda endpoint, token, **_: api.http(endpoint, token))
+    heads = {}
+    since = api.stamp(api.start - 3600)
+    assert getattr(poller, check)(REPO, since, api.config.env["GITHUB_TOKEN"], BOT, review_heads=heads) == 1
+    line, = capsys.readouterr().out.splitlines()
+    event, _ = await api.fire(program=f"print({line!r})", expected=1)
+
+    [binding] = event.repo_pr_action_scope
+    assert (binding.candidate_id is not None) is repairs
+    head = api.pr["head"]["sha"]
+    marker = poller.ci_pending_review_marker(REPO, 372, head, BOT)
+    instruction, quoted = event.content.split(" A reply alone neither stops nor starts the approval.")
+    assert (
+        f"If CI alone prevents approval and you submit COMMENTED, put {marker} on its own line in the "
+        "review body. Do not include it for unresolved code findings or questions. If your latest "
+        "review of this head is COMMENTED and you now have a finding or a question, submit a new "
+        "review without that line. If that review lacks the line, all your findings and questions on "
+        "this head are settled, and CI alone prevents approval, submit a new review with it."
+    ) in instruction
+    assert record["body"] in quoted and record["body"] not in instruction
+
+    assert list(heads) == [f"372:{head}"]
+    entry = heads[f"372:{head}"]
+    later = datetime.now(timezone.utc) + 2 * poller.REVIEW_ENQUEUE_GRACE
+    assert poller._feedback_has_pending_turn(entry, later)
+    log.log_durable_sync("turn_completed", channel_id=event.channel_id, source_id=event.source_id)
+    assert not poller._feedback_has_pending_turn(entry, later)
+
+
+@pytest.mark.asyncio
+async def test_handed_over_pr_gets_the_ci_marker_and_own_pr_does_not(fork_review):
+    api = fork_review
+    await api.fire()
+    api.now += 10
+    handed_over, _ = await api.fire(api.feedback(tag=True)[0])
+    assert poller.ci_pending_review_marker(REPO, 372, api.pr["head"]["sha"], BOT) in handed_over.content
+
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    own, _ = await api.fire(api.feedback(event_id=102)[0])
+    assert "Review-only triage" in own.content and "ci-pending:" not in own.content
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("marker", [True, False], ids=["unclean", "clean"])
 async def test_review_only_turn_lost_in_restart_is_presented_again(review_only_changes, marker):
     from mimir import event_logger
@@ -5189,6 +5273,19 @@ async def test_pr_remediation_shed_change_request_ends_when_its_reviewer_moved_o
     else:
         assert result.status == "error" and "no longer current" in result.content
         assert not read_pr_ledger(api.home)["deliveries"]
+
+
+@pytest.mark.asyncio
+async def test_repair_offer_for_a_change_request_is_not_recorded_as_presented(fork_review, monkeypatch):
+    """The script would take the record for a review-only turn that the dismissal has to follow up."""
+    from mimir import pollers as framework
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_changes_requested_stale", (api.alternate,))
+    event, _ = await api.fire(hint, expected=1)
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is not None
+    assert framework.read_pr_triage_presentations(api.persist) == {}
 
 
 @pytest.mark.asyncio
