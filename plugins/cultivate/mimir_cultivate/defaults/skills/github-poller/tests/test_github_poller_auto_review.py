@@ -1069,6 +1069,18 @@ def test_lost_feedback_turn_holds_reviews_back_for_two_hours(monkeypatch, tmp_pa
     assert event["event_type"] == waiting
 
 
+@pytest.mark.parametrize("queued", ["2026-10-27T19:45:00+00:00", "unknown"], ids=["newer", "unknown-time"])
+def test_lost_feedback_turn_does_not_hide_one_that_may_still_run(monkeypatch, tmp_path, capsys, queued):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    review = _ci_pending_review(tick)
+    feedback, = tick(75, kind="issue_comment", item=_later_comment(), reviews=[review], **CI_PENDING)
+    _write_recovery(tmp_path, entries=[
+        _recovery_entry(feedback, enqueued_at="2026-10-27T15:30:00+00:00"),
+        _recovery_entry(feedback, enqueued_at=queued),
+    ])
+    assert tick(90, reviews=[review], **CI_GREEN) == []
+
+
 def test_review_of_a_draft_keeps_the_ci_followup_once_ready(monkeypatch, tmp_path, capsys):
     pr = {**_pr(), "draft": True}
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
