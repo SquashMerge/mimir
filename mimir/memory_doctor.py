@@ -348,7 +348,7 @@ def _check_memory_index(home: Path, findings: list[DoctorFinding]) -> DoctorSect
             "memory/INDEX.md is missing.",
             "Let the normal index flush regenerate it.",
         ))
-    in_prompt, left_out = limit_memory_index(rendered, home / "memory")
+    in_prompt, left_out, _ = limit_memory_index(rendered, home / "memory")
     if left_out:
         findings.append(_finding(
             "index", "prompt-cut", "warning", _rel(home, index_path),

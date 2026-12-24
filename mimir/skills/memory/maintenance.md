@@ -49,3 +49,7 @@ The file lists everything, but the system prompt shows at most 30 KB of it. If
 the prompt says that entries of a folder other than `channels/`,
 `learnings-inbox/` or `learnings-pending/` are not listed, merge or retire old
 notes there. `mimir memory doctor` reports how many are left out.
+
+"Damaged or outdated entries" name no file. `rebuild_index` removes them, and so
+does the rebuild at end-of-turn. If the count stays, a file name contains a
+control character: rename that file. Don't retire notes because of this count.
