@@ -780,7 +780,7 @@ def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tm
 
 @pytest.mark.parametrize("case", [
     "not-opted-in", "wrong-head", "wrong-reviewer", "wrong-verdict", "no-ci-marker",
-    "no-queue-age-refusal", "job-started", "check-on-other-head", "inflight", "new-request",
+    "no-queue-age-refusal", "job-started", "check-on-other-head", "inflight", "feedback-inflight", "new-request",
     "untrusted-author-with-assignment",
 ])
 def test_starved_ci_reoffer_requires_exact_head_bot_refusal(monkeypatch, tmp_path, capsys, case):
@@ -813,9 +813,10 @@ def test_starved_ci_reoffer_requires_exact_head_bot_refusal(monkeypatch, tmp_pat
         "no-queue-age-refusal": {"body": f"CI exception requires a passing local verify attestation\n{marker}"},
     }
     review.update(changes.get(case, {}))
-    if case == "inflight":
+    if case in ("inflight", "feedback-inflight"):
+        event_type = "pr_review_requested" if case == "inflight" else "issue_comment"
         _write_recovery(tmp_path, entries=[_recovery_entry({
-            "event_type": "pr_review_requested", "repo": REPO, "number": 42, "head_sha": "new",
+            "event_type": event_type, "repo": REPO, "number": 42, "head_sha": "new",
         })])
     events = tick(
         120, check_state="in_progress" if case == "job-started" else "queued",
@@ -894,6 +895,8 @@ def _activity(kind, body):
 
 
 FEEDBACK_KINDS = ["issue_comment", "pr_review_comment", "pr_review"]
+CI_PENDING = dict(check_state=None, status_state="pending")
+CI_GREEN = dict(check_state=None, status_state="success")
 
 
 @pytest.mark.parametrize(("outcome", "verdict"), [
@@ -902,15 +905,16 @@ FEEDBACK_KINDS = ["issue_comment", "pr_review_comment", "pr_review"]
 @pytest.mark.parametrize("kind", FEEDBACK_KINDS)
 def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, kind, outcome, verdict):
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
-    pending = dict(check_state=None, status_state="pending")
     # The feedback is handled at once, although the ordinary review still waits.
-    feedback, = tick(kind=kind, item=_activity(kind, "No blocking findings"), **pending)
+    feedback, = tick(kind=kind, item=_activity(kind, "No blocking findings"), **CI_PENDING)
     assert feedback["event_type"] == kind
     marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
-    assert marker in feedback["prompt"]
+    # The instruction comes before the quoted text.
+    assert -1 < feedback["prompt"].find(marker) < feedback["prompt"].find("No blocking findings")
+    assert "submit a new review without it" in feedback["prompt"]
 
     review = _submitted(at="2026-10-27T18:36:00Z", body=f"No findings.\n{marker}")
-    assert tick(15, reviews=[review], **pending) == []
+    assert tick(15, reviews=[review], **CI_PENDING) == []
     completed = dict(check_state=None, status_state=outcome, reviews=[review])
     followup, = tick(30, **completed)
     assert followup["event_type"] == "pr_checks_completed"
@@ -919,37 +923,109 @@ def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, ca
     assert tick(120, **completed) == []
 
 
+def _ci_pending_review(tick, **kwargs):
+    """The ordinary review ran before CI was done and is waiting for it."""
+    assert tick(**CI_PENDING, **kwargs) == []
+    initial, = tick(60, **CI_PENDING, **kwargs)
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in initial["prompt"]
+    return _submitted(at="2026-10-27T19:31:00Z", body=marker)
+
+
+def _later_comment(kind="issue_comment"):
+    return {**_activity(kind, "Please look at this as well"), "created_at": "2026-10-27T19:40:00Z"}
+
+
 @pytest.mark.parametrize("ci_only", [True, False], ids=["ci-only", "open-question"])
 def test_feedback_after_a_ci_pending_review_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, ci_only):
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
-    pending = dict(check_state=None, status_state="pending")
-    comment = _activity("issue_comment", "Please look at this as well")
-    comment["created_at"] = "2026-10-27T19:40:00Z"
-    assert tick(**pending) == []
-    initial, = tick(60, **pending)
-    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
-    assert marker in initial["prompt"]
-    reviews = [_submitted(at="2026-10-27T19:31:00Z", body=marker)]
-    feedback, = tick(75, kind="issue_comment", item=comment, reviews=reviews, **pending)
+    first = _ci_pending_review(tick)
+    feedback, = tick(75, kind="issue_comment", item=_later_comment(), reviews=[first], **CI_PENDING)
     assert feedback["event_type"] == "issue_comment"
-    assert marker in feedback["prompt"]
+    assert first["body"] in feedback["prompt"]
 
     # The latest review decides: a question must not look like a CI-only hold.
-    reviews.append(_submitted(at="2026-10-27T19:46:00Z", body=marker if ci_only else "Why is this needed?"))
-    events = tick(90, check_state=None, status_state="success", reviews=reviews)
+    latest = _submitted(at="2026-10-27T19:46:00Z", body=first["body"] if ci_only else "Why is this needed?")
+    events = tick(90, reviews=[first, latest], **CI_GREEN)
     assert [event["event_type"] for event in events] == (["pr_checks_completed"] if ci_only else [])
+
+
+@pytest.mark.parametrize("ci_only", [True, False], ids=["ci-only", "open-question"])
+@pytest.mark.parametrize("mode", ["requested-only", "all"])
+def test_feedback_on_an_unrecorded_head_needs_the_marker(monkeypatch, tmp_path, capsys, mode, ci_only):
+    pr = _pr()
+    pr["created_at"] = SINCE  # Open before the first poll: no ordinary review of this head.
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode=mode, ci_failure=True)
+    feedback, = tick(heads={"42": "new"}, kind="issue_comment",
+                     item=_activity("issue_comment", "@bot please look"), **CI_PENDING)
+    assert feedback["event_type"] == "issue_comment"
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    review = _submitted(at="2026-10-27T18:36:00Z", body=marker if ci_only else "Why is this needed?")
+    events = tick(15, reviews=[review], **CI_GREEN)
+    assert [event["event_type"] for event in events] == (["pr_checks_completed"] if ci_only else [])
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"at": "2026-10-27T19:47:00+00:00", "transient_due_at": "2026-10-27T20:10:00+00:00"},
+], ids=["running", "retry-scheduled"])
+def test_ci_followup_waits_for_a_feedback_turn(monkeypatch, tmp_path, capsys, fields):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    review = _ci_pending_review(tick)
+    feedback, = tick(75, kind="issue_comment", item=_later_comment(), reviews=[review], **CI_PENDING)
+    _write_recovery(tmp_path, entries=[_recovery_entry(feedback, **fields)])
+    assert tick(90, reviews=[review], **CI_GREEN) == []
+    _write_recovery(tmp_path, entries=[])  # The turn completed with a reply only.
+    followup, = tick(105, reviews=[review], **CI_GREEN)
+    assert followup["event_type"] == "pr_checks_completed"
+
+
+@pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment"])
+def test_ci_followup_waits_for_feedback_from_the_same_poll(monkeypatch, tmp_path, capsys, kind):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    # A kind without items keeps the real feedback passes enabled.
+    review = _ci_pending_review(tick, kind="pr_review_comment", reply_items=[])
+    events = tick(75, kind=kind, item=_later_comment(kind), reviews=[review], **CI_GREEN)
+    assert [event["event_type"] for event in events] == [kind]
+    followup, = tick(85, reviews=[review], **CI_GREEN)
+    assert followup["event_type"] == "pr_checks_completed"
+
+
+@pytest.mark.parametrize("kind", FEEDBACK_KINDS)
+def test_ordinary_review_waits_for_a_feedback_turn(monkeypatch, tmp_path, capsys, kind):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    feedback, = tick(kind=kind, item=_activity(kind, "Nice"), **CI_PENDING)
+    assert tick(4, **CI_GREEN) == []  # Not recorded by the framework yet.
+    _write_recovery(tmp_path, entries=[_recovery_entry(feedback)])
+    assert tick(15, **CI_GREEN) == []
+    _write_recovery(tmp_path, entries=[])  # The turn completed with a reply only.
+    event, = tick(30, **CI_GREEN)
+    assert event["event_type"] == "pr_opened"
+
+
+def test_review_of_a_draft_keeps_the_ci_followup_once_ready(monkeypatch, tmp_path, capsys):
+    pr = {**_pr(), "draft": True}
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    feedback, = tick(kind="pr_review", item=_activity("pr_review", "Looks fine"), **CI_PENDING)
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in feedback["prompt"]
+    review = _submitted(at="2026-10-27T18:36:00Z", body=marker)
+    assert tick(15, reviews=[review], **CI_GREEN) == []
+    pr["draft"] = False
+    followup, = tick(30, reviews=[review], **CI_GREEN)
+    assert followup["event_type"] == "pr_checks_completed"
 
 
 def test_new_head_replaces_a_ci_pending_feedback_review(monkeypatch, tmp_path, capsys):
     pr = _pr()
     tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
-    feedback, = tick(kind="issue_comment", item=_activity("issue_comment", "Nice"),
-                     check_state=None, status_state="pending")
+    feedback, = tick(kind="issue_comment", item=_activity("issue_comment", "Nice"), **CI_PENDING)
     marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
     assert marker in feedback["prompt"]
     review = _submitted(at="2026-10-27T18:36:00Z", body=marker)
+    # A turn that still runs for the old head does not hold up the new one.
+    _write_recovery(tmp_path, entries=[_recovery_entry(feedback)])
     pr["head"]["sha"] = "later"
-    event, = tick(15, check_state=None, status_state="success", reviews=[review])
+    event, = tick(15, reviews=[review], **CI_GREEN)
     assert (event["event_type"], event["head_sha"]) == ("pr_synchronize", "later")
 
 

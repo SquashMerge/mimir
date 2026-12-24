@@ -246,7 +246,8 @@ For each repo in `GITHUB_REPOS`:
   If the bounded wait required a review before CI was ready, a `COMMENTED`
   review marked as waiting on CI alone stays eligible for a targeted verdict.
   The same holds when a comment or another review started a turn before CI was
-  ready: its prompt carries the marker too.
+  ready: its prompt carries the marker too, and a review without the marker gets
+  no targeted verdict. The completion waits while such a turn is still running.
   Legacy deferred reviews retain their existing completion path. A finished
   commit-status-only check set qualifies; unavailable or incomplete evidence
   does not. A registry rate limit or runner startup failure still gets at most
