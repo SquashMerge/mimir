@@ -1,4 +1,4 @@
-"""Web search + URL fetch tools (gated on LLM provider).
+"""Web search + URL fetch tools.
 
 Two tools, ported from open-strix's ``tools.py``:
 
@@ -7,14 +7,7 @@ Two tools, ported from open-strix's ``tools.py``:
   and return the virtual path + metadata; the agent then re-reads
   the body via the standard Read tool.
 
-These are added to ``all_mimir_tools()`` only when the configured
-LLM provider is **not** ``claude_code`` — Claude Code subprocesses
-get WebSearch/WebFetch natively from the SDK, so layering Tavily
-on top would be both redundant and stylistically inconsistent.
-For external providers (anthropic API, openai-compat, voyage, …)
-these tools are how the agent reaches the open web.
-
-``web_search`` additionally requires ``TAVILY_API_KEY``. ``fetch_url``
+``web_search`` requires ``TAVILY_API_KEY``. ``fetch_url``
 does not — it's a thin urllib wrapper. Operators can disable
 ``fetch_url`` independently via ``MIMIR_FETCH_URL_DISABLED=1``.
 """
@@ -827,39 +820,15 @@ web_search.handle_tool_error = True
 fetch_url.handle_tool_error = True
 
 
-# ─── Provider gating ───────────────────────────────────────────────
+# ─── Gating ────────────────────────────────────────────────────────
 
 
-def _provider_from_model_spec(model_spec: str | None) -> str:
-    """Extract the provider prefix from a ``MIMIR_MODEL_SPEC`` value.
+def web_tools_enabled() -> tuple[bool, bool]:
+    """Return ``(web_search_enabled, fetch_url_enabled)``.
 
-    The spec format is ``provider:model`` (e.g. ``claude-code:claude-sonnet-4-6``,
-    ``anthropic:claude-haiku-4-5``, ``openai:gpt-5.4-nano``). Falls back to
-    ``"claude_code"`` when unparseable — matches mimir's default model_spec.
-    Both ``claude-code`` and ``claude_code`` are normalized to ``claude_code``.
+    * ``web_search`` is enabled when ``TAVILY_API_KEY`` is set.
+    * ``fetch_url`` is enabled unless ``MIMIR_FETCH_URL_DISABLED`` is truthy.
     """
-    if not model_spec:
-        return "claude_code"
-    head, _, _ = model_spec.partition(":")
-    return head.strip().lower().replace("-", "_") or "claude_code"
-
-
-def web_tools_enabled(model_spec: str | None = None) -> tuple[bool, bool]:
-    """Return ``(web_search_enabled, fetch_url_enabled)`` for the active provider.
-
-    * ``web_search`` is enabled only when the provider is not ``claude_code``
-      AND ``TAVILY_API_KEY`` is set.
-    * ``fetch_url`` is enabled only when the provider is not ``claude_code``
-      AND ``MIMIR_FETCH_URL_DISABLED`` is not truthy.
-
-    Claude Code path already exposes native WebSearch/WebFetch tools via
-    the subprocess SDK; adding Tavily on top would duplicate (and possibly
-    conflict with) the native surface.
-    """
-    spec = model_spec if model_spec is not None else os.environ.get("MIMIR_MODEL_SPEC", "")
-    provider = _provider_from_model_spec(spec)
-    if provider == "claude_code":
-        return (False, False)
     web_search_on = bool(os.environ.get("TAVILY_API_KEY", "").strip())
     fetch_url_on = os.environ.get("MIMIR_FETCH_URL_DISABLED", "").strip().lower() not in (
         "1", "true", "yes", "on",

@@ -14512,7 +14512,7 @@ def assert_capability_matrix_complete() -> None:
         )
 
 
-def _deepagents_builtin_tool_names() -> tuple[str, ...]:
+def _deepagents_builtin_tools() -> tuple[Any, ...]:
     """Return the tools injected by the DeepAgents middleware stack."""
     from deepagents.backends import StateBackend
     from deepagents.middleware import SubAgentMiddleware
@@ -14534,7 +14534,11 @@ def _deepagents_builtin_tool_names() -> tuple[str, ...]:
             }],
         ),
     )
-    return tuple(tool.name for item in middleware for tool in item.tools)
+    return tuple(tool for item in middleware for tool in item.tools)
+
+
+def _deepagents_builtin_tool_names() -> tuple[str, ...]:
+    return tuple(tool.name for tool in _deepagents_builtin_tools())
 
 
 @scoped_policy_call(lambda bound: bound.arguments.get("policy"))

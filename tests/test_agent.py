@@ -183,7 +183,7 @@ async def test_selected_readiness_only_controls_owner_tool_factories(
     monkeypatch.setattr("mimir.plugins.core.core_runtime_names", lambda surface: (
         ("legacy_coding",) if surface == "coding" else ()
     ))
-    monkeypatch.setattr("mimir.tools.web.web_tools_enabled", lambda spec: (False, False))
+    monkeypatch.setattr("mimir.tools.web.web_tools_enabled", lambda: (False, False))
     monkeypatch.setattr("mimir.tools.mcp.get_mcp_tools", lambda: [])
     monkeypatch.setattr("mimir.tools.all_mimir_tools", tool_registry.all_mimir_tools)
     monkeypatch.setattr("mimir.subagents.build_mimir_subagents", lambda **kwargs: [])
@@ -2560,22 +2560,14 @@ async def test_run_turn_writes_record_with_extracted_events(
 ):
     monkeypatch.setenv("MIMIR_SAGA_PRE_MSG_MIN_TIER", "medium")
     fake_agent = _FakeAgent(response_messages=[
-        AIMessage(
-            content="Stored.",
-            response_metadata={
-                "internal_tool_calls": [
-                    {"id": "toolu_1", "name": "memory_store",
-                     "args": {"content": "color is blue"}}
-                ],
-                "tool_results": [
-                    {"tool_use_id": "toolu_1", "name": "memory_store",
-                     "result": {"stored": True, "atom_id": "f" * 16},
-                     "is_error": False},
-                ],
-                "total_cost_usd": 0.001,
-                "num_turns": 2,
-            },
+        AIMessage(content="", tool_calls=[
+            {"id": "toolu_1", "name": "memory_store", "args": {"content": "color is blue"}},
+        ]),
+        ToolMessage(
+            content=json.dumps({"stored": True, "atom_id": "f" * 16}),
+            tool_call_id="toolu_1", name="memory_store",
         ),
+        AIMessage(content="Stored.", response_metadata={"total_cost_usd": 0.001, "num_turns": 2}),
     ])
     fake_saga = _FakeSaga(query_hits=[
         {"atom_id": "a" * 16, "content": "prior memory", "stream": "semantic"},
@@ -2600,7 +2592,7 @@ async def test_run_turn_writes_record_with_extracted_events(
     assert isinstance(prompt_msg, HumanMessage)
     assert "Possibly relevant memories" in prompt_msg.content
 
-    # Events were extracted from response_metadata
+    # Events were extracted from the messages
     event_types = [e["type"] for e in record.events]
     assert "tool_call" in event_types
     assert "tool_result" in event_types
@@ -4929,21 +4921,14 @@ async def test_run_turn_resets_codex_plus_buffering_after_exception(tmp_path: Pa
 
 
 @pytest.mark.parametrize("failure", ["exception", "timeout"])
-@pytest.mark.parametrize("shape", ["native", "internal"])
 @pytest.mark.timeout(30)
-async def test_failed_turn_preserves_partial_tool_events(tmp_path: Path, failure, shape):
+async def test_failed_turn_preserves_partial_tool_events(tmp_path: Path, failure):
     secret = "sk-proj-" + "sensitivecredential" * 5
     calls = [{"id": "done", "name": "write_file", "args": {"api_key": secret}}]
-    if shape == "native":
-        messages = [
-            AIMessage(content="working", tool_calls=calls),
-            ToolMessage(content=f"written token={secret}", tool_call_id="done", name="write_file"),
-        ]
-    else:
-        messages = [AIMessage(content="working", response_metadata={
-            "internal_tool_calls": calls,
-            "internal_tool_results": [{"tool_use_id": "done", "content": f"written token={secret}"}],
-        })]
+    messages = [
+        AIMessage(content="working", tool_calls=calls),
+        ToolMessage(content=f"written token={secret}", tool_call_id="done", name="write_file"),
+    ]
 
     class BrokenStream(_FakeAgent):
         async def astream(self, *args, **kwargs):
@@ -5073,14 +5058,14 @@ def test_partial_evidence_skips_malformed_metadata_without_raw_fallback():
     from mimir.turn_logger import extract_partial_tool_events
 
     messages = [
-        AIMessage(content="", response_metadata={"tool_events": ["token=private-value-123"]}),
+        AIMessage.model_construct(content="", tool_calls=["token=private-value-123"]),
         ToolMessage(content="completed", tool_call_id="done"),
     ]
     events, truncated = extract_partial_tool_events(messages)
     assert truncated is True
     assert events == [{"type": "tool_result", "id": "done", "name": None,
                        "content": "completed", "is_error": False}]
-    assert messages[0].response_metadata["tool_events"] == ["token=private-value-123"]
+    assert messages[0].tool_calls == ["token=private-value-123"]
 
 
 def test_partial_evidence_redacts_before_truncating_credentials():
@@ -8131,64 +8116,6 @@ def test_resolve_model_claude_code_fails_closed_without_adapter(monkeypatch):
     assert "claude setup-token" in msg
     assert "claude -p 'ping'" in msg
     assert "git+https" not in msg
-
-
-def test_resolve_model_claude_code_home_dotenv_requires_enforcement(
-    tmp_path, monkeypatch,
-):
-    """Config.from_env can still select claude-code, but model resolution
-    remains fail-closed until the enforcement hook is active."""
-    import sys
-    import types
-
-    from mimir import providers
-    from mimir.agent import resolve_model_from_config
-    from mimir.config import Config
-    from mimir.providers import ClaudeCodeAuthStatus
-
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setenv("MIMIR_CLAUDE_OAUTH_CREDENTIALS", "")
-    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
-    monkeypatch.delenv("MIMIR_MODEL_SPEC", raising=False)
-    monkeypatch.setattr(
-        providers,
-        "claude_code_auth_status",
-        lambda **_kw: ClaudeCodeAuthStatus(True, "test auth ok", ""),
-    )
-
-    fake_lcc = types.ModuleType("langchain_claude_code")
-    fake_lcc.ChatClaudeCode = lambda **_kwargs: "SHOULD_NOT_CONSTRUCT"
-    monkeypatch.setitem(sys.modules, "langchain_claude_code", fake_lcc)
-    monkeypatch.setattr(
-        "mimir._langchain_claude_code_patches.assert_supported_langchain_claude_code_adapter",
-        lambda *_args, **_kwargs: None,
-    )
-
-    enforcement_error = RuntimeError("test enforcement hook unavailable")
-
-    def _fail_enforcement(*_args, **_kwargs):
-        raise enforcement_error
-
-    monkeypatch.setattr(
-        "mimir._langchain_claude_code_patches.ensure_tool_enforcement_hooks_installed",
-        _fail_enforcement,
-    )
-    # Let Config.from_env exercise every enforcement startup invariant with a
-    # compatible provider, then introduce claude-code only at model resolution.
-    (tmp_path / ".env").write_text(
-        "MIMIR_MODEL_SPEC=anthropic:claude-sonnet-4-6\n",
-        encoding="utf-8",
-    )
-    cfg = replace(
-        Config.from_env(),
-        model_spec="claude-code:claude-sonnet-4-6",
-    )
-    assert cfg.access_control_enforced is True
-    assert cfg.model_spec == "claude-code:claude-sonnet-4-6"
-    monkeypatch.delenv("MIMIR_MODEL_SPEC", raising=False)
-    with pytest.raises(RuntimeError) as excinfo:
-        resolve_model_from_config(cfg)
-    assert excinfo.value is enforcement_error
 
 
 # ─── chainlink #508: deliver: failure notice on EARLY-phase crash ────

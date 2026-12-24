@@ -11,7 +11,8 @@ external process.
 [`.env.example`](../.env.example) is a copy-paste starter that covers the common
 ones; this file is the exhaustive reference.
 
-**Not included** (owned/documented elsewhere, and on the test's allowlist):
+**Not included** (owned/documented elsewhere; those that core reads are on the
+test's allowlist):
 standard OS vars (`HOME`); environment injected by the harness into poller/tool
 subprocesses (`STATE_DIR`, `POLLER_NAME`, `ROOT_DIR`); and locators for external
 CLIs mimir shells out to, defined by those tools (`CODEX_HOME`,
@@ -599,7 +600,7 @@ Failed canaries leave the pause intact; the recorded reset remains the fallback.
 | `MIMIR_FILE_TOOL_ROOTS` | csv `/absolute/path[:ro\|:rw]` | `""` | Legacy projection of `repositories.yaml` repository and allowed roots. When the YAML inventory is declared, an omitted value is derived and a disagreeing value is a startup error. Without that inventory, it retains the legacy behavior. `/tmp` is always derived as `rw`. See [file-tool access](../README.md#file-tool-access-outside-the-home). |
 | `MIMIR_PR_CHECKOUT_LEASE_ROOT` | absolute path | unset | Existing, non-symlink directory writable by the runtime user, on the same filesystem as the repository root for hardlinks. Not created automatically. GitHub activity receives write authority only for its active lease path, not this root generally or the live source checkout. |
 | `MIMIR_PR_CHECKOUT_LEASE_REAPER_CRON` | cron | `*/15 * * * *` | Expired PR checkout lease reclamation cadence. Each lease's recorded `expires_at` determines eligibility; an empty value disables the scheduled sweep. |
-| `MIMIR_FETCH_URL_DISABLED` | bool | off | Truthy disables the `fetch_url` tool on non-`claude-code` providers. |
+| `MIMIR_FETCH_URL_DISABLED` | bool | off | Truthy disables the `fetch_url` tool. |
 | `MIMIR_BACKGROUND_WRITE_TODOS` | bool | off | Include the `write_todos` tool and its planning prompt on poller and heartbeat turns. Interactive turns retain their plan UI regardless of this flag. |
 | `MIMIR_OUTBOUND_PII_JEV` | bool | off | Opts locally clean outbound text into TypeSafe Jev PII classification when `JEV_KEY` is also set. |
 | `JEV_KEY` | string | `""` | TypeSafe API bearer key used only when `MIMIR_OUTBOUND_PII_JEV` is enabled. |
@@ -619,7 +620,7 @@ authenticate transport only; they do not create a named requester.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `MIMIR_ACCESS_CONTROL_ENFORCED` | bool | `false` | Enforce tool, sink and IFC policy; also keeps the bridge author gate closed even if `MIMIR_OPEN_BRIDGE=true`. Compatible with the default `MIMIR_MODEL_SPEC`. Claude Code subprocess hooks receive the exact per-invocation authorization context through a server-owned carrier, so `claude-code:*` is also enforcement-compatible. |
+| `MIMIR_ACCESS_CONTROL_ENFORCED` | bool | `false` | Enforce tool, sink and IFC policy; also keeps the bridge author gate closed even if `MIMIR_OPEN_BRIDGE=true`. Compatible with every `MIMIR_MODEL_SPEC` provider: on `claude-code:*` too, Mimir runs every tool call itself. |
 | `MIMIR_OPEN_BRIDGE` | bool | `false` | Explicit opt-out of the default `identities.yaml` author gate for external `user_message` and generic HTTP `/event` intake when access control enforcement is off. Unknown, missing and non-allowlisted authors are otherwise refused before queueing; trusted internal sources and other triggers keep their existing behavior. Does not change tool, sink or IFC enforcement. |
 | `MIMIR_OUTBOUND_PRIVACY_ENFORCE` | bool | `false` | Refuse external-sink writes containing an exact operator term from `<MIMIR_HOME>/private-terms.txt`. When false, private-term matches are shadow-logged and proceed. Credential matches are always refused independently of this flag and `MIMIR_ACCESS_CONTROL_ENFORCED`. |
 | `MIMIR_EGRESS_APPROVED_URLS` | URL or JSON array | `""` | URLs approved for application network egress. A URL without a wildcard is exact. Use an explicit trailing `/*` to approve a path prefix such as `https://arxiv.org/abs/*`; scheme and host are matched exactly and path prefixes match only at the `/` segment boundary. Exact/session-approved `fetch_url` destinations remain available after untrusted active ingest, while scope-only destinations are turn-taint gated because their path and query suffixes are model-selected. Configure multiple entries as a JSON array, for example `["https://hooks.example/a", "https://arxiv.org/abs/*"]`; comma-separated URL lists are not supported. |

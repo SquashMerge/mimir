@@ -1553,15 +1553,16 @@ wheels = [
 
 [[package]]
 name = "langchain-claude-code-mimir"
-version = "0.1.5"
+version = "0.1.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "claude-agent-sdk" },
     { name = "langchain-core" },
+    { name = "mcp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/88/ee/8e0a10eb3bb2b5c0fd04d047e5d1793e15261bf2ae33836b2f91014d30d1/langchain_claude_code_mimir-0.1.5.tar.gz", hash = "sha256:fb1c22a00c14f3a2336d849fc72177cbd47519dc854eb8aef44fb5036968f688", size = 267965, upload-time = "2026-11-23T18:06:40.931Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f3/9f/6cd6bb9d9bec46a13690c0a13f835fe1b57fa58fa10a71a487d644e15447/langchain_claude_code_mimir-0.1.7.tar.gz", hash = "sha256:634beb872b970f56aed7122ddd657eb6a268de591169cf4b1561a7c402695edd", size = 295378, upload-time = "2026-12-23T22:29:18.542Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/37/e7/9b0fde30c3f8977f121d328ac1fdbcc3944d8e801a8d88c642e71c365e6b/langchain_claude_code_mimir-0.1.5-py3-none-any.whl", hash = "sha256:62547f2a433a4ed9edf9b0d55ecfcb7ff698c0f3d8d66c2e5cbc3c8e251060f3", size = 15160, upload-time = "2026-11-23T18:06:39.715Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/ff/e6178feed3508028a637d4305fb9855b97f877940642a288189e58ba0675/langchain_claude_code_mimir-0.1.7-py3-none-any.whl", hash = "sha256:755fdfc344feb3f384320fdaf5eb505141965f339173d5ce48698c4badfd9291", size = 25991, upload-time = "2026-12-23T22:29:17.415Z" },
 ]
 
 [[package]]
@@ -2030,6 +2031,7 @@ anthropic = [
 ]
 claude-code = [
     { name = "langchain-claude-code-mimir" },
+    { name = "mcp" },
 ]
 codex-plus = [
     { name = "langchain-codex-plus" },
@@ -2120,11 +2122,12 @@ requires-dist = [
     { name = "langchain", specifier = ">=1.3.14,<2" },
     { name = "langchain-anthropic", marker = "extra == 'anthropic'", specifier = ">=1.5.3,<2" },
     { name = "langchain-anthropic", marker = "extra == 'dev'", specifier = ">=1.5.3,<2" },
-    { name = "langchain-claude-code-mimir", marker = "extra == 'claude-code'", specifier = ">=0.1.5,<0.2" },
+    { name = "langchain-claude-code-mimir", marker = "extra == 'claude-code'", specifier = ">=0.1.7,<0.2" },
     { name = "langchain-codex-plus", marker = "extra == 'codex-plus'", specifier = ">=0.1.0,<0.2" },
     { name = "langchain-codex-plus", marker = "extra == 'dev'", specifier = ">=0.1.0,<0.2" },
     { name = "langchain-openai", marker = "extra == 'dev'", specifier = ">=1.2.1" },
     { name = "langchain-openai", marker = "extra == 'openai'", specifier = ">=1.2.1" },
+    { name = "mcp", marker = "extra == 'claude-code'", specifier = ">=2.3,<3" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=2.3,<3" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.45.1,<1.46" },
