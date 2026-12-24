@@ -2832,8 +2832,10 @@ class Agent:
                 turn_id=turn_id,
                 session_id=session_id,
                 trigger=event.trigger,
+                # An editor session has no bridge, so turn_interactivity cannot decide this.
                 autonomous_priority=event.autonomous_priority or (
-                    None if event.trigger in INTERACTIVE_TRIGGERS else Priority.NORMAL
+                    None if event_ingress is None and event.trigger in INTERACTIVE_TRIGGERS
+                    else Priority.NORMAL
                 ),
                 channel_id=event.channel_id,
                 started_at=t_total_start,

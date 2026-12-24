@@ -5039,6 +5039,7 @@ print(json.dumps({"poller": "x", "prompt": "queue full", "delivery_key": "incide
     assert entry["attempts"] == 0
     assert entry["event"]["content"] == "queue full"
     assert entry["event"]["service_principal"] == event.service_principal
+    assert "autonomous_priority" not in entry["event"]
     receipt = persist_dir / ".delivery-receipts" / hashlib.sha256(b"incident:key").hexdigest()
     assert not receipt.exists()
 

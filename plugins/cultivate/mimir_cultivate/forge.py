@@ -2969,7 +2969,7 @@ def pending_remediation_deliveries(
                     # The delivery clock stood still. A delegated handoff has
                     # its own authority deadline, which we cannot renew.
                     if record["proof"] is None:
-                        record["expires"] += now - pressure["since"]
+                        record["expires"] += max(0, now - pressure["since"])
                     del record["pressure_deferral"]
                     changed = True
                 expired = record["expires"] <= now

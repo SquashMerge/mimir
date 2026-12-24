@@ -1236,8 +1236,9 @@ Worklink dispatch from a poller or scheduled tick uses that trigger's priority.
 `worklink-ready-queue`, `github-activity`, and `github-ci-watch` ship at `high`.
 Use `pollers-overrides.yaml` to retune them, or `scheduler.yaml` to set a tick's
 priority. A turn that continues after a background job keeps the priority of the
-turn that started the job. Interactive turns and the operator CLI bypass quota
-arbitration.
+turn that started the job. A turn started by an HTTP `/event` call counts as
+`normal`. Interactive turns (chat and editor sessions) and the operator CLI bypass
+quota arbitration.
 
 `defaults.trusted_test_retries` is **retired**, not an operator setting in
 0.15.1. It belonged to the removed distributed trusted-test runner. A value in

@@ -1094,8 +1094,10 @@ content verbatim into acceptance criteria.
   ship at `high`, which rides through TIGHT; BLOCKED sheds every priority.
   The completion turn of a background shell job or `repo_test` keeps the priority of
   the turn that started the job (for `repo_test` also after a restart). Every other
-  automated turn counts as `normal`. Interactive turns, the completions of jobs that
-  they started, and operator-invoked `mimir worklink run` bypass the arbiter.
+  automated turn counts as `normal`, and so does every turn that an HTTP `/event`
+  call starts, whatever its trigger. Interactive turns (chat and editor sessions), the
+  completions of jobs that they started, and operator-invoked `mimir worklink run`
+  bypass the arbiter.
 - **Events.** Leaf and epic runs share `worklink_autonomous_refused`,
   `worklink_attempts_exhausted`, `worklink_claim_failed`, `worklink_claimed`,
   `worklink_transition`, and `worklink_run_failed`. Epic-only admission failures

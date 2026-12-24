@@ -3594,6 +3594,7 @@ async def test_worklink_run_interactive_bypasses_pressure(_tool_env) -> None:
     ("scheduled_tick", None, Severity.TIGHT, "normal", False),
     ("upgrade", None, Severity.TIGHT, "normal", False),
     ("user_message", None, Severity.BLOCKED, None, True),
+    ("http_event", None, Severity.TIGHT, "normal", False),
 ])
 async def test_worklink_run_gates_completion_turns_as_their_starter(
     _tool_env, tmp_path, monkeypatch, completion, starter, priority, severity, asked, launched,
@@ -3653,9 +3654,14 @@ async def test_worklink_run_gates_completion_turns_as_their_starter(
     monkeypatch.setattr(shell_async, "_ON_COMPLETE", agent._handle_shell_job_complete)
     test_jobs = RepoTestJobRegistry(tmp_path / "test-jobs", agent._on_repo_test_complete)
 
-    await agent.run_turn(AgentEvent(
-        trigger=starter, channel_id="channel", content="start", author="operator", autonomous_priority=priority,
-    ))
+    if starter == "http_event":
+        starter = "user_message"
+        event = await _http_event(starter)
+    else:
+        event = AgentEvent(
+            trigger=starter, channel_id="channel", content="start", author="operator", autonomous_priority=priority,
+        )
+    await agent.run_turn(event)
     for _ in range(2):
         await agent.run_turn(await asyncio.wait_for(queue.get(), 30))
     assert [trigger for trigger, _ in turns] == [starter, completion, completion]
@@ -3663,6 +3669,62 @@ async def test_worklink_run_gates_completion_turns_as_their_starter(
     for _, out in turns:
         assert ("completed" if launched else f"shed: resource pressure {severity.name} (priority={asked})") in out
     assert len(dispatched) == (3 if launched else 0)
+
+
+async def _http_event(trigger):
+    from aiohttp.test_utils import TestClient, TestServer
+    from tests.test_server import _event_app_authed
+
+    app, dispatcher = _event_app_authed(SimpleNamespace(canonical="operator", display_name=None), is_admin=True)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post("/event", json={"channel_id": "channel", "content": "start", "trigger": trigger})
+        assert response.status == 200
+    return dispatcher.enqueue.call_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", [Severity.TIGHT, Severity.BLOCKED])
+@pytest.mark.parametrize(("source", "trigger", "gated"), [
+    ("http", "user_message", True),
+    ("http", "shell_job_complete", True),
+    ("http", "repo_test_complete", True),
+    ("slack", "user_message", False),
+    ("discord", "user_message", False),
+    ("web", "user_message", False),
+    ("acp", "user_message", False),
+])
+async def test_worklink_run_gates_http_events_but_not_people(_tool_env, tmp_path, source, trigger, gated, severity) -> None:
+    from mimir.billing import priority_tolerates
+    from mimir.budget import FireDecision
+    from mimir.models import AgentEvent
+    from tests.test_agent import _FakeAgent, _build_agent
+
+    registry, dispatched, *_ = _tool_env
+    calls: list[str] = []
+    results: list[str] = []
+
+    def should_fire(*, priority, **_):
+        calls.append(priority)
+        return FireDecision(priority_tolerates(priority, severity), "test quota", severity, priority)
+
+    registry.set_arbiter(SimpleNamespace(should_fire=should_fire))
+
+    class Model(_FakeAgent):
+        async def astream(self, state, **kwargs):
+            results.append(await registry.worklink_run.ainvoke({"issue_id": 443}))
+            async for chunk in super().astream(state, **kwargs):
+                yield chunk
+
+    # No bridge serves the channel, as in an editor session.
+    event = await _http_event(trigger) if source == "http" else AgentEvent(
+        trigger=trigger, channel_id="channel", content="start", author="operator", source=source,
+        extra={"channel_visibility": "private", "bridge_instance": source},
+    )
+    await _build_agent(tmp_path, fake_agent=Model([])).run_turn(event)
+    [result] = results
+    assert calls == (["normal"] if gated else [])
+    assert (f"shed: resource pressure {severity.name} (priority=normal)" if gated else "completed") in result
+    assert len(dispatched) == (0 if gated else 1)
 
 
 @pytest.mark.asyncio

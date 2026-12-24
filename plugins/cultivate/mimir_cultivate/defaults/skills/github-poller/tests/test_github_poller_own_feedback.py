@@ -5089,6 +5089,25 @@ async def test_pr_remediation_shed_repair_returns_after_days(fork_review, monkey
 
 
 @pytest.mark.asyncio
+async def test_pr_remediation_shed_repair_keeps_its_deadline_when_the_clock_steps_back(
+    fork_review, monkeypatch, pressure,
+):
+    from mimir.billing import Severity
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_mergeability_conflicting", (api.alternate,))
+    event, auth = await api.fire(hint, expected=1)
+    pressure.severity = Severity.TIGHT
+    shed = await _shed(api, event, auth)
+    api.now -= 5
+    pressure.severity = Severity.CLEAR
+    await api.fire(expected=0)
+    [record] = _pending_repairs(api).values()
+    assert "pressure_deferral" not in record
+    assert record["expires"] == shed["expires"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("samples", ["kept", "gone"])
 async def test_pr_remediation_change_request_recorded_without_its_base(fork_review, monkeypatch, samples):
     """A delivery that an earlier release recorded can prove its base only from the samples."""

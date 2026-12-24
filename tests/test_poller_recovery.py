@@ -349,6 +349,19 @@ async def test_stash_roundtrip(tmp_path: Path):
     assert state["inflight"]["sid-1"]["event"]["source_id"] == "sid-1"
 
 
+async def test_stash_does_not_keep_the_priority(tmp_path: Path):
+    event = _make_event("sid-1")
+    event.autonomous_priority = "high"
+    await poller_recovery.stash_enqueued_event(tmp_path, event)
+    raw_event = poller_recovery._load_state(tmp_path)["inflight"]["sid-1"]["event"]
+    # A release without the field cannot load an entry that has it.
+    assert "autonomous_priority" not in raw_event
+    # A poller can write this file.
+    restored = poller_recovery._event_from_stash({**raw_event, "autonomous_priority": "high"})
+    assert restored is not None and restored.content == event.content
+    assert restored.autonomous_priority is None
+
+
 async def test_stash_noop_without_source_id(tmp_path: Path):
     ev = _make_event("x")
     ev.source_id = None
