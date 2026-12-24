@@ -5019,7 +5019,7 @@ print(json.dumps({"poller": "x", "prompt": "queue full", "delivery_key": "incide
     cfg = PollerConfig(
         name="x", command=f"{sys.executable} poller.py",
         cron="* * * * *", env={}, skill_dir=skill_dir,
-        persist_dir=persist_dir,
+        persist_dir=persist_dir, priority="high",
     )
     attempted = []
 
@@ -5033,18 +5033,21 @@ print(json.dumps({"poller": "x", "prompt": "queue full", "delivery_key": "incide
 
     assert n == 0
     [event] = attempted
+    assert event.autonomous_priority == "high"
     entry = poller_recovery._load_state(persist_dir)["inflight"][event.source_id]
     assert entry["pending_enqueue"] is True
     assert entry["attempts"] == 0
     assert entry["event"]["content"] == "queue full"
     assert entry["event"]["service_principal"] == event.service_principal
+    assert "autonomous_priority" not in entry["event"]
     receipt = persist_dir / ".delivery-receipts" / hashlib.sha256(b"incident:key").hexdigest()
     assert not receipt.exists()
 
     _install_script(skill_dir, "poller.py", "pass\n")
     enq = _CapturingEnqueue()
-    assert await run_poller(cfg, enqueue=enq) == 0
+    assert await run_poller(replace(cfg, priority="low"), enqueue=enq) == 0
     assert [e.source_id for e in enq.events] == [event.source_id]
+    assert enq.events[0].autonomous_priority == "low"  # The priority of the poller now, not of the first try.
     assert enq.events[0].content == event.content
     entry = poller_recovery._load_state(persist_dir)["inflight"][event.source_id]
     assert "pending_enqueue" not in entry

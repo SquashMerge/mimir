@@ -1593,6 +1593,7 @@ class Scheduler:
         event = AgentEvent(
             trigger="scheduled_tick",
             channel_id=_scheduler_channel_id(job.name, job.channel_id),
+            autonomous_priority=job.priority,
             service_principal=service_principal,
             service_authority=authority,
             content=content,

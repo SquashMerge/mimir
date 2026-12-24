@@ -71,7 +71,7 @@ def fake_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ShellJobRe
         command: str, *, argv: list[str], channel_id: str | None,
         on_complete=None, auth_context=None, env_overlay=None, cwd=None,
         redact_values=(), starting_turn_id=None, completion_chain_id=None,
-        ifc_labels=None,
+        ifc_labels=None, autonomous_priority=None,
     ) -> _FakeJob:
         job = _FakeJob(command=command, channel_id=channel_id)
         job.auth_context = auth_context

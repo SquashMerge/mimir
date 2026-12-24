@@ -607,6 +607,22 @@ async def test_repo_test_boot_interruption_retires_workers_and_has_no_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "expected"), [("high", "high"), (None, None), ("absent", "normal")])
+async def test_repo_test_recovered_job_keeps_the_priority_of_its_starter(tmp_path, stored, expected):
+    registry = RepoTestJobRegistry(tmp_path, AsyncMock())
+    queued = enqueue(registry, AsyncMock(), autonomous_priority=None if stored == "absent" else stored)
+    job = registry.jobs[queued["job_id"]]
+    job.task.cancel()
+    await asyncio.gather(job.task, return_exceptions=True)
+    if stored == "absent":  # The record of a version that gated every turn as normal.
+        del job.record["autonomous_priority"]
+        registry.save(job)
+    recovered = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
+    await recovered.recover(AsyncMock())
+    assert recovered.on_complete.call_args.args[0].autonomous_priority == expected
+
+
+@pytest.mark.asyncio
 async def test_repo_test_runtime_shutdown_reaps_before_boot_interruption(tmp_path):
     registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
     started, reaped = asyncio.Event(), asyncio.Event()

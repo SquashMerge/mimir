@@ -10,14 +10,14 @@ the thin *autonomous-dispatch* layer they don't need on their own:
 * the TTL-reaper entry point the scheduler callable runs to recover claims
   whose worker died (delegates to the already-tested
   :meth:`ChainlinkClaims.reap_home`);
-* small config reads (autonomous priority, cap, reaper TTL) from
-  ``<home>/worklink.yaml``.
+* small config reads (cap, reaper TTL) from ``<home>/worklink.yaml``.
 
 Arbiter gating (``HomeostaticArbiter.should_fire``) lives at the call sites
-that can reach an arbiter — the ``worklink_run`` tool and the scheduler's
-poller-fire path — not here, so this module stays import-light and trivially
-testable with a fake chainlink runner. The operator CLI deliberately uses
-neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
+that can reach an arbiter — the ``worklink_run`` and ``worklink_resume`` tools,
+the scheduler's poller-fire path, and the check of parked PR repairs before
+they are offered again — not here, so this module stays import-light and
+trivially testable with a fake chainlink runner. The operator CLI deliberately
+uses neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 """
 
 from __future__ import annotations
@@ -182,11 +182,6 @@ async def report_workspace_disk_pressure(home: Path) -> None:
     except Exception:  # The notification must never prevent the reaper from running.
         log.warning("Worklink workspace disk-space notice delivery could not be confirmed")
     log.warning("%s", message)
-
-
-def worklink_priority(home: Path) -> str:
-    """Autonomous-dispatch arbiter priority from worklink.yaml (default normal)."""
-    return worklink_defaults(home).priority
 
 
 def factory_max_concurrent() -> int:

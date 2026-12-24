@@ -185,7 +185,14 @@ async def validate_worklink(home: Path, log_event: Any) -> None:
     try:
         from .worklink.backends.registry import BackendRegistry, WorklinkConfig
 
-        BackendRegistry(WorklinkConfig.load(config_path))
+        config = WorklinkConfig.load(config_path)
+        if config.sets_retired_priority:
+            log.warning(
+                "Worklink config %s: defaults.priority is ignored; set priority on the "
+                "triggering poller (pollers.json or pollers-overrides.yaml) or tick (scheduler.yaml).",
+                config_path,
+            )
+        BackendRegistry(config)
     except Exception as exc:  # noqa: BLE001 - invalid operator config must not abort boot
         log.warning("Worklink disabled by invalid config %s: %s", config_path, exc)
         await log_event(

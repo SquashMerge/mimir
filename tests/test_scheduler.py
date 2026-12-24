@@ -6185,18 +6185,22 @@ async def test_fire_poller_fail_open_when_arbiter_raises(
 async def test_fire_consults_arbiter_with_job_priority(tmp_path: Path):
     """_fire passes the SchedulerJob's declared priority (unspecified
     jobs default ``normal``; scheduler.yaml overrides per entry)."""
-    async def noop(_e):
+    enqueued = []
+
+    async def enqueue(event):
+        enqueued.append(event)
         return True
 
     arbiter = _StubArbiter(fire=True)
     sched = Scheduler(
-        scheduler_yaml=tmp_path / "s.yaml", enqueue=noop, arbiter=arbiter,
+        scheduler_yaml=tmp_path / "s.yaml", enqueue=enqueue, arbiter=arbiter,
     )
     await sched._fire(job=SchedulerJob(name="hb", prompt="x", cron="* * * * *"))
     await sched._fire(job=SchedulerJob(
         name="digest", prompt="x", cron="* * * * *", priority="high",
     ))
     assert arbiter.consulted_priorities == ["normal", "high"]
+    assert [event.autonomous_priority for event in enqueued] == arbiter.consulted_priorities
 
 
 @pytest.mark.asyncio

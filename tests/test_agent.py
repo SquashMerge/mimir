@@ -2717,6 +2717,8 @@ async def test_selected_worklink_run_turn_executes_registered_tool_under_middlew
 ) -> None:
     if not cultivate_selected():
         pytest.skip("the selected Cultivate Worklink tool is not installed")
+    from mimir.billing import Severity, priority_tolerates
+    from mimir.budget import FireDecision
     from mimir.plugins.core import policy_scope
     from mimir.tools import registry as tool_registry
     from mimir_cultivate import forge
@@ -2746,22 +2748,26 @@ async def test_selected_worklink_run_turn_executes_registered_tool_under_middlew
     with policy_scope(model.policy):
         poller = worklink_ready_poller(agent._config.home / "state" / "pollers")
         authority = poller.resolved_authority()
-    tool_registry.set_arbiter(None)
-    try:
-        record = await agent.run_turn(AgentEvent(
-            trigger="poller", channel_id=authority.canonical,
-            content="run ready issue 443", source="poller",
-            service_principal=authority.canonical, service_authority=authority,
-            extra={"poller_name": "worklink-ready-queue",
-                   "deliver": authority.canonical, "issue_id": 443},
-        ))
-    finally:
-        tool_registry.set_arbiter(None)
+    priorities = []
+
+    def should_fire(*, priority, **_):
+        priorities.append(priority)
+        return FireDecision(priority_tolerates(priority, Severity.TIGHT), "test quota", Severity.TIGHT, priority)
+
+    monkeypatch.setitem(tool_registry._STATE, "arbiter", SimpleNamespace(should_fire=should_fire))
+    record = await agent.run_turn(AgentEvent(
+        trigger="poller", channel_id=authority.canonical, autonomous_priority=poller.priority,
+        content="run ready issue 443", source="poller",
+        service_principal=authority.canonical, service_authority=authority,
+        extra={"poller_name": "worklink-ready-queue",
+               "deliver": authority.canonical, "issue_id": 443},
+    ))
 
     assert record.error is None
     assert model.observed_principal == authority.canonical
     assert model.result is not None
     if tainted:
+        assert priorities == []
         assert model.handler_calls == 0
         assert effects == []
         assert model.result.status == "error"
@@ -2769,6 +2775,7 @@ async def test_selected_worklink_run_turn_executes_registered_tool_under_middlew
                   else "worklink_build_blocked_by_untrusted_ingest")
         assert reason in str(model.result.content)
     else:
+        assert priorities == ["high"]
         assert model.handler_calls == 1
         assert effects == [443]
         assert model.result.status != "error"

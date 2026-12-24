@@ -316,6 +316,7 @@ class RepoTestJobRegistry:
         grant_binding: Any = None,
         snapshot: dict[str, Any] | None = None,
         cleanup: Callable[[], Awaitable[None]] | None = None,
+        autonomous_priority: str | None = None,
     ) -> dict[str, Any]:
         key = [repository.casefold(), pull_request, head_sha, suite, list(selectors)]
         # No await between lookup, publication and task creation: atomic on the
@@ -329,6 +330,7 @@ class RepoTestJobRegistry:
             "head_sha": head_sha, "suite": suite, "selectors": list(selectors),
             "channel_id": channel_id, "starting_turn_id": starting_turn_id,
             "workers": [], "snapshot": snapshot, "delivered": False,
+            "autonomous_priority": autonomous_priority,
         }, auth, labels, grant_binding=grant_binding, cleanup=cleanup)
         self.save(job)
         self.jobs[job.job_id] = job
@@ -445,6 +447,9 @@ class RepoTestJobRegistry:
                        and not record["result"].get("stale", False),
                    )},
             ifc_labels=job.labels, continuation_auth_context=job.auth,
+            # An older record does not say who started the job. That version
+            # gated every turn, so its turn counts as normal.
+            autonomous_priority=record.get("autonomous_priority", "normal"),
         )
         # Checkout takeover may release the lease early in the completion turn.
         # Give that turn a chance to publish before offering a deferred review.
