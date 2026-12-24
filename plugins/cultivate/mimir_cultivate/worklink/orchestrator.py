@@ -5624,7 +5624,8 @@ class WorklinkRunner:
             env={
                 "MIMIR_HOME": str(self.home),
                 "MIMIR_WORK_ITEM_JSON": work_item_json,
-                **{key: source[key] for key in ("MIMIR_MODEL_SPEC", "MIMIR_MODEL_REASONING_EFFORT",
+                **{key: source[key] for key in ("MIMIR_MODEL_SPEC", "MIMIR_WORKLINK_MODEL_SPEC",
+                                               "MIMIR_MODEL_REASONING_EFFORT",
                                                "MIMIR_WORKLINK_REASONING_EFFORT") if key in source},
                 **github_env,
                 "GIT_AUTHOR_NAME": git_name,

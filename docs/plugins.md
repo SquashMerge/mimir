@@ -110,24 +110,26 @@ switches refuse before installation. Workspace scaffolding accepts
 `--worklink-host claude_code`. Legacy OpenCode/Codex and API-backed setup output
 is preserved; an absent manifest `worklink_toolchain` means OpenCode.
 
-An **existing** deployment keeps its builders. With OpenCode builders, rerun setup
-with `--model-spec claude-code:sonnet` to move only the agent to Claude, and with a
-`codex-plus:` spec to move it back. Pass `--saga-model-spec` too: Saga may use
+An **existing** deployment keeps its builders. If the agent and its OpenCode builders
+use the Codex subscription, rerun setup with `--model-spec claude-code:sonnet` to move
+only the agent to Claude, and with a `codex-plus:` spec to move it back. Setup refuses
+this for deployments on a provider API key, before it changes anything. Pass `--saga-model-spec` too: Saga may use
 `claude-code:` or `codex-plus:` with a Claude agent, and defaults to the agent's
 provider. Setup keeps the deployment's Mimir version unless you pass
-`--mimir-version`; the image build of a version without this switch fails before the
-running agent is stopped. After the switch:
+`--mimir-version`, and refuses the switch if that version does not support it. After the switch:
 
 - The builders keep their daemon, its Codex login and their model. Setup writes that
   model to Compose as `MIMIR_WORKLINK_MODEL_SPEC`, because the builders otherwise
-  follow `MIMIR_MODEL_SPEC`. A value of your own in `compose.env` takes precedence.
+  follow `MIMIR_MODEL_SPEC`. To choose another `codex-plus:` model, set that variable in
+  `compose.env` and rerun setup; until then the value in Compose counts.
   `MIMIR_MODEL_REASONING_EFFORT` still applies to both. Setup refuses a level that
   Claude does not know, such as `xhigh`; to keep it for the builders, move it to
   `MIMIR_WORKLINK_REASONING_EFFORT`.
 - The image has its own tag and adds the Claude CLI and adapter
   (`MIMIR_ENABLE_CLAUDE_CODE=1` with `MIMIR_ENABLE_OPENCODE=1`), without the Claude factory.
 - The Claude token is requested once and kept on later runs. Moving back removes it
-  from `compose.env`, because nothing else uses it; supply it again for the next switch.
+  from `compose.env`, even if it was there before the switch, because nothing else uses
+  it. Supply it again for the next switch.
 
 A deployment whose builders run on Claude Code cannot change to another provider,
 even with `--force`: use a **fresh deployment directory**. Changing the builders'

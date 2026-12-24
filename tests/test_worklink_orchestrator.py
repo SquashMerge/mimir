@@ -7762,6 +7762,19 @@ def _stub_factory_launch_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(orchestrator, "GitHubForgeClient", Forge)
 
 
+def test_epic_launch_order_carries_the_builder_model(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import orchestrator as orch
+
+    _stub_factory_launch_identity(monkeypatch)
+    models = {"MIMIR_MODEL_SPEC": "claude-code:sonnet", "MIMIR_WORKLINK_MODEL_SPEC": "codex-plus:gpt-builders"}
+    monkeypatch.setattr(orch, "_prior_attempts", lambda *a: None)
+    runner = SimpleNamespace(repo=tmp_path, home=tmp_path)
+    order, _ = orch.WorklinkRunner._factory_launch_order(
+        runner, issue=IssueContext(441, "title", "body", set()), checkout=tmp_path, work_item_json="{}",
+        runner=None, environ=models)
+    assert models.items() <= order.env.items()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
     "timeout", "created", "created-initial", "budget", "admitted-failure", "timeout-after-dispatch",

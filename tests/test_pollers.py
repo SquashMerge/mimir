@@ -9488,6 +9488,7 @@ def test_worklink_ready_queue_manifest_forwards_model_and_reasoning_effort() -> 
     assert {
         "MIMIR_MODEL_SPEC",
         "MIMIR_WORKLINK_MODEL_SPEC",
+        "MIMIR_WORKLINK_HOST",
         "MIMIR_MODEL_REASONING_EFFORT",
         "MIMIR_WORKLINK_REASONING_EFFORT",
     } <= set(queue["pass_env"])

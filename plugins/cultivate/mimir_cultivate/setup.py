@@ -547,6 +547,12 @@ def _worklink_host(previous: dict, spec: str) -> str:
     return "claude_code" if selected is not None or (claude and not previous) else "opencode"
 
 
+def _compose_value(env: dict[str, str], name: str) -> str:
+    """A compose.env value as Compose reads it: trimmed, without matching quotes."""
+    value = env.get(name, "").strip()
+    return value[1:-1] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else value
+
+
 def _route_preflight(args: argparse.Namespace) -> tuple[Path, dict, str | None]:
     """Resolve the selected target and refuse switches before any persistence."""
     deploy = Path(_field(
@@ -2382,14 +2388,22 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     existing_env = (deploy / "compose.env").read_text() if (deploy / "compose.env").is_file() else ""
     prior = dict(line.split("=", 1) for line in existing_env.splitlines() if re.match(r"^[A-Z_][A-Z0-9_]*=", line))
     builder_spec = None
-    if agent_toolchain and not prior.get("MIMIR_WORKLINK_MODEL_SPEC"):
+    if agent_toolchain:
         # The builders followed the agent's model so far; let them keep that one.
-        builder_spec = previous.get("worklink_model_spec") or prior.get("MIMIR_MODEL_SPEC")
-        if not isinstance(builder_spec, str) or builder_spec.startswith("claude-code:"):
-            raise SetupError("Cannot tell which model the Worklink builders use; "
-                             "set MIMIR_WORKLINK_MODEL_SPEC in compose.env before retrying.")
-        print("Worklink builders keep the model " + builder_spec)
-    effort = prior.get("MIMIR_MODEL_REASONING_EFFORT")
+        agent_spec = _compose_value(prior, "MIMIR_MODEL_SPEC")
+        pinned = _compose_value(prior, "MIMIR_WORKLINK_MODEL_SPEC")
+        builders = pinned or str(previous.get("worklink_model_spec") or agent_spec)
+        # Provider API keys would be dropped, and the way back would be refused.
+        if (agent_spec.split(":")[0] not in {"", "codex-plus", "claude-code"}
+                or not re.fullmatch(r"codex-plus:[A-Za-z0-9_.-]+(#[a-z]+)?", builders)):
+            raise SetupError(
+                "Nothing was changed. A Claude agent with OpenCode builders needs builders on a codex-plus:* model and "
+                "the deployment's Codex login; API-key deployments cannot switch. In compose.env MIMIR_MODEL_SPEC is "
+                f"{agent_spec!r}, and the builders' model is {builders!r}. If the builders do use the Codex login, "
+                "set MIMIR_WORKLINK_MODEL_SPEC=codex-plus:<model> there before retrying.")
+        builder_spec = None if pinned else builders
+        print("Worklink builders keep the model " + builders)
+    effort = _compose_value(prior, "MIMIR_MODEL_REASONING_EFFORT")
     if agent_toolchain and effort != "none":
         # The agent refuses to start with a level its provider does not know.
         try:
@@ -2653,7 +2667,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     env_text, api_key = _plan_env(deploy, env_updates,
                                 manage_alerts=alert_adapter != "none" or "operator_alert_adapter" in previous,
                                 managed_model=provider in {"codex-plus", "claude-code"}, manage_tracing=True,
-                                # Only a Claude agent uses the token setup stored for it.
+                                # Only a Claude agent uses the token, whoever put it there.
                                 retired={"CLAUDE_CODE_OAUTH_TOKEN"} if previous.get("agent_toolchain") and not claude else ())
     # Provisioning code is a static, non-secret program read from the selected
     # pinned image; values are passed through compose.env or a non-secret manifest.
@@ -2721,6 +2735,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                            **({"worklink_host": host} if host == "claude_code" else {}))
     except (ValueError, OSError):
         raise SetupError("Cannot assemble verified wheel Docker context; check released wheel resources.") from None
+    if agent_toolchain and "opencode:1:1" not in (
+            context / "plugins/cultivate/mimir_cultivate/docker/base.sh").read_text():
+        raise SetupError(f"Nothing was changed. Mimir {mimir_version} cannot run a Claude agent with OpenCode builders; "
+                         "pass --mimir-version with a release that can.")
 
     rollback_stack = stack.enter_context(ExitStack())
     if old_image and not getattr(args, "force", False):
@@ -2774,6 +2792,9 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                 image="agent toolchain layer")
     _verify_project_tools_image(layer_tag, project_tools, run=lambda argv: run(argv, cwd=deploy))
     docker_step("init", ["docker", "compose", "run", "--rm", "init"])
+    if codex and not no_start:
+        # Before anything stops or changes in the agent's home.
+        _require_codex_login(deploy, run)
     if was_running:
         docker_step("stop", ["docker", "compose", "stop", "agent"])
     try:
@@ -2795,8 +2816,6 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         if line.startswith("Upgraded skill cultivate:"):
             print(line)
     if not no_start:
-        if codex:
-            _require_codex_login(deploy, run)
         # s6 starts the agent and daemon independently; setup and daemon-backed
         # workloads seed/reconcile the agent's login before checking readiness.
         docker_step("up", ["docker", "compose", "up", "-d", "agent"])
@@ -2878,8 +2897,16 @@ changed = False
 home = Path('/home/mimir/agent')
 os.environ['HOME'] = '/home/mimir'
 os.environ['XDG_CACHE_HOME'] = '/home/mimir/.cache'
+saga = home / 'saga.toml'
+old_saga = saga.read_text() if saga.is_file() else ''
+new_saga = ''
 changed = _provision_saga(home, m['saga_model_spec'], m['embedding'], m['reembed'],
                           previous_spec=m.get('previous_saga_model_spec'))
+if changed and old_saga and not m['reembed']:
+    # A refusal below restarts the previous agent, so publish its new models last.
+    # After a re-embed the database already needs them.
+    new_saga = saga.read_text()
+    saga.write_text(old_saga)
 repo = Path('/workspace') / m['slug'].split('/')[1]
 origin = 'https://github.com/' + m['slug'] + '.git'
 # Persist only the helper program, never the token. Git runs it for future
@@ -3029,5 +3056,7 @@ else:
     issue_web_key(home, m['owner'], roles=['user', 'admin'] if person is None else None,
                   label='cultivate-setup', rotate=m['rotate'], key_factory=lambda: raw)
     changed = True
+if new_saga:
+    saga.write_text(new_saga)
 print('SETUP_CHANGED=' + ('1' if changed else '0'))
 '''
