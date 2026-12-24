@@ -309,7 +309,7 @@ async def test_agent_registered_tool_execution_is_traced(tmp_path, monkeypatch, 
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     agent = _build_agent(tmp_path, fake_agent=_FakeAgent([]))
     monkeypatch.setattr("mimir.plugins.core.core_runtime_names", lambda surface: ())
-    monkeypatch.setattr("mimir.tools.web.web_tools_enabled", lambda spec: (False, False))
+    monkeypatch.setattr("mimir.tools.web.web_tools_enabled", lambda: (False, False))
     monkeypatch.setattr("mimir.tools.mcp.get_mcp_tools",
                         lambda: [registered_lookup] if owner == "mcp" else [])
     monkeypatch.setattr("mimir.subagents.build_mimir_subagents", lambda **kwargs: [])

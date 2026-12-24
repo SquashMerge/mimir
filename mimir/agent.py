@@ -85,7 +85,7 @@ from .skill_visibility import (
 from .history import Message, MessageBuffer
 from .harness_egress import harness_sink_allowed
 from .index import IndexGenerator
-from . import _langchain_claude_code_patches as _lcc_patches
+from . import claude_code_route
 from ._langchain_codex_plus_patches import (
     reset_codex_plus_stream_buffering,
     set_codex_plus_stream_buffering,
@@ -157,14 +157,6 @@ _deepagents_patches.install_deepagents_grep_context_tool()
 # DeepAgents deliberately treats history-offload failures as non-fatal. Keep
 # summarization progressing, but retain the swallowed exception's traceback.
 install_offload_traceback_logging_patch()
-# Register PreToolUse/PostToolUse/PostToolUseFailure SDK hooks so every
-# tool invocation (built-in Bash/Read/Edit/etc, bridged langchain tools,
-# MCP tools) is captured into ``generation_info["tool_events"]`` as an
-# ordered list paired by ``tool_use_id``. Without this patch, built-in
-# tools never surface results, and bridged-tool calls/results can't be
-# paired (call uses the prefixed name, result the bare name). No-op
-# when claude-code extra not installed.
-_lcc_patches.install_tool_event_hooks()
 from .sagatools import (
     _atom_ids_from_response,
     _atoms_in_payload,
@@ -1132,13 +1124,7 @@ def _resolve_model(
                 "Anthropic Max subscription auth, not Anthropic API spend. "
                 f"{auth_status.reason}. {auth_status.remediation}"
             )
-        # chainlink #426/#735: Claude Code executes built-in, bridged
-        # LangChain, and MCP tools inside the Claude SDK subprocess path, not
-        # through LangGraph's tool middleware. Keep this provider fail-closed
-        # unless the adapter exposes the PreToolUse hook surface Mimir uses to
-        # run the same budget/prohibited-action guards before execution.
         try:
-            import langchain_claude_code as _lcc  # type: ignore[import-untyped]
             from langchain_claude_code import ChatClaudeCode  # type: ignore[import-untyped]
         except ImportError as exc:
             raise ImportError(
@@ -1152,23 +1138,16 @@ def _resolve_model(
                 "running `claude --version`, `claude -p 'ping'`, and "
                 "`mimir setup --home <home> --subscription`."
             ) from exc
-        _lcc_patches.assert_supported_langchain_claude_code_adapter(_lcc)
-        _lcc_patches.ensure_tool_enforcement_hooks_installed(_lcc)
+        claude_code_route.require_adapter()
         model_name = spec.split(":", 1)[1]
-        # ``permission_mode="bypassPermissions"`` matches SDK-era
-        # mimir's ClaudeAgentOptions setting — without it the claude
-        # CLI subprocess gates Write/Bash on user approval and the
-        # agent reports "the Write tool is pending approval" instead
-        # of actually writing. There's no human in the loop for any
-        # mimir deployment (bench / production mimirbot / future
-        # daemons), so the approval gate is pure friction. Match the
-        # SDK invariant.
+        # The adapter hands tool calls back: the graph runs them, and Claude
+        # Code gets none of its own tools, settings, hooks or MCP servers.
         # Thread reasoning effort when set to a real level; "none"/unset →
         # omit it so Claude keeps its adaptive default. Needs the maintained
         # langchain-claude-code-mimir adapter's ``effort`` field.
         cc_kwargs: dict[str, Any] = {
             "model": model_name,
-            "permission_mode": "bypassPermissions",
+            "hand_back_tools": True,
         }
         _cc_eff = (reasoning_effort or "").strip()
         if _cc_eff and _cc_eff != "none":
@@ -2824,8 +2803,7 @@ class Agent:
             # This carrier is immutable - authority derives ONLY from this carrier,
             # NOT from model session_id, ContextVar fallback, or single-active-turn
             # heuristics. LangGraph carries it through ordinary, built-in, and
-            # wrapped MCP tool requests; Claude SDK hooks fail closed while their
-            # API lacks an exact runtime carrier (chainlink #864).
+            # wrapped MCP tool requests.
             auth_ctx = initial_auth_context
             if event_ingress is not None:
                 auth_ctx = create_auth_context(
@@ -3069,21 +3047,8 @@ class Agent:
             # invariant from the SDK build. Empty dict when the wiki dir
             # doesn't exist; finalize early-returns in that case.
             ctx.wiki_mtime_snapshot = await self._snapshot_wiki_mtimes_async()
-            # Populate the module-global current_channel_id as a fallback
-            # for the claude-code path. ChatClaudeCode dispatches tools
-            # via the ClaudeSDKClient subprocess; the SDK round-trips back
-            # through ``_langchain_claude_code_patches`` which calls
-            # ``tool._arun(**args, config=RunnableConfig())`` — a fresh
-            # empty config. The RunnableConfig route added in 181-B
-            # therefore can't see ``configurable["channel_id"]`` on that
-            # path, and send_message / react / fetch_channel_history would
-            # fail with "no channel_id and no current channel" when the
-            # model omits the arg. Setting _STATE here closes the gap; the
-            # helper still prefers configurable when present, so direct
-            # LangGraph tool dispatch (anthropic/openai providers) keeps
-            # the race-free route. The dispatcher serializes turns per-
-            # channel, so the cross-channel race Mimir originally flagged
-            # is constrained to the moment between set and reset here.
+            # Fallback for tool code that runs without the graph's config; tools
+            # prefer ``configurable["channel_id"]``.
             from .tools.registry import (
                 set_current_channel_id as _set_cid,
                 reset_current_channel_id as _reset_cid,
@@ -3901,7 +3866,7 @@ class Agent:
         # the finally, and marked deferred=true in injected_inputs below.
         deferred_records: list[tuple[AgentEvent, str]] = []
         try:
-            async with _timeout_ctx:
+            async with _timeout_ctx, claude_code_route.turn_scope(self._agent_model, turn_id):
                 # An injected display clock supplies both samples. The actual
                 # timeout still uses asyncio's deadline and event-loop clock.
                 display_clock = self._turn_timeout_display_clock
@@ -3923,6 +3888,7 @@ class Agent:
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
                     clock=display_clock,
+                    live=not claude_code_route.hands_tools_back(self._agent_model),
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is

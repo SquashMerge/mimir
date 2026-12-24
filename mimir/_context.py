@@ -12,33 +12,11 @@ call runs in its own asyncio task, and we set the ContextVar before invoking
 subagent's ``saga_query`` does NOT mutate the parent's ``saga_atom_ids`` —
 matching SPEC §9.3 "Subagents do not inherit the parent's ``saga_atom_ids``".
 
-Hook callbacks (PreToolUse / PostToolUse) are dispatched on a different
-task — the SDK's control-protocol task, forked at first ``client.connect()``.
-That task captured the contextvar value at fork time (``None``) and never
-sees subsequent ``set()`` calls in ``run_turn``, so contextvar lookups from
-hooks return stale data. The ``_active_turns`` map fixes this: ``run_turn``
-registers the turn under its ``turn_id``, hooks pass their incoming
-``session_id`` (which is ``ctx.turn_id`` since stage 2 of the ClaudeSDKClient
-migration) to ``get_turn_by_session_id`` for a reliable lookup that doesn't
-depend on task-fork inheritance.
+Some tool code runs on a task that does not inherit the contextvar.
+``_active_turns`` covers those lookups: ``run_turn`` registers the turn there
+under its ``turn_id``.
 
-**MCP tool dispatch hits the same pattern (chainlink #23).** Every MCP
-``tools/call`` control request lands in
-``Query._spawn_control_request_handler`` (SDK internals,
-``claude_agent_sdk/_internal/query.py:232``), which calls
-``spawn_detached`` to run the handler on a fresh asyncio task. That task
-captures contextvars from the SDK's read-loop task — forked at connect
-time, where ``_current_turn`` was ``None``. So the same staleness affects
-MCP-dispatched tools (``saga_query``, ``saga_store``, ``saga_feedback``,
-``saga_end_session``) as PreToolUse / PostToolUse hooks.
-
-The hook fix uses ``input_data["session_id"]`` which the SDK forwards on
-every hook callback. The MCP path is **asymmetric** — the SDK only
-forwards ``(server_name, mcp_message)`` to the MCP handler; per-call
-session_id is dropped at the boundary. So MCP tools can't use the same
-fix shape as hooks.
-
-The two helpers below cover the lookups available to MCP tool handlers:
+The two helpers below cover the lookups available to tool handlers:
 
 - ``get_turn_by_saga_session_id(saga_session_id)`` — for tools whose args
   carry the saga_session_id (currently just ``saga_end_session``). Iterates
@@ -69,7 +47,7 @@ _current_turn: ContextVar["TurnContext | None"] = ContextVar(
 )
 
 # Registry of active turns keyed by turn_id. Populated by ``run_turn``,
-# read by hook callbacks that can't rely on contextvar inheritance.
+# read by code that can't rely on contextvar inheritance.
 _active_turns: dict[str, "TurnContext"] = {}
 _turn_lifecycle_lock = Lock()
 
@@ -190,17 +168,6 @@ def is_same_turn_auth_carrier(turn: "TurnContext | None", carrier: Any) -> bool:
         and active._plugin_slot_policy is carrier._plugin_slot_policy
         and replace(carrier, ifc_labels=active.ifc_labels) == active
     )
-
-
-def get_turn_by_session_id(session_id: str | None) -> "TurnContext | None":
-    """Look up an active turn by its ``turn_id``. Used by hook callbacks
-    where contextvar inheritance is unreliable (the hook task forked at
-    first connect, captured contextvar=None, and never sees later sets).
-    Returns ``None`` if the session is unknown — caller should treat
-    that as "no active turn" and skip per-turn enforcement."""
-    if not session_id:
-        return None
-    return _active_turns.get(session_id)
 
 
 def get_turn_by_auth_carrier(carrier: Any) -> "TurnContext | None":

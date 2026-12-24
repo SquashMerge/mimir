@@ -276,7 +276,7 @@ The deepagents singleton (`CompiledStateGraph`) is built lazily on the first tur
 
 Model: `codex-plus:gpt-5.6-luna` (default, overridable via `MIMIR_MODEL_SPEC`). The `codex-plus:` prefix routes through `langchain-codex-plus` against the OAuth-backed Codex gateway (`chatgpt.com/backend-api`), which is a different wire protocol from the public OpenAI API. It is the default because it is subscription-backed, and the same value is used by both `mimir setup` and the `Config.from_env` fallback, so there is one default rather than two.
 
-Alternatives: `claude-code:<model>` routes through `langchain-claude-code` / the Claude Code CLI subprocess (Max OAuth). Every provider supports `MIMIR_ACCESS_CONTROL_ENFORCED`. `anthropic:<model>` (e.g. `anthropic:claude-opus-4-7`) and `openai:<model>` route through `langchain-anthropic` / `langchain-openai` directly.
+Alternatives: `claude-code:<model>` routes through `langchain-claude-code-mimir` / the Claude Code CLI subprocess (Max OAuth). The CLI only asks the model; its tool calls come back to the graph, which runs them like those of every other provider. Every provider supports `MIMIR_ACCESS_CONTROL_ENFORCED`. `anthropic:<model>` (e.g. `anthropic:claude-opus-4-7`) and `openai:<model>` route through `langchain-anthropic` / `langchain-openai` directly.
 
 ### 4.3 Out-of-process execution
 
@@ -353,7 +353,7 @@ The SAGA pre-message query stashes `saga_atom_ids` on the context; the post-mess
 
 `session_id = channel_id` is intentional: it lets the HTML viewer filter turns per-DM ("show me only Alice's conversation") and matches the open-strix convention of one session per logical channel.
 
-The context is set via `set_current_turn(ctx)` at the top of `run_turn` and reset in the `finally` block. A module-global `_set_cid(channel_id)` companion covers the `langchain-claude-code` path where tool `_arun` calls receive a fresh `RunnableConfig()` that lacks the `channel_id` configurable.
+The context is set via `set_current_turn(ctx)` at the top of `run_turn` and reset in the `finally` block. A module-global `_set_cid(channel_id)` companion covers tool code that runs without the graph's config.
 
 ### 4.7 Shared-state guarantees
 
@@ -832,9 +832,9 @@ File-operation paths (`read_file`, `write_file`, `edit_file`, and `glob_files`) 
 
 ### 7.4 Web
 
-Conditional on LLM provider. When the provider is `claude_code`, Claude Code's native `WebSearch` and `WebFetch` tools handle these natively — the MCP tools below are not registered to avoid duplication:
+The same on every LLM provider:
 
-- `web_search(query: str)` — Tavily API search; returns compact YAML result set.
+- `web_search(query: str)` — Tavily API search; returns compact YAML result set. Needs `TAVILY_API_KEY`.
 - `fetch_url(url: str)` — download URL to `<home>/attachments/fetch-cache/`; return virtual path + metadata. Can be disabled via `MIMIR_FETCH_URL_DISABLED=1`.
 
 ### 7.5 Scheduling & meta-tools
@@ -1195,12 +1195,11 @@ Tool-result `content` is truncated at 4KB (`MAX_TOOL_RESULT_BYTES`); input at 2K
 
 ### 10.3 LangChain-native event extraction
 
-Post-deepagents migration (PR #181), mimir uses LangGraph natively and `turn_logger.py` walks `langchain_core.messages` objects directly — the same direction as open-strix. Three message shapes are supported:
+Post-deepagents migration (PR #181), mimir uses LangGraph natively and `turn_logger.py` walks `langchain_core.messages` objects directly — the same direction as open-strix. Two message shapes are supported:
 
 | Shape | Source | How it appears |
 |---|---|---|
-| `AIMessage.tool_calls` + `ToolMessage` | langchain-anthropic, langchain-openai | Standard LangGraph tool-call roundtrip |
-| `AIMessage.response_metadata["internal_tool_calls"]` + `["tool_results"]` | ChatClaudeCode / Max OAuth subprocess | Built-in Claude Code tool results captured via SDK hooks |
+| `AIMessage.tool_calls` + `ToolMessage` | Every provider, also `claude-code:*` | Standard LangGraph tool-call roundtrip |
 | `AIMessage` text-only (no tool_calls) | Final assistant message | Appended to `output` |
 
 Mapping to the event list schema:

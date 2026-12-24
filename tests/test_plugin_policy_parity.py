@@ -418,6 +418,10 @@ def test_original_core_policy_matches_frozen_oracle(
         variant: [tool for tool in tools if tool != "bash_async"]
         for variant, tools in projected["conditional_surface"].items()
     }
+    # #2493 gives the claude-code route the same web tools as every other route.
+    for variant, tools in projected["conditional_surface"].items():
+        if variant.startswith("claude_code:"):
+            tools[:] = sorted({*tools, "fetch_url", "web_search"})
     # The retained turn reader takes over the old alias's synthesis grant.
     session_boundary = projected["tables"]["profiles"]["session-boundary"]
     session_boundary[:] = sorted({*session_boundary, "get_turn"})

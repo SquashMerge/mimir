@@ -4164,19 +4164,6 @@ def test_missing_request_carrier_denies_admin_tool_under_enforcement(monkeypatch
     assert "requires an admin identity" in str(result.content)
 
 
-def test_claude_sdk_hook_fails_closed_without_exact_carrier(monkeypatch) -> None:
-    """SDK built-in/MCP hooks never treat session_id or inherited turns as authz."""
-    from mimir import _langchain_claude_code_patches as patches
-
-    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
-    denial = patches._claude_code_pre_tool_enforcement(
-        "Bash", {"command": "true"}, "sdk-tool-1", session_id="saga-admin"
-    )
-
-    assert denial["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "missing_auth_context" in denial["hookSpecificOutput"]["permissionDecisionReason"]
-
-
 def test_http_event_ingress_denies_without_server_owned_principal_mapping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

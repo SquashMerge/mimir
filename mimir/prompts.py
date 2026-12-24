@@ -37,13 +37,19 @@ class TurnTimeoutDisplay:
     usage_offset: int
     stable_prefix_chars: int
     clock: Callable[[], float]
+    # False if each changed prompt would make the model read the whole turn again.
+    live: bool = True
 
     def render(self) -> str:
         elapsed = int(max(0, self.clock() - self.started_at))
         if self.limit_s <= 0:
-            return f"Turn timeout: disabled ({elapsed} s elapsed in the model stream)."
+            return "Turn timeout: disabled" + (
+                f" ({elapsed} s elapsed in the model stream)." if self.live else "."
+            )
+        limit = (f"{elapsed} s elapsed / {self.limit_s} s limit for the model stream" if self.live
+                 else f"{self.limit_s} s for the model stream, counted from the start of this turn")
         return (
-            f"Turn timeout: {elapsed} s elapsed / {self.limit_s} s limit for the model stream. "
+            f"Turn timeout: {limit}. "
             "Use the time needed for the task and leave time to finish or hand off before the limit."
         )
 
