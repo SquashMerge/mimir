@@ -4980,6 +4980,13 @@ def test_invalid_saga_models_in_the_manifest_are_refused(codex_deployment, field
     assert _generated(deploy) == before and not calls
 
 
+def test_manifest_names_each_saga_model_once(provisioned_deployment):
+    deploy, *_, run = provisioned_deployment
+    for saga in (OLD_SAGA, OLD_SAGA, NEW_SAGA, NEW_SAGA, OLD_SAGA, THIRD_SAGA):
+        run(saga)
+    assert json.loads((deploy / "manifest.json").read_text())["saga_model_history"] == [OLD_SAGA, NEW_SAGA]
+
+
 @pytest.mark.parametrize("damage", [
     b"codex-plus:gpt-5.6-luna:low\ncodex-pl", b"\ncodex-plus:gpt-5.6-luna:low", b"codex-plus:gpt-5.6-luna:low\n\0\0",
     b"", b"codex-plus:gpt-5.6-luna:low\n\xff", None],

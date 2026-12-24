@@ -5,5 +5,6 @@
   still need a `claude-code:*` model.
 - `mimir cultivate setup` makes almost all its checks before it changes Saga models or skills,
   so most refused runs restart the agent with its old ones. After a failed or interrupted run
-  it works again with any Saga model, with and without `--force`.
+  it works again with any Saga model, with and without `--force`. After a failed run of an
+  older release, first run setup once with the Saga model of that run.
 - A missing Codex login is reported before the running agent is stopped.
