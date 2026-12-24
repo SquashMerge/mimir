@@ -1045,13 +1045,13 @@ async def test_feedback_turn_gets_the_ci_marker_and_holds_the_followup(
     assert (binding.candidate_id is not None) is repairs
     head = api.pr["head"]["sha"]
     marker = poller.ci_pending_review_marker(REPO, 372, head, BOT)
-    instruction, quoted = event.content.split(" A reply alone changes neither.")
+    instruction, quoted = event.content.split(" A reply alone neither stops nor starts the approval.")
     assert (
         f"If CI alone prevents approval and you submit COMMENTED, put {marker} on its own line in the "
         "review body. Do not include it for unresolved code findings or questions. If your latest "
         "review of this head is COMMENTED and you now have a finding or a question, submit a new "
-        "review without that line. If its findings and questions are settled and CI alone prevents "
-        "approval, submit a new review with that line."
+        "review without that line. If that review lacks the line, all your findings and questions on "
+        "this head are settled, and CI alone prevents approval, submit a new review with it."
     ) in instruction
     assert record["body"] in quoted and record["body"] not in instruction
 
