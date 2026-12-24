@@ -5013,6 +5013,19 @@ def test_refused_provisioning_changes_neither_saga_models_nor_skills(
     assert not (home / "skills/cultivate-review").exists()
 
 
+def test_rotation_replaces_an_owner_key_that_no_longer_matches(provisioned_deployment):
+    from mimir.identities import hash_web_key
+
+    deploy, home, args, state, run = provisioned_deployment
+    key = home / "owner-web-key"
+    key.write_text("another key\n")
+    args.rotate_web_key = True
+    run(OLD_SAGA)
+    assert key.read_text() != "another key\n"
+    person = yaml.safe_load((home / "state/identities.yaml").read_text())["people"][0]
+    assert hash_web_key(key.read_text().strip()) in person["aliases"]
+
+
 def test_linked_saga_file_is_refused_without_reading_it(provisioned_deployment):
     deploy, home, args, state, run = provisioned_deployment
     (home / "saga.toml").unlink()
