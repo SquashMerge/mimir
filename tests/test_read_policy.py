@@ -391,6 +391,7 @@ def test_missing_memory_exemption_knows_each_root_of_the_file_router(
     assert allowed("/memory/ext/gone.md")
     # Spellings that the file tools refuse.
     assert not allowed("/memory/ext/../gone.md")
+    assert not allowed("/memory/ext\\..\\gone.md")
     assert not allowed("~/memory/gone.md")
     mount = Path("/memory/ext")
     if root == "configured":
