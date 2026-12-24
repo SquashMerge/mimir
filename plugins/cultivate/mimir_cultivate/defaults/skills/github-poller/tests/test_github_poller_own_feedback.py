@@ -994,18 +994,21 @@ async def test_review_only_repeat_is_suppressed_across_fires(review_only_changes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repairs", [False, True], ids=["review-only", "repair-candidate"])
 @pytest.mark.parametrize(("kind", "check"), [
     ("issue_comment", "_check_issue_comments"),
     ("pr_review_comment", "_check_pr_review_comments"),
     ("pr_review", "_check_pr_reviews"),
 ])
 async def test_feedback_turn_gets_the_ci_marker_and_holds_the_followup(
-    fork_review, monkeypatch, capsys, kind, check,
+    fork_review, monkeypatch, capsys, kind, check, repairs,
 ):
     """Follow the script's own output into the turn, and the turn's record back to the script."""
     from mimir import event_logger
 
     api = fork_review
+    if repairs:  # Worklink works on this repository, so feedback can become a repair.
+        monkeypatch.setenv("WORKLINK_REPO", str(api.source))
     log = event_logger.EventLogger(api.home / "logs" / "events.jsonl", "test")
     monkeypatch.setattr(event_logger, "_logger", log)
     monkeypatch.setattr(poller, "STATE_DIR", api.persist)
@@ -1038,6 +1041,8 @@ async def test_feedback_turn_gets_the_ci_marker_and_holds_the_followup(
     line, = capsys.readouterr().out.splitlines()
     event, _ = await api.fire(program=f"print({line!r})", expected=1)
 
+    [binding] = event.repo_pr_action_scope
+    assert (binding.candidate_id is not None) is repairs
     head = api.pr["head"]["sha"]
     marker = poller.ci_pending_review_marker(REPO, 372, head, BOT)
     instruction, quoted = event.content.split(" A reply alone does not stop the approval.")
@@ -5266,6 +5271,19 @@ async def test_pr_remediation_shed_change_request_ends_when_its_reviewer_moved_o
     else:
         assert result.status == "error" and "no longer current" in result.content
         assert not read_pr_ledger(api.home)["deliveries"]
+
+
+@pytest.mark.asyncio
+async def test_repair_offer_for_a_change_request_is_not_recorded_as_presented(fork_review, monkeypatch):
+    """The script would take the record for a review-only turn that the dismissal has to follow up."""
+    from mimir import pollers as framework
+
+    api = fork_review
+    [hint] = await _repair_hints(api, monkeypatch, "pr_changes_requested_stale", (api.alternate,))
+    event, _ = await api.fire(hint, expected=1)
+    [binding] = event.repo_pr_action_scope
+    assert binding.candidate_id is not None
+    assert framework.read_pr_triage_presentations(api.persist) == {}
 
 
 @pytest.mark.asyncio

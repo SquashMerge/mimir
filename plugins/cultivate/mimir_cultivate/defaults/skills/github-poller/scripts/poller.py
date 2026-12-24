@@ -2755,6 +2755,16 @@ def _activity_postdates_review(activity_at: object, review: dict) -> bool:
     return bool(activity_time and review_time and activity_time > review_time)
 
 
+def _review_predates_feedback(entry: dict, review: dict) -> bool:
+    """Whether feedback alone created this head's record, and only after ``review``.
+
+    Nothing asked such a review for the CI marker.
+    """
+    return entry.keys() == {"feedback_turns"} and all(
+        _activity_postdates_review(emitted, review) for emitted in entry["feedback_turns"].values()
+    )
+
+
 def _emit_pr_review_needed(
     prompt: str,
     *,
@@ -3827,6 +3837,7 @@ def _check_pr_ci_failures(
                 pending_marker = ci_pending_review_marker(repo, number, head_sha, me)
                 pending_ci_only = state == "COMMENTED" and (
                     not isinstance(review_head, dict)
+                    or _review_predates_feedback(review_head, review)
                     or pending_marker in str(review.get("body") or "").splitlines()
                 )
                 request_at = review_head.get("request_at") if isinstance(review_head, dict) else None
