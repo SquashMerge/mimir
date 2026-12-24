@@ -2113,6 +2113,17 @@ def test_opencode_leaf_reasoning_variant(
 
 
 @pytest.mark.usefixtures("stub_opencode")
+def test_opencode_leaf_uses_the_builder_model_and_its_variant(tmp_path: Path) -> None:
+    env = _provider_env(tmp_path, "claude-code:sonnet", MIMIR_WORKLINK_MODEL_SPEC="codex-plus:gpt-builders#high")
+    spec = OpenCodeBackend().work_spec(
+        WorkOrder(1844, tmp_path, "prompt", None, 30, env),
+        attempt=1, repo_url="u", base_ref="main", branch="issue/1844-a1", test_command="true",
+    )
+    assert spec.session_request.model == {"providerID": "openai", "id": "gpt-builders", "variant": "high"}
+    assert spec.backend_config["variant_source"] == "model_spec"
+
+
+@pytest.mark.usefixtures("stub_opencode")
 def test_opencode_leaf_reasoning_from_home_dotenv_and_native_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

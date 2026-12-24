@@ -1416,7 +1416,7 @@ def register_tools(registrar: PolicyRegistrar) -> None:
     from mimir.plugins.registry import PolicyConsumerHooks
     from . import forge, opencode, repository, review_guard
     from .worklink.retained_scope import derive_retained_factory_scope
-    claude_route = os.environ.get("MIMIR_MODEL_SPEC", "").startswith("claude-code:")
+    claude_route = opencode.worklink_host() == "claude_code"
 
     def retained_checkout_root() -> Path:
         from .worklink.worker_client import worklink_checkout_root

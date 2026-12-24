@@ -22,6 +22,24 @@ def test_claude_spawn_surface_is_route_exclusive(monkeypatch):
     assert "spawn_open_code" not in selected.tools
 
 
+@pytest.mark.parametrize("model,host,expected", [
+    ("claude-code:sonnet", "opencode", "opencode"), ("claude-code:sonnet", "claude_code", "claude_code"),
+    ("claude-code:sonnet", None, "claude_code"), ("codex-plus:test", None, "opencode"),
+])
+def test_spawn_tool_and_its_prerequisite_follow_the_builders_host(monkeypatch, model, host, expected):
+    from mimir_cultivate import opencode
+
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", model)
+    if host is not None:
+        monkeypatch.setenv("MIMIR_WORKLINK_HOST", host)
+    tools = load_plugins(enable="cultivate").policy.tools
+    assert ("spawn_open_code" in tools, "spawn_claude_code" in tools) == (
+        expected == "opencode", expected == "claude_code")
+    monkeypatch.setattr(opencode, "opencode_available", lambda: False)
+    [missing] = opencode.startup_prerequisites()
+    assert ("opencode CLI" if expected == "opencode" else "managed Claude CLI") in missing
+
+
 @pytest.mark.parametrize("model", ["claude-code:sonnet", "codex-plus:test", "openai:test", "anthropic:test"])
 def test_route_projection_preserves_closed_policy(monkeypatch, model):
     from mimir.tools.registry import all_mimir_tools

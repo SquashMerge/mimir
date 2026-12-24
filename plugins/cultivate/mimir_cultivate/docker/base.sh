@@ -3,7 +3,7 @@
 set -eu
 case "$MIMIR_ENABLE_OPENCODE" in 0|1) ;; *) exit 1 ;; esac
 case "${MIMIR_WORKLINK_HOST:-opencode}:${MIMIR_ENABLE_CLAUDE_CODE:-0}:$MIMIR_ENABLE_OPENCODE" in
-    opencode:0:0|opencode:0:1|claude_code:1:0) ;;
+    opencode:0:0|opencode:0:1|opencode:1:1|claude_code:1:0) ;;
     *) echo "inconsistent Worklink host and coding tool switches" >&2; exit 1 ;;
 esac
 install -d -o root -g root -m 0755 /opt/cultivate-docker
@@ -48,6 +48,11 @@ if [ "${MIMIR_WORKLINK_HOST:-opencode}" = claude_code ]; then
       }
       fs.accessSync(root + "claude-code-feature-factory/vendor/feature-factory/bin/factory.js", fs.constants.R_OK);
     '
+elif [ "${MIMIR_ENABLE_CLAUDE_CODE:-0}" = 1 ]; then
+    # A Claude agent with OpenCode builders needs the CLI on its PATH, no factory.
+    npm install --global --prefix /opt/mimir-claude @anthropic-ai/claude-code@2.1.326
+    /opt/mimir-claude/bin/claude --version | grep -F '2.1.326'
+    ln -s /opt/mimir-claude/bin/claude /opt/mimir-opencode/bin/claude
 fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
