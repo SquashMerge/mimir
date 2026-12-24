@@ -386,6 +386,9 @@ def is_memory_read_path_allowed(path: Path, auth_context: Any) -> bool:
         resolved_memory = memory.resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError):
         resolved = Path(os.path.realpath(path))
+        # A link through a missing folder can still lead to an existing file.
+        if os.path.lexists(resolved):
+            return False
         resolved_memory = Path(os.path.realpath(memory))
     except (OSError, RuntimeError):
         return False

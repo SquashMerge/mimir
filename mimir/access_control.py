@@ -684,6 +684,22 @@ def worklink_retained_checkout_root() -> Path | None:
     return None
 
 
+def checkout_file_tool_roots() -> tuple[tuple[str, str], ...]:
+    """Return the roots that the file router has beside the configured ones, with their mode."""
+    roots: list[tuple[str, str]] = []
+    lease_root = os.environ.get(_PR_CHECKOUT_LEASE_ROOT_ENV, "").strip()
+    if lease_root:
+        candidate = Path(lease_root)
+        if candidate.is_absolute() and candidate.is_dir() and not candidate.is_symlink():
+            roots.append((str(candidate.resolve()), "rw"))
+    retained_root = worklink_retained_checkout_root()
+    if retained_root is not None:
+        # Last, so that the exact retained route overrides even an operator-declared
+        # writable parent; retained effects require a live lease.
+        roots.append((str(retained_root.resolve(strict=False)), "retained"))
+    return tuple(roots)
+
+
 def _is_registered_retained_scope(scope: object) -> bool:
     for action in selected_policy_registry().scoped_actions.values():
         constructors = getattr(action, "trusted_scope", None)
@@ -5630,14 +5646,12 @@ def _routed_file_tool_target(raw: str) -> Path | None:
     from deepagents.backends.utils import validate_path
 
     try:
-        routed = validate_path(raw)
+        # validate_path keeps a leading "//", which would hide an external root.
+        routed = "/" + validate_path(raw).lstrip("/")
     except ValueError:
         return None
-    lease_root = os.environ.get(_PR_CHECKOUT_LEASE_ROOT_ENV, "").strip()
-    # The live router has these roots beside the configured ones.
-    roots = (Path(lease_root) if lease_root else None, worklink_retained_checkout_root())
     return _resolve_file_tool_target(
-        routed, physical_roots=[root for root in roots if root is not None],
+        routed, physical_roots=[Path(root) for root, _mode in checkout_file_tool_roots()],
     )
 
 

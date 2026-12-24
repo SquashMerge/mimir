@@ -347,7 +347,7 @@ def test_refused_memory_path_does_not_disclose_whether_it_exists(
 @pytest.mark.parametrize("mount", ["/memory", "/memory/ext"])
 @pytest.mark.parametrize("path", [
     "/memory/ext/x.md", "memory/ext/x.md", "/memory/ext\\x.md", "memory\\ext\\x.md",
-    "/memory//ext/./x.md",
+    "/memory//ext/./x.md", "//memory/ext/x.md",
 ])
 def test_missing_memory_path_opens_no_file_of_an_external_root(
     mount, path, tmp_path, monkeypatch, middleware_event_logger,
@@ -364,15 +364,37 @@ def test_missing_memory_path_opens_no_file_of_an_external_root(
     monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [home, Path(mount)])
     call = _file_tools(home, _upgrade(home), enforce=True, external_roots={mount: external})
 
-    answers = {
-        **_read_answers(call, path),
-        "ls": call("ls", path=path.replace("x.md", "")),
-        "glob": call("glob", pattern="*.md", path=path.replace("x.md", "")),
-    }
-    assert all("requires an admin identity" in answer for answer in answers.values()), answers
+    def answers() -> dict[str, str]:
+        return {
+            **_read_answers(call, path),
+            "ls": call("ls", path=path.replace("x.md", "")),
+            "glob": call("glob", pattern="*.md", path=path.replace("x.md", "")),
+        }
+
+    existing = answers()
+    assert all("requires an admin identity" in answer for answer in existing.values()), existing
+    target.unlink()
+    assert answers() == existing
 
 
-@pytest.mark.parametrize("root", ["configured", "lease", "retained"])
+@pytest.mark.parametrize("turn", [_scheduled_tick, _github_poller])
+def test_link_through_a_missing_folder_opens_no_file(
+    turn, tmp_path, monkeypatch, middleware_event_logger,
+):
+    home = (tmp_path / "home").resolve()
+    folder = home / "memory" / "folder"
+    folder.mkdir(parents=True)
+    (folder / "x.md").write_text("needle\n", encoding="utf-8")
+    (home / "memory" / "to-file").symlink_to("gone/../folder/x.md")
+    (home / "memory" / "to-folder").symlink_to("gone/../folder")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    call = _file_tools(home, turn(home), enforce=True)
+    for path in ("/memory/to-file", "/memory/to-folder", "/memory/to-folder/x.md"):
+        answers = _read_answers(call, path)
+        assert all("requires an admin identity" in answer for answer in answers.values()), answers
+
+
+@pytest.mark.parametrize("root", ["configured", "checkout"])
 def test_missing_memory_exemption_knows_each_root_of_the_file_router(
     root, tmp_path, monkeypatch,
 ):
@@ -392,14 +414,16 @@ def test_missing_memory_exemption_knows_each_root_of_the_file_router(
     # Spellings that the file tools refuse.
     assert not allowed("/memory/ext/../gone.md")
     assert not allowed("/memory/ext\\..\\gone.md")
+    assert not allowed(f"{home}/memory/ext/../gone.md")
     assert not allowed("~/memory/gone.md")
     mount = Path("/memory/ext")
     if root == "configured":
         monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [home, mount])
-    elif root == "lease":
-        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(mount))
     else:
-        monkeypatch.setattr(access_control, "worklink_retained_checkout_root", lambda: mount)
+        # The live router takes its checkout roots from the same function.
+        monkeypatch.setattr(
+            access_control, "checkout_file_tool_roots", lambda: ((str(mount), "rw"),),
+        )
     assert not allowed("/memory/ext/gone.md")
     assert allowed("/memory/gone.md")
 
