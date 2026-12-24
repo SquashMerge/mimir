@@ -684,6 +684,22 @@ def worklink_retained_checkout_root() -> Path | None:
     return None
 
 
+def checkout_file_tool_roots() -> tuple[tuple[str, str], ...]:
+    """Return the roots that the file router has beside the configured ones, with their mode."""
+    roots: list[tuple[str, str]] = []
+    lease_root = os.environ.get(_PR_CHECKOUT_LEASE_ROOT_ENV, "").strip()
+    if lease_root:
+        candidate = Path(lease_root)
+        if candidate.is_absolute() and candidate.is_dir() and not candidate.is_symlink():
+            roots.append((str(candidate.resolve()), "rw"))
+    retained_root = worklink_retained_checkout_root()
+    if retained_root is not None:
+        # Last, so that the exact retained route overrides even an operator-declared
+        # writable parent; retained effects require a live lease.
+        roots.append((str(retained_root.resolve(strict=False)), "retained"))
+    return tuple(roots)
+
+
 def _is_registered_retained_scope(scope: object) -> bool:
     for action in selected_policy_registry().scoped_actions.values():
         constructors = getattr(action, "trusted_scope", None)
@@ -5625,6 +5641,20 @@ def _is_service_protected_read_path(
     )
 
 
+def _routed_file_tool_target(raw: str) -> Path | None:
+    """Return the path that a file tool opens for ``raw``, after its own spelling rules."""
+    from deepagents.backends.utils import validate_path
+
+    try:
+        # validate_path keeps a leading "//", which would hide an external root.
+        routed = "/" + validate_path(raw).lstrip("/")
+    except ValueError:
+        return None
+    return _resolve_file_tool_target(
+        routed, physical_roots=[Path(root) for root, _mode in checkout_file_tool_roots()],
+    )
+
+
 def _trigger_service_read_target_is_allowed(
     service: ServicePrincipal,
     tool_name: str,
@@ -5637,7 +5667,6 @@ def _trigger_service_read_target_is_allowed(
     from .read_policy import (
         _has_protected_read_name,
         file_contains_secret,
-        is_own_missing_channel_memory_path,
         is_memory_read_path,
         is_memory_read_path_allowed,
         is_operator_secret_read_path,
@@ -5665,15 +5694,19 @@ def _trigger_service_read_target_is_allowed(
             candidate == home_root or candidate.is_relative_to(home_root)
         ):
             memory_candidate = home_root / raw.lstrip("/")
+        missing = False
         try:
             resolved_memory_candidate = memory_candidate.resolve(strict=True)
-        except FileNotFoundError:
-            if (
-                tool_name in {"read_file", "aread"}
-                and is_own_missing_channel_memory_path(memory_candidate, auth_context)
-            ):
-                return True
-            resolved_memory_candidate = None
+        except (FileNotFoundError, NotADirectoryError):
+            # The checks below judge a missing target like an existing one, so the
+            # backend can answer "not found". That holds only if the tool will open
+            # this path: the file tools may route it to an external root, and to a
+            # shell /memory is not the home's memory.
+            used = candidate if shell_roots else _routed_file_tool_target(raw)
+            missing = used == memory_candidate
+            resolved_memory_candidate = (
+                Path(os.path.realpath(memory_candidate)) if missing else None
+            )
         except (OSError, RuntimeError):
             resolved_memory_candidate = None
         if (
@@ -5688,7 +5721,7 @@ def _trigger_service_read_target_is_allowed(
                 resolved_memory_candidate.relative_to(home_root / "memory")
             ) or is_operator_secret_read_path(resolved_memory_candidate):
                 return False
-            return not (
+            return missing or not (
                 tool_name in {"read_file", "aread"}
                 and (
                     not resolved_memory_candidate.is_file()
