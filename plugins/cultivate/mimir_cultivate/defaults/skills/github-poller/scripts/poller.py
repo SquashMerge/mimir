@@ -202,12 +202,16 @@ REVIEW_REQUEST_INFRA_BACKOFF_CAP = timedelta(hours=2)
 # Give the framework time to stash a newly emitted event. A rejected handoff
 # becomes eligible again without charging a model attempt.
 REVIEW_ENQUEUE_GRACE = timedelta(minutes=5)
+# A feedback turn that a shutdown cancelled leaves no outcome. Do not let it hold
+# back the reviews of its head until the framework expires it after 48 hours.
+FEEDBACK_TURN_MAX_WAIT = timedelta(hours=2)
 
 _RECOVERY_STATE_FILE = ".recovery.json"
 _CI_REVIEW_FOLLOWUP_EVENTS = frozenset({"pr_checks_completed", "pr_ci_starved_retry"})
 _REVIEW_TURN_EVENT_TYPES = frozenset({
     "pr_opened", "pr_synchronize", "pr_review_requested",
 }) | _CI_REVIEW_FOLLOWUP_EVENTS
+_FEEDBACK_TURN_EVENT_TYPES = frozenset({"issue_comment", "pr_review_comment", "pr_review"})
 _CHANGES_REQUESTED_TURN_EVENT_TYPES = frozenset({"pr_changes_requested_stale"})
 
 # Unresolved review feedback is re-reminded on elapsed time rather than poll
@@ -693,6 +697,7 @@ def _review_recovery_state(
     head_sha: str = "",
     base_sha: str = "",
     request_at: str | None = None,
+    enqueued_after: datetime | None = None,
 ) -> tuple[int, bool, bool, list[str], str, list[str], int, int, str, str] | None:
     """Return charged/pending/refusal details from framework recovery state.
 
@@ -746,7 +751,11 @@ def _review_recovery_state(
         outcome_at = entry.get("last_outcome_at")
         # A scheduled transport retry still owns the head; do not race it.
         enqueued_at = entry.get("enqueued_at")
-        auto_review = event_types == _REVIEW_TURN_EVENT_TYPES
+        if enqueued_after is not None and isinstance(enqueued_at, str):
+            queued = _parse_utc_datetime(enqueued_at)
+            if queued is not None and queued <= enqueued_after:
+                continue
+        auto_review = event_types in (_REVIEW_TURN_EVENT_TYPES, _FEEDBACK_TURN_EVENT_TYPES)
         if not outcome_at or (auto_review and (
             entry.get("transient_due_at") or (
                 isinstance(enqueued_at, str) and enqueued_at > outcome_at
@@ -820,6 +829,18 @@ def _review_recovery_state(
 
 def _review_has_pending_turn(repo: str, number: int, head: str) -> bool:
     recovery = _review_recovery_state(repo, str(number), head_sha=head)
+    return bool(recovery is not None and recovery[1])
+
+
+def _feedback_has_pending_turn(repo: str, number: int, head: str, entry: dict, now: datetime) -> bool:
+    """Whether a turn about feedback can still change the verdict on this head."""
+    emitted = _parse_utc_datetime(entry.get("feedback_emitted_at", ""))
+    if emitted is not None and now - emitted < REVIEW_ENQUEUE_GRACE:
+        return True  # The framework may not have recorded the turn yet.
+    recovery = _review_recovery_state(
+        repo, str(number), head_sha=head, event_types=_FEEDBACK_TURN_EVENT_TYPES,
+        enqueued_after=now - FEEDBACK_TURN_MAX_WAIT,
+    )
     return bool(recovery is not None and recovery[1])
 
 
@@ -2017,6 +2038,7 @@ def _check_issue_comments(
     auto_review: str = "all",
     reply_root_cache: dict | None = None,
     ownership: _RemediationOwnership | None = None,
+    review_heads: dict[str, dict] | None = None,
 ) -> int:
     """New issue + PR conversation comments.
 
@@ -2133,6 +2155,7 @@ def _check_issue_comments(
             token=token,
             reviewer=me,
             activity_at=comment.get("created_at"),
+            review_heads=review_heads,
             event_type="issue_comment",
             subject_type="pull_request",
             repo=repo,
@@ -2154,6 +2177,7 @@ def _check_pr_review_comments(
     auto_review: str = "all",
     reply_root_cache: dict | None = None,
     ownership: _RemediationOwnership | None = None,
+    review_heads: dict[str, dict] | None = None,
 ) -> int:
     """New PR review comments — these are INLINE diff comments,
     distinct from issue/PR conversation comments. The bulk of code
@@ -2226,6 +2250,7 @@ def _check_pr_review_comments(
             token=token,
             reviewer=me,
             activity_at=comment.get("created_at"),
+            review_heads=review_heads,
             event_type="pr_review_comment",
             repo=repo,
             number=pr_num,
@@ -2404,6 +2429,24 @@ def _ci_pending_review_guidance(marker: str) -> str:
     )
 
 
+def _offer_feedback_review(
+    repo: str, number: int, head: object, reviewer: str, review_heads: dict[str, dict],
+) -> str:
+    """Record that feedback may start a review of this head; return its CI guidance.
+
+    Such a review settles the head's ordinary review, so without the marker
+    nothing would ask for the verdict once CI completes. The record makes the
+    marker binding: a review without it holds findings or questions.
+    """
+    if not head or not reviewer:
+        return ""
+    review_heads.setdefault(f"{number}:{head}", {})["feedback_emitted_at"] = _utc_now_iso()
+    return _ci_pending_review_guidance(_ci_pending_review_marker(repo, number, head, reviewer)) + (
+        " If your latest review of this head has that line and you now have a finding or a "
+        "question, submit a new review without it. A reply alone does not stop the approval."
+    )
+
+
 def _review_pr_head(
     repo: str, token: str, me: str, pr: dict, review_heads: dict[str, dict], now: datetime,
     *, origin: str, previous_head: str | None = None, related_comment: str = "",
@@ -2417,8 +2460,11 @@ def _review_pr_head(
     number = pr["number"]
     key = f"{number}:{head}"
     entry = review_heads.get(key, {})
-    # Retain the CI re-offer across ordinary requests and review submissions.
-    head_state = {"starved_retry_offered": True} if entry.get("starved_retry_offered") else {}
+    # Retain the CI re-offer and the last feedback turn across ordinary
+    # requests and review submissions.
+    head_state = {
+        name: entry[name] for name in ("starved_retry_offered", "feedback_emitted_at") if entry.get(name)
+    }
     if not origin and not entry.get("event_type") and not entry.get("request_removed_at"):
         return False
 
@@ -2503,7 +2549,7 @@ def _review_pr_head(
     charged, pending, found, reasons, _, _, _, infra, latest_infra, cause = (
         recovery or (0, False, False, [], "", [], 0, 0, "", "")
     )
-    if pending:
+    if pending or _feedback_has_pending_turn(repo, number, head, entry, now):
         return False
     last_emitted = _parse_utc_datetime(entry.get("emitted_at", ""))
     if last_emitted is not None and now - last_emitted < REVIEW_ENQUEUE_GRACE:
@@ -2721,6 +2767,7 @@ def _emit_pr_review_needed(
     reviewer: str,
     current_head_reviewed: bool | None = None,
     activity_at: object = None,
+    review_heads: dict[str, dict] | None = None,
     **extras: object,
 ) -> bool:
     """Emit a PR work event unless ``reviewer`` reviewed its current head.
@@ -2782,7 +2829,12 @@ def _emit_pr_review_needed(
         prompt = (
             "Goal: handle the new PR feedback. Use `pr_comments` and the current "
             "diff to decide whether it changes the review. Finish with a scoped "
-            "reply or an updated submitted review if warranted.\n\n" + prompt
+            "reply or an updated submitted review if warranted."
+            + _offer_feedback_review(
+                repo, extras["number"], extras.get("head_sha"), reviewer,
+                review_heads if review_heads is not None else {},
+            )
+            + "\n\n" + prompt
         )
     if extras.get("event_type") in _REVIEW_TURN_EVENT_TYPES:
         key = _review_recovery_key(extras, reviewer)
@@ -3510,7 +3562,8 @@ def _reoffer_starved_review(
         return False
     if _activity_postdates_review(review_head.get("request_at"), review):
         return False  # Let a fresh explicit request take precedence.
-    if _review_has_pending_turn(repo, number, head_sha):
+    if (_review_has_pending_turn(repo, number, head_sha)
+            or _feedback_has_pending_turn(repo, number, head_sha, review_head, observed_at)):
         return False
     prompt = (
         f"Starved-CI follow-up for {repo} PR #{number} on unchanged head {head_sha}. "
@@ -3783,10 +3836,10 @@ def _check_pr_ci_failures(
                 )
                 request_at = review_head.get("request_at") if isinstance(review_head, dict) else None
                 if (pending_ci_only or ci_only_review) and not (
-                    request_at and (
-                        starved_ci_wait_minutes is None or _activity_postdates_review(request_at, review)
-                    )
+                    # Only a request newer than the review gets a review of its own.
+                    _activity_postdates_review(request_at, review)
                     or _review_has_pending_turn(repo, number, head_sha)
+                    or _feedback_has_pending_turn(repo, number, head_sha, review_head or {}, observed_at)
                 ):
                     status_data = _gh_api(f"repos/{repo}/commits/{head_sha}/status", token)
                     if (
@@ -4563,6 +4616,7 @@ def _check_pr_reviews(
     auto_review: str = "all",
     reply_root_cache: dict | None = None,
     ownership: _RemediationOwnership | None = None,
+    review_heads: dict[str, dict] | None = None,
 ) -> int:
     """New PR reviews (approve / changes-requested / commented).
     No ``since=`` query on reviews endpoint — walk open PRs + filter
@@ -4643,6 +4697,11 @@ def _check_pr_reviews(
             prompt = (
                 f"@{reviewer_login} {state_label} PR #{pr_number}{pr_title} on {repo}"
             )
+            if (pr.get("user") or {}).get("login") != me:
+                prompt += "." + _offer_feedback_review(
+                    repo, pr_number, (pr.get("head") or {}).get("sha"), me,
+                    review_heads if review_heads is not None else {},
+                )
             if body:
                 prompt += f"\n{body}"
             prompt += f"\n{url}"
@@ -4847,14 +4906,14 @@ def _poll() -> None:
             own_feedback=pending_feedback, feedback_seen=feedback_seen,
             auto_review=_auto_review_mode(inventory, repo),
             reply_root_cache=reply_root_cache,
-            ownership=ownership,
+            ownership=ownership, review_heads=review_heads,
         )
         total += _check_pr_reviews(
             repo, since, token, me, trust_cache=trust_cache, tick_budget=budget,
             own_feedback=pending_feedback, feedback_seen=feedback_seen,
             auto_review=_auto_review_mode(inventory, repo),
             reply_root_cache=reply_root_cache,
-            ownership=ownership,
+            ownership=ownership, review_heads=review_heads,
         )
         repo_heads = pr_heads_all.get(repo, {}) or {}
         push_count, new_repo_heads, _ = _check_pr_pushes(
@@ -4881,7 +4940,7 @@ def _poll() -> None:
             own_feedback=pending_feedback, feedback_seen=feedback_seen,
             auto_review=_auto_review_mode(inventory, repo),
             reply_root_cache=reply_root_cache,
-            ownership=ownership,
+            ownership=ownership, review_heads=review_heads,
         )
         total += _emit_own_feedback(repo, me, pending_feedback, feedback_seen, token=token)
         new_feedback_all[repo] = sorted(feedback_seen)
