@@ -4944,6 +4944,19 @@ def test_manifest_of_a_failed_older_setup_names_both_saga_models(provisioned_dep
         assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(retry, "local")["llm"]
 
 
+@pytest.mark.parametrize("field,value", [
+    ("saga_model_history", None), ("saga_model_history", 5), ("saga_model_history", OLD_SAGA),
+    ("saga_model_history", [OLD_SAGA, 5]), ("saga_model_history", [None]), ("saga_model_spec", {"model": OLD_SAGA})])
+def test_invalid_saga_models_in_the_manifest_are_refused(codex_deployment, field, value):
+    deploy, token, calls, switch = codex_deployment
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    (deploy / "manifest.json").write_text(json.dumps({**manifest, field: value}))
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="^Invalid Saga models in manifest.json"):
+        switch("codex-plus:gpt-builders")
+    assert _generated(deploy) == before and not calls
+
+
 @pytest.mark.parametrize("damage", [
     b"codex-plus:gpt-5.6-luna:low\ncodex-pl", b"\ncodex-plus:gpt-5.6-luna:low", b"codex-plus:gpt-5.6-luna:low\n\0\0",
     b"", b"codex-plus:gpt-5.6-luna:low\n\xff", None],

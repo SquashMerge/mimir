@@ -2395,6 +2395,11 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         if not isinstance(packages, list):
             raise SetupError("Invalid system packages in manifest.json; reconcile it before retrying.")
         system_packages = validate_system_packages(packages)
+    # Provisioning has its own list, but it can be lost, or missing after an older setup.
+    saga_models = [previous[key] for key in ("previous_saga_model_spec", "saga_model_spec") if previous.get(key)]
+    saga_history = previous.get("saga_model_history", [])
+    if not isinstance(saga_history, list) or not all(isinstance(spec, str) for spec in saga_history + saga_models):
+        raise SetupError("Invalid Saga models in manifest.json; reconcile it before retrying.")
     gate = getattr(args, "worklink_gate", None)
     gate = previous.get("worklink_gate", "local") if gate is None else gate
     if not isinstance(gate, str):
@@ -2699,10 +2704,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                    "rotate": bool(args.rotate_web_key),
                   "force": bool(getattr(args, "force", False)),
                   "saga_model_spec": saga_spec, "embedding": embedding, "reembed": bool(args.reembed),
-                   # Provisioning has its own list, but it can be lost, or missing after an older setup.
-                   "saga_model_history": list(dict.fromkeys(filter(None, [
-                       *previous.get("saga_model_history", [previous.get("previous_saga_model_spec")]),
-                       previous.get("saga_model_spec")]))),
+                   "saga_model_history": list(dict.fromkeys(saga_history + saga_models)),
                    "system_packages": system_packages, "heavy_lock_dir": heavy_lock_dir,
                    "heavy_lock_timeout": heavy_lock_timeout,
                    "operator_alert_adapter": alert_adapter, "operator_alert_channel_id": alert_channel_id,
