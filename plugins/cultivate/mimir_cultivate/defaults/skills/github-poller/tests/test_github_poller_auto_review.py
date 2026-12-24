@@ -893,6 +893,88 @@ def _activity(kind, body):
     return item
 
 
+FEEDBACK_KINDS = ["issue_comment", "pr_review_comment", "pr_review"]
+
+
+@pytest.mark.parametrize(("outcome", "verdict"), [
+    ("success", "approve without a full re-review"), ("failure", "Request changes"),
+])
+@pytest.mark.parametrize("kind", FEEDBACK_KINDS)
+def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, kind, outcome, verdict):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    pending = dict(check_state=None, status_state="pending")
+    # The feedback is handled at once, although the ordinary review still waits.
+    feedback, = tick(kind=kind, item=_activity(kind, "No blocking findings"), **pending)
+    assert feedback["event_type"] == kind
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in feedback["prompt"]
+
+    review = _submitted(at="2026-10-27T18:36:00Z", body=f"No findings.\n{marker}")
+    assert tick(15, reviews=[review], **pending) == []
+    completed = dict(check_state=None, status_state=outcome, reviews=[review])
+    followup, = tick(30, **completed)
+    assert followup["event_type"] == "pr_checks_completed"
+    assert followup["head_sha"] == "new"
+    assert verdict in followup["prompt"]
+    assert tick(120, **completed) == []
+
+
+@pytest.mark.parametrize("ci_only", [True, False], ids=["ci-only", "open-question"])
+def test_feedback_after_a_ci_pending_review_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, ci_only):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    pending = dict(check_state=None, status_state="pending")
+    comment = _activity("issue_comment", "Please look at this as well")
+    comment["created_at"] = "2026-10-27T19:40:00Z"
+    assert tick(**pending) == []
+    initial, = tick(60, **pending)
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in initial["prompt"]
+    reviews = [_submitted(at="2026-10-27T19:31:00Z", body=marker)]
+    feedback, = tick(75, kind="issue_comment", item=comment, reviews=reviews, **pending)
+    assert feedback["event_type"] == "issue_comment"
+    assert marker in feedback["prompt"]
+
+    # The latest review decides: a question must not look like a CI-only hold.
+    reviews.append(_submitted(at="2026-10-27T19:46:00Z", body=marker if ci_only else "Why is this needed?"))
+    events = tick(90, check_state=None, status_state="success", reviews=reviews)
+    assert [event["event_type"] for event in events] == (["pr_checks_completed"] if ci_only else [])
+
+
+def test_new_head_replaces_a_ci_pending_feedback_review(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    feedback, = tick(kind="issue_comment", item=_activity("issue_comment", "Nice"),
+                     check_state=None, status_state="pending")
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in feedback["prompt"]
+    review = _submitted(at="2026-10-27T18:36:00Z", body=marker)
+    pr["head"]["sha"] = "later"
+    event, = tick(15, check_state=None, status_state="success", reviews=[review])
+    assert (event["event_type"], event["head_sha"]) == ("pr_synchronize", "later")
+
+
+@pytest.mark.parametrize("missing", ["head", "login"])
+def test_feedback_has_no_ci_marker_without_head_or_login(monkeypatch, capsys, missing):
+    monkeypatch.setattr(poller, "_gh_api", lambda *args, **kwargs: None)  # The PR lookup failed.
+    monkeypatch.setattr(poller, "_review_refusal_settled", lambda key: False)
+    head = {} if missing == "head" else {"head_sha": "new"}
+    assert poller._emit_pr_review_needed(
+        "Please look", token="token", reviewer="" if missing == "login" else BOT,
+        event_type="issue_comment", repo=REPO, number=42, author="alice", **head,
+    )
+    event = json.loads(capsys.readouterr().out)
+    assert "Please look" in event["prompt"]
+    assert "ci-pending:" not in event["prompt"]
+
+
+def test_review_of_own_pr_has_no_ci_marker(monkeypatch, tmp_path, capsys):
+    approval = {**_activity("pr_review", "Looks fine"), "state": "APPROVED"}
+    (event,), _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=_pr(author=BOT),
+                         heads={"42": "new"}, kind="pr_review", item=approval)
+    assert event["event_type"] == "pr_review"
+    assert "ci-pending:" not in event["prompt"]
+
+
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
 def test_requested_only_comment_scope_and_cursor(monkeypatch, tmp_path, capsys, kind):
     pr = _pr()

@@ -2404,6 +2404,17 @@ def _ci_pending_review_guidance(marker: str) -> str:
     )
 
 
+def _feedback_ci_guidance(repo: str, number: int, head: object, reviewer: str) -> str:
+    """Keep the CI follow-up when feedback starts a review before CI is done.
+
+    That review settles the head's ordinary review, so without the marker
+    nothing would ask for the verdict once CI completes.
+    """
+    if not head or not reviewer:
+        return ""
+    return _ci_pending_review_guidance(_ci_pending_review_marker(repo, number, head, reviewer))
+
+
 def _review_pr_head(
     repo: str, token: str, me: str, pr: dict, review_heads: dict[str, dict], now: datetime,
     *, origin: str, previous_head: str | None = None, related_comment: str = "",
@@ -2782,7 +2793,9 @@ def _emit_pr_review_needed(
         prompt = (
             "Goal: handle the new PR feedback. Use `pr_comments` and the current "
             "diff to decide whether it changes the review. Finish with a scoped "
-            "reply or an updated submitted review if warranted.\n\n" + prompt
+            "reply or an updated submitted review if warranted."
+            + _feedback_ci_guidance(repo, number, extras.get("head_sha"), reviewer)
+            + "\n\n" + prompt
         )
     if extras.get("event_type") in _REVIEW_TURN_EVENT_TYPES:
         key = _review_recovery_key(extras, reviewer)
@@ -4646,6 +4659,8 @@ def _check_pr_reviews(
             if body:
                 prompt += f"\n{body}"
             prompt += f"\n{url}"
+            if (pr.get("user") or {}).get("login") != me:
+                prompt += _feedback_ci_guidance(repo, pr_number, (pr.get("head") or {}).get("sha"), me)
             scope_fields = _pr_scope_fields(
                 pr, repo, token=token, me=me,
                 trust_cache=trust_cache, tick_budget=tick_budget,

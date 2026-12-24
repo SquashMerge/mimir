@@ -245,6 +245,8 @@ For each repo in `GITHUB_REPOS`:
 - **CI-only completion** (`pr_checks_completed`) — not a second code review.
   If the bounded wait required a review before CI was ready, a `COMMENTED`
   review marked as waiting on CI alone stays eligible for a targeted verdict.
+  The same holds when a comment or another review started a turn before CI was
+  ready: its prompt carries the marker too.
   Legacy deferred reviews retain their existing completion path. A finished
   commit-status-only check set qualifies; unavailable or incomplete evidence
   does not. A registry rate limit or runner startup failure still gets at most
