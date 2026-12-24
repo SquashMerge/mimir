@@ -1037,6 +1037,15 @@ def test_feedback_on_an_unrecorded_head_needs_the_marker(monkeypatch, tmp_path, 
     assert [event["event_type"] for event in events] == (["pr_checks_completed"] if ci_only else [])
 
 
+def test_comment_does_not_turn_an_open_question_into_a_ci_only_hold(monkeypatch, tmp_path, capsys):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    # The ordinary review was asked for the marker and left it out.
+    review = {**_ci_pending_review(tick), "body": "Why is this needed?"}
+    feedback, = tick(75, kind="issue_comment", item=_later_comment(), reviews=[review], **CI_PENDING)
+    assert feedback["event_type"] == "issue_comment"
+    assert tick(90, reviews=[review], **CI_GREEN) == []
+
+
 @pytest.mark.parametrize("mode", ["requested-only", "all"])
 def test_review_older_than_the_first_feedback_needs_no_marker(monkeypatch, tmp_path, capsys, mode):
     pr = _pr()
