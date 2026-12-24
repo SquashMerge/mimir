@@ -32,3 +32,21 @@ def test_official_sdk_preserves_raw_rate_limit_metadata(filename):
 def test_official_sdk_preserves_typed_quota_error():
     events = (FIXTURES / "quota_exhausted.jsonl").read_text().splitlines()
     assert parse_message(json.loads(events[-1])).api_error_status == 429
+
+
+def test_locked_adapter_uses_official_sdk_bundled_cli(monkeypatch):
+    from pathlib import Path
+    claude_agent_sdk = pytest.importorskip("claude_agent_sdk")
+    pytest.importorskip("langchain_claude_code")
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+    from langchain_claude_code import ChatClaudeCode
+
+    options = ChatClaudeCode(model="sonnet", hand_back_tools=True)._build_options()
+    assert options.cli_path is None
+    monkeypatch.setattr("claude_agent_sdk._internal.transport.subprocess_cli.shutil.which",
+                        lambda name: pytest.fail("official bundled CLI should precede PATH"))
+    transport = SubprocessCLITransport(prompt="offline transport construction", options=options)
+    package = Path(claude_agent_sdk.__file__).parent
+    selected = Path(transport._find_cli())
+    assert selected == package / "_bundled/claude"
+    assert selected.is_file()

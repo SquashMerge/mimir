@@ -109,7 +109,7 @@ Available extras (combine in one install command — e.g. `pip install
 | `mcp` | Model Context Protocol client |
 
 For **Claude Max** (the subprocess provider via Claude Code), install the
-normal `claude-code` extra (which pulls `langchain-claude-code-mimir>=0.1.3,<0.2`) plus the Claude Code CLI:
+normal `claude-code` extra (which pulls `langchain-claude-code-mimir>=0.1.7,<0.2`) plus the Claude Code CLI:
 
 ```bash
 pip install "mimir-agent[claude-code]"
@@ -166,8 +166,8 @@ merge, release and deploy. See the
 **[authorization reference](./docs/authorization.md)** for identity roles,
 requester-resource decisions, trusted services, IFC, and the shadow-first
 enablement runbook. Authorization enforcement is default-off, and every model
-provider supports it — including `claude-code:`, whose subprocess hooks receive
-the per-turn authorization context through a server-owned carrier.
+provider supports it. On `claude-code:` Claude Code only asks the model: Mimir
+runs every tool call itself, behind the same checks as on the other providers.
 
 ## Web UI
 

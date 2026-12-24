@@ -26,7 +26,7 @@ from mimir.access_control import (
 from mimir.identities import IdentityResolver
 from mimir.models import AuthContext, InformationFlowLabels, SourceLabel
 from mimir.tools.budget_gate import (
-    _check_admin_authorized,
+    _authorize_tool_call,
     _extract_channel_from_args,
 )
 
@@ -341,9 +341,9 @@ class TestOperationCatalogIntegration:
         effective_target = _extract_channel_from_args(request, ctx)
 
         assert effective_target == "discord-C1"
-        assert _check_admin_authorized(
+        assert _authorize_tool_call(
             "send_message", ctx, effective_target
-        ) is None
+        )[1] is None
 
     def test_omitted_channel_send_authorizes_as_same_scope(self):
         ctx = _auth_context("discord-C1", enforce=True)

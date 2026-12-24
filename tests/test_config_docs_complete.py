@@ -46,7 +46,6 @@ DOC = REPO / "docs" / "configuration.md"
 ALLOWLIST = {
     "HOME",               # OS-standard; read only as a path fallback.
     "CODEX_HOME",         # Codex CLI's own config dir; read to locate auth.
-    "CLAUDE_CONFIG_DIR",  # Claude Code CLI's own config dir.
     "CHAINLINK_BIN",      # Path override for the external chainlink CLI binary.
     "GH_CONFIG_DIR",      # gh CLI's own config dir; read only to refuse an
                           # ambient one as the forced isolation dir.

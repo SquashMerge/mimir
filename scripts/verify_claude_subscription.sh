@@ -159,7 +159,7 @@ if [ "$1" = setup ] || [ "$1" = spawn ] || [ "$1" = integrated ]; then
         tests/test_root_dockerfile.py \
         tests/test_scaffold_docker.py \
         tests/test_saga_llm.py \
-        tests/test_langchain_claude_code_patches.py \
+        tests/test_claude_code_route.py \
         tests/test_worklink_tool_pins.py \
         tests/test_tool_pin_drift_skill.py \
         plugins/cultivate/tests/test_setup.py \
