@@ -712,15 +712,40 @@ def test_ci_completion_after_requested_ci_pending_review(monkeypatch, tmp_path, 
     submitted_at = "2026-10-27T20:06:00Z"
     completion = dict(check_state=None, status_state="success", starved_min=starved_min,
                       reviews=[previous, _submitted(at=submitted_at, body=marker)])
-    events = tick(110, **completion)
-    assert [event["event_type"] for event in events] == (
-        ["pr_checks_completed"] if starved_min is not None else []
-    )
-    if starved_min is not None:
-        [followup] = events
-        assert followup["head_sha"] == offered["head_sha"]
-        assert "CI is green; approve without a full re-review" in followup["prompt"]
+    followup, = tick(110, **completion)
+    assert followup["event_type"] == "pr_checks_completed"
+    assert followup["head_sha"] == offered["head_sha"]
+    assert "CI is green; approve without a full re-review" in followup["prompt"]
     assert tick(120, **completion) == []
+
+
+@pytest.mark.parametrize("starved_min", [90, None], ids=["opted-in", "non-opted-in"])
+def test_feedback_during_a_repeated_request_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, starved_min):
+    pr = _pr(requested=True)
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    question = _submitted(at="2026-10-27T18:22:00Z", body="Why is this needed?")
+    common = dict(starved_min=starved_min, timeline=[_request("2026-10-27T18:26:00+00:00")])
+    assert tick(reviews=[question], **CI_PENDING, **common) == []
+    answer = {**_activity("issue_comment", "I answered your question"), "created_at": "2026-10-27T18:40:00Z"}
+    feedback, = tick(15, kind="issue_comment", item=answer, reviews=[question], **CI_PENDING, **common)
+    assert feedback["event_type"] == "issue_comment"
+
+    # The early review settles the request, which GitHub then removes.
+    pr["requested_reviewers"] = []
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    reviews = [question, _submitted(at="2026-10-27T18:50:00Z", body=marker)]
+    followup, = tick(30, reviews=reviews, **CI_GREEN, **common)
+    assert followup["event_type"] == "pr_checks_completed"
+    assert tick(45, reviews=reviews, **CI_GREEN, **common) == []
+
+
+def test_request_after_a_ci_pending_review_gets_its_own_review(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
+    review = _ci_pending_review(tick)
+    pr["requested_reviewers"] = [{"login": BOT}]
+    events = tick(75, reviews=[review], timeline=[_request("2026-10-27T19:40:00+00:00")], **CI_GREEN)
+    assert [event["event_type"] for event in events] == ["pr_review_requested"]
 
 
 def test_starved_ci_queue_age_refusal_gets_one_uncharged_reoffer(monkeypatch, tmp_path, capsys):
@@ -910,8 +935,14 @@ def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, ca
     assert feedback["event_type"] == kind
     marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
     # The instruction comes before the quoted text.
-    assert -1 < feedback["prompt"].find(marker) < feedback["prompt"].find("No blocking findings")
-    assert "submit a new review without it" in feedback["prompt"]
+    instruction, quoted = feedback["prompt"].split("A reply alone does not stop the approval.\n")
+    assert (
+        f"If CI alone prevents approval and you submit COMMENTED, put {marker} on its own line in the "
+        "review body. Do not include it for unresolved code findings or questions."
+    ) in instruction
+    assert "submit a new review without it" in instruction
+    assert "No blocking findings" in quoted and "#comment-123" in quoted
+    assert "@collaborator" in feedback["prompt"] and "#42 " in feedback["prompt"]
 
     review = _submitted(at="2026-10-27T18:36:00Z", body=f"No findings.\n{marker}")
     assert tick(15, reviews=[review], **CI_PENDING) == []
@@ -921,6 +952,18 @@ def test_feedback_during_ci_wait_keeps_the_ci_followup(monkeypatch, tmp_path, ca
     assert followup["head_sha"] == "new"
     assert verdict in followup["prompt"]
     assert tick(120, **completed) == []
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_verdict_of_another_reviewer_keeps_the_ci_followup(monkeypatch, tmp_path, capsys, state):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=_pr(), mode="all", ci_failure=True)
+    item = {**_activity("pr_review", "My verdict"), "state": state}
+    feedback, *signals = tick(kind="pr_review", item=item, **CI_PENDING)
+    assert not any("event_type" in signal for signal in signals)
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert feedback["state"] == state and marker in feedback["prompt"]
+    followup, = tick(15, reviews=[_submitted(at="2026-10-27T18:36:00Z", body=marker)], **CI_GREEN)
+    assert followup["event_type"] == "pr_checks_completed"
 
 
 def _ci_pending_review(tick, **kwargs):
@@ -945,7 +988,8 @@ def test_feedback_after_a_ci_pending_review_keeps_the_ci_followup(monkeypatch, t
     assert first["body"] in feedback["prompt"]
 
     # The latest review decides: a question must not look like a CI-only hold.
-    latest = _submitted(at="2026-10-27T19:46:00Z", body=first["body"] if ci_only else "Why is this needed?")
+    body = first["body"] if ci_only else f"Why is this needed? I left out {first['body']} on purpose."
+    latest = _submitted(at="2026-10-27T19:46:00Z", body=body)
     events = tick(90, reviews=[first, latest], **CI_GREEN)
     assert [event["event_type"] for event in events] == (["pr_checks_completed"] if ci_only else [])
 

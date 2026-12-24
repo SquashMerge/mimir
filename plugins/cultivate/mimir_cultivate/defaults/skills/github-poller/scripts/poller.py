@@ -3827,9 +3827,8 @@ def _check_pr_ci_failures(
                 )
                 request_at = review_head.get("request_at") if isinstance(review_head, dict) else None
                 if (pending_ci_only or ci_only_review) and not (
-                    request_at and (
-                        starved_ci_wait_minutes is None or _activity_postdates_review(request_at, review)
-                    )
+                    # Only a request newer than the review gets a review of its own.
+                    _activity_postdates_review(request_at, review)
                     or _review_has_pending_turn(repo, number, head_sha)
                     or _feedback_has_pending_turn(repo, number, head_sha, review_head or {}, observed_at)
                 ):
