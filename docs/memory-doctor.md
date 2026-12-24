@@ -15,7 +15,7 @@ The doctor inspects these surfaces without mutating them:
 - **Channel memory**: real channel directories vs synthetic `scheduler:*` / `poller:*` directories, channel-memory byte footprint, and real channels that exceed the prompt-injection cap.
 - **Issue memory**: missing desc headers, oversized operational-gotcha notes, and obvious duplicate fingerprints.
 - **`memory/learnings-pending.md`**: backlog size by bytes/lines.
-- **Indexes**: whether `memory/INDEX.md`, `state/INDEX.md`, and `state/wiki/index.md` match freshly rendered in-memory versions. Drift is reported, not rewritten.
+- **Indexes**: whether `memory/INDEX.md`, `state/INDEX.md`, and `state/wiki/index.md` match freshly rendered in-memory versions. Drift is reported, not rewritten. It also warns when the system prompt leaves out entries of `memory/INDEX.md` to stay within 30 KB.
 - **SAGA DB**: read-only SQLite integrity/foreign-key checks, atom counts, stream/type breakdowns, embedding coverage, orphan embeddings, triple counts, triple-embedding gaps, access-summary drift, and pending forget-candidate counts when available.
 - **State/wiki**: unexpected top-level `state/*.md`, old open specs, wiki orphan pages, dangling wikilinks, and slug collisions.
 

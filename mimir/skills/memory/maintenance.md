@@ -44,3 +44,8 @@ unrelated content.
 prefixed with `[auto]`, those files are missing the `<!-- desc: -->` first
 line — add one with a single `Edit` call to give the index entry a clean
 description.
+
+The file lists everything, but the system prompt shows at most 30 KB of it. If
+the prompt says that entries of a folder other than `channels/`,
+`learnings-inbox/` or `learnings-pending/` are not listed, merge or retire old
+notes there. `mimir memory doctor` reports how many are left out.

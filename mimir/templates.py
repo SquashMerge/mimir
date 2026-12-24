@@ -51,7 +51,7 @@ Skim the turn summaries below. If anything is worth remembering long-term
 useful context for future sessions — create new files with `write_file` under:
 
   memory/channels/{channel_id}/   # channel-specific notes
-  memory/issues/                  # operational gotchas (every-turn-INDEX surfacing)
+  memory/issues/                  # operational gotchas (shown in the memory index)
   state/wiki/concepts/            # cross-channel patterns / frameworks
   state/wiki/topics/              # cross-channel long-form synthesis
   memory/learnings-inbox/       # candidate learned behaviors (see below)
@@ -206,7 +206,7 @@ Skim the turn summaries below. If anything is worth remembering long-term
 useful context for future sessions — create new files with `write_file` under:
 
   memory/channels/{channel_id}/   # channel-specific notes
-  memory/issues/                  # operational gotchas (every-turn-INDEX surfacing)
+  memory/issues/                  # operational gotchas (shown in the memory index)
   state/wiki/concepts/            # cross-channel patterns / frameworks
   state/wiki/topics/              # cross-channel long-form synthesis
   memory/learnings-inbox/       # candidate learned behaviors (see below)
