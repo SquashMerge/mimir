@@ -194,7 +194,7 @@ def test_prompt_index_is_limited_with_many_files(tmp_path: Path, persisted: bool
 
 def test_prompt_index_only_counts_queues_history_and_channels(tmp_path: Path):
     for rel in (
-        "core/00-identity.md", "issues/disk-full.md", "learnings-pending.md", "topics.md",
+        "core/00-identity.md", "issues/channels/disk-full.md", "learnings-pending.md", "topics.md",
         "channels/chat/notes.md", "learnings-inbox/new.md", "learnings-inbox/archive/old.md",
         "learnings-pending/2026-W40.md",
     ):
@@ -202,7 +202,7 @@ def test_prompt_index_only_counts_queues_history_and_channels(tmp_path: Path):
     shown = IndexGenerator(tmp_path).read_memory_index()
     assert _entries(shown) == [
         "- core/00-identity.md `[core]` — short",
-        "- issues/disk-full.md — short",
+        "- issues/channels/disk-full.md — short",
         "- learnings-pending.md — short",
         "- topics.md — short",
     ]
@@ -319,8 +319,12 @@ def test_prompt_index_names_damaged_entries_beside_many_folders(tmp_path: Path):
 
 def test_prompt_index_lists_the_same_files_as_the_index_file(tmp_path: Path):
     home, memory = tmp_path / "home", tmp_path / "home" / "memory"
-    for rel in ("a.md", "folder.md/b.md", "../state/c.md", "../scratch/d.md", "../../outside.md"):
+    for rel in (
+        "a.md", "folder.md/b.md", "../state/c.md", "../scratch/d.md", "../../outside.md",
+        "INDEX.md", "folder.md/INDEX.md", "folder.md/INDEX.md.md", "sub/INDEX.md/e.md",
+    ):
         _write_note(home, rel, "text", 1)
+    (memory / "a.md.txt").write_text("text")
     os.mkfifo(memory / "pipe.md")
     links = {
         "to-memory.md": "a.md", "to-state.md": "../state/c.md", "to-scratch.md": "../scratch/d.md",
@@ -329,10 +333,16 @@ def test_prompt_index_lists_the_same_files_as_the_index_file(tmp_path: Path):
     }
     for name, target in links.items():
         (memory / name).symlink_to(target)
-    expected = ["- a.md — text", "- folder.md/b.md — text", "- to-memory.md — text", "- to-state.md — text"]
+    expected = [
+        "- a.md — text", "- folder.md/INDEX.md.md — text", "- folder.md/b.md — text",
+        "- to-memory.md — text", "- to-state.md — text",
+    ]
     assert _entries(build_memory_index(home)) == expected
 
-    names = ["a.md", "folder.md", "folder.md/b.md", "folder-link/b.md", "pipe.md", *links]
+    names = [
+        "INDEX.md", "a.md", "a.md.txt", "folder.md", "folder.md/INDEX.md", "folder.md/INDEX.md.md",
+        "folder.md/b.md", "folder-link/b.md", "pipe.md", "sub/INDEX.md/e.md", *links,
+    ]
     body = "".join(f"- {name} — text\n" for name in sorted(names))
     assert _entries(limit_memory_index(body, memory)[0]) == expected
 
@@ -355,8 +365,9 @@ def test_prompt_index_finds_the_file_when_names_contain_the_separator(tmp_path: 
     _write_note(tmp_path, "notes.md", "see other.md — old", 1)
     _write_note(tmp_path, "notes.md — old.md", "— dash", 1)
     _write_note(tmp_path, "gone.md — folder/a.md", "text", 1)
+    _write_note(tmp_path, "b.md", "— dash", 1)
     index = build_memory_index(tmp_path)
-    assert len(_entries(index)) == 3
+    assert len(_entries(index)) == 4
     assert limit_memory_index(index, tmp_path / "memory") == (index, 0, True)
 
 
@@ -373,6 +384,16 @@ def test_prompt_index_ranks_only_core_files_as_core(tmp_path: Path):
     assert "notes/x.md" not in shown and "notes/y.md" not in shown
     assert "- learnings-pending.md — live buffer" in _entries(shown)
     assert "fake/x.md" not in shown
+
+
+def test_prompt_index_uses_the_time_of_a_link_target(tmp_path: Path):
+    _write_note(tmp_path, "old.md", "text", 1)
+    (tmp_path / "memory" / "new-link.md").symlink_to("old.md")
+    for n in range(200):
+        _write_note(tmp_path, f"{n:03}.md", "x" * 200, 2)
+    index = build_memory_index(tmp_path)
+    assert "- new-link.md — text" in _entries(index)
+    assert "new-link.md" not in limit_memory_index(index, tmp_path / "memory")[0]
 
 
 def test_a_line_break_in_a_file_name_adds_no_line_to_the_prompt_index(tmp_path: Path):
@@ -435,7 +456,7 @@ def test_prompt_index_is_not_rebuilt_when_it_only_counts(
 
 @pytest.mark.parametrize("content", [
     "", "damaged", "- damaged\n- \0.md — x\n", "- gone.md — deleted\n",
-    "- ../outside.md — text\n", "- /etc/hosts.md — text\n",
+    "- ../outside.md — text\n", "- /etc/hosts.md — text\n", "- INDEX.md — text\n",
 ])
 def test_prompt_index_is_rebuilt_from_the_files_without_a_usable_entry(
     tmp_path: Path, content: str,

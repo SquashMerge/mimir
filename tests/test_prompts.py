@@ -42,7 +42,8 @@ def test_prompt_readers_admit_home_memory_despite_legacy_ledger(
     }[reader])
     target = tmp_path / relative
     target.parent.mkdir(parents=True)
-    entry = "- INDEX.md — " if reader == "index" else ""  # names a file that exists
+    entry = "- note.md — " if reader == "index" else ""  # names a file that exists
+    (tmp_path / "memory" / "note.md").write_text("note")
     target.write_text(entry + "TRUSTED_MEMORY_CONTROL", encoding="utf-8")
 
     def prompt():
@@ -114,7 +115,7 @@ def test_prompt_readers_classify_resolved_home_symlinks(
     target = home / destination
     target.parent.mkdir(parents=True, exist_ok=True)
     if destination != "memory/missing.md":
-        entry = "- INDEX.md — " if reader == "index" else ""  # names a file that exists
+        entry = "- note.md — " if reader == "index" else ""  # names a file that exists
         target.write_text(entry + "SYMLINK_PAYLOAD.", encoding="utf-8")
     # Root classification uses the supplied HOME.
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path / "different-home"))
@@ -126,6 +127,7 @@ def test_prompt_readers_classify_resolved_home_symlinks(
     }[reader]
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target)
+    (home / "memory" / "note.md").write_text("note")
 
     if reader == "core":
         prompt = build_system_prompt(core_blocks=load_core(home))

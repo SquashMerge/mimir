@@ -94,6 +94,8 @@ def _render_event_line(rule_kind: str, ev: dict) -> str:
         job = _sanitize_field(ev.get("job") or "?")
         reason = _sanitize_field(ev.get("reason") or "(no detail)")
         return f"scheduler job {job!r} rejected: {reason}"
+    if rule_kind == "core_prompt_degraded" and ev.get("reason"):
+        return f"core_prompt_degraded: {_sanitize_field(ev['reason'])}"
     if rule_kind == "loop_stop":
         return f"send_message_loop_hard_stop after {ev.get('count', '?')}"
     if rule_kind == "loop_warn":

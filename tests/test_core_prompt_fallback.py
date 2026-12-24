@@ -59,10 +59,11 @@ def test_assembly_fallback_reports_exception_and_retains_conventions(
 
 @pytest.mark.parametrize("emit_health_events", [False, True])
 @pytest.mark.parametrize("event_error", [None, RuntimeError("logger unavailable")])
+@pytest.mark.parametrize("failure", [ValueError, OSError, RecursionError])
 def test_index_failure_costs_the_prompt_only_the_index(
-    agent, monkeypatch, emit_health_events, event_error,
+    agent, monkeypatch, caplog, emit_health_events, event_error, failure,
 ):
-    agent._indexes.read_memory_index.side_effect = ValueError("private exception detail")
+    agent._indexes.read_memory_index.side_effect = failure("private exception detail")
     emit = Mock(side_effect=event_error)
     monkeypatch.setattr("mimir.agent.log_event_sync", emit)
 
@@ -76,8 +77,11 @@ def test_index_failure_costs_the_prompt_only_the_index(
         access_control_enforced=False,
     )
     assert emit.call_args_list == [
-        call("core_prompt_degraded", reason="memory_index", error_type="ValueError"),
+        call("core_prompt_degraded", reason="memory_index", error_type=failure.__name__),
     ] * emit_health_events
+    # Only the log has the message and the traceback.
+    logged = [r for r in caplog.records if r.message.startswith("memory index failed")]
+    assert [r.exc_info[0] for r in logged] == [failure]
 
 
 @pytest.mark.parametrize("emit_health_events", [False, True])

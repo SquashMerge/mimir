@@ -208,8 +208,9 @@ def _memory_file_times(memory_root: Path) -> dict[str, int]:
                     info = path.stat()
             except OSError:
                 continue
-            if stat.S_ISREG(info.st_mode):
-                times[path.relative_to(memory_root).as_posix()] = info.st_mtime_ns
+            path = path.relative_to(memory_root)
+            if stat.S_ISREG(info.st_mode) and "INDEX.md" not in path.parts:
+                times[path.as_posix()] = info.st_mtime_ns
     return times
 
 
