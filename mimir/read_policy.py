@@ -385,9 +385,6 @@ def is_memory_read_path_allowed(path: Path, auth_context: Any) -> bool:
         resolved = path.resolve(strict=True)
         resolved_memory = memory.resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError):
-        # The path as written must be in memory/ too, not only where it leads.
-        if not path.is_relative_to(memory):
-            return False
         resolved = Path(os.path.realpath(path))
         resolved_memory = Path(os.path.realpath(memory))
     except (OSError, RuntimeError):
@@ -534,7 +531,7 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
             resolved_root = root.resolve(strict=True)
             try:
                 resolved = path.resolve(strict=True)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 # Only missing targets beneath an existing, in-root ancestor
                 # may reach the backend's ordinary not-found result. In
                 # particular, a symlinked ancestor must not escape this root.
@@ -543,7 +540,7 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
                     try:
                         resolved_ancestor = ancestor.resolve(strict=True)
                         break
-                    except FileNotFoundError:
+                    except (FileNotFoundError, NotADirectoryError):
                         if ancestor == ancestor.parent:
                             return False
                         ancestor = ancestor.parent

@@ -5625,6 +5625,22 @@ def _is_service_protected_read_path(
     )
 
 
+def _routed_file_tool_target(raw: str) -> Path | None:
+    """Return the path that a file tool opens for ``raw``, after its own spelling rules."""
+    from deepagents.backends.utils import validate_path
+
+    try:
+        routed = validate_path(raw)
+    except ValueError:
+        return None
+    lease_root = os.environ.get(_PR_CHECKOUT_LEASE_ROOT_ENV, "").strip()
+    # The live router has these roots beside the configured ones.
+    roots = (Path(lease_root) if lease_root else None, worklink_retained_checkout_root())
+    return _resolve_file_tool_target(
+        routed, physical_roots=[root for root in roots if root is not None],
+    )
+
+
 def _trigger_service_read_target_is_allowed(
     service: ServicePrincipal,
     tool_name: str,
@@ -5639,6 +5655,7 @@ def _trigger_service_read_target_is_allowed(
         file_contains_secret,
         is_memory_read_path,
         is_memory_read_path_allowed,
+        is_operator_secret_read_path,
     )
 
     args = arguments if isinstance(arguments, dict) else {}
@@ -5668,11 +5685,11 @@ def _trigger_service_read_target_is_allowed(
             resolved_memory_candidate = memory_candidate.resolve(strict=True)
         except (FileNotFoundError, NotADirectoryError):
             # The checks below judge a missing target like an existing one, so the
-            # backend can answer "not found". Shell operands must exist, and an
-            # external root mounted at /memory keeps its own check further down.
-            missing = (
-                not shell_roots and _resolve_file_tool_target(raw) == memory_candidate
-            )
+            # backend can answer "not found". That holds only if the tool will open
+            # this path: the file tools may route it to an external root, and to a
+            # shell /memory is not the home's memory.
+            used = candidate if shell_roots else _routed_file_tool_target(raw)
+            missing = used == memory_candidate
             resolved_memory_candidate = (
                 Path(os.path.realpath(memory_candidate)) if missing else None
             )
@@ -5688,7 +5705,7 @@ def _trigger_service_read_target_is_allowed(
                 return False
             if _is_trigger_service_protected_read_path(
                 resolved_memory_candidate.relative_to(home_root / "memory")
-            ) or _has_protected_read_name(resolved_memory_candidate):
+            ) or is_operator_secret_read_path(resolved_memory_candidate):
                 return False
             return missing or not (
                 tool_name in {"read_file", "aread"}

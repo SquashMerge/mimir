@@ -62,10 +62,13 @@ def test_missing_channel_note_is_only_own_channel_and_cannot_escape(
     outside.mkdir()
     (own / "escape").symlink_to(outside, target_is_directory=True)
     assert not is_memory_read_path_allowed(own / "escape" / "missing.md", auth)
-    # The spelling must be in memory/ too, not only the place it leads to.
+    # A link from elsewhere is judged by where it leads.
     (home / "state").mkdir()
     (home / "state" / "alias").symlink_to(home / "memory", target_is_directory=True)
-    assert not is_memory_read_path_allowed(home / "state" / "alias" / "missing.md", auth)
+    assert is_memory_read_path_allowed(home / "state" / "alias" / "missing.md", auth)
+    assert not is_memory_read_path_allowed(
+        home / "state" / "alias" / "channels" / "other" / "missing.md", auth,
+    )
     # memory/ itself may be a link.
     (home / "memory").rename(tmp_path / "moved")
     (home / "memory").symlink_to(tmp_path / "moved", target_is_directory=True)
@@ -100,8 +103,42 @@ def _heartbeat(home: Path):
     )
 
 
-def _file_tools(home: Path, event, *, enforce: bool):
-    """Call the live file tools behind the live tool gate, as one turn does."""
+def _github_poller(home: Path):
+    from mimir.access_control import (
+        CapabilityTier,
+        build_trigger_service_principal,
+        selected_policy_registry,
+    )
+    from mimir.models import AgentEvent
+
+    service = build_trigger_service_principal(
+        canonical="poller:github", trigger="poller", profile="github",
+        tier=CapabilityTier.SCOPED_WITH_PROVENANCE,
+        capabilities=tuple(selected_policy_registry().authority_profiles["github"]),
+        creation_path="tests",
+    )
+    return AgentEvent(
+        trigger="poller", channel_id="poller:github", content="go",
+        service_principal=service.canonical, service_authority=service,
+    )
+
+
+def _upgrade(home: Path):
+    from mimir.access_control import get_service_principal
+    from mimir.models import AgentEvent
+
+    service = get_service_principal("upgrade")
+    return AgentEvent(
+        trigger="upgrade", channel_id="upgrade", content="go",
+        service_principal=service.canonical, service_authority=service,
+    )
+
+
+def _file_tools(home: Path, event, *, enforce: bool, external_roots: dict[str, Path] | None = None):
+    """Call the live file tools behind the live tool gate, as one turn does.
+
+    ``external_roots`` maps a mount point to the folder that stands in for it.
+    """
     import time
 
     from langchain.agents.middleware import ToolCallRequest
@@ -112,7 +149,12 @@ def _file_tools(home: Path, event, *, enforce: bool):
     from mimir.access_control import create_auth_context
     from mimir.agent import _initialize_ifc_labels
     from mimir.models import TurnContext
-    from mimir.readonly_backend import MimirFilesystemMiddleware, WriteGuardBackend
+    from mimir.readonly_backend import (
+        FileToolRouter,
+        MimirFilesystemMiddleware,
+        WriteGuardBackend,
+        build_file_tool_routes,
+    )
     from mimir.tools.budget_gate import BudgetGateMiddleware
 
     labels = _initialize_ifc_labels(event)
@@ -123,6 +165,11 @@ def _file_tools(home: Path, event, *, enforce: bool):
     )
     turn.auth_context, turn.ifc_labels = auth, labels
     backend = WriteGuardBackend(home, ["memory"], guard_outside_root=True)
+    if external_roots:
+        backend = FileToolRouter(default=backend, routes={
+            f"{mount}/": next(iter(build_file_tool_routes([(str(folder), "rw")]).values()))
+            for mount, folder in external_roots.items()
+        })
     tools = {tool.name: tool for tool in MimirFilesystemMiddleware(backend=backend).tools}
     gate = BudgetGateMiddleware()
 
@@ -156,6 +203,15 @@ def _read_answers(call, path: str) -> dict[str, str]:
         "ls": call("ls", path=path),
         "glob": call("glob", pattern="*", path=path),
         "grep": call("grep", pattern="needle", path=path),
+    }
+
+
+def _not_found(path: str) -> dict[str, str]:
+    return {
+        "read_file": f"Error: File '{path}' not found",
+        "ls": f"Error: Directory '{path}' not found or not a directory",
+        "glob": "No files found",
+        "grep": "No matches found",
     }
 
 
@@ -200,6 +256,7 @@ def test_reflection_drains_the_inbox_on_a_home_without_an_archive(
     "/memory/file.md/gone.md",
     "/memory/channels/other/gone.md",
     "/memory/link/gone.md",
+    "/state/to-memory/gone.md",
 ])
 def test_scheduled_tick_is_told_that_a_readable_memory_path_is_missing(
     enforce, path, tmp_path, monkeypatch, middleware_event_logger,
@@ -208,35 +265,56 @@ def test_scheduled_tick_is_told_that_a_readable_memory_path_is_missing(
     (home / "memory" / "channels" / "other").mkdir(parents=True)
     (home / "memory" / "file.md").write_text("text\n", encoding="utf-8")
     (home / "memory" / "link").symlink_to(home / "memory" / "channels" / "other")
+    (home / "state").mkdir()
+    (home / "state" / "to-memory").symlink_to(home / "memory")
     monkeypatch.setenv("MIMIR_HOME", str(home))
     call = _file_tools(home, _scheduled_tick(home), enforce=enforce)
 
     for spelling in (path, path[1:], str(home) + path):
-        shown = spelling if spelling.startswith("/") else "/" + spelling
-        assert _read_answers(call, spelling) == {
-            "read_file": f"Error: File '{shown}' not found",
-            "ls": f"Error: Directory '{shown}' not found or not a directory",
-            "glob": "No files found",
-            "grep": "No matches found",
-        }
+        assert _read_answers(call, spelling) == _not_found("/" + spelling.lstrip("/"))
 
 
 @pytest.mark.parametrize("enforce", [False, True])
-@pytest.mark.parametrize(("turn", "path"), [
-    (_scheduled_tick, "/memory/.git/x.md"),
-    (_scheduled_tick, "/memory/server.key"),
-    (_scheduled_tick, "/memory/.env"),
-    (_scheduled_tick, "/memory/servers.json"),
-    (_scheduled_tick, "/memory/to-git/x.md"),
-    (_scheduled_tick, "/memory/to-outside/x.md"),
-    (_heartbeat, "/memory/channels/other/x.md"),
-    (_heartbeat, "/memory/channels/new/x.md"),
-    (_heartbeat, "/memory/to-other/x.md"),
-    (_heartbeat, "/memory/channels/scheduler:heartbeat/to-other/x.md"),
-    (_heartbeat, "/memory/channels/scheduler:heartbeat/.env"),
+@pytest.mark.parametrize("path", [
+    "/memory/gone.md", "/memory/no-folder/gone.md", "/memory/file.md/gone.md",
+    "/memory/file.md/deeper/gone.md", "/memory/channels/poller:github/gone.md",
+])
+def test_github_turn_is_told_that_a_readable_memory_path_is_missing(
+    enforce, path, tmp_path, monkeypatch, middleware_event_logger,
+):
+    home = (tmp_path / "home").resolve()
+    (home / "memory").mkdir(parents=True)
+    (home / "memory" / "file.md").write_text("text\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    call = _file_tools(home, _github_poller(home), enforce=enforce)
+    assert _read_answers(call, path) == _not_found(path)
+
+
+@pytest.mark.parametrize(("turn", "path", "enforce"), [
+    *(
+        (turn, path, enforce)
+        for turn, path in (
+            (_scheduled_tick, "/memory/.git/x.md"),
+            (_scheduled_tick, "/memory/server.key"),
+            (_scheduled_tick, "/memory/.env"),
+            (_scheduled_tick, "/memory/servers.json"),
+            (_scheduled_tick, "/memory/to-git/x.md"),
+            (_scheduled_tick, "/memory/to-outside/x.md"),
+            (_heartbeat, "/memory/channels/other/x.md"),
+            (_heartbeat, "/memory/channels/new/x.md"),
+            (_heartbeat, "/memory/to-other/x.md"),
+            (_heartbeat, "/memory/channels/scheduler:heartbeat/to-other/x.md"),
+            (_heartbeat, "/memory/channels/scheduler:heartbeat/.env"),
+            (_heartbeat, "/state/to-memory/channels/other/x.md"),
+            (_github_poller, "/state/to-memory/channels/other/x.md"),
+        )
+        for enforce in (False, True)
+    ),
+    # In shadow mode only the backend refuses, and it sees where the link leads.
+    (_heartbeat, "/memory/channels/other/to-own/x.md", True),
 ])
 def test_refused_memory_path_does_not_disclose_whether_it_exists(
-    enforce, turn, path, tmp_path, monkeypatch, middleware_event_logger,
+    turn, path, enforce, tmp_path, monkeypatch, middleware_event_logger,
 ):
     home = (tmp_path / "home").resolve()
     memory = home / "memory"
@@ -249,6 +327,9 @@ def test_refused_memory_path_does_not_disclose_whether_it_exists(
     (memory / "to-outside").symlink_to(outside)
     (memory / "to-other").symlink_to(other)
     (own / "to-other").symlink_to(other)
+    (other / "to-own").symlink_to(own)
+    (home / "state").mkdir()
+    (home / "state" / "to-memory").symlink_to(memory)
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(memory / "servers.json"))
     call = _file_tools(home, turn(home), enforce=enforce)
@@ -263,60 +344,115 @@ def test_refused_memory_path_does_not_disclose_whether_it_exists(
     assert "not found" not in "".join(missing.values())
 
 
-def _read_authorizer(event):
-    """Return the authorization layer's own answer, without the file backend."""
-    from types import SimpleNamespace
-
-    from mimir.access_control import _trigger_service_read_target_is_allowed
-
-    service = event.service_authority
-    auth = SimpleNamespace(channel_id=event.channel_id, service_authority=service)
-
-    def allowed(path: str, **kwargs) -> bool:
-        return _trigger_service_read_target_is_allowed(
-            service, "read_file", {"file_path": path}, auth_context=auth, **kwargs,
-        )
-
-    return allowed
-
-
-@pytest.mark.parametrize(("path", "expected"), [
-    ("/memory/x.md", True),
-    ("/memory/channels/scheduler:heartbeat/x.md", True),
-    ("/memory/channels/other/x.md", False),
-    ("/memory/.git/x.md", False),
-    ("/memory/server.key", False),
+@pytest.mark.parametrize("mount", ["/memory", "/memory/ext"])
+@pytest.mark.parametrize("path", [
+    "/memory/ext/x.md", "memory/ext/x.md", "/memory/ext\\x.md", "memory\\ext\\x.md",
+    "/memory//ext/./x.md",
 ])
-def test_missing_memory_path_is_authorized_like_an_existing_one(
-    path, expected, tmp_path, monkeypatch,
+def test_missing_memory_path_opens_no_file_of_an_external_root(
+    mount, path, tmp_path, monkeypatch, middleware_event_logger,
 ):
+    from mimir import access_control
+
     home = (tmp_path / "home").resolve()
-    target = home / path[1:]
-    monkeypatch.setenv("MIMIR_HOME", str(home))
-    allowed = _read_authorizer(_heartbeat(home))
-
-    assert allowed(path) is expected
+    (home / "memory").mkdir(parents=True)
+    external = tmp_path / "external"
+    target = external / Path("/memory/ext/x.md").relative_to(mount)
     target.parent.mkdir(parents=True)
-    target.write_text("text\n", encoding="utf-8")
-    assert allowed(path) is expected
+    target.write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [home, Path(mount)])
+    call = _file_tools(home, _upgrade(home), enforce=True, external_roots={mount: external})
+
+    answers = {
+        **_read_answers(call, path),
+        "ls": call("ls", path=path.replace("x.md", "")),
+        "glob": call("glob", pattern="*.md", path=path.replace("x.md", "")),
+    }
+    assert all("requires an admin identity" in answer for answer in answers.values()), answers
 
 
-def test_missing_memory_exemption_stays_out_of_shell_and_external_roots(
-    tmp_path, monkeypatch,
+@pytest.mark.parametrize("root", ["configured", "lease", "retained"])
+def test_missing_memory_exemption_knows_each_root_of_the_file_router(
+    root, tmp_path, monkeypatch,
 ):
     from mimir import access_control
 
     home = (tmp_path / "home").resolve()
     (home / "memory").mkdir(parents=True)
     monkeypatch.setenv("MIMIR_HOME", str(home))
-    allowed = _read_authorizer(_heartbeat(home))
+    event = _upgrade(home)
 
+    def allowed(path: str) -> bool:
+        return access_control._trigger_service_read_target_is_allowed(
+            event.service_authority, "read_file", {"file_path": path},
+        )
+
+    assert allowed("/memory/ext/gone.md")
+    # Spellings that the file tools refuse.
+    assert not allowed("/memory/ext/../gone.md")
+    assert not allowed("~/memory/gone.md")
+    mount = Path("/memory/ext")
+    if root == "configured":
+        monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [home, mount])
+    elif root == "lease":
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(mount))
+    else:
+        monkeypatch.setattr(access_control, "worklink_retained_checkout_root", lambda: mount)
+    assert not allowed("/memory/ext/gone.md")
     assert allowed("/memory/gone.md")
-    assert not allowed("/memory/gone.md", shell_roots=True)
-    assert not allowed("/memory/gone/../gone.md")
-    # The file router sends /memory/... to an external root mounted there.
-    monkeypatch.setattr(access_control, "_configured_file_roots", lambda: [Path("/memory")])
-    assert not allowed("/memory/gone.md")
+
+
+def test_shell_operand_in_memory_must_exist(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mimir.access_control import (
+        _service_shell_read_operand_refusal,
+        _trigger_service_read_target_is_allowed,
+    )
+
+    home = (tmp_path / "home").resolve()
+    own = home / "memory" / "channels" / "scheduler:heartbeat"
+    own.mkdir(parents=True)
+    (home / "memory" / "deploy.key").write_text("text\n", encoding="utf-8")
+    (own / "note.md").write_text("text\n", encoding="utf-8")
+    (own / "broken.md").symlink_to(own / "gone.md")
+    for path in ("servers.json", "secrets/x.md", "channels/other/x.md"):
+        (home / "memory" / path).parent.mkdir(exist_ok=True)
+        (home / "memory" / path).write_text("text\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(home / "memory" / "servers.json"))
+    service = _heartbeat(home).service_authority
+    auth = SimpleNamespace(channel_id="scheduler:heartbeat", service_authority=service)
+
+    def refusal(*argv: str) -> str | None:
+        return _service_shell_read_operand_refusal(
+            service, list(argv), auth_context=auth, read_cwd=home,
+        )
+
+    assert "could not be resolved" in refusal("cat", "memory/gone.md")
+    assert "could not be resolved" in refusal("cat", str(own / "broken.md"))
+    # As before: a broken link in the own folder, and names that only file tools protect.
+    assert refusal("grep", "-r", "text", str(own)) is None
+    assert refusal("cat", "memory/deploy.key") is None
+    assert refusal("ls", "memory/deploy.key") is None
+    for path in ("servers.json", "secrets/x.md", "channels/other/x.md"):
+        assert "outside the read roots or withheld" in refusal("cat", f"memory/{path}")
+    # A recursive search judges a broken link by where it leads.
+    for name, target, allowed in (
+        ("memory", home / "memory" / "gone.md", True),
+        ("other", home / "memory" / "channels" / "other" / "gone.md", False),
+        ("outside", tmp_path / "gone.md", False),
+    ):
+        folder = home / "memory" / f"links-{name}"
+        folder.mkdir()
+        (folder / "broken.md").symlink_to(target)
+        reason = refusal("grep", "-r", "text", str(folder))
+        assert reason is None if allowed else "withheld" in reason
+    # A shell opens the real /memory, not the home's.
+    assert not _trigger_service_read_target_is_allowed(
+        service, "read_file", {"path": "/memory/gone.md"}, auth_context=auth, shell_roots=True,
+    )
 
 
 @pytest.mark.parametrize("stem", [
