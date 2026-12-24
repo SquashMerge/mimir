@@ -8,6 +8,47 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc43] — 2026-12-24
+
+- **Agent turns on `claude-code:*` run Mimir's own tools.** Claude Code now only
+  asks the model. Mimir runs every tool call itself, with the calling turn's
+  context and behind the same checks as on every other provider: budget,
+  authorization, outbound privacy, taint and the pull-request locks. Before,
+  tools that need the turn's context, such as `send_message` and the scoped
+  pull-request tools, failed on this route. One Claude Code process serves a
+  whole turn and stops with it (#2493).
+- The `claude-code` extra needs `langchain-claude-code-mimir>=0.1.7` and `mcp` 2.
+  With older versions or no adapter, the server does not start and says what to
+  install. Startup names every tool that cannot be offered, and does not start
+  pull-request reviews if a tool of the plugin that does them is among them (#2493).
+- `web_search` and `fetch_url` are offered on `claude-code:*` under the same
+  conditions as on every other provider. Claude Code's own tools, settings,
+  hooks, plugins, MCP servers and memory are off, also for SAGA's memory calls
+  (#2493).
+- A used-up Claude subscription pauses turns until its limit resets; a short
+  rate limit still leads to a short wait. Long turns on `claude-code:*` are
+  shortened by Mimir's own summary, like on every other provider, and not by
+  Claude Code, whose summary could drop a notice given during the turn (#2493).
+
+- Say "not found" for a missing path under `memory/` if the turn could read it
+  if it existed. A scheduled job no longer takes a missing archive folder for a
+  missing permission, so the weekly reflection can work off
+  `memory/learnings-inbox/`. A path that a turn may not read because of its
+  place or its name gets the same refusal whether or not it exists. With access
+  control enforced, turns of non-admin users still get a refusal for every
+  missing path (#2497).
+
+- `mimir cultivate setup` can move the agent of an existing Codex deployment with OpenCode
+  builders to a `claude-code:*` model and back. The builders keep their daemon, login and
+  model; the new `MIMIR_WORKLINK_MODEL_SPEC` sets their model independently of the agent's.
+  Deployments on a provider API key cannot switch, and those with Claude Code builders
+  still need a `claude-code:*` model.
+- `mimir cultivate setup` makes almost all its checks before it changes Saga models or skills,
+  so most refused runs restart the agent with its old ones. After a failed or interrupted run
+  it works again with any Saga model, with and without `--force`. After a failed run of an
+  older release, first run setup once with the Saga model of that run.
+- A missing Codex login is reported before the running agent is stopped.
+
 ## [1.0.0rc42] — 2026-12-23
 
 - Reach the opt-in starved-CI approval path: scoped reviews attempt approval, and the GitHub poller waits for the configured queue threshold and re-offers once after a queue-age refusal (#2442).
