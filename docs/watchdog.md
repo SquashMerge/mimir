@@ -78,7 +78,7 @@ Wait until the agent has run for a few minutes, because a loop-mode watcher aler
 **In-container watcher (pattern 1):** freeze only the agent process. Don't kill the container, because the watcher would die with it, and don't kill the process, because s6 restarts it before the heartbeat goes stale.
 
 ```bash
-docker exec mimir pkill -STOP -f 'mimir run'
+docker exec mimir pkill -STOP -u mimir -f 'mimir run --home'
 ```
 
 The watcher then sends the alert, kills the frozen process, and s6 starts a new one.
