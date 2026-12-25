@@ -73,11 +73,24 @@ Point an off-host uptime monitor at `http(s)://<host>:8080/health` to catch whol
 
 ## Verify the watchdog
 
+Wait until the agent has run for a few minutes, because a loop-mode watcher alerts only after it has seen a fresh heartbeat. The examples assume a container named `mimir`.
+
+**In-container watcher (pattern 1):** freeze only the agent process. Don't kill the container, because the watcher would die with it, and don't kill the process, because s6 restarts it before the heartbeat goes stale.
+
 ```bash
-docker kill -s KILL mimir
+docker exec mimir pkill -STOP -f 'mimir run'
 ```
 
-Within `stale_after + interval` seconds, the watcher delivers an out-of-band alert without any action from the dead agent.
+The watcher then sends the alert, kills the frozen process, and s6 starts a new one.
+
+**Sidecar or host cron (patterns 2 and 3):** kill the agent's container, then start it again yourself. Docker doesn't restart a container that was stopped with `docker kill`, even with a `restart:` policy.
+
+```bash
+docker kill -s KILL mimir
+docker start mimir   # after the alert has arrived
+```
+
+In both cases the alert arrives within about `stale_after + interval` seconds, without any action from the agent.
 
 ## In-process loop-stall fallback and complementary layers
 
