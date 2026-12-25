@@ -1,9 +1,17 @@
-"""Repository-wide pytest collection policy."""
+"""Repository-wide pytest collection policy, and one wait no suite may make."""
 
 from __future__ import annotations
 
 import pytest
 from _pytest.mark.structures import NOTSET
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_between_github_tries():
+    """Repeat an unanswered GitHub read at once; tests of the waits use a fake clock."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("mimir.github_checks._sleep", lambda _seconds: None)
+        yield
 
 
 def pytest_itemcollected(item: pytest.Item) -> None:

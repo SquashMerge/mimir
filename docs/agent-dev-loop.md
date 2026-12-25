@@ -219,16 +219,6 @@ With Cultivate selected, the image runs s6 `/init` as root, supervising `mimir`
 `1002`). Do not override UIDs with `USER_UID`/`USER_GID`. The compose file binds
 the web port to `127.0.0.1`; set `MIMIR_API_KEY` if you expose it further.
 
-> **Known issue (`mimir scaffold-docker`):** the generated `compose.yml` currently fails to parse (`yaml: line 28, column 29: mapping values are not allowed in this context`) because a `\n` in a usage comment is emitted as a real newline. Until fixed, rejoin that comment line after each scaffold run:
->
-> ```bash
-> cd ~/agents/my-agent && python3 - <<'PY'
-> p = "compose.yml"; s = open(p).read()
-> open(p, "w").write(s.replace("printf 'MIMIR_ENABLE_CLAUDE_CODE=1\n'", "printf 'MIMIR_ENABLE_CLAUDE_CODE=1\\n'"))
-> PY
-> docker compose config --services     # must print your service name
-> ```
-
 **5. Clone your repo and create the PR checkout lease root on the same filesystem.**
 Remediation needs `MIMIR_PR_CHECKOUT_LEASE_ROOT` to be an existing non-symlink
 directory writable by the runtime user on the same filesystem as the repo

@@ -277,11 +277,12 @@ def test_factory_daemon_scaffold_and_fixture_pins_match_installs(tmp_path: Path)
 
 
 def test_claude_setup_and_install_metadata_pins_match_inventory() -> None:
-    from mimir_cultivate.setup import _worklink_toolchain
+    from mimir_cultivate.setup import _agent_toolchain, _worklink_toolchain
     from mimir_cultivate.worklink.claude_factory_host import FACTORY_VERSION as CLAUDE_FACTORY_VERSION
 
     pins = {pin.name: pin.pin for pin in default_tool_pins()}
     assert pins["claude-code-feature-factory"] == CLAUDE_FACTORY_VERSION == FACTORY_VERSION == "0.15.1"
+    assert _agent_toolchain() == {"packages": {"@anthropic-ai/claude-code": pins["claude-code"]}}
     assert _worklink_toolchain() == {"host": "claude_code", "packages": {
         "@anthropic-ai/claude-code": pins["claude-code"],
         "claude-code-feature-factory": FACTORY_VERSION,
@@ -289,6 +290,7 @@ def test_claude_setup_and_install_metadata_pins_match_inventory() -> None:
     }}
     root = Path(__file__).resolve().parents[1]
     fragment = (root / "plugins/cultivate/mimir_cultivate/docker/base.sh").read_text()
+    assert re.findall(r"@anthropic-ai/claude-code@([\d.]+)", fragment) == [pins["claude-code"]] * 2
     for package in ("claude-code-feature-factory", "claude-code-feature-factory/vendor/feature-factory"):
         name = package.rsplit("/", 1)[-1]
         assert f'["{package}", "{name}", "{FACTORY_VERSION}"]' in fragment

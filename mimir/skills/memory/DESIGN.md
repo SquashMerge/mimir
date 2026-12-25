@@ -37,7 +37,7 @@ _→ `feedback.py:FeedbackLog.recent_block()` → `prompts.py:build_turn_prompt(
 
 ### Tier 7 — `memory/INDEX.md` descriptions
 
-_→ `index.py:IndexGenerator._write_memory()` (auto-regenerated; `<!-- desc: -->` first-line convention)_
+_→ `index.py:IndexGenerator._write_memory()` (auto-regenerated; `<!-- desc: -->` first-line convention); the prompt gets `index.py:limit_memory_index()`_
 
 ---
 

@@ -8,6 +8,166 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc44] — 2026-12-24
+
+- Worklink now has one priority: that of the poller or scheduled tick that
+  starts the work. `worklink-ready-queue`, `github-activity` and
+  `github-ci-watch` ship at `high`, so quota pressure holds their work back only
+  at BLOCKED; change them in `pollers-overrides.yaml`. `defaults.priority` in
+  `worklink.yaml` is ignored, with a warning at startup. A turn that continues
+  after a background job keeps the priority of the turn that started it. Quota
+  pressure no longer refuses `worklink_run` and `worklink_resume` in interactive
+  turns (chat and editor sessions); a turn started by an HTTP `/event` call still
+  counts as `normal` (#2466).
+- A PR repair that quota pressure refuses now waits, and is offered again once
+  pressure allows it. The refusal does not use up one of its three attempts, and
+  the time under pressure does not count toward its 24-hour limit. A repair that
+  a collaborator handed over keeps its own deadline. If the reviewer approves the
+  PR or requests changes again meanwhile, the waiting request is dropped (#2466).
+
+- Limit the memory index in the system prompt to 30 KB. Core blocks and
+  `learnings-pending.md` come first, then the files changed last; the prompt
+  counts the files it leaves out per folder. `channels/`, `learnings-inbox/` and
+  `learnings-pending/` are only counted. `memory/INDEX.md` stays complete, and
+  `mimir memory doctor` warns when entries are left out. A failure while the
+  index is read no longer costs the prompt its core memory (#2498).
+
+- Approve a pull request once CI is green even when a comment, someone else's
+  review or a repeated review request made the bot review it early. Such a
+  review could not approve yet, and the bot never came back to it. While the bot
+  still handles a comment, or when its early review raised a question, it is no
+  longer asked to approve (#2507).
+
+## [1.0.0rc43] — 2026-12-24
+
+- **Agent turns on `claude-code:*` run Mimir's own tools.** Claude Code now only
+  asks the model. Mimir runs every tool call itself, with the calling turn's
+  context and behind the same checks as on every other provider: budget,
+  authorization, outbound privacy, taint and the pull-request locks. Before,
+  tools that need the turn's context, such as `send_message` and the scoped
+  pull-request tools, failed on this route. One Claude Code process serves a
+  whole turn and stops with it (#2493).
+- The `claude-code` extra needs `langchain-claude-code-mimir>=0.1.7` and `mcp` 2.
+  With older versions or no adapter, the server does not start and says what to
+  install. Startup names every tool that cannot be offered, and does not start
+  pull-request reviews if a tool of the plugin that does them is among them (#2493).
+- `web_search` and `fetch_url` are offered on `claude-code:*` under the same
+  conditions as on every other provider. Claude Code's own tools, settings,
+  hooks, plugins, MCP servers and memory are off, also for SAGA's memory calls
+  (#2493).
+- A used-up Claude subscription pauses turns until its limit resets; a short
+  rate limit still leads to a short wait. Long turns on `claude-code:*` are
+  shortened by Mimir's own summary, like on every other provider, and not by
+  Claude Code, whose summary could drop a notice given during the turn (#2493).
+
+- Say "not found" for a missing path under `memory/` if the turn could read it
+  if it existed. A scheduled job no longer takes a missing archive folder for a
+  missing permission, so the weekly reflection can work off
+  `memory/learnings-inbox/`. A path that a turn may not read because of its
+  place or its name gets the same refusal whether or not it exists. With access
+  control enforced, turns of non-admin users still get a refusal for every
+  missing path (#2497).
+
+- `mimir cultivate setup` can move the agent of an existing Codex deployment with OpenCode
+  builders to a `claude-code:*` model and back. The builders keep their daemon, login and
+  model; the new `MIMIR_WORKLINK_MODEL_SPEC` sets their model independently of the agent's.
+  Deployments on a provider API key cannot switch, and those with Claude Code builders
+  still need a `claude-code:*` model.
+- `mimir cultivate setup` makes almost all its checks before it changes Saga models or skills,
+  so most refused runs restart the agent with its old ones. After a failed or interrupted run
+  it works again with any Saga model, with and without `--force`. After a failed run of an
+  older release, first run setup once with the Saga model of that run.
+- A missing Codex login is reported before the running agent is stopped.
+
+## [1.0.0rc42] — 2026-12-23
+
+- Reach the opt-in starved-CI approval path: scoped reviews attempt approval, and the GitHub poller waits for the configured queue threshold and re-offers once after a queue-age refusal (#2442).
+
+- Requeue Worklink leaves after an OpenCode session admission timeout before
+  PR publication without charging a claim attempt. If the daemon cannot
+  confirm the session is gone, keep the tracker lock and let the ready poller
+  retry recovery without raising an operator incident (#2448).
+
+- Keep Worklink CI waits recoverable after transient GitHub read failures.
+  Operators can restore a previously blocked attempt with
+  `mimir worklink reconcile-ci-checkpoint ISSUE --recover-transient-block REPO` (#2449).
+
+- Fix guide links in the README seeded by `mimir setup`.
+
+- Count PR repair attempts when their turns start so a slow poller queue cannot exhaust the retry budget. A repair also carries on when its base branch moves, and gives up with an operator notice after three turns that cannot verify the base (#2478).
+
+- Fix repeat Worklink repair orders colliding with earlier mirror refs or retained checkouts for the same PR, and log why a repair launch was deferred (#2481).
+
+- **CI verify names the right reason** — `scripts/ci_verify.sh` no longer reports "no required checks started" when its overall deadline passes after checks have started; it reports "deadline reached".
+
+- Follow a pull request head that moves while its review, comment or conflict event waits for a turn: the event is checked again and bound to the current head, for review only, or dropped with the reason in `poller_delivery_stale_dropped`. Neither spends a PR repair attempt. While GitHub does not answer, the event stays as it was. A checkout refused because the head moved reports `pr_head_moved` instead of `no_author_trust`.
+
+- Ask GitHub again, briefly, when it does not answer a read that checks who changed a pull request or whether it moved, instead of treating the failure as "not trusted" or "head moved". If it still does not answer, a review that has not started is offered again on a later poll; one that has started reports `github_unreachable` and tells the operator once that the review may need to be requested again.
+
+- Update `mcp` to 2.4. A Python MCP server that runs from Mimir's own environment may now describe its tools slightly differently. Tools already approved on such a server then need approval again; until then their results count as untrusted (#549).
+
+## [1.0.0rc41] — 2026-12-22
+
+- Suppress unchanged GitHub PR triage turns and their duplicate alerts, and queue new activity ahead of daily rechecks.
+
+- PR repairs keep the changes a builder leaves uncommitted. The controller now commits them, after the same secret scan as an ordinary Worklink build, instead of reporting that the builder made no change or publishing only the merge with the base branch (#2484).
+
+## [1.0.0rc40] — 2026-12-21
+
+- Slack admins can ask for reviews, PR comments and posts, and the agent acts in the turn that asked instead of handing off to a separate one. Automatic memory recall is limited to what the conversation's audience may see (#2460).
+
+- Run focused tests for Worklink PR remediation in CI gate mode and leave full-suite validation to PR CI (#2470).
+
+- Worklink retires PR remediation checkouts containing worker-owned caches and keeps draining after a retirement failure, recording any captured candidate ref.
+
+- When a Worklink PR remediation builder's cleanup can't be verified, keep its checkout, free the slot and continue with other PRs. Recovery verifies the cleanup before rebuilding (#2472).
+
+- A transient failure reading Worklink's lock table during CI-slot admission no longer fails the run (#2473).
+
+- Update claude-agent-sdk to 0.2.199.
+
+## [1.0.0rc39] — 2026-12-21
+
+- Let Worklink remediate outstanding changes requests using sampled live PR base tips when GitHub's recorded PR base SHA lags the branch (#2467).
+
+- Fix Worklink PR remediation for suites with per-leg environments, and keep the PR drain moving when one builder cannot be prepared (#2468).
+
+## [1.0.0rc38] — 2026-12-20
+
+- Fix PR remediation stalling on Worklink-authored PRs with no live job. An `attach_only` decision for a PR that no Worklink job owns now returns a distinct, attested refusal telling the agent to settle the same candidate with `code_change`, and the triage presentation and github-poller skill say so up front. Genuine binding conflicts keep the generic deferral.
+
+- Backfill free heavy-run lease slots: a runnable medium job can take a free main slot past class-blocked waiters, waiters that cannot use that slot, and large jobs that are not at the front. Tickets publish their main slot count, so mixed 2- and 3-slot participants are handled. A large job at the front captures slots as they free and starts once it holds all of them; large is for timing and benchmark runs that need a quiet machine.
+
+- Forward `MIMIR_HEAVY_MAIN_SLOTS` from the agent environment to Worklink builder sessions, the builder relay, controller-owned gates and leased `repo_test` legs, validated like the lease helper (2–8).
+
+- Run mimir's self-hosted macOS CI legs with three main heavy-run lease slots (`MIMIR_HEAVY_MAIN_SLOTS=3`) as part of the shared-host three-slot trial.
+
+## [1.0.0rc37] — 2026-12-20
+
+- Let medium heavy-run jobs declare `MIMIR_HEAVY_EXCLUSIVE_CLASS` so memory-heavy builds in the same class cannot overlap. Eligible medium jobs can use a free slot while a same-class waiter keeps its place. Worklink carries the setting through builders, gates and leased `repo_test` legs. (#2447)
+
+- Fix invalid `compose.yml` output from `mimir scaffold-docker` in both PyPI and workspace modes (#2454).
+
+- Fix the systemd unit so failure alerts and restart rate limits take effect (#2455).
+
+- Report the browser session cookie and API key header in authenticated web bootstrap metadata.
+- Describe the deepagents (LangGraph) runtime in `mimir --help`.
+- Fix links to the README in seeded operator docs.
+
+- Let Worklink retry PR remediation in the same turn after a content-free refusal or deferral (#2458).
+
+- Let Worklink settle head-bound PR feedback after the base branch advances, using the verified new tip.
+
+## [1.0.0rc36] — 2026-12-19
+
+- Fix PR remediation decisions being rejected when a model sends unused optional fields as `null`. `worklink_run`'s `pr_remediation` argument now treats an explicit `null` exactly like an omitted field, so `attach_only`, `no_job` and `code_change` decisions validate, and every existing guard still applies.
+
+- Stop refused PR-remediation items from starting a model turn and an operator alert on every GitHub poller fire. A refused item is now dropped with one operator notice per distinct source, deduplicated for the 24-hour handoff lifetime. Delivered items in a mixed batch keep their recovery stash and acknowledgement.
+
+- Add `mimir worklink codex-reconcile --adopt-agent-account` so an operator who re-logs a Cultivate bot into a different ChatGPT account can move Worklink's OpenCode builders to it. Automatic reconciles still never switch accounts on their own. They now report the mismatch as `agent_opencode_account_mismatch`, with one operator alert naming the command.
+
+- Document, for deployers, how to opt in to or stay out of the shared heavy-run lease and what the small-lane memory gate does and doesn't cover.
+
 ## [1.0.0rc35] — 2026-12-18
 
 - Resume a pull request's changes-requested review after a `repo_test` job that held its checkout completes. The deferred review is re-offered uncharged instead of being dropped.

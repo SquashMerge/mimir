@@ -16,7 +16,7 @@ mimir memory doctor --home /path/to/mimir-home --json
 - **Issue memory (`memory/issues/`):** missing `desc` headers, oversized operational notes, and duplicate fingerprints.
 - **Pending learnings (`memory/learnings-pending.md`):** backlog byte and line counts.
 - **Learnings inbox (`memory/learnings-inbox/`):** pending synthesis candidate count (`info`) and reviewed receipts.
-- **Indexes:** drift between on-disk `memory/INDEX.md`, `state/INDEX.md`, and `state/wiki/index.md` vs freshly rendered in-memory versions (reported, never rewritten).
+- **Indexes:** drift between on-disk `memory/INDEX.md`, `state/INDEX.md`, and `state/wiki/index.md` vs freshly rendered in-memory versions (reported, never rewritten). Also warns when the system prompt leaves out entries of `memory/INDEX.md` to stay within 30 KB.
 - **SAGA database:** read-only SQLite integrity and foreign-key checks, atom counts, stream/type breakdowns, embedding coverage, orphan embeddings, triple counts, triple-embedding gaps, access-summary drift, and pending forget candidates.
 - **State and wiki (`state/`, `state/wiki/`):** unexpected top-level `state/*.md` files, old open specs, wiki orphan pages, dangling wikilinks, and slug collisions.
 

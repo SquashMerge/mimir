@@ -64,6 +64,8 @@ class SagaClient(Protocol):
         session_boundary_alpha: float | None = None,
         session_boundary_weight: float | None = None,
         session_boundary_atoms_per_session: int | None = None,
+        auth_context: Any = None,
+        audience_scoped: bool = False,
     ) -> dict[str, Any]: ...
 
     async def store(

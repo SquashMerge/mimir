@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 from mimir.redaction import redact_text
 from mimir.otel_credentials import filter_otlp_env
+from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_class
 from .completion import LEAF_BACKENDS
 from .backends.base import (
     ComputeBackend,
@@ -1090,7 +1091,7 @@ async def _observe_evidence_from_ref(
     return validate_evidence(evidence)
 
 
-def _gate_lease_legs(command: str) -> tuple[str, ...]:
+def _gate_lease_legs(command: str) -> tuple[tuple[str, str | None], ...]:
     """Recognize standalone heavy-run legs, not arbitrary shell programs.
 
     Only a literal argv AND-list can be moved across the containment boundary:
@@ -1114,13 +1115,19 @@ def _gate_lease_legs(command: str) -> tuple[str, ...]:
             legs.append([])
         else:
             legs[-1].append(shlex.split(raw)[0])
-    if not all(
-        len(leg) > 2 and leg[0] in {"sh", "/bin/sh"}
-        and leg[1] in {"scripts/heavy_run.sh", "./scripts/heavy_run.sh"}
-        for leg in legs
-    ):
-        return ()
-    return tuple(shlex.join(["env", "MIMIR_HEAVY_LOCK_HELD=1", *leg[2:]]) for leg in legs)
+    result = []
+    for leg in legs:
+        assignments = ["MIMIR_HEAVY_LOCK_HELD=1"]
+        exclusive_class = None
+        if leg[:1] == ["env"] and len(leg) >= 2 and leg[1].startswith(EXCLUSIVE_CLASS_ENV + "="):
+            assignments.append(leg[1])
+            exclusive_class = leg[1].split("=", 1)[1]
+            leg = leg[2:]
+        if (len(leg) <= 2 or leg[0] not in {"sh", "/bin/sh"}
+                or leg[1] not in {"scripts/heavy_run.sh", "./scripts/heavy_run.sh"}):
+            return ()
+        result.append((shlex.join(["env", *assignments, *leg[2:]]), exclusive_class))
+    return tuple(result)
 
 
 # This child is NOT the gate. Only the controller-owned helper can write its
@@ -1264,6 +1271,14 @@ async def _run_gate_with_lease(
     legs = _gate_lease_legs(command) if environment else ()
     if not legs:
         return await run_command(command, timeout_s)
+    try:
+        prepared_legs = [
+            (leg, environment if exclusive_class is None else
+             {**environment, EXCLUSIVE_CLASS_ENV: validate_exclusive_class(exclusive_class)})
+            for leg, exclusive_class in legs
+        ]
+    except ValueError as exc:
+        raise ComputeLaunchError(str(exc)) from None
     loop = asyncio.get_running_loop()
     queue_s = run_s = 0.0
     stdout: list[str] = []
@@ -1271,10 +1286,10 @@ async def _run_gate_with_lease(
     stdout_bytes = stderr_bytes = 0
     truncated = False
     result = ComputeResult(0, "", "")
-    for leg in legs:
+    for leg, leg_environment in prepared_legs:
         queued = loop.time()
         try:
-            async with _gate_heavy_lease(environment, on_launch=on_launch):
+            async with _gate_heavy_lease(leg_environment, on_launch=on_launch):
                 queue_s += loop.time() - queued
                 started = loop.time()
                 result = await run_command(leg, max(0.001, timeout_s - run_s))
@@ -1771,7 +1786,8 @@ def _run(
     env = filter_otlp_env(os.environ)
     for name, value in network_retry_environment().items():
         env.setdefault(name, value)
-    env.pop("MIMIR_MODEL_SPEC", None)
+    for name in ("MIMIR_MODEL_SPEC", "MIMIR_WORKLINK_MODEL_SPEC", "MIMIR_WORKLINK_HOST"):
+        env.pop(name, None)
     if isinstance(args, str):
         # Shell syntax supports configured commands and the report env prefix.
         # Configuration must be trusted; checkout code still gets a bounded env.

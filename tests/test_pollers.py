@@ -35,7 +35,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from mimir import access_control, poller_recovery
+from mimir import access_control, poller_recovery, pollers
 from mimir.event_logger import init_logger
 from mimir.models import AgentEvent
 from mimir.plugins.core import selected_policy_registry
@@ -4131,23 +4131,28 @@ def test_github_activity_integrity_classification_is_total() -> None:
     assert all(_GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES.values())
 
 
-def test_ci_followup_attests_author_and_exact_head(monkeypatch) -> None:
+@pytest.mark.parametrize("event_type", ["pr_checks_completed", "pr_ci_starved_retry"])
+def test_ci_followup_attests_author_and_exact_head(monkeypatch, event_type) -> None:
     from mimir import pollers
 
     observed = []
+    live_head = {"sha": "a" * 40}
+
     def api(endpoint, token, **kwargs):
         observed.append(endpoint)
-        return 200, {"user": {"login": "collaborator"}, "head": {"sha": "a" * 40}}
+        return 200, {"user": {"login": "collaborator"}, "head": live_head}
 
     monkeypatch.setattr(pollers, "_github_api_attestation", api)
     item = {
-        "event_type": "pr_checks_completed", "url": "https://github.com/o/r/pull/17",
+        "event_type": event_type, "url": "https://github.com/o/r/pull/17",
         "head_sha": "a" * 40,
     }
     assert pollers._github_content_author("o/r", item, "token") == "collaborator"
     assert observed == ["repos/o/r/pulls/17"]
     assert pollers._github_content_author("o/r", {**item, "head_sha": "b" * 40}, "token") is None
     assert pollers._github_content_author("o/r", {**item, "url": "https://github.com/o/r/pull/18#x"}, "token") is None
+    live_head.clear()
+    assert pollers._github_content_author("o/r", {**item, "head_sha": None}, "token") is None
 
 
 @pytest.mark.asyncio
@@ -5014,7 +5019,7 @@ print(json.dumps({"poller": "x", "prompt": "queue full", "delivery_key": "incide
     cfg = PollerConfig(
         name="x", command=f"{sys.executable} poller.py",
         cron="* * * * *", env={}, skill_dir=skill_dir,
-        persist_dir=persist_dir,
+        persist_dir=persist_dir, priority="high",
     )
     attempted = []
 
@@ -5028,18 +5033,21 @@ print(json.dumps({"poller": "x", "prompt": "queue full", "delivery_key": "incide
 
     assert n == 0
     [event] = attempted
+    assert event.autonomous_priority == "high"
     entry = poller_recovery._load_state(persist_dir)["inflight"][event.source_id]
     assert entry["pending_enqueue"] is True
     assert entry["attempts"] == 0
     assert entry["event"]["content"] == "queue full"
     assert entry["event"]["service_principal"] == event.service_principal
+    assert "autonomous_priority" not in entry["event"]
     receipt = persist_dir / ".delivery-receipts" / hashlib.sha256(b"incident:key").hexdigest()
     assert not receipt.exists()
 
     _install_script(skill_dir, "poller.py", "pass\n")
     enq = _CapturingEnqueue()
-    assert await run_poller(cfg, enqueue=enq) == 0
+    assert await run_poller(replace(cfg, priority="low"), enqueue=enq) == 0
     assert [e.source_id for e in enq.events] == [event.source_id]
+    assert enq.events[0].autonomous_priority == "low"  # The priority of the poller now, not of the first try.
     assert enq.events[0].content == event.content
     entry = poller_recovery._load_state(persist_dir)["inflight"][event.source_id]
     assert "pending_enqueue" not in entry
@@ -9360,6 +9368,8 @@ async def test_run_poller_mimir_passthrough_is_exactly_the_lease(
         "MIMIR_HEAVY_LOCK_FILE": "/locks/heavy.lock",
         "MIMIR_HEAVY_LOCK_TIMEOUT": "14400",
         "MIMIR_HEAVY_TIER": "medium",
+        "MIMIR_HEAVY_EXCLUSIVE_CLASS": "rust-lib",
+        "MIMIR_HEAVY_MAIN_SLOTS": "3",
     } if lease_set else {}
     denied = {
         "MIMIR_API_KEY": "secret",
@@ -9368,6 +9378,10 @@ async def test_run_poller_mimir_passthrough_is_exactly_the_lease(
         "MIMIR_HEAVY_LOCK_FILE_EXTRA": "not-an-exact-name",
         "MIMIR_HEAVY_LOCK_TIMEOUT_TOKEN": "secret",
         "MIMIR_HEAVY_TIER_SECRET": "secret",
+        "MIMIR_HEAVY_EXCLUSIVE_CLASS_SECRET": "secret",
+        "MIMIR_HEAVY_EXCLUSIVE_CLASS_EXTRA": "not-an-exact-name",
+        "MIMIR_HEAVY_MAIN_SLOTS_EXTRA": "not-an-exact-name",
+        "MIMIR_HEAVY_SMALL_SLOTS": "4",
         "MIMIR_HOME": "stale-host-home",
     }
     monkeypatch.setattr(os, "environ", {
@@ -9476,6 +9490,8 @@ def test_worklink_ready_queue_manifest_forwards_model_and_reasoning_effort() -> 
     )
     assert {
         "MIMIR_MODEL_SPEC",
+        "MIMIR_WORKLINK_MODEL_SPEC",
+        "MIMIR_WORKLINK_HOST",
         "MIMIR_MODEL_REASONING_EFFORT",
         "MIMIR_WORKLINK_REASONING_EFFORT",
     } <= set(queue["pass_env"])
@@ -11970,3 +11986,36 @@ async def test_manifest_plugin_file_sink_grants_only_named_poller(
             assert not decision.allowed and decision.would_block
             assert result.status == ("error" if enforce else "success")
             assert called == ([] if enforce else [True])
+
+
+@pytest.mark.parametrize("outcome", ["turn_completed", "turn_failed"])
+def test_pr_triage_reconcile_keeps_a_concurrent_presentation(tmp_path, monkeypatch, outcome):
+    now = time.time()
+    source = "a" * 64
+    first = pollers._PrTriagePresentation("b" * 64, now - 60, "first", pollers._PR_TRIAGE_PROCESS)
+    second = first._replace(fingerprint="c" * 64, timestamp=now - 30, pending_turn="second")
+    pollers._update_pr_triage_presentations(tmp_path, {source: first})
+
+    def outcomes(*_, **__):
+        # Another fire presents newer evidence while this one reads the log.
+        pollers._update_pr_triage_presentations(tmp_path, {source: second})
+        stamp = datetime.fromtimestamp(now - 10, tz=timezone.utc).isoformat()
+        return [{"type": outcome, "source_id": "first", "timestamp": stamp}]
+
+    monkeypatch.setattr(poller_recovery, "_read_outcomes_since", outcomes)
+    records = pollers._reconcile_pr_triage_presentations(
+        tmp_path, "poller:github-activity", tmp_path / "events.jsonl",
+    )
+    assert records == {source: second}
+
+
+def test_pr_triage_presentations_read_back_at_the_record_limit(tmp_path):
+    now = time.time()
+    records = {
+        f"{index:064x}": pollers._PrTriagePresentation(
+            "b" * 64, now - 1 - index / 7, "poller:" + "t" * 121, pollers._PR_TRIAGE_PROCESS,
+        )
+        for index in range(pollers._PR_TRIAGE_PRESENTATION_LIMIT)
+    }
+    pollers._update_pr_triage_presentations(tmp_path, records)
+    assert pollers.read_pr_triage_presentations(tmp_path) == records

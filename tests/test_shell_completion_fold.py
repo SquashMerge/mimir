@@ -225,6 +225,20 @@ async def test_five_completions_coalesce_into_one_turn(harness):
 
 
 @pytest.mark.asyncio
+async def test_completions_of_different_priority_do_not_share_a_turn(harness):
+    owner, job, queued, _, _ = harness
+    owner._shell_completion_batch_seconds = 0.01
+    for index, priority in enumerate(["high", "normal", "high"]):
+        started = job(f"job-{index}", f"turn-{index}")
+        started.autonomous_priority = priority
+        await Agent._on_shell_job_complete(owner, started)
+    await asyncio.gather(*owner._bg_tasks)
+    assert [(event.autonomous_priority, event.extra["completion_job_ids"]) for event in queued] == [
+        ("high", ["job-0", "job-2"]), ("normal", ["job-1"]),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, monkeypatch):
     owner, job, queued, logged, _ = harness
     owner._shell_completion_batch_seconds = 0.02

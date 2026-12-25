@@ -357,37 +357,44 @@ delivery invoke `SinkGate`. For how evicted conversation history preserves
 provenance and taints accidental shell read-backs, see
 [Conversation-history offload provenance](conversation-history-information-flow.md).
 
+Automatic SAGA recall checks both the reader's authorization and the
+conversation audience before ranking:
+
+- **Public or unknown audience:** only memories with proven public provenance.
+- **Private conversation with a verified audience:** a private atom is eligible
+  only if its stored ACL covers every participant, so an owner-only atom can be
+  recalled in that owner's one-to-one DM.
+
+Recall carries each atom's stored sensitivity and ownership; a triple must also
+satisfy its own stored ACL. Legacy data without audience proof is excluded.
+Explicit memory tools keep their requester-based authorization and
+protected-result labels.
+
 ### Admin Slack requests and public actions
 
-Admin Slack requests can trigger public actions cleanly via
-**`handoff_public_action`**. Name one destination explicitly in a Slack channel
-or DM (for example, `Review https://github.com/owner/repo/pull/17` or `Comment
-on owner/repo#42: thanks for the report.`). A Slack destination uses a channel
-mention that the bot can verify via Slack; URL fetches remain subject to the
-configured network policy.
+Slack senders receive the admin tier through the same identity mappings and
+access roles as other authenticated chat senders. Verified admins use the
+ordinary tools in the requesting turn, including `repo_push`, `pr_comment`, and
+`pr_submit_review`. Repository scope, the configured network policy, and the
+integrity gate for untrusted content still apply. The admin sink audit records
+the requesting identity, Slack channel ID and type, and destination of each
+authorized action.
 
-The tool queues an isolated fresh turn containing only the admin's request text
-and the single target destination — no conversation history, private recall,
-skills, attachments, or inherited approvals. The fresh turn re-reads the target
-with normal typed tools under standard IFC and untrusted-ingest rules, and posts
-the handoff ID and outcome back to the originating Slack thread (even if that
-thread is private). Because the isolated turn must run tools through Mimir's
-authorization middleware, the Claude Code subprocess provider cannot run a
-`handoff_public_action` turn.
+Without an audience grant, the Slack prompt omits deployment core memory, the
+memory index, and automatic operational context. In a DM, group DM, or private
+channel, admins can release their own messages and memories when they are the
+source's sole authorized principal; the source labels stay private and the
+authorization audit records the release. Other people's private data and
+unknown-audience sources still block public egress when they enter the turn
+through history or an explicit read.
 
-In a DM, group DM, or private channel, the admin releases only their own request
-text for the public action (files, attachments, forwards, shared previews, and
-other participants' messages are refused, as are channels with unknown
-visibility).
+Two approvals cover what remains blocked:
 
-Compare the three approval/handoff tools:
-
-- **`handoff_public_action`:** launches a clean isolated turn for one public
-  destination without leaking private context.
-- **`approve_declassification`:** audited one-shot release of private context
-  from the current turn to a specific sink destination.
-- **`approve_sink_once`:** records authenticated operator consent for one sink
-  call on the current turn without creating an isolated turn.
+- **`approve_declassification`:** an explicit, audited request to publish
+  private context from the current turn. Permits one egress to a specific
+  destination.
+- **`approve_sink_once`:** later authenticated operator consent for one specific
+  sink on the current turn.
 
 ### Outbound content privacy
 
@@ -504,7 +511,7 @@ boundaries.
 | Setting | Default | Authorization effect |
 |---|---|---|
 | `MIMIR_ACCESS_CONTROL_ENFORCED` | `false` | Primary switch. `false` runs compatibility/shadow mode (always-on boundaries still fail closed); `true` enforces inbound identity, operation, resource, and IFC decisions. Invalid values fall back to `false` with a warning. |
-| `MIMIR_MODEL_SPEC` | `codex-plus:gpt-5.6-luna` | Selects the model provider. All providers — including the default and `claude-code:*` (which receives per-turn `AuthContext` through an opaque server-owned hook carrier) — support enforcement. |
+| `MIMIR_MODEL_SPEC` | `codex-plus:gpt-5.6-luna` | Selects the model provider. Every provider supports enforcement: on `claude-code:*` Claude Code only asks the model, and Mimir runs every tool call behind the same checks. |
 | `<MIMIR_HOME>/state/identities.yaml` | generated empty | Canonical people, platform aliases, and `[user, admin]` roles. Policy file, not an env var. |
 | `MIMIR_CROSS_PLATFORM_PULL` | `true` | Controls cross-platform recent-context pull. Does **not** isolate roles: all aliases still resolve to one canonical identity. |
 

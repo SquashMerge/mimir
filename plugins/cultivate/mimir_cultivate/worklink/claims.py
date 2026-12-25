@@ -21,7 +21,7 @@ import stat
 import subprocess
 import time
 import uuid
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, NoReturn, Sequence
 
 from .checkout import _default_runner
 from .control import _claim_mutex, operator_stop_requested
@@ -32,7 +32,9 @@ from .factory_state import (
     load_factory_record, load_factory_records_for_issue,
     _read_factory_record_path,
 )
-from .run_state import ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
+from .run_state import (
+    WorklinkRunState, ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state,
+)
 from mimir._atomic import atomic_write_json
 
 CLAIM_PREFIX = "WORKLINK_CLAIM "
@@ -155,6 +157,14 @@ class AttemptBudget:
 
 class _ChainlinkContentionExhausted(RuntimeError):
     claim_reserved = False
+
+
+class _LockTableUnavailable(RuntimeError):
+    """The lock-table command did not succeed within the contention budget."""
+
+
+class _LockTableContentionExhausted(_LockTableUnavailable, _ChainlinkContentionExhausted):
+    """Keep existing claim-contention handling for a contended lock-table read."""
 
 
 class _OrphanLockProtected(RuntimeError):
@@ -389,6 +399,28 @@ def claim_records_from_comments(comments: Iterable[str]) -> list[ClaimRecord]:
 
 def _clean_park_path(home: Path, claim: ClaimRecord) -> Path:
     return home / "state" / "worklink" / "clean-parks" / f"{claim.issue_id}-{claim.attempt}.json"
+
+
+def _admission_timeout_credit_path(home: Path, issue_id: int, attempt: int) -> Path:
+    return home / "state" / "worklink" / "admission-timeout-credits" / f"{issue_id}-{attempt}.json"
+
+
+def admission_timeout_credited(home: Path, issue_id: int, attempt: int, agent_id: str, claimed_at: datetime) -> bool:
+    credit = _read_factory_record_path(_admission_timeout_credit_path(home, issue_id, attempt))
+    return credit is not None and credit[0] == {"agent_id": agent_id, "claimed_at": claimed_at.isoformat()}
+
+
+def record_admission_timeout_credit(home: Path, claim: ClaimRecord) -> None:
+    """Credit a controller-observed timeout without trusting an unbounded comment marker."""
+    path = _admission_timeout_credit_path(home, claim.issue_id, claim.attempt)
+    identity = {"agent_id": claim.agent_id, "claimed_at": claim.claimed_at.isoformat()}
+    credit = _read_factory_record_path(path)
+    if credit is not None:
+        if credit[0] != identity:
+            raise ValueError("admission timeout credit belongs to a different claim")
+        return
+    _require_safe_directory(path.parent, create=True)
+    atomic_write_json(path, identity, mode=0o600)
 
 
 def _archived_park(record: FactoryRunRecord) -> bool:
@@ -899,27 +931,38 @@ class ChainlinkClaims:
         """Run with bounded contention; claim finalization may stay under the mutex.
 
         Local mutex waits and external Git contention share one bounded budget.
+        Lock-table reads are safe to retry on any unsuccessful exit.
         Claim callbacks run once; before_attempt revalidates reconciliation on
         every retry, including after releasing the mutex during backoff.
         """
         issue_id = int(args[2]) if len(args) > 2 and args[2].isdigit() else None
+        lock_table_read = args == ("locks", "list", "--json")
+
+        def should_retry(result: subprocess.CompletedProcess[str]) -> bool:
+            return result.returncode != 0 if lock_table_read else _is_git_contention(result)
+
+        def exhausted(result: subprocess.CompletedProcess[str] | None) -> NoReturn:
+            self._emit_claim_contention(issue_id, self.contention_max_attempts, "exhausted")
+            if lock_table_read and result is not None and not _is_git_contention(result):
+                detail = (result.stderr or result.stdout or "").strip()
+                raise _LockTableUnavailable(detail or "reconciliation lock table unavailable")
+            failure = _LockTableContentionExhausted if lock_table_read else _ChainlinkContentionExhausted
+            raise failure("chainlink contention exhausted (chainlink_locks_worktree)")
+
         if _CLAIM_CRITICAL_SECTION.get():
             result: subprocess.CompletedProcess[str] | None = None
             for attempt in range(1, self.contention_max_attempts + 1):
                 if before_attempt is not None:
                     before_attempt()
                 result = self.runner([self.chainlink_bin, *args])
-                if not _is_git_contention(result):
+                if not should_retry(result):
                     if attempt > 1 and result.returncode == 0:
                         self._emit_claim_contention(issue_id, attempt, "succeeded")
                     return after_claim(result) if after_claim is not None else result
                 if attempt < self.contention_max_attempts:
                     self._emit_claim_contention(issue_id, attempt, "retrying")
                     self.sleeper(self.contention_initial_backoff_s * (2 ** (attempt - 1)))
-            self._emit_claim_contention(issue_id, self.contention_max_attempts, "exhausted")
-            raise _ChainlinkContentionExhausted(
-                "chainlink contention exhausted (chainlink_locks_worktree)"
-            )
+            exhausted(result)
         lock_path: Path | None = None
         if home_path is None:
             log.warning(
@@ -948,7 +991,7 @@ class ChainlinkClaims:
                 if before_attempt is not None:
                     before_attempt()
                 result = self.runner([self.chainlink_bin, *args])
-                if not _is_git_contention(result):
+                if not should_retry(result):
                     if attempt > 1 and result.returncode == 0:
                         self._emit_claim_contention(issue_id, attempt, "succeeded")
                     return after_claim(result) if after_claim is not None else result
@@ -959,6 +1002,7 @@ class ChainlinkClaims:
                     except BlockingIOError:
                         result = None
                     else:
+                        token = _CLAIM_CRITICAL_SECTION.set(True)
                         try:
                             if not prepared and before_claim is not None:
                                 before_claim()
@@ -966,20 +1010,15 @@ class ChainlinkClaims:
                             if before_attempt is not None:
                                 before_attempt()
                             result = self.runner([self.chainlink_bin, *args])
-                            if not _is_git_contention(result):
+                            if not should_retry(result):
                                 if attempt > 1 and result.returncode == 0:
                                     self._emit_claim_contention(issue_id, attempt, "succeeded")
-                                if after_claim is None:
-                                    return result
-                                token = _CLAIM_CRITICAL_SECTION.set(True)
-                                try:
-                                    return after_claim(result)
-                                finally:
-                                    _CLAIM_CRITICAL_SECTION.reset(token)
+                                return after_claim(result) if after_claim is not None else result
                         finally:
+                            _CLAIM_CRITICAL_SECTION.reset(token)
                             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-            if result is not None and not _is_git_contention(result):
+            if result is not None and not should_retry(result):
                 if attempt > 1 and result.returncode == 0:
                     self._emit_claim_contention(issue_id, attempt, "succeeded")
                 return result
@@ -988,10 +1027,7 @@ class ChainlinkClaims:
                 self._emit_claim_contention(issue_id, attempt, "retrying")
                 self.sleeper(self.contention_initial_backoff_s * (2 ** (attempt - 1)))
 
-        self._emit_claim_contention(issue_id, self.contention_max_attempts, "exhausted")
-        raise _ChainlinkContentionExhausted(
-            "chainlink contention exhausted (chainlink_locks_worktree)"
-        )
+        exhausted(result)
 
     def _emit_claim_contention(self, issue_id: int | None, attempt: int, outcome: str) -> None:
         if self.event_logger is None:
@@ -1077,7 +1113,7 @@ class ChainlinkClaims:
         lease used by orphan-lock reconciliation. A stopped heartbeat alone is
         never proof of a dead owner. Do not steal locks or re-arm labels here.
         """
-        locks = self._reconciliation_locks(self._run("locks", "list", "--json"))
+        locks = self._reconciliation_locks()
         lock = locks.get(issue_id)
         if lock is None:
             return None
@@ -1107,9 +1143,7 @@ class ChainlinkClaims:
         claimant = worklink_lock_claimant(self.home_path)
 
         def verify() -> None:
-            current = self._reconciliation_locks(self.runner([
-                self.chainlink_bin, "locks", "list", "--json",
-            ])).get(issue_id, {})
+            current = self._reconciliation_locks().get(issue_id, {})
             if claimant is None or current.get("agent_id") != claimant or current != previous_lock:
                 raise ValueError("issue has an active claim")
 
@@ -1157,27 +1191,44 @@ class ChainlinkClaims:
                 or state.handle_substrate != "controller"
                 or state.phase not in {"ci_wait", "ci_slot_wait"}):
             raise RuntimeError("CI slot admission lost its attempt state")
-        if not self._lock_still_held_by(record):
-            raise RuntimeError("CI slot admission lost its issue lock")
-        latest = None
-        for candidate in claim_records_from_comments(self._issue_comments(record.issue_id, strict=True)):
-            if candidate.issue_id == record.issue_id and (latest is None or _claim_is_newer(candidate, latest)):
-                latest = candidate
-        if (latest is None or latest.attempt != record.attempt
-                or latest.agent_id != record.agent_id or latest.claimed_at != record.claimed_at):
-            raise RuntimeError("CI slot admission lost its claim ownership")
-        if state.phase != "ci_slot_wait":
-            state = replace(state, phase="ci_slot_wait")
-            save_run_state(self.home_path, state)
-        active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
-        if len(active) >= cap or self._earlier_ci_slot_waiter(record.issue_id):
-            return False
+        try:
+            if not self._lock_still_held_by(record):
+                raise RuntimeError("CI slot admission lost its issue lock")
+            latest = None
+            for candidate in claim_records_from_comments(self._issue_comments(record.issue_id, strict=True)):
+                if candidate.issue_id == record.issue_id and (latest is None or _claim_is_newer(candidate, latest)):
+                    latest = candidate
+            if (latest is None or latest.attempt != record.attempt
+                    or latest.agent_id != record.agent_id or latest.claimed_at != record.claimed_at):
+                raise RuntimeError("CI slot admission lost its claim ownership")
+            if state.phase != "ci_slot_wait":
+                state = replace(state, phase="ci_slot_wait")
+                save_run_state(self.home_path, state)
+            active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
+            if len(active) >= cap or self._earlier_ci_slot_waiter(record.issue_id):
+                return False
+        except _LockTableUnavailable:
+            return self._defer_ci_slot_for_lock_table(self.home_path, state)
         save_run_state(self.home_path, replace(state, phase="ci_repair"))
         return True
 
-    def _reconciliation_locks(self, result: subprocess.CompletedProcess[str]) -> dict[int, dict[str, Any]]:
-        if result.returncode != 0:
-            raise RuntimeError("reconciliation lock table unavailable")
+    def _defer_ci_slot_for_lock_table(self, home: Path, state: WorklinkRunState) -> bool:
+        if state.phase != "ci_slot_wait":
+            save_run_state(home, replace(state, phase="ci_slot_wait"))
+        if self.event_logger is not None:
+            self.event_logger(
+                "worklink_ci_slot_lock_table_unavailable",
+                issue_id=state.issue_id, attempt=state.attempt, resource=CLAIM_CONTENDED_RESOURCE,
+            )
+        else:
+            log.warning(
+                "worklink_ci_slot_lock_table_unavailable issue_id=%s attempt=%s resource=%s",
+                state.issue_id, state.attempt, CLAIM_CONTENDED_RESOURCE,
+            )
+        return False
+
+    def _reconciliation_locks(self) -> dict[int, dict[str, Any]]:
+        result = self._run("locks", "list", "--json")
         data = json.loads(result.stdout)
         try:
             entries = _lock_table_entries(data)
@@ -1212,7 +1263,7 @@ class ChainlinkClaims:
             return []
         released: list[int] = []
         try:
-            candidates = self._reconciliation_locks(self._run("locks", "list", "--json"))
+            candidates = self._reconciliation_locks()
         except (OSError, RuntimeError, ValueError):
             return released
         for issue_id, lock in candidates.items():
@@ -1227,9 +1278,7 @@ class ChainlinkClaims:
 
                     def verify() -> None:
                         # Revalidate under the mutex before EVERY release attempt.
-                        current = self._reconciliation_locks(self.runner([
-                            self.chainlink_bin, "locks", "list", "--json",
-                        ])).get(issue_id, {})
+                        current = self._reconciliation_locks().get(issue_id, {})
                         if current.get("agent_id") != claimant:
                             raise _OrphanLockProtected("claimant_changed")
                         _require_safe_directory(run_state_path(home, issue_id).parent, create=False)
@@ -1508,6 +1557,8 @@ class ChainlinkClaims:
             lease_keys.add(key)
         forgiven.update(lease_keys)
         home = home_path if home_path is not None else self.home_path
+        if home is not None:
+            forgiven.update(key for key in active_claims - forgiven if admission_timeout_credited(home, *key))
         clean_parks = {
             key for record in records
             if record.generation == generation
@@ -1621,7 +1672,7 @@ class ChainlinkClaims:
                 continue
             examined += 1
             waiting = ci_wait_states(self.home_path, {record.issue_id}).get(record.issue_id)
-            if waiting is not None and waiting.phase == "ci_wait":
+            if waiting is not None:
                 # CI recovery verifies publication/ownership and retains the
                 # original attempt even after an outage longer than the TTL.
                 record_skip("ci_wait_recovery_required", record.issue_id)
@@ -1838,12 +1889,7 @@ class ChainlinkClaims:
         therefore come from the latest structured claim comment, while this
         guard checks only that the issue lock still exists.
         """
-        result = self._run("locks", "list", "--json", check=False)
-        if result.returncode != 0:
-            raise RuntimeError(
-                (result.stderr or result.stdout).strip()
-                or f"chainlink locks list failed (rc={result.returncode})"
-            )
+        result = self._run("locks", "list", "--json")
         try:
             data = json.loads(result.stdout or "{}")
         except json.JSONDecodeError as exc:

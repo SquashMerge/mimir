@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import stat
 import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -335,8 +336,23 @@ async def test_scratch_envelope_audit_timeout_and_tiers(executor, monkeypatch, h
 
 
 @pytest.mark.asyncio
-async def test_scratch_command_timeout_retires_and_turn_cleanup_removes(executor):
+async def test_scratch_command_timeout_retires_and_turn_cleanup_removes(executor, monkeypatch):
     ctx = turn()
+    send = worker_exec._send
+
+    def send_after_artifact(connection, response, *, nonblocking=False):
+        if response.get("status") == "started":
+            # Both timeout clocks start after the launch acknowledgment. Hold
+            # it until the child has written the full artifact.
+            artifact = executor.root / ctx._worklink_scratch.identifier / "artifact"
+            deadline = time.monotonic() + 10
+            while not (artifact.exists() and artifact.read_text() == "partial\n"):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("scratch command did not write the partial artifact before launch acknowledgment")
+                time.sleep(0.01)
+        send(connection, response, nonblocking=nonblocking)
+
+    monkeypatch.setattr(worker_exec, "_send", send_after_artifact)
     result = await invoke(ctx, ("sh", "-c", "echo partial > artifact; sleep 60"), timeout_s=0.1)
     assert result["timed_out"] and not result["ok"]
     path = executor.root / ctx._worklink_scratch.identifier

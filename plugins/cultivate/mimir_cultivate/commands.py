@@ -48,6 +48,15 @@ def add_argparse(
     status_p.add_argument("--json", action="store_true", dest="status_json",
                           help="Emit a JSON list of issue_id/classification objects, without annotations.")
 
+    codex_p = worklink_sub.add_parser(
+        "codex-reconcile", help="Adopt the agent's Codex login for the OpenCode daemon.",
+        allow_abbrev=False,
+    )
+    codex_p.add_argument(
+        "--adopt-agent-account", action="store_true", required=True,
+        help="Confirm replacement of a different active OpenAI account; run as the mimir controller.",
+    )
+
     describe_p = worklink_sub.add_parser("config-describe", help="Show overrides and retained attempt disk usage.")
     describe_p.add_argument("--home", type=Path, default=None, help="Agent home.")
     describe_p.add_argument(
@@ -90,6 +99,10 @@ def add_argparse(
     )
     reconcile_p.add_argument("issue_id", type=int)
     reconcile_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+    reconcile_p.add_argument(
+        "--recover-transient-block", type=Path, metavar="REPO",
+        help="Restore a retired CI wait blocked by the old transient-read policy, using this Worklink base repo.",
+    )
 
     admission_p = worklink_sub.add_parser(
         "reconcile-admission",
@@ -196,6 +209,9 @@ def add_argparse(
         ),
     )
     run_p.add_argument(
+        "--reconcile-admission-timeout", action="store_true", help=argparse.SUPPRESS,
+    )
+    run_p.add_argument(
         "--autonomous",
         action="store_true",
         help=(
@@ -263,6 +279,33 @@ def _pr_drain(args: argparse.Namespace) -> int:
     return 0
 
 
+def _codex_reconcile() -> int:
+    from .opencode import CodexReconcileError, reconcile_codex_auth
+
+    def report(credentials: list[tuple[bool, str | None]]) -> None:
+        if not credentials:
+            print("No OpenAI credentials in the daemon.")
+        for active, fingerprint in credentials:
+            status = "active" if active else "inactive"
+            print(f"OpenAI credential ({status}): account fingerprint {fingerprint or 'unavailable'}")
+
+    try:
+        outcome = reconcile_codex_auth(adoption_report=report)
+    except CodexReconcileError as exc:
+        print(f"worklink codex-reconcile: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RuntimeError):
+        print("worklink codex-reconcile: OpenCode Codex reconciliation unavailable", file=sys.stderr)
+        return 1
+    if outcome == "equal":
+        print("The active daemon credential already matches the agent's Codex account; no changes made.")
+    elif outcome == "adopted":
+        print("Replaced the active daemon credential with the agent's Codex login.")
+    else:
+        print("Seeded the daemon credential from the agent's Codex login.")
+    return 0
+
+
 def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.worklink_action is None:
         parser.print_help()
@@ -275,6 +318,9 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.worklink_action == "status":
         return _status(args)
+
+    if args.worklink_action == "codex-reconcile":
+        return _codex_reconcile()
 
     if args.worklink_action == "config-describe":
         return _config_describe(args)
@@ -290,14 +336,17 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.worklink_action == "reconcile-ci-checkpoint":
         from mimir.event_logger import init_logger
-        from .worklink.ci_recovery import reconcile_checkpoint
+        from .worklink.ci_recovery import reconcile_checkpoint, recover_transient_block
 
         home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
         if args.issue_id < 1:
             print("reconcile-ci-checkpoint refused: positive issue id required", file=sys.stderr)
             return 1
         init_logger(home / "logs/events.jsonl", session_id=f"worklink-ci-reconcile-{args.issue_id}")
-        result = asyncio.run(reconcile_checkpoint(home, args.issue_id))
+        if args.recover_transient_block is not None:
+            result = recover_transient_block(home, args.issue_id, args.recover_transient_block.resolve())
+        else:
+            result = asyncio.run(reconcile_checkpoint(home, args.issue_id))
         print(f"worklink #{args.issue_id}: {result.status}" + (f": {result.reason}" if result.reason else ""))
         return 1 if result.status in {"refused", "failed", "blocked"} else 0
 
@@ -358,12 +407,13 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         # deterministic Chainlink/git state transition.
         pass
     try:
-        if args.reattach:
+        if args.reattach or args.reconcile_admission_timeout:
             result = run_worklink_reattach(
                 home=home,
                 repo=repo,
                 issue_id=args.issue_id,
                 autonomous=args.autonomous,
+                admission_timeout_only=args.reconcile_admission_timeout,
             )
         else:
             result = run_worklink(

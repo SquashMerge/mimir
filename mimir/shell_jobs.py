@@ -135,6 +135,7 @@ class ShellJob:
     output_observed_by_turn: str | None = None
     ifc_labels: object | None = None
     auth_context: object | None = None
+    autonomous_priority: str | None = None
     stdout_truncated: bool = False
     stderr_truncated: bool = False
     redact_values: tuple[str, ...] = field(default=(), repr=False)
@@ -296,6 +297,7 @@ class ShellJobRegistry:
         ifc_labels: object | None = None,
         on_complete: Optional[Callable[["ShellJob"], None]] = None,
         auth_context: object | None = None,
+        autonomous_priority: str | None = None,
         env_overlay: Optional[dict[str, Optional[str]]] = None,
         redact_values: tuple[str, ...] = (),
         cwd: Optional[os.PathLike] = None,
@@ -316,6 +318,7 @@ class ShellJobRegistry:
 
         ``auth_context`` is the frozen authority of the spawning turn. It is
         carried only to the trusted completion callback and never serialized.
+        ``autonomous_priority`` is that turn's priority, carried the same way.
 
         ``env_overlay`` merges into the inherited env after defaults
         are applied; keys map to None to *unset* an inherited var.
@@ -406,6 +409,7 @@ class ShellJobRegistry:
             completion_chain_id=completion_chain_id,
             ifc_labels=ifc_labels,
             auth_context=auth_context,
+            autonomous_priority=autonomous_priority,
             redact_values=tuple(redact_values),
             _process=proc,
         )

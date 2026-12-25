@@ -96,8 +96,15 @@ def assert_released(lease):
 
 
 @pytest.mark.asyncio
-async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkeypatch, lease):
+@pytest.mark.parametrize("main_slots", [None, "3"], ids=["helper-default", "agent-setting"])
+async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkeypatch, main_slots):
     from mimir import heavy_run
+
+    lease = {"MIMIR_HEAVY_LOCK_FILE": str(tmp_path / "heavy"), "MIMIR_HEAVY_LOCK_TIMEOUT": "60"}
+    if main_slots is not None:
+        lease["MIMIR_HEAVY_MAIN_SLOTS"] = main_slots
+    for name, value in lease.items():
+        monkeypatch.setenv(name, value)
 
     installed = tmp_path / "venv/lib/python/site-packages/mimir/heavy_run"
     installed.mkdir(parents=True)
@@ -115,7 +122,7 @@ async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkey
     launched = []
 
     async def spawn(*args, **kwargs):
-        launched.append(args)
+        launched.append((args, kwargs["env"]))
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", spawn)
@@ -127,7 +134,9 @@ async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkey
     assert result.exit_code == 0
     assert result.stdout == "installed\n"
     assert anchors == ["mimir.heavy_run"]
-    assert launched[0][2] == str(helper)
+    helper_argv, helper_env = launched[0]
+    assert helper_argv[2] == str(helper)
+    assert {name: value for name, value in helper_env.items() if name.startswith("MIMIR_HEAVY_")} == lease
     assert_released(lease)
 
 
@@ -341,6 +350,65 @@ async def test_gate_two_legs_share_one_run_budget(tmp_path, lease):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("override", [False, True], ids=["inherited", "per-command"])
+async def test_gate_honors_exclusive_class(tmp_path, lease, override):
+    key = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
+    lease[key] = "rust-other" if override else "rust-lib"
+    compute = ProcessCompute(tmp_path)
+    gate = command("print('ran')")
+    if override:
+        gate = f"env {key}=rust-lib " + gate
+    task = None
+    try:
+        async with ev._gate_heavy_lease({**lease, key: "rust-lib"}):
+            task = asyncio.create_task(ev._run_compute_gate(
+                gate, checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
+            ))
+            queue = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".queue")
+            async with asyncio.timeout(5):
+                while not list(queue.glob("*/wait_reason")):
+                    assert not task.done()
+                    await asyncio.sleep(0.01)
+            marker, = queue.glob("*/wait_reason")
+            assert marker.read_text().strip() == "exclusive_class:rust-lib"
+            assert not compute.processes and not Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2").exists()
+        result = await asyncio.wait_for(task, 5)
+        assert result.exit_code == 0 and result.stdout == "ran\n"
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert_released(lease)
+
+
+@pytest.mark.asyncio
+async def test_gate_per_command_empty_class_clears_the_default(tmp_path, lease):
+    key = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
+    lease[key] = "rust-lib"
+    gate = f"env {key}= " + command(f"import os; assert os.environ[{key!r}] == ''; print('ran')")
+    async with ev._gate_heavy_lease(lease):
+        result = await ev._run_compute_gate(
+            gate, checkout=tmp_path, work_spec=spec(tmp_path), compute=ProcessCompute(tmp_path),
+        )
+        assert result.exit_code == 0 and result.stdout == "ran\n"
+    assert_released(lease)
+
+
+@pytest.mark.asyncio
+async def test_gate_rejects_invalid_per_command_exclusive_class_before_launch(tmp_path, lease, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    spawn = AsyncMock(wraps=asyncio.create_subprocess_exec)
+    monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", spawn)
+    compute = ProcessCompute(tmp_path)
+    gate = command("print('first')") + " && env MIMIR_HEAVY_EXCLUSIVE_CLASS=Rust/lib " + command("print('second')")
+    with pytest.raises(ev.ComputeLaunchError, match="MIMIR_HEAVY_EXCLUSIVE_CLASS"):
+        await ev._run_compute_gate(gate, checkout=tmp_path, work_spec=spec(tmp_path), compute=compute)
+    spawn.assert_not_called()
+    assert_released(lease)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("durations", [(1.25,), (0.4, 0.85)], ids=["only-leg", "cumulative-legs"])
 @pytest.mark.parametrize("later_leg", [False, True], ids=["last-leg", "later-leg-not-launched"])
 async def test_gate_successful_overrun_exhausts_cumulative_run_budget(
@@ -467,10 +535,13 @@ async def test_gate_without_lease_keeps_single_deadline(tmp_path, monkeypatch, l
 
 def test_gate_lease_parser_preserves_literal_arguments():
     assert ev._gate_lease_legs("sh scripts/heavy_run.sh echo '&&' sh scripts/heavy_run.sh echo") == (
-        "env MIMIR_HEAVY_LOCK_HELD=1 echo '&&' sh scripts/heavy_run.sh echo",
+        ("env MIMIR_HEAVY_LOCK_HELD=1 echo '&&' sh scripts/heavy_run.sh echo", None),
     )
     assert ev._gate_lease_legs('sh scripts/heavy_run.sh echo "a"b') == (
-        "env MIMIR_HEAVY_LOCK_HELD=1 echo ab",
+        ("env MIMIR_HEAVY_LOCK_HELD=1 echo ab", None),
+    )
+    assert ev._gate_lease_legs("env MIMIR_HEAVY_EXCLUSIVE_CLASS= sh scripts/heavy_run.sh echo hi") == (
+        ("env MIMIR_HEAVY_LOCK_HELD=1 MIMIR_HEAVY_EXCLUSIVE_CLASS= echo hi", ""),
     )
     for unsafe in (
         "python scripts/heavy_run.sh echo hi", "sh attacker.sh echo hi",
@@ -478,6 +549,8 @@ def test_gate_lease_parser_preserves_literal_arguments():
         "sh scripts/heavy_run.sh echo $PATH", "sh scripts/heavy_run.sh echo *.py",
         "sh scripts/heavy_run.sh echo hi; true", "sh scripts/heavy_run.sh echo hi > file",
         "sh scripts/heavy_run.sh echo hi || true", "sh scripts/heavy_run.sh echo 'unterminated",
+        "env MIMIR_HEAVY_LOCK_FILE=/other sh scripts/heavy_run.sh echo hi",
+        "env MIMIR_HEAVY_EXCLUSIVE_CLASS=$CLASS sh scripts/heavy_run.sh echo hi",
     ):
         assert not ev._gate_lease_legs(unsafe)
 

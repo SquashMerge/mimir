@@ -57,7 +57,7 @@ budget for everything else.
 To insert at position N, name the file `N-<topic>.md`. To re-order, `mv` the
 files. The first line should be `<!-- desc: short description -->`; if absent,
 `memory/INDEX.md` falls back to the first sentence and prefixes the entry
-with `[auto]` so you can see your own oversight next turn.
+with `[auto]` so you can see your own oversight.
 
 #### Changing `memory/core/` or `prompts/` — propose, don't write
 
@@ -87,8 +87,11 @@ change core memory or prompts.
 ### `memory/<anywhere>/` — non-core, indexed
 
 Anything under `memory/` outside `core/` is non-core. It's listed in
-`memory/INDEX.md` (auto-generated, in the system prompt) and embedded in the
-search index. Reach it by:
+`memory/INDEX.md` (auto-generated) and embedded in the search index. The
+system prompt shows at most 30 KB of that index: the core blocks,
+`learnings-pending.md`, then the files changed last. Files left out are
+counted per folder. `channels/`, `learnings-inbox/` and `learnings-pending/`
+are always only counted. Reach a file by:
 
 - `Read` when you know the path
 - `mcp__mimir__file_search` when you know the topic but not the path
@@ -100,11 +103,11 @@ Organize however helps you. Common shapes:
   that only matter inside one conversation belong here.
 - `memory/issues/<slug>.md` — operational gotchas. Fingerprint-shaped
   runbooks for issues mimir might hit again (infra failure modes,
-  config tripwires, surprising tool behaviors). Each entry surfaces in
-  `memory/INDEX.md` (every-turn prompt) so the description line acts
-  as a hash-lookup against a future symptom. **Filing question:** "is
-  this an operational issue I might hit and want flagged in the
-  every-turn INDEX?" Yes → here.
+  config tripwires, surprising tool behaviors). Entries surface in the
+  prompt's memory index while there is room for them, so the description
+  line acts as a hash-lookup against a future symptom; `file_search` finds
+  the rest. **Filing question:** "is this an operational issue I might hit
+  and want flagged in the memory index?" Yes → here.
 - `memory/learnings-inbox/` — synthesis creates candidate learned behaviors
   with `write_file` at `<YYYY-MM-DD>-<turn_id>-<n>.md` (UTC date, synthesis
   turn id, per-turn sequence). No appending or editing the shared buffer.
@@ -202,8 +205,9 @@ it?"
 6. **Recent feedback signals** — 24h algedonic in/out from
    `events.jsonl`.
 7. **`memory/INDEX.md` descriptions** — one-line `<!-- desc: -->`
-   per file. The file content isn't loaded; the description is the
-   discoverability hook.
+   per file, up to 200 characters each and 30 KB in all. The file content
+   isn't loaded; the description is the discoverability hook. Channel notes,
+   `learnings-inbox/` and `learnings-pending/` show only as a count.
 
 ### Read-on-demand (findable, not delivered)
 
@@ -257,8 +261,8 @@ lower is fine.
   concrete subjects, `state/wiki/concepts/` for abstract ideas. Use
   wikilinks `[[name]]` to connect to related entities and other topics.
 - **Operational gotchas / fingerprint runbooks** (issues mimir might
-  hit again): `memory/issues/<slug>.md`. Surfaces in the every-turn
-  `memory/INDEX.md` description list — the WHY for paying that prompt
+  hit again): `memory/issues/<slug>.md`. Surfaces in the prompt's
+  memory index while there is room — the WHY for paying that prompt
   cost is right there in the directory name.
 - **One-off cross-channel facts** (concept/topic shape, doesn't fit
   the operational-gotcha mould): `state/wiki/concepts/` or

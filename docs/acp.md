@@ -49,10 +49,9 @@ operator-visible limits are:
   protected-read filtering. Validate a read-policy change using a non-admin
   identity on a non-ACP surface, not through an ACP client.
 - **ACP enforces authorization.** `mimir/acp/agent.py` deliberately sets
-  `enforce=True` for every ACP turn (alongside isolated `handoff_public_action`
-  turns in `mimir/agent.py`); ordinary interactive chat, web UI, scheduled, and
-  poller turns record shadow decisions under the shipped default unless global
-  enforcement is explicitly enabled. When a refusal appears only in ACP, inspect
+  `enforce=True` for every ACP turn; ordinary interactive chat, web UI,
+  scheduled, and poller turns record shadow decisions under the shipped default
+  unless global enforcement is explicitly enabled. When a refusal appears only in ACP, inspect
   the authorization decision rather than assuming the client is broken. Admin
   status and client permission do not bypass information-flow controls. See the
   [authorization reference](authorization.md).
@@ -65,7 +64,7 @@ response.
 Prerequisites are a macOS or Linux client with a native OS credential store and
 `uvx` installed, plus a matching `mimir-agent` artifact published or provisioned
 in your environment. The server needs an initialized Mimir home and configured
-model. The registry's 1.0.0rc35 candidate is not evidence that the package is
+model. The registry's 1.0.0rc44 candidate is not evidence that the package is
 available from PyPI.
 
 Know the machine boundary before starting. Native Mimir file, shell, and memory
@@ -110,7 +109,7 @@ but do not contact the daemon or validate server credentials.
 printed by `command -v uvx` and replacing `PROFILE` with the profile name:
 
 ```jsonc
-{"default_mcp_settings":{"use_idea_mcp":false,"use_custom_mcp":false},"agent_servers":{"mimir":{"command":"/absolute/path/to/uvx","args":["mimir-agent==1.0.0rc35","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
+{"default_mcp_settings":{"use_idea_mcp":false,"use_custom_mcp":false},"agent_servers":{"mimir":{"command":"/absolute/path/to/uvx","args":["mimir-agent==1.0.0rc44","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
 ```
 
 If `mimir-agent` is already installed locally (for example in a dedicated
@@ -250,13 +249,13 @@ These configurations support macOS and Linux proxy/client hosts. Windows client 
 Save this as `~/.jetbrains/acp.json`. The display/id is `mimir`. The providerless configuration disables both integrated MCP sources; ordinary IntelliJ MCP servers are not compatible with Mimir Hands.
 
 ```json
-{"default_mcp_settings":{"use_idea_mcp":false,"use_custom_mcp":false},"agent_servers":{"mimir":{"command":"/absolute/path/to/uvx","args":["mimir-agent==1.0.0rc35","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
+{"default_mcp_settings":{"use_idea_mcp":false,"use_custom_mcp":false},"agent_servers":{"mimir":{"command":"/absolute/path/to/uvx","args":["mimir-agent==1.0.0rc44","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
 ```
 
 ### Zed
 
 ```json
-{"agent_servers":{"mimir":{"type":"custom","command":"uvx","args":["mimir-agent==1.0.0rc35","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
+{"agent_servers":{"mimir":{"type":"custom","command":"uvx","args":["mimir-agent==1.0.0rc44","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
 ```
 
 ### VS Code
@@ -264,12 +263,12 @@ Save this as `~/.jetbrains/acp.json`. The display/id is `mimir`. The providerles
 This example uses community extension `formulahendry.acp-client` version `0.2.0`, source commit `e7371659e3ac100db842b419b1361205a193032e`, and its `acp.agents` setting:
 
 ```json
-{"acp.agents":{"mimir":{"command":"uvx","args":["mimir-agent==1.0.0rc35","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
+{"acp.agents":{"mimir":{"command":"uvx","args":["mimir-agent==1.0.0rc44","acp"],"env":{"MIMIR_ACP_PROFILE":"PROFILE"}}}}
 ```
 
 As the accepted premise measured 2026-08-09, Microsoft's native VS Code agent system uses AHP, not this community ACP-client integration.
 
-The registry candidate renders the launch shape `uvx mimir-agent==1.0.0rc35 acp`. It is an offline review candidate and does not claim that version 1.0.0rc35 is installable in your environment. PyPI publication and registry submission remain separately authorized and release-gated after publication and manual smoke testing.
+The registry candidate renders the launch shape `uvx mimir-agent==1.0.0rc44 acp`. It is an offline review candidate and does not claim that version 1.0.0rc44 is installable in your environment. PyPI publication and registry submission remain separately authorized and release-gated after publication and manual smoke testing.
 
 ### Registry eligibility
 
@@ -391,7 +390,7 @@ These commands do not widen permissions. Shell and Python children run under OS-
 
 The proxy intentionally reports the generic diagnostic `error: connection-failed`. Confirm the selected profile, then confirm `mimir run` is running with `MIMIR_ACP_ENABLED=true`. As the owner UID, inspect `<MIMIR_HOME>/.mimir/acp`: the directory must be mode `0700`, and `daemon.sock` must be mode `0600`. Start or restart `mimir run` if the daemon is missing or disabled; the proxy will not start it.
 
-For SSH profiles, additionally confirm the remote `mimir-agent` version is 1.0.0rc35, it is on the noninteractive PATH, identity and known-hosts permissions are correct, the host-key entry matches, and remote stdout is banner-free.
+For SSH profiles, additionally confirm the remote `mimir-agent` version is 1.0.0rc44, it is on the noninteractive PATH, identity and known-hosts permissions are correct, the host-key entry matches, and remote stdout is banner-free.
 
 
 ### Hands execution scope

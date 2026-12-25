@@ -251,9 +251,10 @@ def _save_state(persist_dir: Path, state: dict) -> None:
 def _event_to_stash(event: AgentEvent) -> dict[str, Any]:
     """Return a JSON-native event payload without stringifying IFC sets."""
     payload = asdict(replace(event, continuation_auth_context=None))
-    # Authority is never persisted in the poller-writable recovery file. The
-    # live scheduler reattaches its immutable manifest grant on re-enqueue.
+    # Authority and priority are never persisted in the poller-writable recovery
+    # file. The live scheduler attaches its own of both on re-enqueue.
     payload.pop("service_authority", None)
+    payload.pop("autonomous_priority", None)
     labels = event.ifc_labels
     if isinstance(labels, InformationFlowLabels):
         payload["ifc_labels"] = {
@@ -402,6 +403,7 @@ def _event_from_stash(d: Any) -> AgentEvent | None:
         payload = dict(d)
         payload.pop("audience_provider", None)
         payload.pop("owner_attestation", None)
+        payload.pop("autonomous_priority", None)
         payload["continuation_auth_context"] = None
         raw_labels = payload.get("ifc_labels")
         if isinstance(raw_labels, dict):
@@ -956,7 +958,14 @@ async def reconcile_failed_turns(
             entry = inflight[source_id]
             if isinstance(ts, str):
                 entry["last_outcome_at"] = ts
-            if otype == "turn_completed":
+            if rec.get("github_unreachable") is True:
+                # That turn had started, and may have commented. Only a new request starts another.
+                key = _refusal_key(entry, source_id)
+                if key.startswith("review:"):
+                    settled[key] = now_iso
+                del inflight[source_id]
+                summary["gave_up"] += 1
+            elif otype == "turn_completed":
                 summary["completed"] += 1
                 if rec.get("attempt_disposition") == "exempt_hard_refusal":
                     # Successful turns can include denied tool calls. Preserve

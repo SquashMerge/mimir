@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -21,6 +22,19 @@ _VERIFY_PASSED = re.compile(
     r"[0-9,]+ nextest passed, [0-9,]+ skipped\.(?: .*)?",
     re.ASCII,
 )
+
+
+def ci_pending_review_marker(repo: str, number: int, head: str, reviewer: str) -> str:
+    """The line that marks a review of this head as waiting for CI alone."""
+    identity = f"{repo.casefold()}:{number}:{head}:{reviewer.casefold()}"
+    return "ci-pending:" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+
+def ci_pending_review_guidance(marker: str) -> str:
+    return (
+        f" If CI alone prevents approval and you submit COMMENTED, put {marker} on its own "
+        "line in the review body. Do not include it for unresolved code findings or questions."
+    )
 
 
 @dataclass(frozen=True)

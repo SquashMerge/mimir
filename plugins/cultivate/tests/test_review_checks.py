@@ -12,11 +12,26 @@ import pytest
 from mimir.tools.refusals import ToolPolicyRefusal
 from mimir_cultivate import forge, review_checks, review_guard
 from mimir_cultivate.review_checks import (
-    LocalVerifyAttestation, StarvedCIReview, approval_blocker, local_verify_qualifier,
+    LocalVerifyAttestation, StarvedCIReview, approval_blocker, ci_pending_review_marker, local_verify_qualifier,
 )
 from mimir_cultivate.worklink.ci_gate import queued_runner_starvation_blocker
 from test_ci_live_guards import mutate
 from test_forge import _runtime
+
+
+def test_ci_pending_marker_is_stable_and_names_one_review():
+    # Submitted reviews carry this line, so its value must not change.
+    marker = ci_pending_review_marker("Owner/Repo", 42, "a" * 40, "Review-Bot")
+    assert marker == "ci-pending:911c29f37b59e2d0"
+    # The server and the poller script can spell the names differently.
+    assert ci_pending_review_marker("owner/repo", 42, "a" * 40, "review-bot") == marker
+    others = {
+        ci_pending_review_marker("owner/other", 42, "a" * 40, "review-bot"),
+        ci_pending_review_marker("owner/repo", 43, "a" * 40, "review-bot"),
+        ci_pending_review_marker("owner/repo", 42, "b" * 40, "review-bot"),
+        ci_pending_review_marker("owner/repo", 42, "a" * 40, "other-bot"),
+    }
+    assert len(others) == 4 and marker not in others
 
 
 _MALFORMED_CI_CASES = [

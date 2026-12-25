@@ -17,6 +17,7 @@ from ..execution_policy import ExecutionPolicy
 
 if TYPE_CHECKING:
     from ..checkout import ExactPRCheckout, PREvidenceProjection
+    from ..jobs import ConfiguredJobStep
 
 
 class SessionTransportLostError(RuntimeError):
@@ -42,6 +43,10 @@ class SessionNotAdmittedError(SessionAdmissionError):
     """Create failed before the session could dispatch input."""
 
 
+class SessionAdmissionTimeoutError(SessionAdmissionError):
+    """A leaf create timed out and may have dispatched input."""
+
+
 class SessionAdmissionCancelled(asyncio.CancelledError):
     def __init__(self, handle: LaunchHandle | None, *, uncertain: bool = False,
                  generation: str | None = None) -> None:
@@ -60,6 +65,7 @@ class SessionRequest:
     shell_allowlist: tuple[str, ...] = ()
     spawn_depth: int = 1
     agent: str | None = None
+    configured_job_steps: dict[str, ConfiguredJobStep] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.kind not in {"leaf", "spawn", "epic"}:

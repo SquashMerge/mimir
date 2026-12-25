@@ -87,9 +87,12 @@ backends:
 - Autonomous dispatch refuses `local_subprocess` unless
   `defaults.allow_autonomous_local_subprocess: true` (manual `mimir worklink run`
   is exempt).
-- On **Claude Code** deployments (`mimir cultivate setup --model-spec claude-code:…`),
+- On **new** deployments set up with `mimir cultivate setup --model-spec claude-code:…`,
   `worklink.yaml` selects `backend: claude_code` and
-  `feature_factory.host: claude_code` (no OpenCode daemon is used).
+  `feature_factory.host: claude_code` (no OpenCode daemon is used). An existing
+  deployment that
+  [moves only its agent to Claude](plugins.md#move-an-existing-agent-to-or-from-claude)
+  keeps its OpenCode builders.
 - For **CI-gated mode** (`--worklink-gate ci`), Worklink pushes draft/open PRs
   and lets repository CI supply full-suite evidence, with an optional
   `--quick-gate-command` locally.
@@ -329,6 +332,49 @@ mimir skills install cultivate:github-ci-watch --home "$MIMIR_HOME"
   tools under an immutable `RepoPRActionScope` and checkout lease). See
   [Authorization reference](authorization.md#repository-review-and-remediation)
   and [Contained PR shell commands](repo-exec.md).
+
+### When GitHub does not answer
+
+Before and during a review, Mimir asks GitHub who last changed the PR. If a read
+of that check gets no usable answer (a connection error, 5xx, 429, 403, or an
+unexpected status), Mimir repeats it up to twice, after 1 and 3 seconds or after
+the short wait GitHub names. Failed tries and waits together may take 10 seconds
+per check; after that, no failed read is repeated.
+
+- **Checks that never wait:** those made while a checkout lock is held (every
+  `repo_checkout` during a turn) and those on the event loop (such as the one
+  before each tool call of a feedback or repair turn). They repeat a read that
+  failed within a second once, at once.
+- **What is not repeated:** a read that was answered, even with a 404. The one
+  exception is an author lookup that needs two reads: if the second gets no
+  answer, both are repeated. Writes are never sent twice.
+
+If GitHub still does not answer:
+
+- **Before the turn starts,** the turn does not start and the poller offers the
+  review again. After its limit for infrastructure failures it stops and emits
+  `pr_review_request_gave_up`. A CI follow-up, or feedback the poller has already
+  acknowledged, is not offered again, so the operator is told at once.
+- **During the turn,** the action is refused, and the refusal says that GitHub
+  could not be reached. If no later check of the same PR is answered, the turn is
+  not run again, because it may already have commented;
+  `pr_review_github_unreachable_gave_up` tells the operator once that the review
+  may need to be requested again. The same notice reports a test result that was
+  withheld after its turn.
+- **Turns with a later answered check,** or in which only a read of the PR's
+  content failed, follow the usual rules: no notice, and a turn that ends without
+  its review can be offered again.
+- **Repairs of Mimir's own PRs** (including their test results) stay in their
+  delivery queue, which keeps offering them up to its own limits and reports when
+  a limit is reached. A base branch that could not be read does not use up an
+  attempt, but has a limit of its own.
+
+Tool calls that run at the same time share one record per PR. If one call clears
+or sets it while another is being refused, that refusal can name the wrong reason
+or the notice can be missing; the refusal itself does not change.
+
+The failed turn or the notice names the cause, such as `timeout` or `http_503`. A
+lasting `http_403` can mean that the token lacks a permission.
 
 ## Factory store maintenance and legacy recovery
 

@@ -123,6 +123,7 @@ def recall_skill_learnings(
     kinds: frozenset[str] | set[str] | None = None,
     now=None,
     auth_context: Any = None,
+    audience_scoped: bool = False,
 ) -> list[dict]:
     """Return a skill's learning atoms, activation-ranked, for load injection.
 
@@ -142,7 +143,8 @@ def recall_skill_learnings(
     *now* is injectable for deterministic tests.
     *auth_context* enables filtering only when its immutable enforcement flag is
     true. Otherwise the legacy unrestricted ordering is preserved and a strict
-    counterfactual decision is logged when applicable.
+    counterfactual decision is logged when applicable. Automatic injection sets
+    *audience_scoped* to require audience proof in either enforcement mode.
 
     Each result includes ``id``, ``content``, ``kind``, ``created_at``,
     and ``owner_principal``. Tombstoned atoms are excluded.
@@ -159,9 +161,12 @@ def recall_skill_learnings(
         )
         params.extend(kind_list)
 
-    from mimir.saga.ownership import SagaReadAuthorization
+    from mimir.saga.ownership import SagaReadAuthorization, saga_author_release_eligible
 
-    read_authorization = SagaReadAuthorization(auth_context, "skill_memory_recall")
+    read_authorization = (
+        SagaReadAuthorization.for_recall(auth_context, "skill_memory_recall")
+        if audience_scoped else SagaReadAuthorization(auth_context, "skill_memory_recall")
+    )
     auth_predicate, auth_params = read_authorization.selection_predicate("atoms")
     auth_clause = f" AND {auth_predicate}"
     params.extend(auth_params)
@@ -178,7 +183,7 @@ def recall_skill_learnings(
     rows = conn.execute(
         f"""
         SELECT id, content, json_extract(metadata, '$.kind') AS kind, created_at,
-               owner_principal
+               owner_principal, visibility, provenance
         FROM atoms
         WHERE source_type = ?
           AND json_extract(metadata, '$.skill') = ?
@@ -210,6 +215,8 @@ def recall_skill_learnings(
         {
             "id": r[0], "content": r[1], "kind": r[2], "created_at": r[3],
             "owner_principal": r[4],
+            "visibility": r[5],
+            "author_release_eligible": saga_author_release_eligible(r[6], r[4]),
         }
         for r in ranked[: int(limit)]
     ]
@@ -262,7 +269,7 @@ def augment_skill_body(
     limit: int = 8,
     now=None,
     auth_context: Any = None,
-) -> tuple[str, list[str], list[dict[str, str | None]]]:
+) -> tuple[str, list[str], list[dict[str, Any]]]:
     """Append a skill's recalled learnings to its SKILL.md *body* for
     load-time injection (chainlink #266 read path).
 
@@ -270,8 +277,8 @@ def augment_skill_body(
     gotcha both help the next invocation, activation-ranked) and appends
     them under ``_LEARNINGS_HEADING``.
 
-    *auth_context* filters recalled learnings by authorization scope
-    (visibility/owner). When omitted, recall fails closed to public atoms only.
+    *auth_context* supplies both the reader and the conversation audience.
+    When omitted, recall fails closed to proven public atoms only.
 
     Returns ``(augmented_body, injected_atom_ids, ifc_sources)``. The atom IDs
     let the caller record which learnings were injected this turn so the
@@ -284,7 +291,7 @@ def augment_skill_body(
     """
     try:
         learnings = recall_skill_learnings(
-            conn, skill, limit=limit, now=now, auth_context=auth_context
+            conn, skill, limit=limit, now=now, auth_context=auth_context, audience_scoped=True,
         )
     except Exception:  # noqa: BLE001 — skill load must not fail on a recall error
         return body, [], []
@@ -297,6 +304,9 @@ def augment_skill_body(
             "resource_id": f"atom:{item['id']}",
             "owner_principal": item.get("owner_principal"),
             "integrity": "trusted",
+            "sensitivity": item["visibility"],
+            "authorized_principals": [item["owner_principal"]],
+            "author_release_eligible": item["author_release_eligible"],
         }
         for item in learnings
         if item.get("id")

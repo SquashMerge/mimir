@@ -158,6 +158,14 @@ def test_direct_argv_gate_filters_otlp_ambient_env(monkeypatch):
     assert not _OTLP_CARRIERS.keys() & observed.keys()
 
 
+def test_direct_argv_gate_sees_no_deployment_model_or_host(monkeypatch):
+    names = ("MIMIR_MODEL_SPEC", "MIMIR_WORKLINK_MODEL_SPEC", "MIMIR_WORKLINK_HOST")
+    for name in names:
+        monkeypatch.setenv(name, "deployment-value")
+    result = ev._run([sys.executable, "-c", "import os,json;print(json.dumps(dict(os.environ)))"])
+    assert result.returncode == 0 and not set(names) & json.loads(result.stdout).keys()
+
+
 def test_shell_string_gate_filters_otlp_ambient_env(monkeypatch, tmp_path):
     for name, value in _OTLP_CARRIERS.items():
         monkeypatch.setenv(name, value)

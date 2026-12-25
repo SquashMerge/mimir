@@ -337,10 +337,11 @@ def test_ci_worker_uid_leg_executes_the_selected_cultivate_identity_tests() -> N
     assert 'MIMIR_PLUGINS="$MIMIR_PLUGINS"' in root["run"]
     assert "--junitxml" in root["run"]
     # The executed-count check, not just the pytest exit status.
-    assert 'len(cases) != 7 or len(ran) != 7' in root["run"]
+    assert 'len(cases) != 8 or len(ran) != 8' in root["run"]
     assert "|| true" not in root["run"]
     for selector in (
         "tests/test_worklink_remediation_e2e.py::test_retained_remediation_uses_real_owner_rpc_git_and_contained_tests",
+        "tests/test_worklink_remediation_e2e.py::test_pr_remediation_retire_removes_real_worker_bytecode",
         "tests/test_worklink_remediation_e2e.py::test_leaf_checkout_lets_the_worklink_uid_run_real_git",
         "tests/test_worklink_worker_exec.py::test_factory_file_rpc_creates_as_worklink_not_controller",
         "tests/test_repo_tools.py::test_project_test_real_executor_preserves_active_lease_for_later_commit",
@@ -733,6 +734,6 @@ def test_pypi_scripts_install_configured_extras_in_both_venvs(tmp_path, extras) 
         assert any(f"{wheels / agent}[{extras}]" in line and str(wheels / cultivate) in line
                    for line in installs)
     assert any('uv==0.11.12' in line for line in lines)
-    assert any('torch==2.15.0+cpu' in line for line in lines) == ('local-embeddings' in extras)
+    assert any('torch==2.16.0+cpu' in line for line in lines) == ('local-embeddings' in extras)
     assert (controller / "controller-install-identity.json").is_file()
     assert (tmp_path / "worklink/executor-install-identity.json").is_file()

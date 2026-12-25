@@ -185,7 +185,14 @@ async def validate_worklink(home: Path, log_event: Any) -> None:
     try:
         from .worklink.backends.registry import BackendRegistry, WorklinkConfig
 
-        BackendRegistry(WorklinkConfig.load(config_path))
+        config = WorklinkConfig.load(config_path)
+        if config.sets_retired_priority:
+            log.warning(
+                "Worklink config %s: defaults.priority is ignored; set priority on the "
+                "triggering poller (pollers.json or pollers-overrides.yaml) or tick (scheduler.yaml).",
+                config_path,
+            )
+        BackendRegistry(config)
     except Exception as exc:  # noqa: BLE001 - invalid operator config must not abort boot
         log.warning("Worklink disabled by invalid config %s: %s", config_path, exc)
         await log_event(
@@ -202,7 +209,7 @@ def reattach_inflight_worklink_runs(
     from .worklink.factory_state import (
         factory_process_is_verified_dead, list_factory_records, report_retained_factory_records,
     )
-    from .worklink.run_state import process_is_alive, reattach_dispatch_argv
+    from .worklink.run_state import LEAF_ADMISSION_TIMEOUT, process_is_alive, reattach_dispatch_argv
     from .worklink.dispatch_failures import dispatch_failure_state_dir, record_failure
     from .worklink.detached_dispatch import launch_detached_worklink
 
@@ -252,8 +259,10 @@ def reattach_inflight_worklink_runs(
     from .worklink.execution_policy import execution_for_backend
     registry = BackendRegistry()
     for state in states:
-        if (state.handle_substrate == "controller" and state.phase == "ci_wait"
-                and state.ci_deadline_at is not None and process_is_alive(state)):
+        if state.phase == LEAF_ADMISSION_TIMEOUT:
+            continue  # The ready poller retries these without creating a boot-time incident.
+        ci_waiter = state.handle_substrate == "controller" and state.phase in {"ci_wait", "ci_slot_wait"}
+        if ci_waiter and state.ci_deadline_at is not None and process_is_alive(state):
             continue  # A server restart need not have killed detached waiters.
         try:
             policy = execution_for_backend(registry.get(state.backend))
@@ -261,7 +270,7 @@ def reattach_inflight_worklink_runs(
             # Preserve extension-owned recovery. Its reattach handler still has
             # to prove liveness and resumability before admitting any work.
             policy = None
-        if policy is not None and not (state.handle_substrate == "controller" and state.phase == "ci_wait"):
+        if policy is not None and not ci_waiter:
             if policy.retained_state == "none":
                 continue
             if (policy.retained_state == "opencode_session" and state.opencode_session_id is None
@@ -323,7 +332,8 @@ async def reconcile_startup(home: Path, log_event: Any) -> None:
     try:
         health = await asyncio.to_thread(wait_for_daemon, dict(os.environ))
         if health.get("codex_error"):
-            await log_event("worklink_codex_reconcile_failed", reason="agent_codex_login_unavailable")
+            await log_event("worklink_codex_reconcile_failed",
+                            reason=health.get("codex_reason", "agent_codex_login_unavailable"))
     except (OSError, ValueError, RuntimeError):
         await log_event("worklink_codex_reconcile_failed", reason="daemon_unavailable")
     try:

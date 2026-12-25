@@ -6,7 +6,7 @@ import base64
 import asyncio
 import fcntl
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -48,8 +48,14 @@ def opencode_available() -> bool:
     return shutil.which("opencode") is not None
 
 
+def worklink_host() -> str:
+    """Who runs the builders: the image's choice, else the one the agent's model implies."""
+    claude = os.environ.get("MIMIR_MODEL_SPEC", "").startswith("claude-code:")
+    return os.environ.get("MIMIR_WORKLINK_HOST") or ("claude_code" if claude else "opencode")
+
+
 def startup_prerequisites() -> tuple[str, ...]:
-    if os.environ.get("MIMIR_MODEL_SPEC", "").startswith("claude-code:"):
+    if worklink_host() == "claude_code":
         from .claude_code import CLAUDE_EXECUTABLE
         return () if os.access(CLAUDE_EXECUTABLE, os.X_OK) else (
             "the managed Claude CLI is not installed",
@@ -270,11 +276,16 @@ def _provider_from_model(model: str) -> str:
     return provider
 
 
+def builder_model_spec(env: Mapping[str, str]) -> str:
+    """The builders' own model, else the agent's."""
+    return env.get("MIMIR_WORKLINK_MODEL_SPEC") or env.get("MIMIR_MODEL_SPEC", DEFAULT_MODEL_SPEC)
+
+
 def resolve_daemon_model(env: Mapping[str, str], explicit_model: str | None = None) -> dict[str, str]:
     """Resolve the session model without opening provider or agent auth files."""
     from mimir._reasoning_effort import validate_effort
 
-    selected = (explicit_model or opencode_model_from_agent_spec(env.get("MIMIR_MODEL_SPEC", DEFAULT_MODEL_SPEC))).strip()
+    selected = (explicit_model or opencode_model_from_agent_spec(builder_model_spec(env))).strip()
     model, separator, variant = selected.partition("#")
     provider = _provider_from_model(model)
     if any(not char.isprintable() or char.isspace() for char in selected):
@@ -332,6 +343,19 @@ class CodexReconcileError(ValueError):
 
 
 _CODEX_LOGIN_GUIDANCE = "Agent Codex login missing or invalid; run codex login --device-auth and retry."
+CODEX_ACCOUNT_MISMATCH = "agent_opencode_account_mismatch"
+CODEX_ADOPT_COMMAND = "mimir worklink codex-reconcile --adopt-agent-account"
+
+
+class CodexAccountMismatch(CodexReconcileError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Agent and OpenCode Codex accounts differ. To adopt the agent's account, run "
+            f"`{CODEX_ADOPT_COMMAND}` as the mimir controller."
+        )
+
+
+_CodexCredentialReport = Callable[[list[tuple[bool, str | None]]], None]
 
 
 def _oauth_tokens(access: object, refresh: object, account: object) -> bool:
@@ -375,24 +399,59 @@ def _read_codex_document(path: Path) -> dict[str, Any]:
     return document
 
 
-async def _reconcile_codex_locked(path: Path, client: Any) -> str:
+def _codex_credential_account(value: object) -> str | None:
+    if (not isinstance(value, dict) or value.get("type") != "oauth"
+            or value.get("methodID") not in ("chatgpt-browser", "chatgpt-headless")):
+        return None
+    metadata = value.get("metadata")
+    account = metadata.get("accountID") if isinstance(metadata, dict) else None
+    if not isinstance(account, str) or not account.strip() or any(ord(c) < 32 for c in account):
+        return None
+    return account
+
+
+def _codex_credential_fingerprint(value: object) -> str | None:
+    account = _codex_credential_account(value)
+    return hashlib.sha256(account.encode()).hexdigest()[:10] if account is not None else None
+
+
+async def _reconcile_codex_locked(
+    path: Path, client: Any, adoption_report: _CodexCredentialReport | None,
+) -> str:
     # Both stores are read AFTER taking codex-plus's lock.
     document = _read_codex_document(path)
     tokens = document["tokens"]
-    entries = await client.credentials()
-    active = [entry for entry in entries if entry.get("integrationID") == "openai" and entry.get("active") is True]
+    entries = [entry for entry in await client.credentials() if entry.get("integrationID") == "openai"]
+    if adoption_report is not None:
+        adoption_report([
+            (entry.get("active") is True, _codex_credential_fingerprint(entry.get("value")))
+            for entry in entries
+        ])
+    active = [entry for entry in entries if entry.get("active") is True]
     if len(active) > 1:
         raise CodexReconcileError("OpenCode has ambiguous active OpenAI credentials")
     entry = active[0] if active else None
     value = entry.get("value") if entry else None
-    metadata = value.get("metadata") if isinstance(value, dict) else None
-    account = metadata.get("accountID") if isinstance(metadata, dict) else None
-    valid = (isinstance(value, dict) and value.get("type") == "oauth"
-             and value.get("methodID") in {"chatgpt-browser", "chatgpt-headless"}
-             and type(value.get("expires")) is int and 0 <= value["expires"] <= 9007199254740991
+    account = _codex_credential_account(value)
+    # Compare account IDs, even when the existing access token is unusable.
+    adopted = False
+    if adoption_report is not None and entry is not None:
+        if account is None:
+            raise CodexReconcileError("Cannot determine the active OpenCode Codex account; no changes made")
+        if account == tokens["account_id"]:
+            return "equal"
+        credential_id = entry.get("id")
+        if not isinstance(credential_id, str) or not credential_id:
+            raise CodexReconcileError("Cannot identify the active OpenCode credential; no changes made")
+        await client.remove_credential(credential_id)
+        entry = value = account = None
+        adopted = True
+    elif account is not None and account != tokens["account_id"]:
+        raise CodexAccountMismatch()
+
+    valid = (account is not None and type(value.get("expires")) is int
+             and 0 <= value["expires"] <= 9007199254740991
              and _oauth_tokens(value.get("access"), value.get("refresh"), account))
-    if valid and account != tokens["account_id"]:
-        raise CodexReconcileError("Agent and OpenCode Codex accounts differ; reconcile the login account")
     agent_exp = _jwt_exp(tokens["access_token"])
     daemon_exp = _jwt_exp(value["access"]) if valid else 0
     if daemon_exp > agent_exp:
@@ -422,7 +481,7 @@ async def _reconcile_codex_locked(path: Path, client: Any) -> str:
         raise CodexReconcileError("OpenCode credential import verification failed")
     if entry is not None and entry["id"] != created["id"]:
         await client.remove_credential(entry["id"])
-    return outcome
+    return "adopted" if adopted else outcome
 
 
 def _codex_refresh_candidate(path: Path) -> Any:
@@ -455,19 +514,27 @@ def _refresh_codex_coordinated(path: Path, stale: Any) -> None:
 
 def reconcile_codex_auth(
     env: Mapping[str, str] | None = None, *, paths: Any = None, identities: Any = None,
+    adoption_report: _CodexCredentialReport | None = None,
 ) -> str:
-    """Record one durable, bounded result for every controller reconcile."""
-    # Fixed skip reasons: daemon_unavailable and reconcile_error. No exception
-    # messages, JWT payloads, remote bodies, or remote-supplied codes are logged.
+    """Reconcile and record a bounded result; only the operator CLI opts into adoption.
+
+    The explicit mode reports only daemon account fingerprints and active flags.
+    It runs credential propagation under the same lock as automatic reconciliation.
+    """
+    # No exception messages, JWT payloads, remote bodies, or remote-supplied
+    # codes are logged.
     result = {"outcome": "skipped_reconcile_error", "propagation": "skipped_daemon_unavailable",
               "error_code": "other"}
     try:
         outcome = _reconcile_codex_auth(
-            env, paths=paths, identities=identities, result=result,
+            env, paths=paths, identities=identities, result=result, adoption_report=adoption_report,
         )
         result["outcome"] = {"equal": "unchanged", "seeded": "agent_newer"}.get(outcome, outcome)
         result.pop("error_code", None)
         return outcome
+    except CodexAccountMismatch:
+        result.update(propagation="skipped_account_mismatch", reason=CODEX_ACCOUNT_MISMATCH)
+        raise
     except CodexReconcileError as exc:
         if hasattr(exc, "error_code"):
             result.update(outcome="refresh_failed", error_code=exc.error_code)
@@ -478,7 +545,7 @@ def reconcile_codex_auth(
         if event_logger.get_events_path() is not None:
             event_logger.log_durable_event_sync("worklink_codex_reconcile", **result)
         else:
-            # Setup's standalone controller probe runs before server startup.
+            # Standalone controller commands also run without server startup.
             values = os.environ if env is None else env
             logger = event_logger.EventLogger(
                 Path(values.get("MIMIR_HOME", ".")) / "logs/events.jsonl", "codex-reconcile",
@@ -488,7 +555,7 @@ def reconcile_codex_auth(
 
 def _reconcile_codex_auth(
     env: Mapping[str, str] | None = None, *, paths: Any = None, identities: Any = None,
-    result: dict[str, str],
+    result: dict[str, str], adoption_report: _CodexCredentialReport | None,
 ) -> str:
     """Controller-side OpenCode 2/Codex newest-JWT reconciliation.
 
@@ -510,14 +577,15 @@ def _reconcile_codex_auth(
     try:
         api = load_api(paths, uid=identities.mimir_uid, controller=True)
     except (OSError, ValueError, RuntimeError):
-        pass
+        if adoption_report is not None:
+            raise CodexReconcileError("OpenCode credential API unavailable") from None
     path = (Path(values["CODEX_HOME"]).expanduser() if values.get("CODEX_HOME", "").strip()
             else _home(values) / ".codex") / "auth.json"
 
     async def reconcile() -> str:
         async with OpenCodeDaemonClient(base_url=api["url"], username=api["username"],
                                        password=api["password"]) as client:
-            return await _reconcile_codex_locked(path, client)
+            return await _reconcile_codex_locked(path, client, adoption_report)
 
     def propagate() -> tuple[str, Any]:
         nonlocal api
@@ -530,8 +598,13 @@ def _reconcile_codex_auth(
                     outcome = asyncio.run(reconcile())
                     result["propagation"] = "propagated"
                 except DaemonClientError:
+                    if adoption_report is not None:
+                        raise CodexReconcileError("OpenCode credential API unavailable; retry reconciliation") from None
                     api = None
                     result["propagation"] = "skipped_daemon_unavailable"
+            if adoption_report is not None:
+                # The explicit command changes the daemon credential only.
+                return outcome, None
             return outcome, _codex_refresh_candidate(path)
         finally:
             os.close(fd)

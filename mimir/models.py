@@ -20,13 +20,11 @@ from typing import TYPE_CHECKING, Annotated, Any
 from pydantic import PlainSerializer
 
 if TYPE_CHECKING:
-    from .public_handoff import PublicHandoff
     from .channel_audience import ChannelAudienceProvider
     from .prompts import TurnTimeoutDisplay
     from .proposals import PollerProposalScope
 else:
     ChannelAudienceProvider = Any
-    PublicHandoff = Any
     TurnTimeoutDisplay = Any
     PollerProposalScope = Any
 
@@ -205,6 +203,8 @@ class SourceLabel(_SourceLabelAuthoritySlot):
     integrity_effect: str = IntegrityEffect.ACTIVE_INGEST
     owner_attestation: InitVar[_RedactedOwnerAttestation] = None
     domain_qualifier: str | None = None
+    # Live SAGA derivation proof; reader access alone never sets this.
+    author_release_eligible: bool = False
 
     def __post_init__(
         self,
@@ -270,6 +270,7 @@ class SourceLabel(_SourceLabelAuthoritySlot):
             self.integrity,
             self.integrity_effect,
             self.owner_attestation,
+            self.author_release_eligible,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -306,6 +307,7 @@ class SourceLabel(_SourceLabelAuthoritySlot):
     def from_record(cls, record: dict[str, Any]) -> "SourceLabel":
         """Decode persisted label fields, including the legacy qualified domain."""
         values = dict(record)
+        values.pop("author_release_eligible", None)  # Only live SAGA reads attest release.
         domain = values.get("domain")
         if isinstance(domain, str) and ":" in domain:
             domain, qualifier = domain.split(":", 1)
@@ -621,6 +623,8 @@ class InformationFlowState:
     pr_checkout_author_trust_cause: dict[str, str] = field(
         default_factory=dict, repr=False, compare=False, init=False,
     )
+    # PRs whose last check met GitHub's silence, with its cause. Written by ``github_check``.
+    pr_trust_unanswered: dict[tuple[str, int], str] = field(default_factory=dict, repr=False, compare=False, init=False)
     # Scope IDs whose PR verdict a content read proved trusted in this turn;
     # a verified own push keeps that verdict for the pushed head.
     pr_content_trusted_scopes: set[str] = field(
@@ -1050,17 +1054,6 @@ class IngestedURLState:
             return frozenset(self._urls)
 
 
-@dataclass(frozen=True)
-class SlackHandoffOrigin:
-    """Bridge-attested Slack message metadata, not generic event input."""
-
-    channel_type: str | None
-    channel_id: str
-    author: str
-    text: str = field(repr=False)
-    refusal: str | None = None
-
-
 @dataclass
 class AgentEvent:
     """Inbound event from a bridge, scheduler tick, or HTTP injection.
@@ -1114,9 +1107,11 @@ class AgentEvent:
     # ACL accumulated from the authoritative turns in a completed channel
     # session. Only the server-owned synthesis constructor sets this carrier.
     source_session_acl: "SessionACL | None" = None
-    # Typed bridge/internal metadata; generic /event never copies either field.
-    slack_handoff_origin: SlackHandoffOrigin | None = field(default=None, repr=False)
-    public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
+    # Set by the Slack message bridge; generic ingress never copies it.
+    slack_channel_type: str | None = None
+    # Server-owned priority of the poller or scheduled tick that started this
+    # work. A job's completion event carries it on from the turn that started it.
+    autonomous_priority: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1128,6 +1123,7 @@ class SessionACL:
     origin_domain: str | None = None
     visibility: str = "legacy_admin"
     provenance_complete: bool = False
+    slack_channel_type: str | None = None
 
     @classmethod
     def from_auth_context(
@@ -1154,6 +1150,7 @@ class SessionACL:
             origin_domain=origin_domain,
             visibility=visibility,
             provenance_complete=True,
+            slack_channel_type=auth_context.slack_channel_type if origin_domain == "slack" else None,
         )
 
     def intersect(self, other: "SessionACL") -> "SessionACL":
@@ -1176,6 +1173,9 @@ class SessionACL:
             origin_domain=self.origin_domain,
             visibility=visibility,
             provenance_complete=True,
+            slack_channel_type=(
+                self.slack_channel_type if self.slack_channel_type == other.slack_channel_type else None
+            ),
         )
 
 
@@ -1258,7 +1258,7 @@ class AuthContext(_AuthContextAuthoritySlot):
     # model-facing tool arguments and cannot be changed after construction.
     origin_trigger: str | None = None
     origin_ref: str | None = None
-    public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
+    slack_channel_type: str | None = None
     # Mutable only through its monotonic merge API. Keeping this cell on the
     # frozen carrier lets later forked requests observe post-tool taint without
     # making identity, roles, or any authority field mutable.
@@ -1599,6 +1599,8 @@ class TurnContext:
     # single-active-turn heuristics.
     auth_context: AuthContext | None = None
     plugin_slots: tuple[tuple[str, Any], ...] = field(default=(), repr=False)
+    # None only for interactive work, which resource pressure does not gate.
+    autonomous_priority: str | None = None
 
     def __post_init__(self) -> None:
         if self.auth_context is not None:
@@ -1627,10 +1629,6 @@ class TurnContext:
         return replace(auth, plugin_slots=self.plugin_slots)
     # Server-owned chat trust delivery and ingress binding (never model arguments).
     operator_ingress_event: AgentEvent | None = None
-    enqueue_public_handoff: Callable[..., Awaitable[str]] | None = field(default=None, repr=False)
-    public_handoff_result: str | None = None
-    public_handoff_queued: bool = False
-    public_handoff_action_started: bool = False
     trust_notice_sender: Any = None
     trust_owner_loop: Any = None
     trust_cleared_notice: bool = False

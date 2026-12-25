@@ -24,8 +24,10 @@ from .core_blocks import (
 )
 from .index import (
     IndexEntry,
+    MEMORY_INDEX_PROMPT_MAX_BYTES,
     build_state_index,
     build_wiki_index,
+    limit_memory_index,
     render_memory_index,
 )
 from .wiki_backlinks import build_graph
@@ -346,10 +348,20 @@ def _check_memory_index(home: Path, findings: list[DoctorFinding]) -> DoctorSect
             "memory/INDEX.md is missing.",
             "Let the normal index flush regenerate it.",
         ))
+    in_prompt, left_out, _ = limit_memory_index(rendered, home / "memory")
+    if left_out:
+        findings.append(_finding(
+            "index", "prompt-cut", "warning", _rel(home, index_path),
+            f"The system prompt leaves out {left_out} memory index entries to stay "
+            f"within {MEMORY_INDEX_PROMPT_MAX_BYTES} bytes.",
+            "Merge or retire old notes under memory/ so that the useful ones stay in the prompt.",
+        ))
     return DoctorSection("index", {
         "exists": int(exists),
         "stale": stale,
         "rendered_bytes": len(rendered.encode("utf-8")),
+        "prompt_bytes": len(in_prompt.encode("utf-8")),
+        "prompt_left_out": left_out,
     })
 
 

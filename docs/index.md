@@ -2,7 +2,7 @@
 
 Use this index to find the right guide for deploying, operating, securing, extending, or contributing to Mimir.
 
-> **Seeded homes:** `mimir setup` copies top-level `docs/*.md` (including this index), `README.md`, and `.env.example` into `<home>/docs/`. Links in this index point to files seeded into `<home>/docs/` unless noted as repository-only.
+> **Seeded homes:** `mimir setup` copies top-level `docs/*.md` (including this index), `README.md`, and `.env.example` into `<home>/docs/`. Links in this index point to files seeded into `<home>/docs/` unless noted as repository-only. The README also links to repository files that are not seeded, such as `LICENSE` and `CONTRIBUTING.md`.
 
 ## Reading paths by audience
 

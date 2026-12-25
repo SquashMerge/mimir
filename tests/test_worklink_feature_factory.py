@@ -1273,6 +1273,14 @@ def test_opencode_launch_argv_has_exact_staged_factory_payload(
     assert spec.backend_config["model"] == "openai/gpt-5.6-luna"
     assert spec.backend_config["run_id"] == "chainlink-1551"
     assert epic_run_id(1551) == "chainlink-1551"
+    # With an agent on another provider, epics run on the builders' own model.
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    monkeypatch.setenv("MIMIR_WORKLINK_MODEL_SPEC", "codex-plus:gpt-builders")
+    spec = FeatureFactoryBackend(entrypoint="/absolute/factory.js").work_spec(
+        order, attempt=1, repo_url="https://github.com/owner/repo.git", base_ref="main",
+        branch="epic/1551", test_command="uv run pytest -q",
+    )
+    assert spec.session_request.model == {"providerID": "openai", "id": "gpt-builders"}
 
 
 def test_factory_launch_rejects_work_item_run_id_disagreement(

@@ -19,7 +19,9 @@ from mimir.access_control import (
 )
 from mimir.models import AgentEvent, InformationFlowLabels, SourceLabel, NormalizedPullRequestSnapshot
 from mimir.plugins.manager import load_plugins
+from mimir.pollers import github_pr_review_issuer
 from mimir_cultivate import forge
+from mimir_cultivate.policy import RepoPRAction
 from tests.test_agent import _FakeSessionManager
 from tests.test_agent_system_prompt_refresh import _make_agent
 from tests.test_pr_checkout_lease import _repo_and_scope
@@ -70,10 +72,10 @@ def test_synchronize_scope_records_pr_author_not_push_author(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event_type", ["pr_checks_completed", "issue_comment"])
+@pytest.mark.parametrize("event_type", ["pr_checks_completed", "pr_ci_starved_retry", "issue_comment"])
 @pytest.mark.usefixtures("stub_opencode")
-async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypatch, event_type):
-    """The checks follow-up has a host-pinned head and a real pre-model checkout."""
+async def test_dependabot_ci_followup_pre_turn_checkout(tmp_path, monkeypatch, event_type):
+    """CI follow-ups from the pinned issuer get an exact-PR pre-model checkout."""
     from mimir import access_control
 
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
@@ -121,12 +123,18 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
 
         def _generate(self, messages, *args, **kwargs):
             turn = get_current_turn()
-            state = turn.auth_context.repo_pr_scope_registry.resolve("squashmerge/trellis", 35)
+            registry = turn.auth_context.repo_pr_scope_registry
+            assert registry is not None
+            [state] = registry.review_states
+            scope = state.action_scope
+            assert (scope.canonical_repo, scope.pr_number) == ("squashmerge/trellis", 35)
+            assert scope.event_type == event_type
+            assert scope.checkout_ref == "refs/pull/35/head"
+            assert scope.observed_head_sha == template.observed_head_sha
+            assert RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+            assert scope.pull_request_author == "dependabot[bot]"
             assert turn.auth_context._plugin_slot_policy is selected.policy
-            assert state.action_scope.pull_request_author == "dependabot[bot]"
-            assert pr_checkout_lease_attestation(
-                turn.auth_context, state.action_scope, state.checkout_lease,
-            ).ok
+            assert pr_checkout_lease_attestation(turn.auth_context, scope, state.checkout_lease).ok
             self.requests.append(list(messages))
             return super()._generate(messages, *args, **kwargs)
 
@@ -144,8 +152,9 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
         capabilities=("repo_checkout", "pr_metadata"), creation_path="test",
         policy=selected.policy, poller_owner="cultivate",
     )
+    assert github_pr_review_issuer(authority)
     item = {
-        "event_type": "pr_checks_completed", "repo": "SquashMerge/trellis",
+        "event_type": event_type, "repo": "SquashMerge/trellis",
         "number": 35, "author": "dependabot[bot]",
         "pr_author_is_trusted": True,
         "head_repo": "SquashMerge/trellis", "head_remote": "origin",
@@ -155,8 +164,7 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
     if event_type == "issue_comment":
         # The comment emitter rewrites author to the PR user and records the
         # collaborator requesting review separately as actor.
-        item.update(event_type=event_type, actor="jason-squashmerge",
-                    author_is_trusted=True, pr_state="open")
+        item.update(actor="jason-squashmerge", author_is_trusted=True, pr_state="open")
     assert "pr_author" not in item
     event = AgentEvent(
         trigger="poller", channel_id=authority.canonical, source="poller",
@@ -176,7 +184,8 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
         # gets no scoped grant and no pre-model checkout.
         assert access_control._repo_review_state_from_event(event, authority, selected.policy) is None
         return
-    await agent.run_turn(event, turn_id="dependabot-checks", saga_session_id="dependabot-session")
+    record = await agent.run_turn(event, turn_id="dependabot-checks", saga_session_id="dependabot-session")
+    assert record.error is None
     results = [message for request in model.requests for message in request
                if isinstance(message, ToolMessage) and message.tool_call_id == "first-metadata"]
     assert len(results) == 1 and results[0].status != "error", results

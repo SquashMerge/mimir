@@ -123,9 +123,12 @@ reviewed head; never reconstruct it from history or a cursor.
   complete test failure on the verified job, or a verified, current
   literal-path override must apply. Report insufficient evidence rather than
   guessing from part of a traceback or an unverified override.
-- To add feedback to a Worklink job already owning the PR, use
-  `decision: "attach_only"` and no other decision fields. This cannot start
-  a job. Do not wait on the owning job or try a second launch.
+- Use `decision: "attach_only"` only when a Worklink job is currently running
+  for the PR, with no other decision fields. A PR Worklink authored may have
+  no live job. `attach_only` cannot start a job. If it is deferred because no
+  Worklink job owns the PR, settle the same candidate with `decision: "code_change"`
+  and the `requested_changes`. If feedback is attached, do not wait on the
+  owning job or try a second launch.
 - For a feedback reply or clarification, use the usual forge route and settle
   with `decision: "no_job"` and `reason` of `no_change` or `clarification`.
   A CI-only delivery can settle without a job only as `unrelated_ci` after a
@@ -220,7 +223,9 @@ For each repo in `GITHUB_REPOS`:
   for their check runs, Actions workflows, and commit statuses to finish before
   starting one review. If CI has not started, is incomplete, or is unavailable
   after one hour, the prompt states the limitation and asks for one review
-  without assuming green CI. Drafts wait until ready.
+  without assuming green CI. For a repository opted into the starved-CI
+  exception, the unfinished-CI wait is `min_queued_minutes` plus five minutes.
+  Drafts wait until ready.
   The poller calls `GET /repos/{repo}/compare/{prev}...{new}` to fetch up to 3
   commit subjects inline. If multiple commits land between polls, all are
   surfaced (total count + first 3 subjects + "… N more" when truncated).
@@ -231,7 +236,8 @@ For each repo in `GITHUB_REPOS`:
   request from a trusted human for the same reviewer. Duplicate or stale
   requests and requests from Mimir or the configured Worklink publisher leave
   the head settled. An enqueued turn owns its head until an outcome is known;
-  GitHub's substantive review, not an emission or a tool attempt, settles it.
+  GitHub's substantive review, not an emission or a tool attempt, settles the
+  ordinary request. CI-only follow-ups are tracked separately.
   Missing submissions retry within three charged attempts. A separate six-failure
   infrastructure bound backs off from 15 minutes to two hours for failures before
   work. Exhaustion emits one `pr_review_request_gave_up` signal. The post-turn
@@ -239,10 +245,21 @@ For each repo in `GITHUB_REPOS`:
 - **CI-only completion** (`pr_checks_completed`) — not a second code review.
   If the bounded wait required a review before CI was ready, a `COMMENTED`
   review marked as waiting on CI alone stays eligible for a targeted verdict.
+  The same holds when a comment or another review started a turn before CI was
+  ready: its prompt carries the marker too, and a review submitted after that
+  without the marker gets no targeted verdict. The completion, the starved-CI follow-up and ordinary or
+  requested reviews of that head wait while such a turn is queued or running, for
+  at most two hours after it was queued. A review request newer than the review
+  gets an ordinary review instead of the completion.
   Legacy deferred reviews retain their existing completion path. A finished
   commit-status-only check set qualifies; unavailable or incomplete evidence
   does not. A registry rate limit or runner startup failure still gets at most
   one Actions rerun per head before operator escalation.
+- **Starved-CI follow-up** (`pr_ci_starved_retry`) — if the reviewer records
+  that the forge refused approval because a queued job was too young, the
+  head is eligible for one further review after the configured wait, without
+  spending an ordinary review attempt. Use the scoped approval guidance to
+  recheck CI on that head.
 - **Stale changes-requested on eligible PRs** (`pr_changes_requested_stale`) —
   state-reconciling reminder (chainlink #449): reviews ON your PRs are otherwise
   edge-triggered only, so a turn that

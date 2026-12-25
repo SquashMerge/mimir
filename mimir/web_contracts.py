@@ -954,8 +954,11 @@ export interface WebBootstrapData {
   turns_total?: number;
   auth: {
     required: boolean;
-    scheme?: "x-api-key";
-    storage?: "browser-localStorage";
+    scheme?: "session-cookie";
+    /** HttpOnly browser session cookie name. */
+    cookie?: "mimir_session";
+    /** Alternate credential for API clients. */
+    api_key_header?: "X-API-Key";
   };
   server?: {
     web_host: string;

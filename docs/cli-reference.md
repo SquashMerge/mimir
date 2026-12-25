@@ -129,7 +129,8 @@ Available when the optional `mimir-cultivate` package is installed (see [Plugins
 | `mimir worklink grant-attempt` | `ISSUE_ID --reason TEXT [--home DIR]` | Grant an additional claim attempt beyond `defaults.max_claim_attempts`. |
 | `mimir worklink stop` | `ISSUE_ID [--home DIR]` | Cancel the verified active Worklink session or worker for an issue. |
 | `mimir worklink release-publication` | `ISSUE_ID [--attempt N] [--reason TEXT] [--from-ci-wait] [--no-pr] [--home DIR]` | Publish or release a completed build attempt. |
-| `mimir worklink reconcile-ci-checkpoint` / `reconcile-admission` | `ISSUE_ID [--home DIR]` | Reconcile retained CI checkpoint or admission state for an issue. |
+| `mimir worklink reconcile-ci-checkpoint` / `reconcile-admission` | `ISSUE_ID [--home DIR]` (`reconcile-ci-checkpoint` also accepts `[--recover-transient-block REPO]`) | Reconcile retained CI checkpoint or admission state for an issue. `--recover-transient-block` restores a CI wait that an earlier version blocked after a transient GitHub read failure. |
+| `mimir worklink codex-reconcile` | `--adopt-agent-account` (required) | Move the OpenCode daemon to the agent's current ChatGPT account after a re-login; run as the `mimir` controller (see [Credentials](credentials.md#cultivate-opencode-2-daemon-credential-reconciliation)). |
 | `mimir worklink clear-leaf-state` | `ISSUE_ID [--worker-id ID] [--home DIR]` | Clear stale leaf execution state. |
 | `mimir worklink archive-factory-run` | `ISSUE_ID [--home DIR]` | Archive a completed or abandoned factory run. |
 | `mimir worklink clear-incident` | `ISSUE_ID --reason TEXT [--signature S] [--occurrence N] [--home DIR]` | Clear a recorded incident latch. |

@@ -2,7 +2,7 @@
 
 Phase 2 wires in:
 - ``## Core memory`` — every ``memory/core/*.md`` block, lexicographic order
-- ``## Memory index`` — ``memory/INDEX.md`` body (NOT the state index)
+- ``## Memory index`` — ``memory/INDEX.md``, limited in size (NOT the state index)
 - ``## Recent activity`` — within-channel + cross-channel author pull (§5.4)
 
 Tool catalog and skills catalog (§9.1 ``## Available tools`` / ``## Available
@@ -37,13 +37,19 @@ class TurnTimeoutDisplay:
     usage_offset: int
     stable_prefix_chars: int
     clock: Callable[[], float]
+    # False if each changed prompt would make the model read the whole turn again.
+    live: bool = True
 
     def render(self) -> str:
         elapsed = int(max(0, self.clock() - self.started_at))
         if self.limit_s <= 0:
-            return f"Turn timeout: disabled ({elapsed} s elapsed in the model stream)."
+            return "Turn timeout: disabled" + (
+                f" ({elapsed} s elapsed in the model stream)." if self.live else "."
+            )
+        limit = (f"{elapsed} s elapsed / {self.limit_s} s limit for the model stream" if self.live
+                 else f"{self.limit_s} s for the model stream, counted from the start of this turn")
         return (
-            f"Turn timeout: {elapsed} s elapsed / {self.limit_s} s limit for the model stream. "
+            f"Turn timeout: {limit}. "
             "Use the time needed for the task and leave time to finish or hand off before the limit."
         )
 
@@ -428,9 +434,9 @@ def build_turn_prompt(
         (stable_sections if stable else sections).append(rendered)
         section_sizes[label] = len(rendered)
 
-    def _add_plugins(section: str) -> None:
+    def _add_plugins(section: str, *, stable: bool = False) -> None:
         for name, body in (plugin_blocks or {}).get(section, ()):
-            _add_labeled(f"Plugin: {name}", body)
+            _add_labeled(f"Plugin: {name}", body, stable=stable)
 
     if turn_scratch_path:
         _add_labeled(
@@ -665,6 +671,11 @@ def build_turn_prompt(
     # truncation cannot cut them. The poller emits the event-specific brief.
     if uses_github_activity_brief(event):
         brief = _GITHUB_ACTIVITY_BRIEF
+        if (plugin_blocks or {}).get("github_review_exceptions"):
+            brief += (
+                "\n\nThe default approval rule above and in the review playbook applies unless "
+                "a PR-specific approval exception below applies to the PR you are reviewing."
+            )
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
@@ -694,6 +705,7 @@ def build_turn_prompt(
                 "test legs must pass at the exact merge commit before pushing."
             )
         _add_labeled("GitHub activity brief", brief, stable=True)
+        _add_plugins("github_review_exceptions", stable=True)
     elif auto_skill_block:
         skill_name, skill_body = auto_skill_block
         _add_labeled(f"Skill: {skill_name}", skill_body, stable=True)

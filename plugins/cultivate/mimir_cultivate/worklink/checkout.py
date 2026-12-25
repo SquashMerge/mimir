@@ -130,21 +130,7 @@ class ExactPRCheckout(CheckoutLease):
             return self._open_at(parent)
 
     def _open_at(self, parent: int) -> int:
-        identities = get_identities()
-        fd = os.open(self.path.name, _DIRECTORY_FLAGS, dir_fd=parent)
-        try:
-            observed = os.fstat(fd)
-            if (
-                (observed.st_dev, observed.st_ino) != (self.device, self.inode)
-                or (observed.st_uid, observed.st_gid) != (identities.mimir_uid, identities.worklink_gid)
-                or stat.S_IMODE(observed.st_mode) != 0o2770
-            ):
-                raise RuntimeError("exact PR checkout identity, ownership or mode changed")
-            _assert_pr_worker_access(fd, required=0o7)
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
+        return _open_pr_allocation(parent, self.path.name, (self.device, self.inode))
 
     def verify(self, *, projection: PREvidenceProjection | None = None) -> None:
         """Compare with the clean, exact tree sealed before granting worker access.
@@ -169,8 +155,27 @@ class ExactPRCheckout(CheckoutLease):
             fd = self._open_at(parent)
             try:
                 _pr_rmtree(parent, self.path.name)
+            except PermissionError:
+                if not self.remediation:
+                    raise
+                # The controller cannot unlink inside worker-private directories.
+                # Keep the original parent and checkout pinned for the executor.
+                from .worker_client import WorkerClient
+
+                WorkerClient.for_path_checkout(
+                    self.path, issue_id=self.issue_id, attempt=self.attempt, run_uid=get_identities().worklink_uid,
+                ).delete_attempt(exact_pr_fds=(parent, fd))
             finally:
                 os.close(fd)
+
+    def retired(self) -> bool:
+        """Whether nothing is left at this path, observed under its original parent."""
+        with _pr_parent(self.path, expected=self.boundary) as (parent, _):
+            try:
+                os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            return False
 
     def remove_evidence(self, projection: PREvidenceProjection | None) -> None:
         if not self.remediation:
@@ -294,6 +299,24 @@ def _pr_parent(
         yield fd, tuple(chain)
     finally:
         os.close(fd)
+
+
+def _open_pr_allocation(parent: int, name: str, expected: tuple[int, int]) -> int:
+    identities = get_identities()
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+    try:
+        observed = os.fstat(fd)
+        if (
+            (observed.st_dev, observed.st_ino) != expected
+            or (observed.st_uid, observed.st_gid) != (identities.mimir_uid, identities.worklink_gid)
+            or stat.S_IMODE(observed.st_mode) != 0o2770
+        ):
+            raise RuntimeError("exact PR checkout identity, ownership or mode changed")
+        _assert_pr_worker_access(fd, required=0o7)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _pr_rmtree(parent: int, name: str) -> None:
@@ -423,32 +446,34 @@ def _verify_exact_pr_tree(path: Path, branch: str, oid: str, tree: str, fd: int)
 
 def create_pr_gate_checkout(
     source: Path, *, repo_slug: str, pr_number: int, gate_sequence: int,
-    candidate_oid: str, candidate_tree: str,
+    candidate_oid: str, candidate_tree: str, owner_id: str | None = None,
 ) -> ExactPRCheckout:
     """Materialize a finalized local candidate, without needing a remote ref.
 
     The caller owns the protected sequence, candidate verification and checkout
     retirement. ``source`` is a controller-owned local Git repository (bare is OK).
+    Worklink orders pass ``owner_id`` because each owner has its own sequence.
     """
     if not isinstance(candidate_tree, str) or not _EXACT_OID.fullmatch(candidate_tree):
         raise ValueError("expected a full candidate tree ID")
     return _create_exact_pr_checkout(
         source, repo_slug=repo_slug, pr_number=pr_number, sequence=gate_sequence,
         oid=candidate_oid, expected_tree=candidate_tree, branch="worklink/pr-gate",
-        namespace="pr-gate",
+        namespace="pr-gate", owner_id=owner_id,
     )
 
 
 def create_pr_remediation_checkout(
     source: Path, *, repo_slug: str, pr_number: int, launch_sequence: int,
     reviewed_head: str, head_ref: str, identity_repo: Path | None = None,
-    extra_oids: tuple[str, ...] = (),
+    extra_oids: tuple[str, ...] = (), owner_id: str | None = None,
 ) -> ExactPRCheckout:
     """Make a fresh builder checkout from the controller's verified reviewed object.
 
     ``extra_oids`` are additional verified commits (a moved PR head or the
     order's verified base to merge) made reachable in the self-contained
-    checkout; HEAD stays at the reviewed head.
+    checkout; HEAD stays at the reviewed head. ``owner_id`` scopes the checkout
+    to the order when its launch sequence can be reused by another order.
     """
     if not isinstance(head_ref, str) or not head_ref.startswith("refs/heads/"):
         raise ValueError("expected a full PR head ref")
@@ -456,13 +481,14 @@ def create_pr_remediation_checkout(
         source, repo_slug=repo_slug, pr_number=pr_number, sequence=launch_sequence,
         oid=reviewed_head, expected_tree=None, branch=head_ref.removeprefix("refs/heads/"),
         namespace="pr-remediation", identity_repo=identity_repo or source, extra_oids=extra_oids,
+        owner_id=owner_id,
     )
 
 
 def _create_exact_pr_checkout(
     source: Path, *, repo_slug: str, pr_number: int, sequence: int, oid: str,
     expected_tree: str | None, branch: str, namespace: str, identity_repo: Path | None = None,
-    extra_oids: tuple[str, ...] = (),
+    extra_oids: tuple[str, ...] = (), owner_id: str | None = None,
 ) -> ExactPRCheckout:
     if any(type(value) is not int or not 0 < value < 2**63 for value in (pr_number, sequence)):
         raise ValueError("PR and checkout sequence must be positive integers")
@@ -476,7 +502,9 @@ def _create_exact_pr_checkout(
         raise ValueError("invalid PR checkout branch")
     _exact_git(source, "check-ref-format", f"refs/heads/{branch}")
     slug = canonical_pr_repository(repo_slug)
-    digest = hashlib.sha256(slug.encode("ascii")).hexdigest()
+    # Include the owner without changing the executor's namespace or PR-sequence shape.
+    scope = slug if owner_id is None else f"{slug}\0{owner_id}"
+    digest = hashlib.sha256(scope.encode()).hexdigest()
     root = _pr_root()
     path = root / f"{namespace}-{digest}" / f"{pr_number}-{sequence}"
     if path.is_relative_to(source):

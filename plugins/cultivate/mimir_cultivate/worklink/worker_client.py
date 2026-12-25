@@ -35,7 +35,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v34-factory-build-outputs"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v35-exact-pr-retire"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -404,7 +404,7 @@ class WorkerClient:
         """
         from dataclasses import asdict
         from .daemon_gate import prepare_daemon_health
-        from .backends.base import SessionAdmissionError, SessionNotAdmittedError
+        from .backends.base import SessionAdmissionError, SessionAdmissionTimeoutError, SessionNotAdmittedError
 
         health = await asyncio.to_thread(prepare_daemon_health, dict(os.environ))
         if health.get("ok") is not True:
@@ -417,13 +417,22 @@ class WorkerClient:
             })
         except (OSError, RuntimeError, ValueError) as exc:
             timeout = isinstance(exc, (SessionHelperTimeoutError, TimeoutError))
+            # Only a timeout reported by the helper proves it has stopped
+            # attempting admission. A socket deadline can race a late helper;
+            # keep its existing recovery rules.
+            error_type = (
+                SessionAdmissionTimeoutError
+                if isinstance(exc, SessionHelperTimeoutError) and request.kind == "leaf"
+                else SessionAdmissionError
+            )
             timeout_reason = (str(exc) if isinstance(exc, SessionHelperTimeoutError)
                               else "OpenCode session create RPC timed out")
             try:
                 recovered, retained_stage = await self._recover_session_admission(str(generation))
             except SessionAdmissionError as recovery_error:
                 if timeout:
-                    recovery_error.args = (f"{timeout_reason}; admission recovery unverified",)
+                    raise error_type(uncertain=True, generation=str(generation),
+                                     reason=f"{timeout_reason}; admission recovery unverified") from None
                 raise recovery_error from None
             # A checkpoint in `created` is an identity for cleanup, not a
             # successful create. An explicit timeout is a failed create even
@@ -435,8 +444,8 @@ class WorkerClient:
                 raise SessionNotAdmittedError(uncertain=False, generation=str(generation),
                                               handle=recovered, reason=reason) from None
             if timeout or recovered is None:
-                raise SessionAdmissionError(uncertain=recovered is not None, generation=str(generation),
-                                           handle=recovered, reason=timeout_reason if timeout else None) from None
+                raise error_type(uncertain=recovered is not None, generation=str(generation),
+                                 handle=recovered, reason=timeout_reason if timeout else None) from None
             if retained_stage == "created":
                 raise SessionAdmissionError(uncertain=False, generation=str(generation), handle=recovered) from None
             return recovered
@@ -802,16 +811,20 @@ class WorkerClient:
             sock.close()
             raise
 
-    def delete_attempt(self) -> None:
-        """Ask the ownership boundary to remove exactly this path-addressed leaf."""
+    def delete_attempt(self, *, exact_pr_fds: tuple[int, int] | None = None) -> None:
+        """Remove a path-addressed leaf; PR retirement also pins parent and checkout."""
         request = {
-            "version": 1, "op": "delete_attempt",
+            "version": 1, "op": "retire_pr_checkout" if exact_pr_fds is not None else "delete_attempt",
             "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
             "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
         }
         sock = self._connect(120)
         try:
-            sock.send(json.dumps(request, separators=(",", ":")).encode())
+            payload = json.dumps(request, separators=(",", ":")).encode()
+            if exact_pr_fds is None:
+                sock.send(payload)
+            else:
+                sock.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", exact_pr_fds))])
             response = json.loads(sock.recv(4096))
         finally:
             sock.close()

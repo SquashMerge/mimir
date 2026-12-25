@@ -23,7 +23,9 @@ from .policy import RetainedFactoryScope
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from mimir.budget import FireDecision
     from mimir.plugins.registry import PolicyRegistrar
+    from mimir.pollers import GithubPRReviewBinding
 
 
 class PRRemediationDecision(BaseModel):
@@ -39,11 +41,11 @@ class PRRemediationDecision(BaseModel):
         if self.decision == "code_change":
             text = self.requested_changes
             if (not text or not text.strip() or "\x00" in text
-                    or len(text.encode("utf-8")) > 8192 or "reason" in self.model_fields_set):
+                    or len(text.encode("utf-8")) > 8192 or self.reason is not None):
                 raise ValueError("code_change requires up to 8192 bytes of requested_changes and no reason")
-        elif ("requested_changes" in self.model_fields_set
+        elif (self.requested_changes is not None
                 or (self.decision == "no_job" and self.reason is None)
-                or (self.decision == "attach_only" and "reason" in self.model_fields_set)):
+                or (self.decision == "attach_only" and self.reason is not None)):
             raise ValueError("only no_job accepts a reason; neither disposition accepts requested_changes")
         return self
 
@@ -57,13 +59,94 @@ class _WorklinkRunArgs(BaseModel):
     runtime: ToolRuntime[AuthContext] = None
 
 
+_NO_LIVE_PR_REMEDIATION_OWNER = (
+    'no Worklink remediation job owns this PR; settle this candidate with decision "code_change" to start one'
+)
+
+# PRRemediationDeferred and _StaleRemediationSource accept arbitrary text.
+# Only these fixed diagnostics from PR evidence and admission can be attested.
+_CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
+    _NO_LIVE_PR_REMEDIATION_OWNER,
+    "CI could not be reverified as unrelated",
+    "PR remediation requires current change feedback and verified ownership",
+    "base update no longer required",
+    "current CI checks, workflow runs or jobs could not be verified",
+    "current PR trust could not be verified",
+    "current base drift could not be verified",
+    "current handoff could not be verified",
+    "establish an unrelated failure with repo_diff on the reviewed head",
+    "establish current CI relevance with repo_diff on the reviewed head",
+    "exact PR review refused; fresh feedback or collaborator handoff required",
+    "feedback author trust could not be verified",
+    "incomplete PR review evidence",
+    "incomplete PR review identity",
+    "incomplete PR review version",
+    "invalid PR review evidence",
+    "mergeability changed during triage",
+    "mergeability repair is no longer eligible",
+    "mergeability unavailable",
+    "newest blocking review has no verified commit",
+    "no conclusive failing or green CI replacement on the reviewed head",
+    "no current, trusted request for changes on this head",
+    "no eligible base drift",
+    "no verified failing job on the reviewed head",
+    "no verified relevant CI failure and edit scope on the reviewed head",
+    "report or ask for clarification without settling unverified CI",
+    "report the evidence limitation and leave remediation pending",
+    "reviewer trust unavailable",
+    "the CI relevance or scope authorization changed",
+    "the PR base tip kept moving during verification",
+    "the PR remediation offer is no longer current",
+    "the PR target changed while observing its base",
+    "the PR's merge-queue state could not be verified",
+    "the bound feedback version is unavailable",
+    "the branch update requirement could not be verified",
+    "the candidate does not bind a CI failure",
+    "the current PR base could not be verified",
+    "the current PR base tip could not be verified",
+    "the current PR could not be verified",
+    "the deferred changes-requested review is no longer current",
+    "the live PR base is not a verified descendant of the offered base",
+    "the live PR diff base could not be verified",
+    "the live PR diff could not be verified",
+    "the original feedback or its author is no longer eligible",
+    "the original feedback version could not be verified",
+    "the original review base could not be verified",
+    "the previously failing CI generation has no verified successor",
+    "the published CI diff could not be reverified",
+    "the published diff changed since the newest blocking review",
+    "the reviewed PR diff could not be verified",
+    "the reviewed head no longer conflicts",
+    "the scoped CI evidence changed during capture",
+    "the scoped CI has passed",
+    "the scoped failing check generation changed",
+    "the scoped feedback generation changed",
+})
+
+
+def _pr_remediation_refusal(message: str) -> ToolException:
+    """Attest an explicitly selected framework-authored refusal."""
+    from mimir.access_control import publish_protected_result
+
+    publish_protected_result((), content_free_error=message)
+    return ToolException(message)
+
+
+def _pr_remediation_reason_error(disposition: str, reason: str) -> ToolException:
+    message = f"worklink_run {disposition}: {reason}"
+    if reason in _CONTENT_FREE_PR_REMEDIATION_REASONS:
+        return _pr_remediation_refusal(message)
+    return ToolException(message)
+
+
 def _submit_pr_remediation(
     home: Path, context: AuthContext, decision: PRRemediationDecision, *, allow_new_arm: bool,
-) -> str | None:
+) -> str | GithubPRReviewBinding:
     from mimir.access_control import _canonical_repo_binding_resolution
 
     from .forge import (
-        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof, prepare_pr_remediation_delivery,
+        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof,
+        prepare_pr_remediation_delivery,
     )
     from .policy import pr_remediation_dispatch_state
     from .repository import GitDiff, GitRefusal, ProjectTestRefusal, RepoGitTools, hold_pr_checkout_lease
@@ -73,12 +156,12 @@ def _submit_pr_remediation(
     try:
         state = pr_remediation_dispatch_state(context, decision.candidate_id, home)
         if state is None:
-            raise ToolException("worklink_run refused: no authorized current-turn PR candidate for the target")
+            raise _pr_remediation_refusal("worklink_run refused: no authorized current-turn PR candidate for the target")
         binding, scope = state.dispatch_binding, state.action_scope
         assert binding is not None and binding.delivery_id is not None and binding.expires_at is not None
         target = (scope.canonical_root, scope.canonical_origin)
         if _canonical_repo_binding_resolution(state.repo).binding != target:
-            raise ToolException("worklink_run refused: configured repository identity changed")
+            raise _pr_remediation_refusal("worklink_run refused: configured repository identity changed")
 
         def evaluate_ci(operation, evidence):
             lease = _remediation_proof(
@@ -105,7 +188,7 @@ def _submit_pr_remediation(
             if result.code != "ci_failure_unrelated":
                 raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
-        order = prepare_pr_remediation_delivery(
+        order, base_oid = prepare_pr_remediation_delivery(
             context, state, requested_changes=decision.requested_changes,
             code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
             reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
@@ -113,9 +196,9 @@ def _submit_pr_remediation(
         # Preserve the middleware SPAWN veto and recheck the live turn at the
         # last effect boundary after the provider and lease reads.
         if pr_remediation_dispatch_state(context, decision.candidate_id, home) is not state:
-            raise ToolException("worklink_run refused: PR dispatch authority is no longer live")
+            raise _pr_remediation_refusal("worklink_run refused: PR dispatch authority is no longer live")
         if _canonical_repo_binding_resolution(state.repo).binding != target:
-            raise ToolException("worklink_run refused: configured repository identity changed")
+            raise _pr_remediation_refusal("worklink_run refused: configured repository identity changed")
         submission = hashlib.sha256(json.dumps(
             (scope.scope_id, binding.actor, decision.decision, decision.requested_changes, decision.reason),
         ).encode()).hexdigest()
@@ -123,7 +206,7 @@ def _submit_pr_remediation(
         if decision.decision == "attach_only":
             attachment = dict(
                 head_oid=scope.observed_head_sha, source_type=binding.event_type,
-                base_ref=binding.base_ref, base_oid=binding.base_sha, actor=binding.actor,
+                base_ref=binding.base_ref, base_oid=base_oid, actor=binding.actor,
                 provider_id=binding.feedback_id, source_version=binding.feedback_version or binding.derived_version,
                 source_url=binding.feedback_url,
             )
@@ -144,39 +227,42 @@ def _submit_pr_remediation(
             object.__setattr__(state, "ci_unrelated_probe", None)
         if isinstance(exc, (PRRemediationDeferred, _StaleRemediationSource)):
             disposition = "deferred" if isinstance(exc, PRRemediationDeferred) else "refused"
-            raise ToolException(f"worklink_run {disposition}: {exc}") from exc
-        raise ToolException("worklink_run deferred: PR admission evidence or protected state could not be verified") from exc
+            raise _pr_remediation_reason_error(disposition, str(exc)) from exc
+        raise _pr_remediation_refusal(
+            "worklink_run deferred: PR admission evidence or protected state could not be verified",
+        ) from exc
+    if status == "no_live_owner":
+        raise _pr_remediation_reason_error("deferred", _NO_LIVE_PR_REMEDIATION_OWNER)
     if status == "deferred":
-        raise ToolException("worklink_run deferred: no eligible owner or an existing producer is still binding this PR")
+        raise _pr_remediation_refusal(
+            "worklink_run deferred: no eligible owner or an existing producer is still binding this PR",
+        )
     if status == "pressure_check":
-        return None
+        return binding
     return f"worklink_run PR {state.repo}#{state.pr_number} at {scope.observed_head_sha}: {status}"
 
 
-async def _check_worklink_pressure(home: Path) -> None:
+async def _worklink_pressure_refusal(tool_name: str) -> FireDecision | None:
+    from mimir._context import get_current_turn
     from mimir.tools import registry as core_tools
-    from .worklink.autonomy import worklink_priority
 
+    turn = get_current_turn()
+    if turn is None or turn.autonomous_priority is None:
+        return None
     arbiter = core_tools._STATE.get("arbiter")
     if arbiter is None:
-        return
-    try:
-        priority = worklink_priority(home)
-    except Exception:
-        priority = "normal"
+        return None
     try:
         decision = await asyncio.to_thread(
-            arbiter.should_fire, priority=priority, event_loop=asyncio.get_running_loop(),
+            arbiter.should_fire, priority=turn.autonomous_priority,
+            event_loop=asyncio.get_running_loop(),
         )
     except Exception as exc:
-        log.warning("worklink_run arbiter check failed: %s", exc)
-        return
+        log.warning("%s arbiter check failed: %s", tool_name, exc)
+        return None
     if decision is not None and not decision.fire:
-        raise ToolException(
-            f"worklink_run shed: resource pressure {decision.severity.name} "
-            f"(priority={decision.priority}) — {decision.reason}. "
-            "Try again later, or ask the operator to run `mimir worklink run`."
-        )
+        return decision
+    return None
 
 
 @tool("worklink_run", args_schema=_WorklinkRunArgs)
@@ -191,21 +277,39 @@ async def worklink_run(
 
     home_value = os.environ.get("MIMIR_HOME")
     if not home_value:
-        raise ToolException("worklink_run failed: MIMIR_HOME not set")
+        message = "worklink_run failed: MIMIR_HOME not set"
+        if pr_remediation is not None:
+            raise _pr_remediation_refusal(message)
+        raise ToolException(message)
     home = Path(home_value)
     if pr_remediation is not None:
+        from .forge import defer_remediation_pressure
+        from .worklink.pr_ownership import PRControlError
+
         if issue_id is not None or backend is not None:
-            raise ToolException("worklink_run refused: PR triage cannot select an issue or backend")
+            raise _pr_remediation_refusal("worklink_run refused: PR triage cannot select an issue or backend")
         context = getattr(runtime, "context", None)
         result = await asyncio.to_thread(
             _submit_pr_remediation, home, context, pr_remediation,
             allow_new_arm=core_tools._STATE.get("arbiter") is None,
         )
-        if result is not None:
+        if isinstance(result, str):
             return result
-        await _check_worklink_pressure(home)
+        pressure = await _worklink_pressure_refusal("worklink_run")
+        if pressure is not None:
+            try:
+                deferred = await asyncio.to_thread(defer_remediation_pressure, result, pressure.priority)
+            except (OSError, PRControlError, ValueError, TypeError, KeyError) as exc:
+                raise _pr_remediation_refusal(
+                    "worklink_run deferred: could not record the resource pressure deferral",
+                ) from exc
+            if not deferred:
+                raise _pr_remediation_reason_error("refused", "the PR remediation offer is no longer current")
+            raise _pr_remediation_refusal(
+                f"worklink_run shed: resource pressure {pressure.severity.name} (priority={pressure.priority})",
+            )
         result = await asyncio.to_thread(_submit_pr_remediation, home, context, pr_remediation, allow_new_arm=True)
-        assert result is not None
+        assert isinstance(result, str)
         return result
     if issue_id is None:
         raise ToolException("worklink_run requires either issue_id or pr_remediation")
@@ -213,7 +317,13 @@ async def worklink_run(
         repo = Path(worklink_repo())
     except Exception as exc:
         raise ToolException(f"worklink_run failed: {exc}") from exc
-    await _check_worklink_pressure(home)
+    pressure = await _worklink_pressure_refusal("worklink_run")
+    if pressure is not None:
+        raise ToolException(
+            f"worklink_run shed: resource pressure {pressure.severity.name} "
+            f"(priority={pressure.priority}) — {pressure.reason}. "
+            "Try again later, or ask the operator to run `mimir worklink run`."
+        )
     try:
         concurrency = check_concurrency(home)
     except Exception as exc:
@@ -251,8 +361,7 @@ worklink_run.handle_validation_error = "worklink_run refused: invalid issue/back
 @tool
 async def worklink_resume(runtime: ToolRuntime[AuthContext] = None) -> str:
     """Resume only the server-bound retained factory incident for this turn."""
-    from mimir.tools import registry as core_tools
-    from .worklink.autonomy import factory_max_concurrent, make_claims, worklink_priority, worklink_repo
+    from .worklink.autonomy import factory_max_concurrent, make_claims, worklink_repo
     from .worklink.claims import WORKLINK_EPIC_LABEL
     from .worklink.detached_dispatch import FactoryRecoveryIdentity, launch_detached_worklink
     from .worklink.dispatch_failures import current_failure_record, dispatch_failure_state_dir
@@ -275,21 +384,12 @@ async def worklink_resume(runtime: ToolRuntime[AuthContext] = None) -> str:
         repo = Path(worklink_repo())
     except Exception as exc:
         return f"worklink_resume refused: {exc}"
-    arbiter = core_tools._STATE.get("arbiter")
-    if arbiter is not None:
-        try:
-            priority = worklink_priority(home)
-        except Exception:
-            priority = "normal"
-        try:
-            decision = await asyncio.to_thread(
-                arbiter.should_fire, priority=priority, event_loop=asyncio.get_running_loop(),
-            )
-        except Exception as exc:
-            log.warning("worklink_resume arbiter check failed: %s", exc)
-            decision = None
-        if decision is not None and not decision.fire:
-            return f"worklink_resume shed: resource pressure {decision.severity.name}: {decision.reason}"
+    pressure = await _worklink_pressure_refusal("worklink_resume")
+    if pressure is not None:
+        return (
+            f"worklink_resume shed: resource pressure {pressure.severity.name} "
+            f"(priority={pressure.priority}): {pressure.reason}"
+        )
     try:
         incident = current_failure_record(dispatch_failure_state_dir(home), scope.issue_id)
         records = load_factory_records_for_issue(home, scope.issue_id)

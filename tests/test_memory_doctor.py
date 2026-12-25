@@ -357,6 +357,28 @@ def test_synthesis_inbox_candidate_is_visible_to_reflection_and_doctor(
     assert "await reflection" in finding.message
 
 
+def test_doctor_warns_when_the_prompt_leaves_out_index_entries(tmp_path: Path) -> None:
+    _seed_clean_home(tmp_path)
+    # The prompt never lists this one, so it is not a loss.
+    _write(tmp_path / "memory/channels/chat/notes.md", "<!-- desc: channel note -->\n")
+    report = run_doctor(tmp_path)
+    section = next(s for s in report.sections if s.name == "index")
+    assert section.metrics["prompt_left_out"] == 0
+    assert not [f for f in report.findings if f.check == "prompt-cut"]
+
+    for n in range(1200):
+        _write(tmp_path / f"memory/issues/{n:04}.md", f"<!-- desc: issue {n} {'x' * 60} -->\n")
+    _write(tmp_path / "memory" / "INDEX.md", build_memory_index(tmp_path))
+    report = run_doctor(tmp_path)
+
+    section = next(s for s in report.sections if s.name == "index")
+    finding = _find(report, layer="index", check="prompt-cut", path="memory/INDEX.md")
+    assert finding.severity == "warning"
+    assert 0 < section.metrics["prompt_left_out"] < 1200
+    assert f"leaves out {section.metrics['prompt_left_out']} memory index entries" in finding.message
+    assert section.metrics["prompt_bytes"] <= 30 * 1024 < section.metrics["rendered_bytes"]
+
+
 def test_duplicate_issue_note_detection(tmp_path: Path) -> None:
     _seed_clean_home(tmp_path)
     body = "<!-- desc: duplicate incident -->\n# Incident\nsame facts"

@@ -8,20 +8,13 @@ ChatClaudeCode only when present (skipped otherwise).
 
 from __future__ import annotations
 
-import sys
-import types
 from typing import Any
 
 import pytest
 from langchain_core.language_models import BaseChatModel
 
-from mimir import _langchain_claude_code_patches as lcc_patches
 from mimir.agent import _resolve_model, _supports_responses_api, resolve_model_from_config
 from mimir.providers import ClaudeCodeAuthStatus
-
-
-def _raise_package_not_found(name: str) -> None:
-    raise lcc_patches.importlib_metadata.PackageNotFoundError(name)
 
 
 def _allow_claude_code_auth(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,117 +242,11 @@ class TestResolveModelClaudeCode:
             from langchain_claude_code import ChatClaudeCode
         except ImportError:
             pytest.skip("langchain-claude-code extra not installed")
-        monkeypatch.setattr(
-            lcc_patches, "ensure_tool_enforcement_hooks_installed", lambda *_a, **_kw: None
-        )
         _allow_claude_code_auth(monkeypatch)
         m = _resolve_model("claude-code:claude-sonnet-4-6", max_retries=12)
         assert isinstance(m, ChatClaudeCode)
         assert m.model == "claude-sonnet-4-6"
-
-    def test_rejects_stale_pypi_adapter(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _allow_claude_code_auth(monkeypatch)
-        fake_lcc = types.ModuleType("langchain_claude_code")
-        fake_lcc.ChatClaudeCode = lambda **_kwargs: "SHOULD_NOT_CONSTRUCT"
-        monkeypatch.setitem(sys.modules, "langchain_claude_code", fake_lcc)
-        monkeypatch.setattr(
-            lcc_patches.importlib_metadata,
-            "version",
-            lambda name: (
-                "0.1.0"
-                if name == lcc_patches.UPSTREAM_LANGCHAIN_CLAUDE_CODE_DIST
-                else (_raise_package_not_found(name))
-            ),
-        )
-        with pytest.raises(ImportError, match="stale PyPI adapter"):
-            _resolve_model("claude-code:claude-sonnet-4-6")
-
-    def test_accepts_controlled_pypi_adapter_metadata(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _allow_claude_code_auth(monkeypatch)
-        captured: dict[str, Any] = {}
-        fake_lcc = types.ModuleType("langchain_claude_code")
-        monkeypatch.setattr(
-            lcc_patches, "ensure_tool_enforcement_hooks_installed", lambda *_a, **_kw: None
-        )
-
-        def _fake_chat(**kwargs: Any) -> str:
-            captured.update(kwargs)
-            return "MODEL"
-
-        fake_lcc.ChatClaudeCode = _fake_chat
-        monkeypatch.setitem(sys.modules, "langchain_claude_code", fake_lcc)
-        monkeypatch.setattr(
-            lcc_patches.importlib_metadata,
-            "version",
-            lambda name: (
-                "0.1.3"
-                if name == lcc_patches.CONTROLLED_LANGCHAIN_CLAUDE_CODE_DIST
-                else (_raise_package_not_found(name))
-            ),
-        )
-
-        assert _resolve_model("claude-code:claude-sonnet-4-6") == "MODEL"
-        assert captured["model"] == "claude-sonnet-4-6"
-
-    def test_native_compatible_adapter_still_installs_mimir_enforcement_hooks(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        fake_lcc = types.ModuleType("langchain_claude_code")
-        fake_ccm = types.ModuleType("langchain_claude_code.claude_chat_model")
-        fake_sdk = types.ModuleType("claude_agent_sdk")
-
-        class _FakeHookMatcher:
-            def __init__(self, *, hooks: list[Any]) -> None:
-                self.hooks = hooks
-
-        fake_sdk.HookMatcher = _FakeHookMatcher
-        fake_lcc.MIMIR_COMPATIBILITY = {
-            "features": sorted(lcc_patches._REQUIRED_ADAPTER_FEATURES)
-        }
-
-        class _FakeChatClaudeCode:
-            def _get_tool_schema(self, tool: Any) -> dict[str, Any]:
-                return {"type": "object", "properties": {}}
-
-            def _wrap_langchain_tool(
-                self, tool: Any, schema: dict[str, Any]
-            ) -> Any:
-                return None
-
-            def _build_options(self, **_overrides: Any) -> Any:
-                return types.SimpleNamespace(hooks=None)
-
-            async def _aquery(self, *_args: Any, **_kwargs: Any) -> Any:
-                return "", [], {}
-
-            async def _astream(self, *_args: Any, **_kwargs: Any) -> Any:
-                if False:
-                    yield None
-
-        fake_ccm.ClaudeCodeChatModel = _FakeChatClaudeCode
-        fake_lcc.claude_chat_model = fake_ccm
-        monkeypatch.setitem(sys.modules, "langchain_claude_code", fake_lcc)
-        monkeypatch.setitem(
-            sys.modules, "langchain_claude_code.claude_chat_model", fake_ccm
-        )
-        monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_sdk)
-
-        original_schema = _FakeChatClaudeCode._get_tool_schema
-        original_wrap = _FakeChatClaudeCode._wrap_langchain_tool
-
-        lcc_patches.ensure_tool_enforcement_hooks_installed(fake_lcc)
-
-        assert _FakeChatClaudeCode._get_tool_schema is original_schema
-        assert _FakeChatClaudeCode._wrap_langchain_tool is original_wrap
-        assert _FakeChatClaudeCode._build_options is not None
-        assert _FakeChatClaudeCode._aquery is not None
-        assert _FakeChatClaudeCode._astream is not None
-        assert _FakeChatClaudeCode._mimir_tool_event_hooks_installed is True
-
+        assert m.hand_back_tools is True
 
 # ─── Config integration ────────────────────────────────────────────
 
@@ -598,10 +485,8 @@ def test_claude_code_gets_effort_when_set(monkeypatch: pytest.MonkeyPatch) -> No
         captured.update(kwargs)
         return "M"
 
+    monkeypatch.setattr("mimir.claude_code_route.require_adapter", lambda: None)
     monkeypatch.setattr("langchain_claude_code.ChatClaudeCode", _fake)
-    monkeypatch.setattr(
-        lcc_patches, "ensure_tool_enforcement_hooks_installed", lambda *_a, **_kw: None
-    )
     _resolve_model("claude-code:claude-sonnet-4-6", reasoning_effort="high")
     assert captured["effort"] == "high"
 
@@ -615,10 +500,8 @@ def test_claude_code_omits_effort_when_unset(monkeypatch: pytest.MonkeyPatch) ->
         captured.update(kwargs)
         return "M"
 
+    monkeypatch.setattr("mimir.claude_code_route.require_adapter", lambda: None)
     monkeypatch.setattr("langchain_claude_code.ChatClaudeCode", _fake)
-    monkeypatch.setattr(
-        lcc_patches, "ensure_tool_enforcement_hooks_installed", lambda *_a, **_kw: None
-    )
     _resolve_model("claude-code:claude-sonnet-4-6")
     assert "effort" not in captured
 
@@ -649,8 +532,5 @@ def test_claude_code_invalid_effort_raises(
 ) -> None:
     pytest.importorskip("langchain_claude_code")
     _allow_claude_code_auth(monkeypatch)
-    monkeypatch.setattr(
-        lcc_patches, "ensure_tool_enforcement_hooks_installed", lambda *_a, **_kw: None
-    )
     with pytest.raises(ValueError, match="claude-code"):
         _resolve_model("claude-code:claude-sonnet-4-6", reasoning_effort="minimal")

@@ -6,7 +6,7 @@
 # code keeps writing ``from mimir.agent import ...`` — only the
 # install incantation changes: ``pip install mimir-agent``.
 name = "mimir-agent"
-version = "1.0.0rc35"
+version = "1.0.0rc44"
 description = "Memory-centric agent harness on deepagents / LangGraph"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -67,7 +67,9 @@ anthropic = [
     "langchain-anthropic>=1.5.3,<2",
 ]
 claude-code = [
-    "langchain-claude-code-mimir>=0.1.5,<0.2",
+    # 0.1.7 hands tool calls back to the graph; that needs mcp 2.
+    "langchain-claude-code-mimir>=0.1.7,<0.2",
+    "mcp>=2.3,<3",
 ]
 openai = [
     "langchain-openai>=1.2.1",

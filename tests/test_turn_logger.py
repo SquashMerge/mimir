@@ -3,9 +3,7 @@
 Covers ``extract_turn_events`` and ``derive_result_fields`` against the
 LangChain message shapes mimir actually sees in production:
 
-  - ``AIMessage.tool_calls``                       (langchain-anthropic / -openai)
-  - ``response_metadata["internal_tool_calls"]``   (ChatClaudeCode / OAuth path)
-  - ``response_metadata["tool_results"]``          (ChatClaudeCode / OAuth path)
+  - ``AIMessage.tool_calls``                       (all model routes)
   - ``ToolMessage``                                (standard LangGraph tool roundtrip)
   - ``response_metadata`` fields surfaced from claude_agent_sdk
     ResultMessage: ``total_cost_usd``, ``num_turns``, ``usage``, ``is_error``
@@ -74,11 +72,8 @@ def test_intermediate_aimessage_with_tools_is_reasoning_only():
 
 
 def test_final_aimessage_with_tool_calls_promotes_content_to_output():
-    """Regression for the 50-q bluesky bench finding: when the model
-    runs through ChatClaudeCode and emits ONE AIMessage with content
-    (the answer) AND internal_tool_calls (the tools it used to find
-    it), the content must land in ``output`` so bench adapters that
-    poll ``turn.output`` for the canonical reply can read it."""
+    """A turn can end on a message that has text and tool calls. The text
+    must land in ``output``, where consumers look for the reply."""
     msg = AIMessage(
         content="I'll look that up.",
         tool_calls=[
@@ -93,138 +88,6 @@ def test_final_aimessage_with_tool_calls_promotes_content_to_output():
     # show the pre-tool commentary.
     assert types == ["reasoning", "tool_call"]
     assert events[1]["name"] == "memory_query"
-
-
-def test_chat_claude_code_internal_tool_calls_are_captured():
-    # ChatClaudeCode stashes them under response_metadata instead of
-    # tool_calls (deliberate — keeps LangGraph from re-executing).
-    msg = AIMessage(
-        content="Stored.",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_1", "name": "memory_store",
-                 "args": {"content": "blue", "stream": "semantic"}},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    types = [e["type"] for e in events]
-    assert "tool_call" in types
-    tc = next(e for e in events if e["type"] == "tool_call")
-    assert tc["name"] == "memory_store"
-    assert tc["args"] == {"content": "blue", "stream": "semantic"}
-
-
-def test_chat_claude_code_tool_results_are_captured():
-    msg = AIMessage(
-        content="Done.",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_1", "name": "memory_store", "args": {"x": 1}}
-            ],
-            "tool_results": [
-                {"tool_use_id": "toolu_1", "name": "memory_store",
-                 "result": {"stored": True, "atom_id": "deadbeef"},
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tr = next(e for e in events if e["type"] == "tool_result")
-    assert tr["name"] == "memory_store"
-    assert tr["id"] == "toolu_1"
-    assert not tr["is_error"]
-    # Result dict gets coerced to a string-ish body
-    assert "deadbeef" in tr["content"]
-
-
-def test_streaming_path_tool_results_captured_under_internal_key():
-    """``ChatClaudeCode.astream`` (the path mimir actually uses)
-    surfaces tool results under ``response_metadata["internal_tool_results"]``
-    rather than ``"tool_results"``. Without reading both keys, every
-    streaming-path tool_result silently dropped — most damaging for
-    claude-code built-in tools (Bash/Read/Edit/Grep/Glob) whose
-    results only ever come back this way.
-
-    mimirbot turn 24a1a8858209 (2026-05-17) captured 63 tool_calls but
-    only 2 tool_results because of this — every Bash/Read/Edit/Grep
-    result was lost from the audit trail.
-    """
-    msg = AIMessage(
-        content="Done.",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_42", "name": "Bash",
-                 "args": {"command": "ls /tmp"}},
-            ],
-            # NOTE: key is ``internal_tool_results`` (streaming shape),
-            # records do NOT carry ``name`` — that has to be reverse-
-            # looked-up from the matching tool_call's ``id``.
-            "internal_tool_results": [
-                {"tool_use_id": "toolu_42",
-                 "content": "foo\nbar\nbaz\n",
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(trs) == 1
-    tr = trs[0]
-    assert tr["id"] == "toolu_42"
-    # Reverse-lookup populates the name from the matching tool_call.
-    assert tr["name"] == "Bash"
-    assert "bar" in tr["content"]
-    assert tr["is_error"] is False
-
-
-def test_tool_result_name_reverse_looked_up_from_id():
-    """``langchain-claude-code._parse_assistant_message`` produces
-    ToolResult records with ``tool_use_id`` + ``content`` + ``is_error``
-    but NO ``name`` field — the name has to be cross-referenced from
-    the matching tool_call's ``id``. Verify the lookup populates the
-    name on the emitted event."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_a", "name": "Read", "args": {"file_path": "/x"}},
-                {"id": "toolu_b", "name": "Edit", "args": {"file_path": "/y"}},
-            ],
-            "internal_tool_results": [
-                {"tool_use_id": "toolu_b", "content": "edited", "is_error": False},
-                {"tool_use_id": "toolu_a", "content": "file body", "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    trs = [e for e in events if e["type"] == "tool_result"]
-    by_id = {e["id"]: e for e in trs}
-    assert by_id["toolu_a"]["name"] == "Read"
-    assert by_id["toolu_b"]["name"] == "Edit"
-
-
-def test_tool_result_falls_back_to_record_name_when_lookup_misses():
-    """Defensive: if the tool_use_id doesn't match any known tool_call
-    (e.g. truncation, out-of-order delivery), fall back to whatever
-    ``name`` field the record itself carries (non-streaming shape).
-    Worst case ``name=""`` rather than raising."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_1", "name": "memory_store", "args": {}},
-            ],
-            "tool_results": [
-                {"tool_use_id": "orphan_id", "name": "fallback_name",
-                 "content": "x", "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tr = next(e for e in events if e["type"] == "tool_result")
-    assert tr["id"] == "orphan_id"
-    assert tr["name"] == "fallback_name"
 
 
 def test_tool_message_emits_tool_result():
@@ -249,278 +112,10 @@ def test_tool_message_error_status_flagged():
     assert events[0]["is_error"] is True
 
 
-# ── hooks-based tool_events path (preferred when present) ───────────
-
-
-def test_tool_events_path_preserves_interleaved_order():
-    """``response_metadata["tool_events"]`` (populated by the hooks
-    patch in ``_langchain_claude_code_patches.py``) carries an ALREADY-
-    interleaved list of call→result→call→result events. ``extract_turn_events``
-    must walk it in order and produce matching events — not bunch
-    calls before results like the legacy ``internal_tool_calls`` /
-    ``internal_tool_results`` split path does."""
-    msg = AIMessage(
-        content="Did two things.",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_a",
-                 "name": "Read", "input": {"file_path": "/x"}},
-                {"type": "tool_result", "tool_use_id": "toolu_a",
-                 "name": "Read", "result": "contents-of-x",
-                 "is_error": False},
-                {"type": "tool_call", "tool_use_id": "toolu_b",
-                 "name": "Bash", "input": {"command": "ls"}},
-                {"type": "tool_result", "tool_use_id": "toolu_b",
-                 "name": "Bash", "result": {"output": "a\nb"},
-                 "is_error": False},
-            ],
-        },
-    )
-    events, output = extract_turn_events([msg])
-    tool_event_types = [e["type"] for e in events if e["type"] != "reasoning"]
-    # Interleaved order preserved, NOT bunched.
-    assert tool_event_types == [
-        "tool_call", "tool_result", "tool_call", "tool_result",
-    ]
-    # IDs/names paired correctly.
-    by_id = {e["id"]: e for e in events if e["type"] == "tool_result"}
-    assert by_id["toolu_a"]["name"] == "Read"
-    assert "contents-of-x" in by_id["toolu_a"]["content"]
-    assert by_id["toolu_b"]["name"] == "Bash"
-    assert by_id["toolu_b"]["is_error"] is False
-    # Final AIMessage's content goes to output.
-    assert "Did two things" in output
-
-
-def test_tool_events_path_captures_built_in_tool_results():
-    """The hooks path is the only one that surfaces built-in tool
-    results (Bash/Read/Edit/Write/Glob/ToolSearch). Pre-fix mimirbot
-    turns showed 60 Bash/Read calls with 0 results because UserMessage
-    ToolResultBlocks were dropped by langchain-claude-code. The
-    tool_events list — populated by ``PostToolUse`` hook regardless of
-    tool origin — is the audit-trail fix."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_bash1",
-                 "name": "Bash", "input": {"command": "echo hi"}},
-                {"type": "tool_result", "tool_use_id": "toolu_bash1",
-                 "name": "Bash", "result": {"output": "hi\n"},
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tcs = [e for e in events if e["type"] == "tool_call"]
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(tcs) == 1
-    assert len(trs) == 1  # ← this is what was 0 before the hooks patch
-    assert tcs[0]["name"] == "Bash"
-    assert trs[0]["name"] == "Bash"
-    assert tcs[0]["id"] == trs[0]["id"] == "toolu_bash1"
-
-
-def test_tool_events_path_preserves_bridged_mimir_tool_pairing():
-    """LangChain-bridged tools arrive through Claude Code as MCP-prefixed
-    names. The logger must preserve that exact call/result name and pair by
-    ``tool_use_id`` rather than falling back to the bare tool name."""
-    msg = AIMessage(
-        content="Sent.",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_bridge",
-                 "name": "mcp__langchain-tools__send_message",
-                 "input": {"channel": "discord", "text": "hi"}},
-                {"type": "tool_result", "tool_use_id": "toolu_bridge",
-                 "name": "mcp__langchain-tools__send_message",
-                 "result": {"message_id": "123"}, "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tc = next(e for e in events if e["type"] == "tool_call")
-    tr = next(e for e in events if e["type"] == "tool_result")
-    assert tc["id"] == tr["id"] == "toolu_bridge"
-    assert tc["name"] == tr["name"] == "mcp__langchain-tools__send_message"
-    assert tc["args"] == {"channel": "discord", "text": "hi"}
-    assert "123" in tr["content"]
-
-
-def test_tool_events_path_preserves_external_mcp_tool_pairing():
-    """External MCP tools use the same Claude Code hook shape as built-ins
-    and bridged tools. Keep the full MCP-style name and stable id pairing."""
-    msg = AIMessage(
-        content="Fetched.",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_mcp",
-                 "name": "mcp__github__get_issue",
-                 "input": {"owner": "acme", "repo": "widget", "number": 736}},
-                {"type": "tool_result", "tool_use_id": "toolu_mcp",
-                 "name": "mcp__github__get_issue",
-                 "result": {"title": "Bring Claude Code parity"},
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tc = next(e for e in events if e["type"] == "tool_call")
-    tr = next(e for e in events if e["type"] == "tool_result")
-    assert tc["id"] == tr["id"] == "toolu_mcp"
-    assert tc["name"] == tr["name"] == "mcp__github__get_issue"
-    assert tc["args"]["number"] == 736
-    assert "Bring Claude Code parity" in tr["content"]
-
-
-def test_tool_events_path_preserves_is_error_for_failures():
-    """``PostToolUseFailure`` hook records produce events with
-    ``is_error=True`` and an ``error`` string instead of ``result``.
-    ``extract_turn_events`` must surface that as a tool_result with
-    is_error=True; the body content comes from the error string."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_fail",
-                 "name": "Bash", "input": {"command": "/bin/false"}},
-                {"type": "tool_result", "tool_use_id": "toolu_fail",
-                 "name": "Bash", "error": "exited with status 1",
-                 "is_error": True},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(trs) == 1
-    assert trs[0]["is_error"] is True
-    assert "status 1" in trs[0]["content"]
-
-
-def test_tool_events_path_skips_legacy_internal_tool_calls():
-    """When ``tool_events`` is present, the legacy ``internal_tool_calls`` /
-    ``internal_tool_results`` keys MUST NOT be walked — otherwise we'd
-    double-count every event. The hooks path is authoritative."""
-    msg = AIMessage(
-        content="Done.",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_x",
-                 "name": "Read", "input": {"file_path": "/y"}},
-                {"type": "tool_result", "tool_use_id": "toolu_x",
-                 "name": "Read", "result": "y-content", "is_error": False},
-            ],
-            # Legacy keys also populated — patch must IGNORE these when
-            # tool_events is present (they'd duplicate the events).
-            "internal_tool_calls": [
-                {"id": "toolu_LEGACY", "name": "ShouldNotAppear",
-                 "args": {}},
-            ],
-            "internal_tool_results": [
-                {"tool_use_id": "toolu_LEGACY",
-                 "content": "should-not-appear", "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    names = {e.get("name") for e in events if e["type"] != "reasoning"}
-    assert "ShouldNotAppear" not in names
-    assert names == {"Read"}
-
-
-def test_legacy_path_still_works_without_tool_events_key():
-    """Backward compat: when ``tool_events`` is absent (operator on the
-    anthropic-only path, or hooks patch not loaded), the legacy
-    ``internal_tool_calls`` + ``internal_tool_results`` parsing remains
-    the path. This locks in the fallback so the hooks patch can be
-    introduced without breaking anyone."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_legacy", "name": "Bash",
-                 "args": {"command": "ls"}},
-            ],
-            "internal_tool_results": [
-                {"tool_use_id": "toolu_legacy",
-                 "content": "a\nb", "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    tcs = [e for e in events if e["type"] == "tool_call"]
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(tcs) == 1 and len(trs) == 1
-    assert tcs[0]["name"] == "Bash"
-    # #193's reverse-lookup still populates the result name from
-    # the matching call.
-    assert trs[0]["name"] == "Bash"
-
-
-def test_tool_events_path_empty_string_result_not_treated_as_falsy():
-    """Empty-string tool results (e.g. Bash with no output) must be
-    preserved as ``content=""`` rather than falling through to the
-    ``error`` field. Regression guard for the ``result or error``
-    truthiness trap fixed in chainlink #149 — ``or`` evaluates ``""``
-    as falsy and would silently substitute the error text."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "tool_events": [
-                {"type": "tool_call", "tool_use_id": "toolu_silent",
-                 "name": "Bash", "input": {"command": ": # no-op"}},
-                {"type": "tool_result", "tool_use_id": "toolu_silent",
-                 "name": "Bash",
-                 "result": "",           # empty-string — the truthiness trap target
-                 "error": "should not appear",
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(trs) == 1
-    assert trs[0]["content"] == ""        # empty preserved, not "should not appear"
-    assert trs[0]["is_error"] is False
-
-
-def test_legacy_path_empty_string_content_not_treated_as_falsy():
-    """Same truthiness-trap regression guard for the legacy path
-    (``internal_tool_results`` with a ``content`` key). An empty-string
-    ``content`` must be preserved rather than falling through to
-    ``result``."""
-    msg = AIMessage(
-        content="",
-        response_metadata={
-            "internal_tool_calls": [
-                {"id": "toolu_empty", "name": "Bash",
-                 "args": {"command": ": # no-op"}},
-            ],
-            "internal_tool_results": [
-                {"tool_use_id": "toolu_empty",
-                 "content": "",            # empty — truthiness trap target
-                 "result": "should not appear",
-                 "is_error": False},
-            ],
-        },
-    )
-    events, _ = extract_turn_events([msg])
-    trs = [e for e in events if e["type"] == "tool_result"]
-    assert len(trs) == 1
-    assert trs[0]["content"] == ""        # empty preserved, not "should not appear"
-    assert trs[0]["is_error"] is False
-
-
 # ── End-to-end native-provider paths ────────────────────────────────
-# Coverage for non-claude-code providers (langchain-anthropic /
-# langchain-openai / etc., resolved via ``init_chat_model`` in
-# ``_resolve_model``). These providers populate ``msg.tool_calls``
-# directly and emit ``ToolMessage`` records for results — the
-# claude-code-specific ``response_metadata["internal_tool_calls"]``
-# / ``["internal_tool_results"]`` paths are no-ops for them. These
-# tests verify the audit trail captures everything correctly for
-# native shapes too, so the recent claude-code-specific additions
-# (PR #193) don't drop coverage for Anthropic / OpenAI deployments.
+# Providers populate ``msg.tool_calls`` and the graph emits
+# ``ToolMessage`` records for results. These tests verify the audit
+# trail captures everything for those shapes.
 
 
 def test_anthropic_native_full_turn_shape():
@@ -669,23 +264,6 @@ def test_native_openai_derive_result_fields():
     assert rf["usage"]["input_tokens"] == 50
 
 
-def test_native_provider_path_ignores_missing_internal_tool_results():
-    """Defensive: the new ``internal_tool_results`` lookup (PR #193's
-    streaming-path fix) is a no-op for native providers — they don't
-    populate that key. Verify extract_turn_events doesn't crash and
-    doesn't synthesize phantom tool_result events for them."""
-    msg = AIMessage(
-        content="just text, no tools",
-        response_metadata={"stop_reason": "end_turn"},
-        usage_metadata={"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
-    )
-    events, output = extract_turn_events([msg])
-    assert output == "just text, no tools"
-    # No tool_result events — neither claude-code nor LangGraph-native
-    # path fired.
-    assert not any(e["type"] == "tool_result" for e in events)
-
-
 def test_native_provider_path_with_no_response_metadata():
     """Some langchain providers populate response_metadata sparsely
     (e.g. when streaming via ``ainvoke`` without an upstream-supplied
@@ -711,26 +289,17 @@ def test_oversized_tool_result_truncated():
     assert len(events[0]["content"]) < len(body)
 
 
-@pytest.mark.parametrize("path", ["tool_events", "internal_tool_results", "tool_message"])
 @pytest.mark.parametrize("credential,remnant", [
     ("sk-proj-" + "A" * 40, "sk-pr"),
     ("glpat-" + "B" * 40, "glpa"),
 ])
-async def test_tool_result_redacted_before_truncation(tmp_path, path, credential, remnant):
+async def test_tool_result_redacted_before_truncation(tmp_path, credential, remnant):
     # Cut inside the prefix: even short recognized credentials are now masked.
     prefix = "\n" * (MAX_TOOL_RESULT_BYTES - len(remnant))
     body = prefix + credential + "\n" + "ordinary output\n" * 100
     old_body = body[:MAX_TOOL_RESULT_BYTES] + "\u2026[truncated]"
     assert remnant in redact_payload(old_body)
-    if path == "tool_message":
-        msg = ToolMessage(content=body, tool_call_id="tc_1", name="shell_exec")
-    else:
-        result = {"tool_use_id": "tc_1", "name": "shell_exec"}
-        if path == "tool_events":
-            result.update(type="tool_result", result=body)
-        else:
-            result["content"] = body
-        msg = AIMessage(content="", response_metadata={path: [result]})
+    msg = ToolMessage(content=body, tool_call_id="tc_1", name="shell_exec")
     original = msg.model_dump()
     events, output = extract_turn_events([msg])
     record = TurnRecord(

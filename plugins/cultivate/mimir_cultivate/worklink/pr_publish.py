@@ -20,8 +20,8 @@ Every step that grants an effect is proof-or-defer:
   re-gating the exact result, within the same bounded race as a moved head
   (#2414). The controller merges a clean base; a conflict is the builder's
   work. Base history that no longer descends from its last verified tip refuses;
-* a fresh exact-candidate gate (one combined command, one lease per leg) must
-  pass before the full-ref compare-and-swap;
+* a local gate or a configured CI quick gate must pass on the exact candidate
+  before the full-ref compare-and-swap;
 * every send (the CAS push, or update-branch) is recorded before it runs, with
   everything its report needs. The live base check is the last step before
   the send; a refusal there withdraws the unsent record;
@@ -52,6 +52,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -59,14 +60,19 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
 
 from .pr_ownership import (
-    PRControlError, pr_control_directory, pr_ledger_transaction, read_pr_ledger, try_arm_pr, update_pr_owner,
+    BUILDER_CLEANUP_UNVERIFIED, PRControlError, pr_control_directory, pr_ledger_transaction,
+    read_pr_ledger, try_arm_pr, update_pr_owner,
 )
+
+if TYPE_CHECKING:
+    from .checkout import ExactPRCheckout
+    from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
 MAX_HEAD_RACES = 2
@@ -82,14 +88,23 @@ _SEQUENCE_STRIDE = 10
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
 _COMMENT_MARKER = "<!-- worklink-pr-remediation {owner} {sha} -->"
+log = logging.getLogger(__name__)
 
 
 class PRPublishDeferred(RuntimeError):
-    """Proof is missing; nothing was settled and the owner may be retried."""
+    """Proof is missing; the owner may be retried. Use only log-safe reason text."""
 
 
 class _EffectRefused(PRPublishDeferred):
     """The provider refused this repair's own effect: retried, and charged to the budget."""
+
+
+class _ReclaimUnavailable(PRPublishDeferred):
+    """The worker executor could not hand the finished checkout back to the controller."""
+
+
+class _BuilderCleanupPending(Exception):
+    """The protected owner is waiting for the executor to release its builder session or checkout."""
 
 
 class PRPublishRefused(RuntimeError):
@@ -98,6 +113,17 @@ class PRPublishRefused(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class _CheckoutRetireFailed(PRPublishRefused):
+    def __init__(self, candidate_ref: str | None) -> None:
+        message = "the builder checkout could not be retired"
+        if candidate_ref is not None:
+            message += f"; the unpublished candidate is retained at `{candidate_ref}`"
+        super().__init__("checkout_retire_failed", message)
+        self.result = {"refused": self.code}
+        if candidate_ref is not None:
+            self.result["candidate_ref"] = candidate_ref
 
 
 class PRPublishProvider(Protocol):
@@ -124,6 +150,7 @@ class PRPublishRuntime:
     home: Path
     provider: PRPublishProvider
     backend: Any
+    # A return certifies cleanup, even when the builder did not report completion.
     builder: Callable[[Any], Awaitable[bool]]
     gate_compute: Any
     origin_url: str
@@ -277,8 +304,8 @@ def _key_parts(key: str) -> tuple[str, int]:
     return repo, int(number)
 
 
-def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
-    """Recover running/publishing owners whose process died, from protected state only.
+async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
+    """Recover interrupted owners, from protected state only.
 
     A recorded send (a push or an update-branch) is resolved by ``_resolve_send``:
     - one that landed is finished from its protected record: one report with
@@ -291,17 +318,28 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     - anything inconclusive (or a report that cannot be confirmed yet) stays
       ``publishing`` and is observed again next cycle.
     A running owner never sent anything and readmits, without charge.
+    A builder with unverified cleanup waits for release of its exact session,
+    or of the checkout alone, before it can readmit and rebuild.
     """
+    phases = {"running", "publishing", BUILDER_CLEANUP_UNVERIFIED}
     recovered = []
     for key, row in read_pr_ledger(runtime.home)["prs"].items():
-        if row["owner_kind"] != "pr" or row["phase"] not in {"running", "publishing"}:
+        if row["owner_kind"] != "pr" or row["phase"] not in phases:
             continue
         with owner_lock(runtime.home, key) as held:
             if not held:
                 continue  # A live generation still owns it.
+            # An earlier "running" snapshot must not readmit a generation
+            # that recorded an unverified cleanup before we acquired its lock.
+            row = read_pr_ledger(runtime.home)["prs"].get(key)
+            if row is None or row["owner_kind"] != "pr" or row["phase"] not in phases:
+                continue
             cas = row.get("cas") or {}
             try:
-                if row["phase"] == "publishing" and cas.get("expected"):
+                if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
+                    if not await _recover_builder_cleanup(runtime, key, row):
+                        continue
+                elif row["phase"] == "publishing" and cas.get("expected"):
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
                     outcome, cas = _resolve_send(gen, cas)
@@ -322,11 +360,61 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                 else:
                     _readmit(runtime, key, row)
             except PRPublishRefused as exc:
-                _settle(gen, "stale", code=exc.code, message=str(exc))
+                _settle(gen, exc)
             except (PRControlError, PRPublishDeferred):
                 continue
             recovered.append(key)
     return recovered
+
+
+async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> bool:
+    """Release the original session or checkout before allowing a fresh checkout to build."""
+    from .checkout import ExactPRCheckout
+    from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
+    from .publication_checkout import reclaim_for_publication
+
+    try:
+        pending = row["result"]["builder_cleanup"]
+        record = pending["checkout"]
+        checkout = ExactPRCheckout(**{
+            **record, "path": Path(record["path"]), "repo": Path(record["repo"]),
+            "boundary": tuple(tuple(identity) for identity in record["boundary"]),
+        })
+        # With its session released, a checkout that is gone was retired and only
+        # the executor's reply was lost. A session still needs its own release.
+        retired = pending["handle"] is None and checkout.retired()
+        if not retired:
+            # Rebind only to the original allocation. Opening checks identity and
+            # does not inspect or modify the builder's files.
+            fd = checkout.open()
+            try:
+                if pending["handle"] is None:
+                    # Only the executor was missing: once it answers, the
+                    # checkout can be retired.
+                    reclaim_for_publication(fd)
+            finally:
+                os.close(fd)
+        if pending["handle"] is not None:
+            compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
+            compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
+            # Release either proves quiescence now or checks the executor's durable
+            # retirement witness if the earlier release succeeded without replying.
+            await compute.cleanup(LaunchHandle(**pending["handle"]))
+    except Exception as exc:
+        log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
+        return False
+
+    # Commit the retry before removing the checkout on which release depends.
+    # A crash between these steps leaves a quiescent checkout and a rebuild
+    # queued on a new generation/sequence, with no need to release it again.
+    _readmit(runtime, key, row)
+    if retired:
+        return True
+    try:
+        checkout.retire()
+    except (OSError, RuntimeError, ValueError) as exc:
+        log.warning("Could not retire released PR builder checkout %s (%s)", checkout.path, type(exc).__name__)
+    return True
 
 
 def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False) -> None:
@@ -336,8 +424,12 @@ def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = F
     provider outage or other system failure is simply retried on a later cycle.
     """
     repo, number = _key_parts(key)
+    updates = {}
+    if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
+        result = {name: value for name, value in row["result"].items() if name != "builder_cleanup"}
+        updates["result"] = result or None
     update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
-                    generation=row["launch_generation"], phase="queued", charge=charge)
+                    generation=row["launch_generation"], phase="queued", charge=charge, **updates)
 
 
 def arm_next_pr(runtime: PRPublishRuntime, *, claims: Any, cap: int,
@@ -366,6 +458,7 @@ class _Generation:
     mirror: Path
     sequence: int = 0
     merges: int = 0
+    candidate_ref: str | None = None
     # Earlier sends of this owner that may still land (superseded when the
     # base moved before a resend). Each is recognized as ours if it lands.
     priors: list[dict[str, Any]] = field(default_factory=list)
@@ -379,6 +472,15 @@ class _Generation:
         return self.order.pr_number
 
     @property
+    def owner_id(self) -> str:
+        return self.row["owner_id"]
+
+    @property
+    def owner_digest(self) -> str:
+        # Delivery IDs are unique across orders but need not be valid Git ref components.
+        return hashlib.sha256(self.owner_id.encode()).hexdigest()
+
+    @property
     def generation(self) -> int:
         return self.row["launch_generation"]
 
@@ -389,7 +491,7 @@ class _Generation:
         return self.generation * _SEQUENCE_STRIDE + self.sequence
 
     def update(self, phase: str, **updates: Any) -> None:
-        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.row["owner_id"],
+        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
                         generation=self.generation, phase=phase, **updates)
 
 
@@ -619,17 +721,15 @@ async def _build(
     builder resolves that merge first, and the candidate must contain it.
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
-    from .compute import cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
     from .safe_git import ControllerGitPublication
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
     merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
-    checkout = create_pr_remediation_checkout(
-        gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
-        reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-        extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
-    )
+    checkout = None
+    safe_to_retire = True  # No builder admitted yet.
+    unavailable = False
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -637,11 +737,28 @@ async def _build(
         limit = gen.order.ci_limit
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
-        prepared = prepare_pr_remediation_leaf(
-            order, checkout, backend=runtime.backend, home=runtime.home,
-            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
-        )
-        complete = await runtime.builder(prepared)
+        try:
+            checkout = create_pr_remediation_checkout(
+                gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
+                reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
+                extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid), owner_id=gen.owner_id,
+            )
+            prepared = prepare_pr_remediation_leaf(
+                order, checkout, backend=runtime.backend, home=runtime.home,
+                timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
+            )
+        except Exception as exc:
+            # A preparation error is local to this order. Details can contain
+            # controller configuration; report only the exception class.
+            log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
+            raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
+        safe_to_retire = False
+        try:
+            complete = await runtime.builder(prepared)
+        except ComputeCleanupError as exc:
+            _retain_checkout(gen, checkout, asdict(exc.handle), exc)
+            raise _BuilderCleanupPending from exc
+        safe_to_retire = True  # A builder return includes successful cleanup.
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
         except RuntimeError as exc:
@@ -654,13 +771,34 @@ async def _build(
         finally:
             os.close(fd)
         with publication:
+            _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
-            target = f"refs/worklink/pr/{gen.number}/candidate-{sequence}"
-            publication.run("push", "--quiet", "--no-verify", str(gen.mirror), f"{candidate}:{target}", check=True)
+            target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
+            # An empty expected value makes the push create-only, even for a fast-forward.
+            pushed = publication.run("push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+                                     str(gen.mirror), f"{candidate}:{target}")
+            if pushed.returncode != 0:
+                raise PRPublishDeferred("controller git push failed while retaining the builder candidate")
+            gen.candidate_ref = target
+    except _ReclaimUnavailable:
+        unavailable = True
+        raise
     finally:
-        checkout.retire()
+        if checkout is not None and safe_to_retire:
+            try:
+                checkout.retire()
+            except Exception as exc:
+                if unavailable:
+                    # Removing the builder's directories can need the same
+                    # executor. Its outage must not settle the repair.
+                    _retain_checkout(gen, checkout, None, type(exc).__name__)
+                    raise _BuilderCleanupPending from exc
+                refusal = _CheckoutRetireFailed(gen.candidate_ref)
+                log.warning("PR remediation %s for %s: %s (%s)",
+                            refusal.code, gen.key, refusal, type(exc).__name__)
+                raise refusal from exc
     _resolve(gen.mirror, candidate)
     if candidate == start:
         raise PRPublishRefused("no_change", "the builder made no change")
@@ -675,6 +813,66 @@ async def _build(
     for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
     return candidate
+
+
+def _retain_checkout(gen: _Generation, checkout: ExactPRCheckout, handle: dict | None, reason: object) -> None:
+    """Record the exact checkout, and its unreleased session if any, for ``_recover_builder_cleanup``."""
+    pending = {
+        "checkout": {**asdict(checkout), "path": str(checkout.path), "repo": str(checkout.repo)},
+        "handle": handle,
+    }
+    log.warning("%s for %s; retained checkout %s: %s",
+                BUILDER_CLEANUP_UNVERIFIED, gen.key, checkout.path, reason)
+    gen.update(BUILDER_CLEANUP_UNVERIFIED, result={**(gen.row["result"] or {}), "builder_cleanup": pending})
+
+
+def _commit_builder_changes(
+    gen: _Generation, path: Path, publication: ControllerGitPublication, model: object,
+) -> None:
+    """Commit the changes the builder left uncommitted, as the ordinary leaf path does.
+
+    The builder is asked for a patch, not for a commit. Only commits reach the
+    candidate, so an uncommitted repair would otherwise be dropped with the
+    checkout. The shared commit step also scans the staged content for secrets.
+    """
+    from mimir.redaction import redact_text
+
+    from .backends.registry import WorklinkConfig
+    from .checkout import PR_REMEDIATION_EVIDENCE_DIR
+    from .orchestrator import (
+        _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, WorklinkError, _commit_checkout_changes,
+        _ensure_clean_checkout, _gate_checkout_snapshot, _publication_attribution,
+    )
+    from .safe_git import SafeGitError
+
+    try:
+        failed = publication.reclaim_checkout()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The worker executor did not answer: a system failure, not the repair's.
+        raise _ReclaimUnavailable("the builder checkout could not be reclaimed") from exc
+    try:
+        if failed:
+            raise WorklinkError("checkout reclaim failed")
+        dirty = _gate_checkout_snapshot(path, runner=subprocess.run, publication=publication, protected=()).dirty
+        # Never commit a change to the reserved evidence: deleting it here would
+        # hide evidence the builder committed from the check on the candidate.
+        excluded = {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE} | {
+            name for name in dirty if name.split("/", 1)[0] == PR_REMEDIATION_EVIDENCE_DIR
+        }
+        if not dirty - excluded:
+            return
+        config = WorklinkConfig.load(gen.runtime.home / "worklink.yaml")
+        _commit_checkout_changes(
+            path, None, runner=subprocess.run, publication=publication, paths=dirty, excluded=excluded,
+            max_new_untracked_files=config.defaults.max_new_untracked_files,
+            subject=f"Repair PR #{gen.number}",
+            attribution=_publication_attribution(config.publication, gen.runtime.backend.name, model),
+            reclaimed=True,  # A second executor call here would have its own outage to handle.
+        )
+        _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
+    except (WorklinkError, SafeGitError) as exc:
+        log.warning("PR remediation commit failed for %s: %s", gen.key, redact_text(str(exc))[:500])
+        raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from exc
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
@@ -698,8 +896,9 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
         if merged.returncode:
             return None
         head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
-        _git(work, "push", "--quiet", "--no-verify", str(gen.mirror),
-             f"{head}:refs/worklink/pr/{gen.number}/merged-{gen.generation}-{gen.merges}")
+        target = f"refs/worklink/pr/{gen.number}/merged-{gen.owner_digest}-{gen.generation}-{gen.merges}"
+        _git(work, "push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+             str(gen.mirror), f"{head}:{target}")
     for parent in (start, other):
         if not _is_ancestor(gen.mirror, parent, head):
             raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
@@ -725,27 +924,36 @@ def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
 
 
 async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
-    """Fresh exact-candidate proof through the path-addressed executor, before any CAS."""
+    """Observe the repository's pre-publication gate on the exact candidate."""
+    from ..repository import RepositoryInventory
     from .checkout import create_pr_gate_checkout
-    from .compute import resolve_pr_remediation_suites
+    from .compute import WorkSpec, resolve_pr_remediation_suites
     from .evidence import observe_evidence
 
     runtime = gen.runtime
+    repository = RepositoryInventory.load(runtime.home / "repositories.yaml").repository(gen.repo)
+    ci_gate = repository is not None and repository.worklink_gate == "ci"
+    quick_command = repository.quick_gate_command if ci_gate else None
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    if ci_gate and quick_command is None:
+        return {"mode": "ci", "command": None, "tree": tree, "suites": [], "status": "pending_ci"}
+
     sequence = gen.next_sequence()
     checkout = create_pr_gate_checkout(
         gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
-        candidate_oid=candidate, candidate_tree=tree,
+        candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id,
     )
     try:
         # The allocator proved the exact candidate tree before any execution.
         # Running the gate may refresh its index or add files; publication
         # uses the mirror's object, never this checkout.
-        suites = resolve_pr_remediation_suites(gen.order, root=checkout.path)
-        leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
-        command = gate_command(suites, leased=leased)
-        from .compute import WorkSpec
-
+        suites = ()
+        if quick_command is not None:
+            command = quick_command
+        else:
+            suites = resolve_pr_remediation_suites(gen.order, root=checkout.path, repository=repository)
+            leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
+            command = gate_command(suites, leased=leased)
         spec = WorkSpec(
             gen.number, sequence, f"https://github.com/{gen.repo}.git", candidate, checkout.branch, "", None,
             command, "opencode", runtime.timeout_s, local_checkout=checkout.path,
@@ -754,16 +962,20 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
         validation = await observe_evidence(
             issue=gen.number, attempt=sequence, backend="opencode", branch=checkout.branch,
             checkout=checkout.path, started_at=started, base_ref=base, backend_status="success",
-            test_command=command, gate_mode="local", work_spec=spec, compute=runtime.gate_compute,
+            test_command=command, gate_mode="ci" if ci_gate else "local",
+            work_spec=spec, compute=runtime.gate_compute,
             builder_complete=True,
         )
         tests = validation.evidence.tests
         if tests is None or not tests.observed or tests.cmd != command or tests.skipped_reason is not None:
             raise PRPublishDeferred("the gate produced no fresh observed result for the exact command")
         if tests.exit_code != 0:
-            raise PRPublishRefused("gate_failed", "the exact candidate failed its configured suites")
+            check = "quick gate" if ci_gate else "configured suites"
+            raise PRPublishRefused("gate_failed", f"the exact candidate failed its {check}")
+        if ci_gate and validation.status != "completed":
+            raise PRPublishDeferred("the quick gate did not prove a passing result")
         return {"command": command, "sequence": sequence, "tree": tree, "suites": [s.name for s in suites],
-                "status": validation.status}
+                "status": validation.status, **({"mode": "ci"} if ci_gate else {})}
     finally:
         checkout.retire()
 
@@ -823,7 +1035,8 @@ def _publish(
     destination, credential = target
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
+                                       owner_id=gen.owner_id)
     try:
         fd = checkout.open()
         try:
@@ -901,10 +1114,18 @@ def _park(runtime: PRPublishRuntime, key: str, row: dict, sha: str) -> None:
 def _publication_report(order: Any, cas: dict[str, Any]) -> str:
     gate, published = cas["gate"], cas["candidate"]
     merged = f" It merges the verified base `{cas['base']}`." if cas.get("base") else ""
+    if gate.get("mode") == "ci":
+        detail = (
+            f"Quick gate: `{gate['command']}` passed on the exact candidate (tree `{gate['tree']}`). "
+            if gate["command"] is not None else ""
+        )
+        testing = f"{detail}Hosted CI for `{published}` is pending and is the full-suite gate."
+    else:
+        testing = (f"Gate: `{gate['command']}` passed on the exact candidate (tree `{gate['tree']}`; "
+                   f"suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending.")
     return (
         f"Worklink published remediation `{published}` to `{order.head_ref}` "
-        f"(conditional on `{cas['expected']}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
-        f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending."
+        f"(conditional on `{cas['expected']}`).{merged}\n\n{testing}"
     )
 
 
@@ -1068,7 +1289,8 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     candidate = _resolve(gen.mirror, cas["candidate"])
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
+                                       owner_id=gen.owner_id)
     try:
         fd = checkout.open()
         try:
@@ -1226,14 +1448,21 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         else:
             raise PRPublishDeferred("the PR head or base kept moving; the bounded race is exhausted")
         return _finish(gen, cas)
+    except _BuilderCleanupPending:
+        return BUILDER_CLEANUP_UNVERIFIED
     except PRPublishRefused as exc:
         if gen.priors and (landed := _landed_prior(gen)) is not None:
-            return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
-        _settle(gen, "stale", code=exc.code, message=str(exc))
+            if not isinstance(exc, _CheckoutRetireFailed):
+                return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
+            # Preserve the earlier publication and the new retirement refusal.
+            _finish_prior(gen, {**landed, "checkout_retirement": exc.result})
+        else:
+            _settle(gen, exc)
         return f"refused:{exc.code}"
     except PRPublishDeferred as exc:
         # A system failure (an unavailable or unproven read, a provider error)
         # retries next cycle without spending the budget; a refused effect does.
+        log.warning("PR remediation deferred for %s (generation %d): %s", key, gen.generation, exc)
         with contextlib.suppress(PRControlError):
             _readmit(runtime, key, row, charge=isinstance(exc, _EffectRefused))
         return "deferred"
@@ -1248,10 +1477,11 @@ def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
     return "parked_ci"
 
 
-def _settle(gen: _Generation, disposition: str, *, code: str, message: str) -> None:
+def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     with contextlib.suppress(PRPublishDeferred):
-        _comment(gen, f"refused-{code}", f"Worklink stopped this PR remediation without publishing: {message}.")
-    gen.update("terminal", disposition=disposition, result={"refused": code})
+        _comment(gen, f"refused-{refusal.code}", f"Worklink stopped this PR remediation without publishing: {refusal}.")
+    result = refusal.result if isinstance(refusal, _CheckoutRetireFailed) else {"refused": refusal.code}
+    gen.update("terminal", disposition="stale", result=result)
 
 
 def observe_parked_ci(runtime: PRPublishRuntime) -> dict[str, str]:
@@ -1337,7 +1567,7 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     from .autonomy import make_claims, worklink_defaults
     from .backends.opencode import OpenCodeBackend
     from .backends.registry import BackendRegistry, WorklinkConfig
-    from .compute import LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
+    from .compute import ComputeCleanupError, LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
     from .identities import get_identities
 
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -1347,15 +1577,20 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     backend = BackendRegistry(WorklinkConfig.load(home / "worklink.yaml")).get("opencode")
     if not isinstance(backend, OpenCodeBackend):
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
-    compute = OpenCodeDaemonComputeBackend(report_home=home)
 
     async def builder(prepared: Any) -> bool:
+        compute = OpenCodeDaemonComputeBackend(report_home=home)
         handle = await compute.launch(prepared.spec)
         try:
             result = await compute.wait(handle, prepared.spec.timeout_s)
         finally:
-            await compute.cleanup(handle)
-        return bool(backend.interpret(prepared.work_order, result).builder_complete)
+            try:
+                await compute.cleanup(handle)
+            except ComputeCleanupError:
+                raise
+            except Exception as exc:
+                raise ComputeCleanupError(handle, type(exc).__name__) from exc
+        return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     metadata = home / ".mimir" / "cultivate" / "pr-publication"
@@ -1383,14 +1618,20 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI for free, then run one armed owner."""
-    recover_orphaned_owners(runtime)
+    """One ready-queue kick: recover, observe parked CI, and skip isolated builder failures."""
+    await recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
-    armed = arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)
-    if armed is None:
-        return None
-    key, row = armed
-    with owner_lock(runtime.home, key) as held:
-        if not held:
-            return None
-        return await run_generation(runtime, key, row)
+    outcome = None
+    while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)) is not None:
+        key, row = armed
+        with owner_lock(runtime.home, key) as held:
+            if not held:
+                break
+            outcome = await run_generation(runtime, key, row)
+        if outcome not in {
+            "refused:builder_preparation_failed",
+            "refused:checkout_retire_failed",
+            BUILDER_CLEANUP_UNVERIFIED,
+        }:
+            break
+    return outcome

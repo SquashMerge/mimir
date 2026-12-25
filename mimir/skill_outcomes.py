@@ -461,8 +461,8 @@ def _classify_skill_calls(
 
     ``turn_succeeded`` is the overall turn signal (False when
     ``result_is_error`` is True). When a skill invocation has no
-    matching tool_result — happens on the ChatClaudeCode streaming
-    path for built-in tools, and on agent-pivots — we use
+    matching tool_result — the turn ended before it, or the agent
+    pivoted — we use
     **Approach C (boundary-based attribution)**: scan the events from
     the skill's ``read_file`` call up to the next skill load (or
     end-of-turn) for any ``tool_result`` events. An error in the
@@ -677,7 +677,7 @@ def aggregate(
         events = record.get("events") or []
         if not isinstance(events, list):
             continue
-        # Derive turn-level success signal for the ChatClaudeCode fallback
+        # Derive turn-level success signal for calls without a result
         # (see _classify_skill_calls docstring). result_is_error=False means
         # the turn completed cleanly; None means the field is absent (older
         # records or error before model response — treat as unknown).

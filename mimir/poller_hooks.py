@@ -135,7 +135,8 @@ def github_recovery_relevance_check(token: str, self_login: str = "") -> "Releva
             verdict = cache[key]
             if verdict is True:
                 review_event = event_type in {
-                    "pr_review_requested", "pr_synchronize", "pr_checks_completed",
+                    "pr_review_requested", "pr_synchronize",
+                    *pollers._GITHUB_CI_REVIEW_FOLLOWUP_EVENTS,
                 } and item.get("followup_action") != "operator_comment"
                 head = item.get("head_sha") or item.get("new_head")
                 reviewer = item.get("requested_reviewer") or self_login

@@ -10,14 +10,14 @@ the thin *autonomous-dispatch* layer they don't need on their own:
 * the TTL-reaper entry point the scheduler callable runs to recover claims
   whose worker died (delegates to the already-tested
   :meth:`ChainlinkClaims.reap_home`);
-* small config reads (autonomous priority, cap, reaper TTL) from
-  ``<home>/worklink.yaml``.
+* small config reads (cap, reaper TTL) from ``<home>/worklink.yaml``.
 
 Arbiter gating (``HomeostaticArbiter.should_fire``) lives at the call sites
-that can reach an arbiter — the ``worklink_run`` tool and the scheduler's
-poller-fire path — not here, so this module stays import-light and trivially
-testable with a fake chainlink runner. The operator CLI deliberately uses
-neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
+that can reach an arbiter — the ``worklink_run`` and ``worklink_resume`` tools,
+the scheduler's poller-fire path, and the check of parked PR repairs before
+they are offered again — not here, so this module stays import-light and
+trivially testable with a fake chainlink runner. The operator CLI deliberately
+uses neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 """
 
 from __future__ import annotations
@@ -54,7 +54,9 @@ from .claims import (
     WORKLINK_EPIC_LABEL,
     _CLAIM_CRITICAL_SECTION,
     _ChainlinkContentionExhausted,
+    _LockTableUnavailable,
     _is_git_contention,
+    admission_timeout_credited,
     worklink_lock_claimant,
 )
 from .pr_ownership import (
@@ -78,6 +80,7 @@ from .factory_state import (
     retained_factory_record_for_attempt,
 )
 from .run_state import (
+    LEAF_ADMISSION_TIMEOUT,
     OrphanBlockRecord,
     WorklinkRunState,
     clear_orphan_block_record,
@@ -179,11 +182,6 @@ async def report_workspace_disk_pressure(home: Path) -> None:
     except Exception:  # The notification must never prevent the reaper from running.
         log.warning("Worklink workspace disk-space notice delivery could not be confirmed")
     log.warning("%s", message)
-
-
-def worklink_priority(home: Path) -> str:
-    """Autonomous-dispatch arbiter priority from worklink.yaml (default normal)."""
-    return worklink_defaults(home).priority
 
 
 def factory_max_concurrent() -> int:
@@ -353,7 +351,7 @@ _UNOBSERVED_LOCK = "unobserved"
 
 def _issue_lock_entry(claims: ChainlinkClaims, issue_id: int) -> dict | None:
     """The lock-table entry for ``issue_id``; raises when the table is unreadable."""
-    return claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False)).get(issue_id)
+    return claims._reconciliation_locks().get(issue_id)
 
 
 def _observe_claim_send(
@@ -433,7 +431,8 @@ def _admission_retained(home: Path, issue_id: int) -> bool:
                     return True
     except (OSError, PRControlError):
         return True
-    return False
+    state = load_run_state(home, issue_id)
+    return state is not None and state.phase == LEAF_ADMISSION_TIMEOUT
 
 
 def _retire_admission_journal(files: ProtectedPRFiles, issue_id: int) -> None:
@@ -555,7 +554,8 @@ def commit_ordinary_worker(
         _require_active_admission(claims, record, receipt)
         if (receipt["stage"] != "launching" or _admission_pointer(home, issue_id) != receipt["launch_run"]
                 or (worker.issue_id, worker.attempt) != (issue_id, record.attempt)
-                or worker.phase not in {"spawned", "admission_uncertain"}):
+                or worker.phase not in {"spawned", "admission_uncertain", LEAF_ADMISSION_TIMEOUT}
+                or (worker.phase == LEAF_ADMISSION_TIMEOUT and worker.admission_timeout_lock != receipt["lock"])):
             raise ClaimAdmissionUncommitted("worker state does not match the protected launch")
         receipt = {**receipt, "stage": "worker", "worker": WorklinkRunState.from_json(worker.to_json()).to_json()}
         files.replace_json(name, receipt)
@@ -955,31 +955,39 @@ def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimR
         with pr_ledger_transaction(home) as state, _locked_tracker_claims(home):
             run = load_run_state(home, issue_id)
             remote = state["remote_claims"].get(key)
-            if (run is None or run.attempt != record.attempt or run.handle_substrate != "controller"
-                    or run.phase not in {"ci_wait", "ci_slot_wait"}
-                    or not claims._lock_still_held_by(record)
-                    or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
-                    or (remote is not None and (
-                        claim_identity(record) != remote["claim"] or claim_lock_identity(claims, issue_id) != remote["lock"]
-                    ))):
+            if (run is None or run.issue_id != issue_id or run.attempt != record.attempt
+                    or run.handle_substrate != "controller" or run.phase not in {"ci_wait", "ci_slot_wait"}):
                 raise PRControlError("CI repair admission lost its exact claim or wait state")
             arm_issue(state, issue_id, expires=int(time.time()) + 300)
-            if (next_ready_owner(state) != ("issue", key)
-                    or len(local_issue_claim_ids(state, claims) - {issue_id}) + charged_pr_slots(state) >= cap):
-                return False
+            try:
+                if (not claims._lock_still_held_by(record)
+                        or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
+                        or (remote is not None and (
+                            claim_identity(record) != remote["claim"]
+                            or claim_lock_identity(claims, issue_id) != remote["lock"]
+                        ))):
+                    raise PRControlError("CI repair admission lost its exact claim or wait state")
+                if (next_ready_owner(state) != ("issue", key)
+                        or len(local_issue_claim_ids(state, claims, require_lock_table=True) - {issue_id})
+                        + charged_pr_slots(state) >= cap):
+                    return False
+                repair = dataclasses.replace(run, phase="ci_repair")
+                binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
+                if binding is not None:
+                    lock = claim_lock_identity(claims, issue_id)
+                    if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
+                        raise PRControlError("CI repair charge lost the protected checkpoint reservation")
+                    binding["charged_before_launch"] = {
+                        "wait": run.to_json(), "repair": repair.to_json(),
+                        "claim": claim_identity(record), "lock": lock, "started": False,
+                    }
+            except _LockTableUnavailable:
+                return claims._defer_ci_slot_for_lock_table(home, run)
+            # Keep the remote reservation and queue position until every
+            # admission read, including the protected charge check, succeeds.
             state["remote_claims"].pop(key, None)
             state["last_admitted_class"] = "issue"
             state["issues"].pop(key, None)
-            repair = dataclasses.replace(run, phase="ci_repair")
-            binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
-            if binding is not None:
-                lock = claim_lock_identity(claims, issue_id)
-                if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
-                    raise PRControlError("CI repair charge lost the protected checkpoint reservation")
-                binding["charged_before_launch"] = {
-                    "wait": run.to_json(), "repair": repair.to_json(),
-                    "claim": claim_identity(record), "lock": lock, "started": False,
-                }
         # The exact reservation is already charged. A failed write cannot
         # authorize local work or make the reservation invisible to admission.
         save_run_state(home, repair)
@@ -1581,6 +1589,10 @@ def reap_stale_claims_for_home(
 
         if _admission_retained(home, record.issue_id):
             raise ClaimAdmissionUncommitted("protected admission requires recovery")
+        # The timeout reconciler can release the lock and remove its pointer
+        # after the TTL reaper reads in-progress. Its credit outlives that race.
+        if admission_timeout_credited(home, record.issue_id, record.attempt, record.agent_id, record.claimed_at):
+            raise ClaimAdmissionUncommitted("session admission timeout owns this claim's recovery")
         state = load_run_state(home, record.issue_id)
         heartbeat = record.heartbeat_at or record.claimed_at
         record_failure(

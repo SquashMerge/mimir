@@ -339,6 +339,31 @@ def test_pr_remediation_gate_refuses_wrong_tree_and_never_reuses_path(tmp_path, 
         create_pr_gate_checkout(repo, candidate_tree=tree, **{**args, "gate_sequence": 0})
 
 
+@pytest.mark.parametrize("kind", ["remediation", "gate"])
+def test_pr_checkout_owner_scopes_reused_sequences(tmp_path, exact_pr_root, kind):
+    repo = _repo_with_main(tmp_path)
+    oid, tree = (_git(repo, "rev-parse", ref) for ref in ("HEAD", "HEAD^{tree}"))
+    args = dict(repo_slug="acme/widget", pr_number=85)
+    if kind == "remediation":
+        allocate = checkout_module.create_pr_remediation_checkout
+        args.update(launch_sequence=11, reviewed_head=oid, head_ref="refs/heads/fix")
+    else:
+        allocate = create_pr_gate_checkout
+        args.update(gate_sequence=11, candidate_oid=oid, candidate_tree=tree)
+
+    # A stale legacy allocation and an earlier owner's allocation remain intact.
+    legacy = allocate(repo, **args)
+    first = allocate(repo, owner_id="delivery/first", **args)
+    second = allocate(repo, owner_id="delivery/second", **args)
+    leases = (legacy, first, second)
+    assert len({lease.path for lease in leases}) == 3
+    for lease in leases:
+        assert (lease.issue_id, lease.attempt, lease.path.name) == (85, 11, "85-11")
+        assert len(lease.path.relative_to(exact_pr_root.root).parts) == 2
+        lease.verify()
+        lease.retire()
+
+
 def test_pr_remediation_gate_refuses_nontraversable_root_before_effects(tmp_path, exact_pr_root):
     # Other users can traverse; the worker's matching group cannot.
     root = exact_pr_root.root
@@ -402,6 +427,28 @@ def test_pr_remediation_retirement_does_not_delete_source_ref(tmp_path, exact_pr
     assert cleanup_checkout(lease, outcome="completed")
     assert not lease.path.exists()
     assert _git(repo, "rev-parse", f"refs/heads/{branch}") == head
+
+
+def test_pr_gate_retire_does_not_request_remediation_fallback(tmp_path, exact_pr_root, monkeypatch):
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    repo = _repo_with_main(tmp_path)
+    lease = create_pr_gate_checkout(
+        repo, repo_slug="acme/widget", pr_number=31, gate_sequence=2,
+        candidate_oid=_git(repo, "rev-parse", "HEAD"), candidate_tree=_git(repo, "rev-parse", "HEAD^{tree}"),
+    )
+
+    def deny_retire(parent, name):
+        raise PermissionError("local cleanup failed")
+
+    def deny_rpc(*args, **kwargs):
+        pytest.fail("gate checkout must not request privileged remediation retirement")
+
+    monkeypatch.setattr(checkout_module, "_pr_rmtree", deny_retire)
+    monkeypatch.setattr(WorkerClient, "delete_attempt", deny_rpc)
+    with pytest.raises(PermissionError, match="local cleanup failed"):
+        lease.retire()
+    assert lease.path.is_dir()
 
 
 def test_pr_remediation_evidence_collision_and_no_follow_cleanup(tmp_path, exact_pr_root, monkeypatch):

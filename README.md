@@ -58,7 +58,7 @@ Combine optional extras in one install command, such as `pip install "mimir-agen
 | `local-embeddings` | `sentence-transformers`, `transformers`, and `torch` for local neural embeddings |
 | `gepa` | Reflective prompt optimizer for the optional `gepa` skill |
 
-For **Claude Max** (subprocess via Claude Code), install the `claude-code` extra (`langchain-claude-code-mimir>=0.1.5,<0.2`) and the Claude Code CLI:
+For **Claude Max** (subprocess via Claude Code), install the `claude-code` extra (`langchain-claude-code-mimir>=0.1.7,<0.2`) and the Claude Code CLI:
 
 ```bash
 pip install "mimir-agent[claude-code]"
@@ -97,9 +97,9 @@ On a brand-new home, `mimir setup` seeds an `init` block (`memory/core/01-init.m
 
 ### Where to go next
 
-- **Full documentation index:** [docs/index.md](./docs/index.md) (organized by role and topic).
+- **Full documentation index:** [docs/index.md](./docs/index.md) (organized by role and topic); all guides are in [docs/](./docs/).
 - **Environment variables and YAML:** [docs/configuration.md](./docs/configuration.md) (and `.env.example` as a starter).
-- **Authorization and security:** [docs/authorization.md](./docs/authorization.md) covers identity roles, requester-resource authorization, trusted services, information-flow control (IFC), and the shadow-first enablement runbook. Authorization enforcement is off by default and supported by every model provider — including `claude-code:`, whose subprocess hooks receive the per-turn authorization context through a server-owned carrier.
+- **Authorization and security:** [docs/authorization.md](./docs/authorization.md) covers identity roles, requester-resource authorization, trusted services, information-flow control (IFC), and the shadow-first enablement runbook. Authorization enforcement is off by default and supported by every model provider. On `claude-code:` Claude Code only asks the model: Mimir runs every tool call itself, behind the same checks as on the other providers.
 - **Autonomous code builds (Cultivate):** [docs/code-building-pipeline.md](./docs/code-building-pipeline.md) and [docs/agent-dev-loop.md](./docs/agent-dev-loop.md).
 
 ## Web UI

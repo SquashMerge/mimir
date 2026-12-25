@@ -2547,6 +2547,61 @@ async def test_retained_mcp_manager_is_shutdown_on_later_startup_failure(
 
 
 @pytest.mark.asyncio
+async def test_model_tools_are_checked_after_mcp_and_before_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    control = _ServerControl(mcp_enabled=True)
+    app, control = _controlled_server_app(tmp_path, monkeypatch, control)
+
+    async def check(config, scheduler) -> None:
+        assert scheduler is control.scheduler
+        control.events.append("model:tools")
+
+    monkeypatch.setattr("mimir.claude_code_route.check_tools_at_startup", check)
+    await _run_startup(app)
+    order = [e for e in control.events if e in {"mcp:start", "model:tools", "scheduler:start"}]
+    assert order == ["mcp:start", "model:tools", "scheduler:start"]
+    await _run_cleanup(app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", ["0.1.6", None])
+async def test_the_server_does_not_start_without_a_usable_claude_code_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str | None,
+) -> None:
+    from importlib import metadata
+
+    from mimir import claude_code_route
+
+    def version(name: str) -> str:
+        if found is None:
+            raise metadata.PackageNotFoundError(name)
+        return found
+
+    app, control = _controlled_server_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    monkeypatch.setattr(claude_code_route, "metadata", SimpleNamespace(
+        version=version, PackageNotFoundError=metadata.PackageNotFoundError))
+    with pytest.raises(ImportError, match=r"Install it with `pip install 'mimir-agent\[claude-code\]'`"):
+        await _run_startup(app)
+    assert "scheduler:start" not in control.events
+
+
+@pytest.mark.asyncio
+async def test_the_server_does_not_start_on_claude_code_with_an_old_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = pytest.importorskip("langchain_claude_code")
+    app, control = _controlled_server_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:sonnet")
+    monkeypatch.setattr(adapter.hand_back, "version", lambda name: "1.23.0")
+    with pytest.raises(adapter.ClaudeCodeError, match=r"mcp 1\.23\.0 is too old .* install 2\.0 or newer"):
+        await _run_startup(app)
+    assert "scheduler:start" not in control.events
+
+
+@pytest.mark.asyncio
 async def test_bridge_attempt_is_disconnected_on_startup_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3929,6 +3984,17 @@ class TestHandleEvent:
             "nested": [{}],
             HTTP_EVENT_INGRESS_EXTRA_KEY: HTTP_EVENT_INGRESS_EXTRA_VALUE,
         }
+
+    @pytest.mark.asyncio
+    async def test_event_ignores_a_client_asserted_priority(self) -> None:
+        app, stub = _event_app_authed(SimpleNamespace(canonical="admin", display_name=None), is_admin=True)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/event", json={
+                "channel_id": "c", "trigger": "poller", "autonomous_priority": "high",
+                "extra": {"autonomous_priority": "high"},
+            })
+        assert resp.status == 200
+        assert stub.enqueue.call_args.args[0].autonomous_priority is None
 
     async def test_event_strips_client_asserted_saga_session_id(self) -> None:
         from mimir.http_ingress import (

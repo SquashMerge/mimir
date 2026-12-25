@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 from contextlib import redirect_stdout
+import functools
 import io
 import hashlib
 import json
@@ -32,6 +34,7 @@ SHA = "a" * 40
 VERSION = "1.0.0rc2"
 REAL_SECRET = installer._secret
 REAL_FIELD = installer._field
+REAL_PROVISION_SAGA = installer._provision_saga
 
 
 OLD_WORKSPACE_INIT = (
@@ -157,17 +160,40 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
     provision = expected["provision.py"]["text"]
     provision = provision.replace(
         "from mimir_cultivate.setup import _provision_saga, _provision_worklink\n",
-        "from mimir_cultivate.setup import _provision_saga, _provision_worklink, rust_focused_test_suites\n")
+        "from mimir_cultivate.setup import _provision_saga, _provision_worklink, _saga_settings, "
+        "rust_focused_test_suites\n").replace("import subprocess\n", "import subprocess\nimport tomllib\n")
     anchor = "old = next((r for r in rows if r.get('slug') == m['slug']), None)\n"
     assert provision.count(anchor) == 1
     provision = provision.replace(anchor, anchor + (
         "if m.get('toolchain') == 'rust' and (old is None or 'test_suites' not in old):\n"
         "    entry['test_suites'] = rust_focused_test_suites(\n"
         "        sccache=m.get('sccache', True), sccache_cache_size=m.get('sccache_cache_size', '20G'))\n"))
+    # A failed provisioning leaves saga.toml as the restarted agent needs it.
+    # Every refusal now comes before the first change to saga.toml, skills or identities.
+    def cut(start, end):
+        nonlocal provision
+        part = provision[provision.index(start):provision.index(end)]
+        provision = provision.replace(part, "")
+        return part
+    cut("changed = _provision_saga(", "repo = Path('/workspace')")
+    owner = cut("identities = home / 'state'", "if person is None:\n    add_identity_alias(")
+    symlink = cut("key_file = home", "if key_file.exists() and not m['rotate']:")
+    kept = cut("if key_file.exists() and not m['rotate']:", "    from mimir.identities_populator import _default_web_key")
+    provision = provision.replace("    from mimir.identities_populator import _default_web_key",
+                                  "if new_key:\n    from mimir.identities_populator import _default_web_key")
+    refusals = owner + symlink + "new_key = m['rotate'] or not key_file.exists()\n" + kept.replace(
+        "if key_file.exists() and not m['rotate']:", "if not new_key:").removesuffix("else:\n")
+    saga = installer._PROVISION[installer._PROVISION.index("# Up to here the previous agent"):]
+    saga = saga[:saga.index("for skill, state in skills:")]
+    anchor = "for skill, state in skills:\n    if state == 'not installed':"
+    assert provision.count(anchor) == 1
+    provision = provision.replace(anchor, refusals + saga + anchor)
     provision = provision.replace(
         "optional = {'worklink_base', 'review_tests', 'auto_review', 'worklink_gate', 'quick_gate_command'}",
         "optional = {'worklink_base', 'review_tests', 'auto_review', 'worklink_gate', 'quick_gate_command', 'test_suites'}")
     expected["provision.py"]["text"] = provision
+    expected["manifest.json"]["text"] = expected["manifest.json"]["text"].replace(
+        '"previous_saga_model_spec": null', '"saga_model_history": []')
     manifest = json.loads(expected["manifest.json"]["text"])
     # Match the new field's insertion position without relaxing the byte oracle.
     pairs = list(manifest.items())
@@ -256,16 +282,13 @@ def test_claude_token_private_file_required(tmp_path):
         installer._claude_token(argparse.Namespace(claude_token_file=str(path)))
 
 
-@pytest.mark.parametrize("existing,requested", [
-    ("opencode", "claude-code:sonnet"), ("claude_code", "openai:model"),
-])
+@pytest.mark.parametrize("requested", ["openai:model", "codex-plus:model"])
 @pytest.mark.parametrize("source", ["flag", "env"])
-def test_route_switch_refused_before_secrets_license_or_effects(tmp_path, monkeypatch, existing, requested, source):
+def test_claude_builders_refuse_another_provider_before_secrets_license_or_effects(
+        tmp_path, monkeypatch, requested, source):
     deploy = tmp_path / "deployment"
     deploy.mkdir()
-    manifest = {"mimir_install_mode": "pypi"}
-    if existing == "claude_code":
-        manifest["worklink_toolchain"] = installer._worklink_toolchain()
+    manifest = {"mimir_install_mode": "pypi", "worklink_toolchain": installer._worklink_toolchain()}
     (deploy / "manifest.json").write_text(json.dumps(manifest))
     before = (deploy / "manifest.json").read_bytes()
     for name in ("_license_gate", "_secret", "resolve_release", "_env"):
@@ -283,18 +306,14 @@ def test_route_switch_refused_before_secrets_license_or_effects(tmp_path, monkey
     assert (deploy / "manifest.json").read_bytes() == before
 
 
-@pytest.mark.parametrize("existing,requested", [
-    ("opencode", "claude-code:sonnet"), ("claude_code", "openai:model"),
-])
-def test_interactive_route_switch_refused_before_license_receipt(tmp_path, monkeypatch, existing, requested):
+@pytest.mark.parametrize("requested", ["openai:model", "codex-plus:model"])
+def test_interactive_claude_builders_refuse_another_provider_before_license_receipt(tmp_path, monkeypatch, requested):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MIMIR_CULTIVATE_DEPLOY", raising=False)
     monkeypatch.setattr(installer.sys.stdin, "isatty", lambda: True)
     deploy = tmp_path / "selected"
     deploy.mkdir()
-    manifest = {"mimir_install_mode": "pypi"}
-    if existing == "claude_code":
-        manifest["worklink_toolchain"] = installer._worklink_toolchain()
+    manifest = {"mimir_install_mode": "pypi", "worklink_toolchain": installer._worklink_toolchain()}
     (deploy / "manifest.json").write_text(json.dumps(manifest))
     prompts = []
 
@@ -394,6 +413,314 @@ def test_claude_setup_selects_subscription_toolchain_and_no_daemon(
             assert secret not in file.read_text(errors="replace")
     output = capsys.readouterr()
     assert secret not in output.out + output.err + caplog.text + repr(calls)
+
+
+@pytest.fixture
+def codex_deployment(setup_environment, tmp_path, monkeypatch):
+    """A running deployment with OpenCode builders on the agent's Codex login."""
+    deploy, args, state, calls, invoke = setup_environment
+    args.model_spec = "codex-plus:gpt-builders"
+    args.saga_model_spec = "codex-plus:gpt-5.6-luna:low"
+    args.embedding = "local"
+    args.no_start = True
+    invoke()
+    _fixture_codex_login(deploy)
+    args.no_start = False
+    invoke()
+    path = tmp_path / "oauth"
+    path.write_text("-".join(("runtime", "subscription", "oauth")))
+    path.chmod(0o600)
+    monkeypatch.setattr(installer, "_secret", lambda a, name, *rest, **kw:
+                        REAL_SECRET(a, name, *rest, **kw) if name == "claude_token" else "secret")
+
+    def context(destination, **kwargs):
+        # Only builders on Claude Code change the image's service files.
+        assert "worklink_host" not in kwargs
+        script = destination / "plugins/cultivate/mimir_cultivate/docker/base.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text(state.get("base_script") or
+                          (Path(installer.__file__).parent / "docker/base.sh").read_text())
+    monkeypatch.setattr("mimir.plugin_dockerfile.build_pypi_context", context)
+    calls.clear()
+
+    def switch(model, *, token=None, saga="codex-plus:gpt-5.6-luna:low", version=None):
+        args.model_spec, args.saga_model_spec, args.claude_token_file = model, saga, token
+        args.mimir_version = version
+        invoke()
+
+    return deploy, path, calls, switch
+
+
+def _generated(deploy):
+    return {p.relative_to(deploy).as_posix(): p.read_text() for p in deploy.rglob("*") if p.is_file()}
+
+
+def _env_file(deploy):
+    return dict(line.split("=", 1) for line in (deploy / "compose.env").read_text().splitlines())
+
+
+def _runtime_env(deploy):
+    """What the container sees: compose.env, overridden by the Compose environment."""
+    agent = yaml.safe_load((deploy / "compose.yml").read_text())["services"]["agent"]
+    return {**_env_file(deploy), **agent["environment"]}
+
+
+@pytest.mark.parametrize("saga", ["codex-plus:gpt-5.6-luna:low", "claude-code:sonnet:low"])
+def test_opencode_deployment_switches_its_agent_to_claude_and_back(codex_deployment, capsys, saga):
+    from mimir_cultivate.opencode import resolve_daemon_model
+
+    deploy, token, calls, switch = codex_deployment
+    before = _generated(deploy)
+    builders = {"providerID": "openai", "id": "gpt-builders"}
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+    capsys.readouterr()
+
+    switch("claude-code:sonnet", token=str(token), saga=saga)
+    claude = _generated(deploy)
+    output = capsys.readouterr().out
+    assert "Worklink builders keep the model codex-plus:gpt-builders\n" in output
+    # The builders keep their host, daemon, login, model and files.
+    for name in ("provision.py", "build_context.py", "compose.provision.yml", "codex/auth.json", "owner-web-key"):
+        assert claude[name] == before[name], name
+    compose, old_compose = (yaml.safe_load(files["compose.yml"]) for files in (claude, before))
+    assert compose["volumes"] == old_compose["volumes"]
+    assert compose["services"]["agent"]["volumes"] == old_compose["services"]["agent"]["volumes"]
+    environment = compose["services"]["agent"]["environment"]
+    assert environment == {**old_compose["services"]["agent"]["environment"], "MIMIR_ENABLE_CLAUDE_CODE": "1",
+                           "MIMIR_WORKLINK_MODEL_SPEC": "codex-plus:gpt-builders"}
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+    probes = [argv[-1] for argv in calls]
+    assert installer._CODEX_LOGIN_PROBE in probes and installer._OPENCODE_DAEMON_PROBE in probes
+    # The agent gets its token, its CLI and its adapter.
+    assert _env_file(deploy) == {**dict(line.split("=", 1) for line in before["compose.env"].splitlines()),
+                                 "MIMIR_MODEL_SPEC": "claude-code:sonnet",
+                                 "CLAUDE_CODE_OAUTH_TOKEN": token.read_text()}
+    build = claude["build.sh"]
+    assert "MIMIR_ENABLE_OPENCODE=1" in build and "MIMIR_ENABLE_CLAUDE_CODE=1" in build
+    assert "MIMIR_WORKLINK_HOST" not in build
+    assert "MIMIR_EXTRAS=claude-code,codex-plus,local-embeddings,mcp" in build
+    # Neither variant can pick up the other one's image.
+    old_manifest, manifest = json.loads(before["manifest.json"]), json.loads(claude["manifest.json"])
+    assert "worklink_toolchain" not in manifest
+    assert manifest["agent_toolchain"] == installer._agent_toolchain()
+    assert manifest["layer_tag"] != old_manifest["layer_tag"]
+    assert compose["services"]["agent"]["image"] == manifest["layer_tag"]
+    root_tags = [argv[argv.index("-t") + 1] for argv in calls if argv[:2] == ["docker", "build"]]
+    assert not any(tag in before["build.sh"] for tag in root_tags)
+    assert "Previous agent image retained: " + old_manifest["layer_tag"] in output
+    assert "rerun setup with the previous --model-spec" in output
+    assert "Rollback (from" not in output and "Upgrading" not in output
+
+    # Later runs need no token and keep the builders' model.
+    switch("claude-code:opus", saga=saga)
+    assert _env_file(deploy)["CLAUDE_CODE_OAUTH_TOKEN"] == token.read_text()
+    assert _env_file(deploy)["MIMIR_MODEL_SPEC"] == "claude-code:opus"
+    assert resolve_daemon_model(_runtime_env(deploy)) == builders
+
+    capsys.readouterr()
+    switch("codex-plus:gpt-builders")
+    output = capsys.readouterr().out
+    assert "rerun setup with the previous --model-spec" in output and "Rollback (from" not in output
+    after = _generated(deploy)
+    manifests = [json.loads(files.pop("manifest.json")) for files in (before, after)]
+    for manifest in manifests:
+        manifest.pop("saga_model_history")
+    assert manifests[0] == manifests[1]
+    assert after == before
+    # The builders follow the agent's model again.
+    switch("codex-plus:gpt-newer")
+    assert resolve_daemon_model(_runtime_env(deploy)) == {"providerID": "openai", "id": "gpt-newer"}
+
+
+def test_claude_agent_upgrade_keeps_the_image_rollback(codex_deployment, monkeypatch, capsys):
+    deploy, token, calls, switch = codex_deployment
+    switch("claude-code:sonnet", token=str(token))
+    old = json.loads((deploy / "manifest.json").read_text())
+    capsys.readouterr()
+    # A newer setup pins another CLI; the old image is known by its own pin.
+    monkeypatch.setattr(installer, "_CLAUDE_CLI", {"@anthropic-ai/claude-code": "9.9.9"})
+    switch("claude-code:sonnet", version="1.0.1")
+    output = capsys.readouterr().out
+    assert f"Upgrading {VERSION} -> 1.0.1" in output
+    assert "Rollback (from" in output and "image: " + old["layer_tag"] in output
+    assert "previous --model-spec" not in output
+    assert json.loads((deploy / "manifest.json").read_text())["agent_toolchain"] == installer._agent_toolchain()
+
+
+@pytest.mark.parametrize("line", ["codex-plus:gpt-pinned", " 'codex-plus:gpt-pinned' ", '"codex-plus:gpt-pinned#high"',
+                                  "codex-plus:gpt-pinned#high  # note", "'codex-plus:gpt-pinned' # it's \"quoted\""])
+def test_operator_builder_model_survives_the_switch_and_the_return(codex_deployment, line, capsys):
+    deploy, token, calls, switch = codex_deployment
+    with (deploy / "compose.env").open("a") as output:
+        output.write("MIMIR_WORKLINK_MODEL_SPEC=" + line + "\n")
+    switch("claude-code:sonnet", token=str(token))
+    assert _env_file(deploy)["MIMIR_WORKLINK_MODEL_SPEC"] == line
+    assert "Worklink builders keep the model codex-plus:gpt-pinned" in capsys.readouterr().out
+    # One place to edit it: Compose must not override the operator's line.
+    assert "MIMIR_WORKLINK_MODEL_SPEC" not in (deploy / "compose.yml").read_text()
+    switch("codex-plus:gpt-newer")
+    assert _env_file(deploy)["MIMIR_WORKLINK_MODEL_SPEC"] == line
+
+
+@pytest.mark.parametrize("agent", ["'codex-plus:gpt-builders'", ' "codex-plus:gpt-builders"'])
+@pytest.mark.parametrize("pin", [None, "", '""', "  "])
+def test_builders_follow_a_quoted_agent_model_and_ignore_an_empty_pin(codex_deployment, agent, pin):
+    deploy, token, calls, switch = codex_deployment
+    path = deploy / "compose.env"
+    path.write_text(path.read_text().replace("MIMIR_MODEL_SPEC=codex-plus:gpt-builders", "MIMIR_MODEL_SPEC=" + agent)
+                    + ("" if pin is None else f"MIMIR_WORKLINK_MODEL_SPEC={pin}\n"))
+    switch("claude-code:sonnet", token=str(token))
+    assert _runtime_env(deploy)["MIMIR_WORKLINK_MODEL_SPEC"] == "codex-plus:gpt-builders"
+
+
+def test_a_pinned_builder_model_answers_for_a_missing_agent_model(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    path = deploy / "compose.env"
+    path.write_text(path.read_text().replace("MIMIR_MODEL_SPEC=codex-plus:gpt-builders\n",
+                                             "MIMIR_WORKLINK_MODEL_SPEC=codex-plus:gpt-pinned\n"))
+    switch("claude-code:sonnet", token=str(token))
+    assert _env_file(deploy)["MIMIR_MODEL_SPEC"] == "claude-code:sonnet"
+
+
+_UNSUPPORTED_BUILDERS = ["openai:gpt-x", "anthropic:claude-x", "claude-code:opus", "gpt-5.6-sol", "codex-plus:",
+                         '" codex-plus:gpt-x"', "codex-plus:gpt-x/y", '"codex-plus:gpt-x # y"', '"   "', '"',
+                         "'codex-plus:gpt-x\""]
+
+
+@pytest.mark.parametrize("source,value", [
+    *(("pin", value) for value in _UNSUPPORTED_BUILDERS),
+    *(("manifest", value) for value in ("openai:gpt-x", "claude-code:opus", "gpt-5.6-sol", 5)),
+    *(("agent", value) for value in [*_UNSUPPORTED_BUILDERS, "", '""', None]),
+    # The builders could stay on Codex, but the agent's API key would be lost.
+    ("api agent", "openai:gpt-x"), ("api agent", '"anthropic:claude-x"'),
+])
+@pytest.mark.parametrize("force", [False, True])
+def test_switch_refuses_builders_without_a_codex_model_before_any_change(
+        codex_deployment, setup_environment, monkeypatch, source, value, force):
+    deploy, token, calls, switch = codex_deployment
+    setup_environment[1].force = force
+    path = deploy / "compose.env"
+    settings = path.read_text() + "OPENAI_API_KEY=provider-key\n"
+    if source in {"agent", "api agent"}:
+        agent = "" if value is None else f"MIMIR_MODEL_SPEC={value}\n"
+        settings = settings.replace("MIMIR_MODEL_SPEC=codex-plus:gpt-builders\n", agent)
+    if source == "pin":
+        settings += f"MIMIR_WORKLINK_MODEL_SPEC={value}\n"
+    if source == "api agent":
+        settings += "MIMIR_WORKLINK_MODEL_SPEC=codex-plus:gpt-pinned\n"
+    path.write_text(settings)
+    if source == "manifest":
+        manifest = json.loads((deploy / "manifest.json").read_text())
+        (deploy / "manifest.json").write_text(json.dumps({**manifest, "worklink_model_spec": value}))
+    before = _generated(deploy)
+    # The license step keeps a receipt, so it must come later.
+    monkeypatch.setattr(installer, "_license_gate", lambda args: pytest.fail("too late"))
+    with pytest.raises(installer.SetupError, match="^Nothing was changed.*codex-plus") as refusal:
+        switch("claude-code:sonnet", token=str(token))
+    assert _generated(deploy) == before and not calls
+    # A builder model of its own does not help an agent that has an API key.
+    if source != "agent":
+        assert ("set MIMIR_WORKLINK_MODEL_SPEC=" in str(refusal.value)) is (source != "api agent")
+
+
+def test_a_later_builder_pin_is_checked_before_the_saved_model(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    switch("claude-code:sonnet", token=str(token))
+    with (deploy / "compose.env").open("a") as output:
+        output.write("MIMIR_WORKLINK_MODEL_SPEC=openai:gpt-x\n")
+    with pytest.raises(installer.SetupError, match="^Nothing was changed.*builders' model is 'openai:gpt-x'"):
+        switch("claude-code:sonnet", token=str(token))
+
+
+def test_switch_refuses_a_release_that_cannot_build_it_before_any_change(codex_deployment, setup_environment):
+    deploy, token, calls, switch = codex_deployment
+    state = setup_environment[2]
+    script = (Path(installer.__file__).parent / "docker/base.sh").read_text()
+    state["base_script"] = script.replace("opencode:1:1|", "")
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="^The deployment was not changed.*pass --mimir-version"):
+        switch("claude-code:sonnet", token=str(token))
+    assert _generated(deploy) == before and state["running"]
+    assert not any(argv[:2] == ["docker", "build"] for argv in calls)
+    # The same release still serves the deployment as it is.
+    switch("codex-plus:gpt-builders")
+
+
+def test_switch_without_a_codex_login_leaves_the_old_agent_running(codex_deployment, setup_environment):
+    deploy, token, calls, switch = codex_deployment
+    (deploy / "codex/auth.json").unlink()
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="Codex subscription login missing"):
+        switch("claude-code:sonnet", token=str(token))
+    assert _generated(deploy) == before and setup_environment[2]["running"]
+    # Neither the agent nor its home was touched, so both ways stay open.
+    assert not any(argv[-2:] == ["stop", "agent"] or "compose.provision.yml" in argv for argv in calls)
+
+
+def test_switch_refuses_an_effort_that_claude_does_not_know(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    path = deploy / "compose.env"
+    settings = path.read_text()
+    path.write_text(settings + "MIMIR_MODEL_REASONING_EFFORT=xhigh\n")
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="'xhigh' is not valid.*MIMIR_WORKLINK_REASONING_EFFORT"):
+        switch("claude-code:sonnet", token=str(token))
+    assert _generated(deploy) == before and not calls
+    # A Codex agent may have it.
+    switch("codex-plus:gpt-builders")
+    # "none" means no level to the agent, whatever its provider.
+    path.write_text(settings + "MIMIR_MODEL_REASONING_EFFORT=none\nMIMIR_WORKLINK_REASONING_EFFORT=xhigh\n")
+    switch("claude-code:sonnet", token=str(token))
+    assert _runtime_env(deploy)["MIMIR_WORKLINK_REASONING_EFFORT"] == "xhigh"
+
+
+@pytest.mark.parametrize("value,accepted", [('"high"', True), (" 'none' ", True), ("high # c", True), ("high#c", False), ('"high"#c', True), ('"high # c"', False), ('"xhigh"', False), ('"highs', False)])
+def test_switch_reads_a_quoted_effort_as_compose_does(codex_deployment, value, accepted):
+    deploy, token, calls, switch = codex_deployment
+    with (deploy / "compose.env").open("a") as output:
+        output.write(f"MIMIR_MODEL_REASONING_EFFORT={value}\n")
+    with contextlib.nullcontext() if accepted else pytest.raises(installer.SetupError, match="is not valid"):
+        switch("claude-code:sonnet", token=str(token))
+
+
+def test_claude_builders_are_not_asked_about_the_shared_effort(setup_environment, tmp_path, monkeypatch):
+    deploy, args, state, calls, invoke = setup_environment
+    monkeypatch.setattr(installer, "_claude_token", lambda *a, **kw: "token")
+    args.model_spec, args.saga_model_spec, args.embedding = "claude-code:sonnet", "claude-code:sonnet:low", "local"
+    invoke()
+    with (deploy / "compose.env").open("a") as output:
+        output.write("MIMIR_MODEL_REASONING_EFFORT=xhigh\n")
+    invoke()
+
+
+def test_codex_agent_keeps_an_operator_claude_token(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    with (deploy / "compose.env").open("a") as output:
+        output.write("CLAUDE_CODE_OAUTH_TOKEN=operator-value\n")
+    before = _generated(deploy)
+    switch("codex-plus:gpt-builders")
+    after = _generated(deploy)
+    assert after == before
+    # Once a Claude agent has used it, moving back removes it like one that setup asked for.
+    switch("claude-code:sonnet")
+    assert _env_file(deploy)["CLAUDE_CODE_OAUTH_TOKEN"] == "operator-value"
+    switch("codex-plus:gpt-builders")
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in _env_file(deploy)
+
+
+def test_claude_saga_still_needs_a_claude_agent(codex_deployment):
+    deploy, token, calls, switch = codex_deployment
+    with pytest.raises(installer.SetupError, match="Claude Saga requires a claude-code"):
+        switch("codex-plus:gpt-builders", saga="claude-code:sonnet:low")
+
+
+def test_image_identity_tells_the_claude_variants_apart():
+    wheels = {name: {"filename": name.replace("-", "_") + "-1.0.0-py3-none-any.whl", "sha256": "a" * 64}
+              for name in ("mimir-agent", "mimir-cultivate")}
+    identities = [installer._image_identity("1.0.0", wheels, claude_toolchain=toolchain)
+                  for toolchain in (None, installer._agent_toolchain(), installer._worklink_toolchain())]
+    assert identities[0] == "1-0-0-" + "a" * 16 + "-" + "a" * 16
+    assert len(set(identities)) == 3
 
 
 def test_claude_saga_default_uses_official_adapter():
@@ -1335,6 +1662,8 @@ def setup_environment(tmp_path, monkeypatch):
     def run(argv, *, cwd):
         assert cwd == deploy
         calls.append(argv)
+        if 'fail' in state:
+            state['fail'](argv)
         if argv[:2] == ['docker', 'run']:
             return json.dumps(state.get('project_tools_probe', {'ok': True}))
         if argv[:2] == ['docker', 'build'] and 'Dockerfile.toolchain' in argv:
@@ -1364,6 +1693,8 @@ def setup_environment(tmp_path, monkeypatch):
         if 'compose.provision.yml' in argv:
             if state.get('provision_failure'):
                 raise installer.SetupError(state['provision_failure'])
+            if 'provision' in state:
+                return state['provision']()
             return state.get('provision_output', 'SETUP_CHANGED=0')
         return ''
 
@@ -4429,14 +4760,31 @@ def test_existing_env_never_overwrites_operator_secrets(tmp_path):
     assert (tmp_path / "compose.env").read_bytes() == before
 
 
+def _provision_env(monkeypatch, tmp_path):
+    """The program sets both itself; this also puts them back after the test."""
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "user/.cache"))
+
+
+def _provision_script(program, manifest, home):
+    """The provisioning program, with its container paths moved into the test's directory."""
+    workspace = home.parent
+    return (program
+            .replace('/opt/cultivate-manifest.json', str(manifest))
+            .replace("'/home/mimir'", repr(str(workspace / 'user')))
+            .replace("'/home/mimir/.cache'", repr(str(workspace / 'user/.cache')))
+            .replace('/home/mimir/agent', str(home))
+            .replace("Path('/workspace')", 'Path(' + repr(str(workspace)) + ')')
+            .replace("Path('/workspace/worklink/base')", 'Path(' + repr(str(workspace / 'worklink/base')) + ')'))
+
+
 @pytest.fixture
 def provisioned_skills(tmp_path, monkeypatch):
     """Execute the actual one-shot provision program with a seeded home and fake Git."""
     from mimir.plugins import skills
 
     monkeypatch.setenv('MIMIR_PLUGINS', 'cultivate')
-    monkeypatch.setenv('HOME', '/home/mimir')
-    monkeypatch.setenv('XDG_CACHE_HOME', '/home/mimir/.cache')
+    _provision_env(monkeypatch, tmp_path)
     home = tmp_path / 'home'
     (home / 'state').mkdir(parents=True)
     repo = tmp_path / 'repo'
@@ -4448,11 +4796,7 @@ def provisioned_skills(tmp_path, monkeypatch):
         'review_tests': 'targeted', 'auto_review': 'requested-only', 'rotate': False,
         'saga_model_spec': 'openai:model', 'embedding': 'local', 'reembed': False,
     }))
-    script = (installer._PROVISION
-              .replace('/opt/cultivate-manifest.json', str(manifest))
-              .replace('/home/mimir/agent', str(home))
-              .replace("Path('/workspace')", 'Path(' + repr(str(tmp_path)) + ')')
-              .replace("Path('/workspace/worklink/base')", 'Path(' + repr(str(tmp_path / 'worklink/base')) + ')'))
+    script = _provision_script(installer._PROVISION, manifest, home)
     monkeypatch.setattr(installer, '_provision_saga', lambda *a, **kw: False)
     monkeypatch.setattr(installer, '_provision_worklink', lambda *a, **kw: False)
 
@@ -4469,6 +4813,270 @@ def provisioned_skills(tmp_path, monkeypatch):
         exec(compile(script, 'provision.py', 'exec'), {'__name__': '__main__'})
 
     return home, manifest, defaults, run
+
+
+OLD_SAGA, NEW_SAGA, THIRD_SAGA = "codex-plus:gpt-5.6-luna:low", "claude-code:sonnet:low", "codex-plus:gpt-other:low"
+
+
+@pytest.fixture
+def provisioned_deployment(codex_deployment, setup_environment, provisioned_skills, monkeypatch):
+    """The real setup and the provisioning program that it writes, on one agent home."""
+    deploy, token, calls, switch = codex_deployment
+    args, state = setup_environment[1:3]
+    home = provisioned_skills[0]
+    git = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: git(argv, **kw) if argv[0] == "git" else (
+        kw["stdout"].write(b"owner-key\n"), subprocess.CompletedProcess(argv, 0))[1])
+    monkeypatch.setattr(installer, "_provision_saga", functools.partial(
+        REAL_PROVISION_SAGA, prefetch=lambda: None, repair=lambda *a, **kw: {}))
+    state["provision_errors"] = []
+
+    def provision():
+        program = _provision_script((deploy / "provision.py").read_text(), deploy / "manifest.json", home)
+        output = io.StringIO()
+        try:
+            with redirect_stdout(output):
+                exec(compile(program, "provision.py", "exec"), {"__name__": "__main__"})
+        except Exception as exc:  # As `_run` reports it; Ctrl-C passes through.
+            state["provision_errors"].append(str(exc))
+            raise installer._CommandFailed("docker failed", str(exc)) from None
+        state["program_output"] = output.getvalue()
+        return output.getvalue()
+
+    state["provision"] = provision
+
+    def run(saga):
+        agent = "claude-code:sonnet" if saga == NEW_SAGA else "codex-plus:gpt-builders"
+        switch(agent, token=str(token) if saga == NEW_SAGA else None, saga=saga)
+
+    run(OLD_SAGA)
+    return deploy, home, args, state, run
+
+
+def _make_unrecorded(deploy, home, **models):
+    """As a setup without the list of models left it."""
+    (home / ".mimir/saga-setup-models").unlink()
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    del manifest["saga_model_history"]
+    (deploy / "manifest.json").write_text(json.dumps({**manifest, "previous_saga_model_spec": None, **models}))
+
+
+def _edit_saga_model(path):
+    edited = re.sub(r'(?m)^model = "(gpt-5.6-luna|gpt-other|sonnet)"$', 'model = "gpt-mine"', path.read_text())
+    assert edited != path.read_text()
+    path.write_text(edited)
+    return edited
+
+
+@contextlib.contextmanager
+def _failing(state, monkeypatch, step, error):
+    """Let every run fail or be interrupted before, in or after provisioning."""
+    def fail(argv):
+        if step == "login" and argv[-1] == installer._CODEX_LOGIN_PROBE or step == "up" and argv[-3:-1] == ["up", "-d"]:
+            raise error("deliberate")
+
+    def refuse(*args, **kwargs):
+        raise (RuntimeError if error is installer.SetupError else error)("deliberate")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(state, "fail", fail)
+        if step == "provision":
+            patch.setattr(installer, "_provision_worklink", refuse)
+        elif step == "saga":
+            saga = installer._provision_saga
+            patch.setattr(installer, "_provision_saga", lambda *a, **kw: (saga(*a, **kw), refuse()))
+        yield
+
+
+_FAILED_RUNS = pytest.mark.parametrize("step,force,error", [
+    (step, force, error) for step in ("login", "provision", "saga", "up")
+    for force, error in ((False, installer.SetupError), (True, installer.SetupError), (False, KeyboardInterrupt))])
+
+
+@_FAILED_RUNS
+def test_setup_works_with_any_model_after_failed_runs(provisioned_deployment, monkeypatch, step, force, error):
+    deploy, home, args, state, run = provisioned_deployment
+    _make_unrecorded(deploy, home)
+    args.force = force
+    path = home / "saga.toml"
+    for retry in (OLD_SAGA, THIRD_SAGA, NEW_SAGA):
+        before = path.read_bytes()
+        with _failing(state, monkeypatch, step, error):
+            for saga in (NEW_SAGA, THIRD_SAGA):
+                with pytest.raises(error):
+                    run(saga)
+                # Until the first change, the old agent can restart with its own models.
+                assert step in {"saga", "up"} or path.read_bytes() == before
+        run(retry)
+        assert set(state["provision_errors"]) <= {"deliberate"}
+        assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(retry, "local")["llm"]
+
+
+@_FAILED_RUNS
+def test_failed_runs_do_not_hide_an_operator_saga_edit(provisioned_deployment, monkeypatch, step, force, error):
+    deploy, home, args, state, run = provisioned_deployment
+    _make_unrecorded(deploy, home)
+    args.force = force
+    path = home / "saga.toml"
+    with _failing(state, monkeypatch, step, error), pytest.raises(error):
+        run(NEW_SAGA)
+    edited = _edit_saga_model(path)
+    for saga in (OLD_SAGA, THIRD_SAGA):
+        with pytest.raises(installer.SetupError):
+            run(saga)
+        assert "[llm] conflicts" in state["provision_errors"][-1] and path.read_text() == edited
+
+
+def test_saga_model_of_an_older_setup_in_between_is_not_an_operator_edit(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    record = (home / ".mimir/saga-setup-models").read_text()
+    run(THIRD_SAGA)
+    _make_unrecorded(deploy, home)
+    (home / ".mimir/saga-setup-models").write_text(record)
+    run(NEW_SAGA)
+    assert tomllib.loads((home / "saga.toml").read_text())["llm"]["provider"] == "claude_code"
+
+
+def test_program_reports_changes_before_and_in_the_saga_step(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    run(OLD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=0\n"
+    run(THIRD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=1\n"
+    inventory = yaml.safe_load((home / "repositories.yaml").read_text())
+    inventory["allowed_roots"].pop()
+    (home / "repositories.yaml").write_text(yaml.safe_dump(inventory, sort_keys=False))
+    run(THIRD_SAGA)
+    assert state["program_output"] == "SETUP_CHANGED=1\n"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("retry", [OLD_SAGA, NEW_SAGA, THIRD_SAGA])
+def test_manifest_of_a_failed_older_setup_names_both_saga_models(provisioned_deployment, retry, edited):
+    deploy, home, args, state, run = provisioned_deployment
+    path = home / "saga.toml"
+    # With --force, before its Saga step: the manifest is new and saga.toml is not.
+    _make_unrecorded(deploy, home, saga_model_spec=THIRD_SAGA, previous_saga_model_spec=OLD_SAGA)
+    if edited:
+        before = _edit_saga_model(path)
+        with pytest.raises(installer.SetupError):
+            run(retry)
+        assert "[llm] conflicts" in state["provision_errors"][-1] and path.read_text() == before
+    else:
+        run(retry)
+        assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(retry, "local")["llm"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("saga_model_history", None), ("saga_model_history", 5), ("saga_model_history", OLD_SAGA),
+    ("saga_model_history", [OLD_SAGA, 5]), ("saga_model_history", [None]), ("saga_model_spec", {"model": OLD_SAGA})])
+def test_invalid_saga_models_in_the_manifest_are_refused(codex_deployment, field, value):
+    deploy, token, calls, switch = codex_deployment
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    (deploy / "manifest.json").write_text(json.dumps({**manifest, field: value}))
+    before = _generated(deploy)
+    with pytest.raises(installer.SetupError, match="^Invalid Saga models in manifest.json"):
+        switch("codex-plus:gpt-builders")
+    assert _generated(deploy) == before and not calls
+
+
+def test_manifest_names_each_saga_model_once(provisioned_deployment):
+    deploy, *_, run = provisioned_deployment
+    for saga in (OLD_SAGA, OLD_SAGA, NEW_SAGA, NEW_SAGA, OLD_SAGA, THIRD_SAGA):
+        run(saga)
+    assert json.loads((deploy / "manifest.json").read_text())["saga_model_history"] == [OLD_SAGA, NEW_SAGA]
+
+
+@pytest.mark.parametrize("damage", [
+    b"codex-plus:gpt-5.6-luna:low\ncodex-pl", b"\ncodex-plus:gpt-5.6-luna:low", b"codex-plus:gpt-5.6-luna:low\n\0\0",
+    b"", b"codex-plus:gpt-5.6-luna:low\n\xff", None],
+    ids=["cut line", "blank line", "NUL", "empty", "not UTF-8", "unreadable"])
+def test_damaged_list_of_saga_models_is_ignored_and_repaired(provisioned_deployment, damage):
+    deploy, home, args, state, run = provisioned_deployment
+    path, record = home / "saga.toml", home / ".mimir/saga-setup-models"
+
+    def spoil():
+        if damage is None:
+            record.chmod(0)
+        else:
+            record.write_bytes(damage)
+
+    for saga in (OLD_SAGA, NEW_SAGA, THIRD_SAGA):
+        spoil()
+        run(saga)
+        assert tomllib.loads(path.read_text())["llm"] == installer._saga_settings(saga, "local")["llm"]
+        assert {OLD_SAGA, saga} <= set(record.read_text().splitlines()) <= {OLD_SAGA, NEW_SAGA, THIRD_SAGA}
+    edited = _edit_saga_model(path)
+    for saga in (OLD_SAGA, NEW_SAGA, THIRD_SAGA):
+        spoil()
+        with pytest.raises(installer.SetupError):
+            run(saga)
+        assert "[llm] conflicts" in state["provision_errors"][-1] and path.read_text() == edited
+
+
+def test_unchanged_list_of_saga_models_is_not_written_again(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    run(THIRD_SAGA)
+    before = (home / ".mimir/saga-setup-models").stat()
+    run(OLD_SAGA)
+    after = (home / ".mimir/saga-setup-models").stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+@pytest.mark.parametrize("reembed", [False, True])
+@pytest.mark.parametrize("failure", ["worklink", "skill", "roles", "key link", "key", "saga"])
+def test_refused_provisioning_changes_neither_saga_models_nor_skills(
+        provisioned_deployment, monkeypatch, failure, reembed):
+    deploy, home, args, state, run = provisioned_deployment
+    (home / ".mimir/saga.db").touch()
+    args.reembed, args.rotate_web_key = reembed, failure == "saga"
+    path, key, identities = home / "saga.toml", home / "owner-web-key", home / "state/identities.yaml"
+    shutil.rmtree(home / "skills/cultivate-review")
+    if failure == "worklink":
+        monkeypatch.setattr(installer, "_provision_worklink", lambda *a, **kw: exec("raise RuntimeError('deliberate')"))
+    elif failure == "skill":
+        (home / "skills/cultivate-github/SKILL.md").write_text("operator edit")
+    elif failure == "roles":
+        doc = yaml.safe_load(identities.read_text())
+        doc["people"][0]["access"]["roles"] = ["user"]
+        identities.write_text(yaml.safe_dump(doc))
+    elif failure == "key link":
+        key.rename(home / "kept-key")
+        key.symlink_to(home / "kept-key")
+    elif failure == "key":
+        key.write_text("another key\n")
+    else:
+        path.write_text(path.read_text().replace("gpt-5.6-luna", "gpt-mine"))
+    before = path.read_bytes(), key.read_bytes(), identities.read_bytes()
+    with pytest.raises(installer.SetupError):
+        run(NEW_SAGA)
+    assert re.search("deliberate|modified Cultivate skill|without admin|must not be a symlink|no longer matches"
+                     r"|\[llm\] conflicts", state["provision_errors"][-1])
+    assert (path.read_bytes(), key.read_bytes(), identities.read_bytes()) == before
+    assert not (home / "skills/cultivate-review").exists()
+
+
+def test_rotation_replaces_an_owner_key_that_no_longer_matches(provisioned_deployment):
+    from mimir.identities import hash_web_key
+
+    deploy, home, args, state, run = provisioned_deployment
+    key = home / "owner-web-key"
+    key.write_text("another key\n")
+    args.rotate_web_key = True
+    run(OLD_SAGA)
+    assert key.read_text() != "another key\n"
+    person = yaml.safe_load((home / "state/identities.yaml").read_text())["people"][0]
+    assert hash_web_key(key.read_text().strip()) in person["aliases"]
+
+
+def test_linked_saga_file_is_refused_without_reading_it(provisioned_deployment):
+    deploy, home, args, state, run = provisioned_deployment
+    (home / "saga.toml").unlink()
+    (home / "not-toml").write_text("= private")
+    (home / "saga.toml").symlink_to(home / "not-toml")
+    with pytest.raises(installer.SetupError):
+        run(NEW_SAGA)
+    assert state["provision_errors"] == ["saga.toml must be a regular file; reconcile it manually"]
 
 
 def test_provision_upgrades_recorded_poller_and_backs_up_tree(provisioned_skills, monkeypatch, capsys):
@@ -4713,8 +5321,7 @@ def test_provision_keeps_current_skill_and_installs_missing(provisioned_skills, 
 @pytest.mark.parametrize('review_tests', ['targeted', 'full', 'none'])
 @pytest.mark.parametrize('toolchain', ['rust', 'python'])
 def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monkeypatch, capsys, caplog, review_tests, toolchain):
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     home = tmp_path / "home"
     repo = tmp_path / "repo"
     state = home / "state"
@@ -4727,11 +5334,7 @@ def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monk
                                       "test": "npm run verify", "review_tests": review_tests, "auto_review": "requested-only", "rotate": False,
                                       "worklink_gate": "ci", "quick_gate_command": "npm run smoke",
                                       "saga_model_spec": "openai:gpt-5.4-nano", "embedding": "local", "reembed": False}))
-    script = (installer._PROVISION
-              .replace("/opt/cultivate-manifest.json", str(manifest))
-              .replace("/home/mimir/agent", str(home))
-              .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-              .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+    script = _provision_script(installer._PROVISION, manifest, home)
     import mimir.plugins.skills as skills
 
     monkeypatch.setattr(skills, "resolve_skill", lambda name, core_names: SimpleNamespace(dirname=name.split(":")[1]))
@@ -5687,7 +6290,7 @@ def test_saga_provisioning(tmp_path, spec, embedding, llm, provider, dim, key):
 
 
 def test_local_prefetch_and_agent_share_persistent_cache(tmp_path, monkeypatch):
-    """Execute the provision preamble with real Saga prefetch, without a model download."""
+    """Execute the provision preamble and its Saga step with real prefetch, without a model download."""
     from mimir.scaffold_docker import render_compose_yml
     from mimir.saga.embeddings import LocalProvider, REMOTE_CODE_REVISIONS
 
@@ -5734,7 +6337,9 @@ def test_local_prefetch_and_agent_share_persistent_cache(tmp_path, monkeypatch):
     monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     # Only the prefetch portion of the actual provision program is needed.
-    script = (installer._PROVISION.split("repo = Path('/workspace')", 1)[0]
+    saga = installer._PROVISION[installer._PROVISION.index("saga = home / 'saga.toml'"):]
+    script = ((installer._PROVISION.split("repo = Path('/workspace')", 1)[0]
+               + saga[:saga.index("for skill, state in skills:")])
               .replace("/opt/cultivate-manifest.json", str(manifest))
               .replace("/home/mimir", str(container_home)))
     exec(compile(script, "provision.py", "exec"), {"__name__": "__main__"})
@@ -5955,8 +6560,7 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
     from mimir.saga.embeddings import LocalProvider
 
     monkeypatch.setattr(LocalProvider, "_load_model", lambda self: None)
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     monkeypatch.setattr(installer, "_installed_license", lambda: (b"license", "1.0"))
     parser = argparse.ArgumentParser()
     installer.add_argparse(parser.add_subparsers(dest="command"))
@@ -6031,11 +6635,7 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
         if "compose.provision.yml" in argv:
             home.mkdir(exist_ok=True)
             manifest = deploy / "manifest.json"
-            script = ((deploy / "provision.py").read_text()
-                      .replace("/opt/cultivate-manifest.json", str(manifest))
-                      .replace("/home/mimir/agent", str(home))
-                      .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-                      .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+            script = _provision_script((deploy / "provision.py").read_text(), manifest, home)
             output = io.StringIO()
             with redirect_stdout(output):
                 try:
@@ -6083,8 +6683,7 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
     from mimir.saga.embeddings import LocalProvider
 
     monkeypatch.setattr(LocalProvider, "_load_model", lambda self: None)
-    monkeypatch.setenv("HOME", "/home/mimir")
-    monkeypatch.setenv("XDG_CACHE_HOME", "/home/mimir/.cache")
+    _provision_env(monkeypatch, tmp_path)
     monkeypatch.setattr(installer, "_installed_license", lambda: (b"license", "1.0"))
     monkeypatch.setenv("MIMIR_CULTIVATE_GITHUB_TOKEN", "fixture-token")
     monkeypatch.setenv("MIMIR_CULTIVATE_MODEL_KEY", "fixture-model-key")
@@ -6152,11 +6751,7 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
             return subprocess.CompletedProcess(argv, 0)
         if "compose.provision.yml" in argv:
             home.mkdir(exist_ok=True)
-            script = ((deploy / "provision.py").read_text()
-                      .replace("/opt/cultivate-manifest.json", str(deploy / "manifest.json"))
-                      .replace("/home/mimir/agent", str(home))
-                      .replace("Path('/workspace')", "Path(" + repr(str(tmp_path)) + ")")
-                      .replace("Path('/workspace/worklink/base')", "Path(" + repr(str(tmp_path / 'worklink/base')) + ")"))
+            script = _provision_script((deploy / "provision.py").read_text(), deploy / "manifest.json", home)
             output = io.StringIO()
             with redirect_stdout(output):
                 try:

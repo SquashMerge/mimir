@@ -80,7 +80,7 @@ failure mode and its runbook). Pick exactly one verb:
 ## Step 3 — Apply + rebuild the index
 
 After any autonomous **retire** deletions, rebuild the master index so
-the every-turn `memory/INDEX.md` desc list reflects the removals — call
+`memory/INDEX.md` and the prompt's view of it reflect the removals — call
 the `rebuild_index` tool (`scope="memory"`).
 
 ## Step 4 — Log + escalate

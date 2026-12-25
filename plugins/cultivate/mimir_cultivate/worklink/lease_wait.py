@@ -1,6 +1,6 @@
 """Controller-owned lease relay and bounded builder deadline credit.
 
-The worker may request a tier, never report a duration or a state transition.
+The worker may request a tier and class, never report a duration or a state transition.
 Only our installed helper, spawned with fixed argv and private pipes, can enter
 and leave the credited queue interval. Neither checkout code nor lease owner
 files (which are writable by participants) are trusted as timing evidence.
@@ -20,6 +20,7 @@ import time
 from typing import Literal, TYPE_CHECKING
 
 from mimir.heavy_run import helper_path
+from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_class
 
 SOCKET_ENV = "WORKLINK_LEASE_SOCKET"
 AUTH_ENV = "WORKLINK_LEASE_AUTH"
@@ -108,17 +109,19 @@ class LeaseRelay:
         self.tasks.add(task)
         try:
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            if (not isinstance(request, dict) or set(request) != {"auth", "tier"}
-                    or not isinstance(request["auth"], str)
+            if (not isinstance(request, dict) or request.keys() - {"auth", "tier", "exclusive_class"}
+                    or not isinstance(request.get("auth"), str)
                     or not hmac.compare_digest(request["auth"], self.token)
-                    or not isinstance(request["tier"], str)
+                    or not isinstance(request.get("tier"), str)
                     or request["tier"] not in {"medium", "large"}):
                 return
+            exclusive_class = (validate_exclusive_class(request["exclusive_class"])
+                               if "exclusive_class" in request else None)
             # Serialize this run's requests; do not double-credit overlapping waits.
             async with self.lock:
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
-                    await self._hold(request["tier"], writer, disconnected)
+                    await self._hold(request["tier"], exclusive_class, writer, disconnected)
                 finally:
                     disconnected.cancel()
                     await asyncio.gather(disconnected, return_exceptions=True)
@@ -131,8 +134,13 @@ class LeaseRelay:
             finally:
                 self.tasks.discard(task)
 
-    async def _hold(self, tier: str, writer: asyncio.StreamWriter, disconnected: asyncio.Task) -> None:
+    async def _hold(
+        self, tier: str, exclusive_class: str | None,
+        writer: asyncio.StreamWriter, disconnected: asyncio.Task,
+    ) -> None:
         env = {**self.environment, "MIMIR_HEAVY_TIER": tier, "MIMIR_HEAVY_REPORT_FD": "1"}
+        if exclusive_class is not None:
+            env[EXCLUSIVE_CLASS_ENV] = exclusive_class
         # Not worker argv, PATH, Python settings, or checkout helper code.
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",

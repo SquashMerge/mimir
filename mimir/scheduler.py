@@ -80,6 +80,7 @@ from .pollers import (
     PollerConfig,
     discover_pollers,
     forget_circuit_breakers_except,
+    github_pr_review_issuer,
     run_poller,
 )
 from .poller_budget import aggregate_poller_turn_usage
@@ -1039,6 +1040,8 @@ class Scheduler:
         cap = env_int_floor1("MIMIR_MAX_CONCURRENT_POLLERS", 8)  # 0 / negative → 1
         self._poller_semaphore = asyncio.Semaphore(cap)
         self._poller_concurrency_cap = cap
+        # Set at startup if the model route cannot offer the scoped PR tools.
+        self.hold_pr_reviews = False
         # Direct completion triggers share the timed path and serialize with it
         # per poller. Signals arriving during a triggered pass coalesce into one
         # pending follow-up instead of creating unbounded tasks.
@@ -1590,6 +1593,7 @@ class Scheduler:
         event = AgentEvent(
             trigger="scheduled_tick",
             channel_id=_scheduler_channel_id(job.name, job.channel_id),
+            autonomous_priority=job.priority,
             service_principal=service_principal,
             service_authority=authority,
             content=content,
@@ -2857,6 +2861,12 @@ class Scheduler:
                 "poller_fire_dropped",
                 poller=poller_name,
                 reason="poller_not_in_registry",
+            )
+            return
+        if self.hold_pr_reviews and github_pr_review_issuer(poller.resolved_authority()):
+            await log_event(
+                "poller_fire_suppressed", poller=poller_name,
+                reason="Claude Code cannot be offered every pull-request tool (see claude_code_tools_not_offered)",
             )
             return
 

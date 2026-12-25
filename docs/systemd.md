@@ -18,26 +18,25 @@ To detect whole-host outages, pair systemd with an external uptime check polling
 
 Templates live in [`deploy/systemd/`](../deploy/systemd/): `mimir.service` and `mimir-alert@.service`.
 
-> **Required template edit on modern systemd:** in `deploy/systemd/mimir.service`, move `StartLimitIntervalSec=60`, `StartLimitBurst=5`, and `OnFailure=mimir-alert@%n.service` from `[Service]` into `[Unit]` so systemd enforces the crash-loop cap and triggers failure notifications.
+The shipped `mimir.service` already sets `StartLimitIntervalSec=60`, `StartLimitBurst=5`, and `OnFailure=mimir-alert@%n.service` in `[Unit]`, where systemd enforces the crash-loop cap and triggers failure notifications.
 
 ### System-wide service (root)
 
-Edit `User=`, `MIMIR_HOME`, `ExecStart=`, and `EnvironmentFile=` in both copied units to match your host paths:
+Set `User=` in both copied units to the account that runs Mimir, and edit `MIMIR_HOME`, `ExecStart=`, and `EnvironmentFile=` where they appear to match your host paths:
 
 ```sh
 sudo cp deploy/systemd/mimir.service        /etc/systemd/system/
 sudo cp deploy/systemd/mimir-alert@.service /etc/systemd/system/
-# Edit paths, User=, and move StartLimit*/OnFailure= to [Unit], then:
+# Edit User= and the paths, then:
 sudo systemctl daemon-reload
 sudo systemctl enable --now mimir
 ```
 
 ### User-level service (no root)
 
-For `--user` units, make three edits to the copied files before enabling:
+For `--user` units, make two edits to the copied files before reloading the user manager:
 1. Remove `User=mimir` from **both** `mimir.service` and `mimir-alert@.service` (systemd rejects `User=` in user units).
 2. Change `WantedBy=multi-user.target` to `WantedBy=default.target` in `mimir.service`.
-3. Move `StartLimitIntervalSec=`, `StartLimitBurst=`, and `OnFailure=` to `[Unit]` in `mimir.service`.
 
 ```sh
 mkdir -p ~/.config/systemd/user

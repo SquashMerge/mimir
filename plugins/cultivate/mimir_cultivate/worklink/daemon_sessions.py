@@ -446,7 +446,7 @@ class SessionController:
                 # spawn, and owns timeout diagnostics and child cleanup.
                 environment.update(await start_service(
                     path, sid, policy=list(request.shell_allowlist), checkout=checkout,
-                    environment=environment, deadline_ms=deadline,
+                    environment=environment, deadline_ms=deadline, configured_steps=request.configured_job_steps,
                 ))
             await controller._bounded(client.set_environment(sid, environment))
         except DaemonClientError as exc:

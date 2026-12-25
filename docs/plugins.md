@@ -143,17 +143,17 @@ argv; use `--*-file` (mode 0600), `--*-stdin`, or `MIMIR_CULTIVATE_*`.
 **Claude subscription (`--model-spec claude-code:sonnet`):** Run official
 `claude setup-token` on the operator machine and supply the token via
 `--claude-token-file` (mode 0600) or `--claude-token-stdin` (default SAGA
-model `claude-code:sonnet:low`; removes stale `ANTHROPIC_API_KEY`). This route
-installs the official Claude CLI **2.1.326** and
+model `claude-code:sonnet:low`; removes stale `ANTHROPIC_API_KEY`). On a **new**
+deployment this route also runs the builders on Claude Code. It installs the
+official Claude CLI **2.1.326** and
 `claude-code-feature-factory` **0.15.1** under `/opt/mimir-claude`, using that
 plugin's vendored factory **0.15.1** for every epic control. `worklink.yaml`
 selects `claude_code` and `feature_factory.host: claude_code` — there is no OpenCode daemon, telemetry
 plugin, or daemon login gate on this route. Root-image builds use
 `MIMIR_WORKLINK_HOST=claude_code`, `MIMIR_ENABLE_CLAUDE_CODE=1`, and
 `MIMIR_ENABLE_OPENCODE=0`; workspace scaffolds accept `--worklink-host claude_code`.
-Existing deployments cannot switch between OpenCode and Claude Code routes even
-with `--force`; create a fresh deployment directory. See
-[Credentials](credentials.md) for the leaf vs. epic token boundary.
+See [Credentials](credentials.md#cultivate-claude-code-oauth-route) for the leaf
+vs. epic token boundary.
 
 **ChatGPT/Codex subscription (`--model-spec codex-plus:gpt-5.6-luna`):** Default
 SAGA model `codex-plus:gpt-5.6-luna:low` (removes obsolete `OPENAI_API_KEY`).
@@ -187,6 +187,51 @@ each build/epic and on `MIMIR_WORKLINK_CODEX_RECONCILE_CRON` (default
   automatically disabled if sensitive OTLP configuration (such as headers) is
   present. See [Credentials](credentials.md#cultivate-opencode-2-daemon-credential-reconciliation)
   for full credential details.
+
+If `codex login` changes to a **different ChatGPT account**, adopt it for the
+builders explicitly, from the same deployment:
+
+```bash
+docker compose exec --user mimir agent mimir worklink codex-reconcile --adopt-agent-account
+```
+
+The command lists the daemon's OpenAI credentials by account fingerprint,
+replaces the differing active credential with the agent's login, and leaves an
+already matching account unchanged. Automatic reconciliation refuses an account
+mismatch (`agent_opencode_account_mismatch`), even after a daemon restart.
+
+#### Move an existing agent to or from Claude
+
+An existing deployment keeps its builders. If the agent and its OpenCode builders
+use the Codex subscription, rerun setup with `--model-spec claude-code:sonnet` to
+move only the agent to Claude, and with a `codex-plus:` spec to move it back.
+Setup refuses this for deployments on a provider API key, before it changes
+anything. It keeps the deployment's Mimir version unless you pass
+`--mimir-version`, and refuses the switch if that version does not support it.
+Pass `--saga-model-spec` too: SAGA may use `claude-code:` or `codex-plus:` with a
+Claude agent, and defaults to the agent's provider.
+
+After the switch:
+
+- **Builders** keep their daemon, its Codex login, and their model. Setup writes
+  that model to Compose as `MIMIR_WORKLINK_MODEL_SPEC`, because the builders
+  otherwise follow `MIMIR_MODEL_SPEC`. To choose another `codex-plus:` model, set
+  the variable in `compose.env` and rerun setup; until then the value in Compose
+  counts.
+- **Reasoning effort:** `MIMIR_MODEL_REASONING_EFFORT` still applies to both.
+  Setup refuses a level that Claude does not know, such as `xhigh`; to keep it for
+  the builders, move it to `MIMIR_WORKLINK_REASONING_EFFORT`.
+- **Image:** it has its own tag and adds the Claude CLI and adapter
+  (`MIMIR_ENABLE_CLAUDE_CODE=1` with `MIMIR_ENABLE_OPENCODE=1`), without the
+  Claude factory. To undo the switch, rerun setup with the previous model instead
+  of rolling back the image: the old image needs its old settings.
+- **Token:** setup asks for the Claude token once and keeps it on later runs.
+  Moving back removes it from `compose.env`, even if it was there before the
+  switch, because nothing else uses it.
+
+A deployment whose builders run on Claude Code cannot change to another provider,
+even with `--force`, and the builders' host of an existing deployment cannot be
+changed either: use a **fresh deployment directory**.
 
 #### Alert bridge setup (Discord and Slack)
 
@@ -227,16 +272,28 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    leases).
 2. Pass `--heavy-lock-dir <dir>` (and optionally `--heavy-lock-timeout`) to
    `mimir cultivate setup` for each bot (use `--heavy-lock-dir none` to leave).
-   Worklink forwards `MIMIR_HEAVY_LOCK_FILE`, `MIMIR_HEAVY_LOCK_TIMEOUT`, and
-   `MIMIR_HEAVY_TIER` (`medium` default = 1 slot; `large` = all main slots,
-   exclusive) to builders, gates, and `repo_test` legs.
+   With a configured lease, Worklink forwards `MIMIR_HEAVY_LOCK_FILE`,
+   `MIMIR_HEAVY_LOCK_TIMEOUT`, `MIMIR_HEAVY_TIER`, `MIMIR_HEAVY_EXCLUSIVE_CLASS`,
+   and `MIMIR_HEAVY_MAIN_SLOTS` from the agent environment to builders, the
+   builder relay, gates, and leased `repo_test` legs. The small-lane settings are
+   not forwarded.
+   - `medium` (the default tier) holds one main slot, for untimed heavy jobs.
+     Runnable mediums can backfill past class-blocked jobs and past large jobs
+     that are not at the head of the queue.
+   - `large` holds every main slot and runs alone. Use it only for timing and
+     benchmark runs that need a quiet machine.
+   - Tag memory-heavy builds of the same kind with one
+     `MIMIR_HEAVY_EXCLUSIVE_CLASS` so they do not overlap (see
+     [Medium-job exclusivity classes](configuration.md#medium-job-exclusivity-classes)).
 3. Wrap heavy repository commands in `sh scripts/heavy_run.sh …`. Worklink
    holds a controller-managed lease (keeping queue time separate from run time)
    for a gate only when the entire gate command is a standalone `heavy_run.sh`
    invocation or an `&&` chain of them.
 4. Point host scripts/CI runners at `MIMIR_HEAVY_LOCK_FILE=<dir>/heavy.lock`
    with matching slot settings and GNU `timeout` (`gtimeout` on macOS). Update
-   all participants together when upgrading `heavy_run` behavior.
+   all participants together when upgrading `heavy_run` behavior: backfill and
+   exclusivity are guaranteed only among helpers that know them, and
+   `MIMIR_HEAVY_MAIN_SLOTS` may exceed 2 only once every helper supports it.
 5. `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` applies only to host `small`-tier callers
    (`scripts/heavy-small.sh`) and requires the macOS host publisher
    `sh scripts/heavy-small.sh --publish-host-memory`; Worklink neither runs
