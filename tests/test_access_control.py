@@ -14294,7 +14294,7 @@ def test_operator_arm2_preprofile_chainlink_normalization(
 
 def test_operator_arm2_profile_selection_and_coverage_are_documented() -> None:
     design = (
-        Path(__file__).parents[1] / "docs" / "security" / "turn-capability.md"
+        Path(__file__).parents[1] / "docs" / "internal" / "security" / "turn-capability.md"
     ).read_text(encoding="utf-8")
 
     assert access_control.OPERATOR_SHELL_PROFILE == "scheduler_read_only"

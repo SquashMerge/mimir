@@ -73,7 +73,6 @@ def test_current_factory_admission_claims_match_runtime_version() -> None:
     assert unused_defaults == {
         "defaults.epic_branch_prefix",
         "defaults.max_review_retries",
-        "defaults.max_claim_attempts",
     }
     assert "`defaults.reviewer_backend`" not in configuration
     assert (
@@ -107,7 +106,7 @@ def test_factory_launch_contract_is_identical_in_bounded_documentation() -> None
         f"and falls back to `{_DEFAULT_FACTORY_MAX_RETRIES}` for absent or invalid values."
     )
     staging = (
-        "feature-factory 0.7.5 stages the workflow inside the run directory; "
+        "feature-factory stages the workflow inside the run directory; "
         "exact token `--auto` is never passed."
     )
     base = (

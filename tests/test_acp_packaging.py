@@ -144,7 +144,7 @@ def test_acp_docs_cover_client_contract() -> None:
     assert "stdout" in docs and "JSONL" in docs
     assert "no plaintext" in docs
     assert "credential-mutation-uncertain" in docs
-    assert "12 seconds" in docs and "5 seconds" in docs
+    assert "30 seconds" in docs and "5 seconds" in docs
     for text in (
         "`read`, `edit`, `shell`, `python`, and `request_scope`",
         "mimir acp profile set-timeout PROFILE 60",

@@ -89,7 +89,7 @@ gate enabled workloads, leaving the daemon available when login is missing.
 
 Setup seeds the daemon automatically from the agent's Codex device login, through
 the authenticated credential API. The mimir controller reconciles both ways before
-builds and epic launches and every 15 minutes; see [credentials](../credentials.md#type-c--oauth-refresh-dance)
+builds and epic launches and every 15 minutes; see [credentials](../credentials.md#type-c--oauth-refresh-flows)
 for locking, preservation and the single-refresher contract (`expires: 0` disables
 daemon refresh; codex-plus proactively refreshes within 20 minutes of JWT expiry). No separate
 daemon login is required. Daemon state lives in private worklink-owned directories
@@ -359,7 +359,7 @@ executor together by rebuilding the executor image before enabling this layout.
   never terminated or vacuumed for a run.
 - **Retry and staging**: `MIMIR_FACTORY_MAX_RETRIES` defaults to `5`, accepts
   exactly ASCII `[0-9]+` in range `1..9007199254740991`, and falls back to `5`
-  for absent or invalid values. feature-factory 0.7.5 stages the workflow inside
+  for absent or invalid values. feature-factory stages the workflow inside
   the run directory; exact token `--auto` is never passed. Worklink's base
   selects the checkout start point and PR target; it is not factory `--base`,
   which is never passed.
@@ -1294,7 +1294,7 @@ A lagging PR read that trails the owner's own published head is corrected by the
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
 - **Migration:** run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer is live, then preserves every lease, recovery bundle, pending wake and draft archive under `<lease root>/.retired/<epoch>` as a verified bundle plus an archive.
 - **The marker:** it lives in protected pr-control storage and binds the lease root and `<home>/state/pr-lease-drafts` by path and by a private identity token stored in each root. Only `migrate` creates a token.
-- **Startup** refuses before any producer when the flag and marker disagree, or a root is unset, missing or different. It also refuses when a root's token is missing or changed (recreated), or when its token file is not controller-private. Inode renumbering alone does not refuse. A root record without a token is invalid and is never adopted. See [pr-checkout-recovery.md](../pr-checkout-recovery.md#retirement-mimir_pr_write_retirement).
+- **Startup** refuses before any producer when the flag and marker disagree, or a root is unset, missing or different. It also refuses when a root's token is missing or changed (recreated), or when its token file is not controller-private. Inode renumbering alone does not refuse. A root record without a token is invalid and is never adopted. See [pr-checkout-recovery.md](../pr-checkout-recovery.md#legacy-pr-write-retirement-mimir_pr_write_retirement).
 - **When retired, these are fenced:**
   - scope issuance (remediation scopes become review scopes);
   - the typed write tools, and `repo_test`/`repo_exec` on a write scope;

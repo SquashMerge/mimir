@@ -1,12 +1,16 @@
 # Repo-declared project tools
 
+> **Prerequisite:** Repo-declared project tools are installed by the optional
+> **Cultivate** plugin (`mimir cultivate setup`). See
+> [Set up a Cultivate agent](plugins.md#set-up-a-cultivate-agent).
+
 Cultivate setup reads `.mimir/tools.toml` from the configured repository branch
 and installs declared tools in the deployment image. This is an operator-trusted
 installation declaration, not a worker-checkout configuration or a permission
 grant. Installing a command **does not add bash permissions** to OpenCode,
 Claude, or Worklink. Existing authorization and allowlists still apply.
 
-Start with [the annotated example](project-tools.example.toml). It is deliberately
+Start with [the annotated example](https://github.com/SquashMerge/mimir/blob/main/docs/project-tools.example.toml). It is deliberately
 **NONDEPLOYABLE**: its identities, URLs, versions and replacement hashes are
 illustrative, not verified release pins. Supply independently verified artifacts
 and the actual Python dependency closure before using it.
@@ -442,20 +446,3 @@ repository or branch fails. Normal drift and reachable legacy records exit 0;
 `unavailable`/`invalid-record` exit failure. Inspection never runs setup, Docker,
 a builder, rebuilds or writes. To apply added/changed/removed declarations,
 review the branch and re-run setup explicitly.
-
-## Evidence and operator follow-up
-
-Focused tests use synthetic GitHub responses, tiny archives/wheels/executables
-and intercepted process/Docker boundaries. A synthetic JDK fixture retains
-relative resources, contained symlinks and hardlinks; it is not a downloaded or
-built vendor JDK. Ownership may be recorded/faked on unprivileged hosts: this is
-not proof of a real uid-dropping npm installation. uv argv/environment assertions
-use the immutable 0.11.0 source review, not local pinned-uv execution.
-
-Local feature verification does not run Docker, downloads, package builds,
-live deployment checks or the full suite. Integration verification and PR CI
-supply full-suite evidence; unavailable integration verification (exit 75)
-requires a pause, not a local full-suite fallback.
-An operator separately verifies real deployment PATH, command behavior and
-persistence after recreate (including Trellis Decision 0017 where applicable).
-No Trellis declaration or automatic update is supplied here.

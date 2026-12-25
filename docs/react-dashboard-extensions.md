@@ -1,88 +1,54 @@
 # React Dashboard Extensions
 
-Mimir's React dashboard extension contract is a small first-party registry for
-tabs inside the `/app` shell. It is not a marketplace, remote plugin loader, or
-security sandbox.
+Mimir's `/app` shell discovers first-party dashboard tabs and trusted installed plugin tabs from the `dashboard_extensions` and `plugin_bundles` fields of `GET /api/v1/web/bootstrap`.
 
-## Trust Boundary
+## Trust boundary
 
-Dashboard extension v1 only accepts trusted first-party code shipped with mimir.
-Manifests must set `trusted_first_party: true` in the generated TypeScript
-contract and `trusted_first_party=True` in Python. Arbitrary remote bundles, operator-installed
-marketplace plugins, privilege separation, and browser sandboxing are out of
-scope for this contract.
+Dashboard extensions accept only **trusted first-party code** shipped with Mimir or a locally selected plugin in `MIMIR_PLUGINS`. Every manifest must declare `trusted_first_party=True`. Arbitrary remote URLs, unreviewed marketplaces, and browser sandboxing are out of scope.
 
-## Manifest Shape
+## Manifest schema (`mimir/dashboard_extensions.py`)
 
-Backend manifests live in `mimir/dashboard_extensions.py` and are exposed to
-React through the generated `DashboardExtensionManifest` contract in
-`frontend/src/api/generated/contracts.ts`. `frontend/src/dashboardExtensions.ts`
-adds shell-only metadata (placeholder tabs, details copy, filter labels) but
-reuses the generated manifest shape instead of declaring a second interface.
+Backend manifests serialize into the generated TypeScript `DashboardExtensionManifest` contract (`frontend/src/api/generated/contracts.ts`):
 
 ```ts
 interface DashboardExtensionManifest {
-  id: string;
-  route_path: string;
+  id: string;                  // kebab-case unique identifier
+  route_path: string;          // absolute in-app path (under /app basename, not prefixed with /app)
   label: string;
   icon: string | null;
-  nav_position: number;
-  enabled: boolean;
-  bundle: string | null;
-  css: string[];
-  api_namespace: string | null;
+  nav_position: number;        // lower values sort earlier
+  enabled: boolean;            // false hides tab and skips backend hook registration
+  bundle: string | null;       // packaged plugin ES module path (null for built-ins)
+  css: string[];               // packaged plugin stylesheet paths
+  api_namespace: string | null;// key into trusted backend route hooks
   trusted_first_party: true;
+  requires_role: string | null;// UX visibility gate (e.g. "admin"); real auth is server-side
+  nav_hidden: boolean;         // hide from top nav while still registering routes/APIs
+  plugin?: string | null;      // owning plugin name when supplied by a selected plugin
 }
 ```
 
-Python uses the same fields:
+- `requires_role` controls navigation visibility only; server-side middleware (`_ADMIN_REQUIRED_PREFIXES` and `add_plugin_routes`) enforces the actual RBAC boundary (see [Web UI authentication](web-ui-auth.md)).
+- `nav_hidden=True` registers a surface's routes and backend APIs without adding a top-level nav link — used by `admin-users` and `admin-mcp`, which render as sub-tabs inside `/app/admin`.
 
-```py
-DashboardExtensionManifest(
-    id="ops",
-    route_path="/ops",
-    label="Ops",
-    icon="activity",
-    nav_position=30,
-    enabled=True,
-    api_namespace="ops",
-    trusted_first_party=True,
-)
-```
+## Built-in core manifests and backend namespaces
 
-`route_path` is the React route under the `/app` basename. `nav_position`
-controls tab order; lower values render first. `enabled=false` hides the tab and
-prevents its optional backend namespace hook from registering routes. `bundle`
-and `css` are reserved for packaged first-party assets; v1 does not load
-arbitrary remote URLs.
+`mimir/dashboard_extensions.py` registers 12 core manifests (`chat`, `usage`, `turns`, `ops`, `chainlink-board`, `scheduler`, `saga`, `state-memory`, `wiki`, `admin-config`, `admin-users`, and `admin-mcp`).
 
-## Registry And Navigation
+`web_ui.register_routes()` calls `add_backend_namespace_routes()` to mount backend handlers for enabled core namespaces:
+- `ops`: `GET /api/ops`, `GET /api/v1/ops`
+- `chainlink-board`: `GET /api/v1/chainlink-board`, `GET /api/v1/chainlink-board/artifact`
+- `scheduler`: `GET /api/v1/scheduler`
+- `admin-config`: `GET /api/v1/admin/config`
+- `admin-users`: `GET /api/v1/admin/users`, `POST /api/v1/admin/users/{key,revoke,pairing/approve,pairing/reject}`
+- `admin-mcp`: `GET/POST/PUT/DELETE /api/v1/admin/mcp/servers[/{server_id}]`, `PUT /api/v1/admin/mcp/tools/{tool_id}/policy`
 
-The app shell reads `dashboard_extensions` from `/api/v1/web/bootstrap` and
-passes that generated-contract payload into `getDashboardSurfaces()` in
-`frontend/src/dashboardExtensions.ts`. To hide, show, or reorder tabs, change
-the backend manifest data or pass overrides to `getDashboardSurfaces()`; the
-shell maps the enabled, sorted registry into both navigation links and `<Route>`
-entries.
+Disabling a manifest suppresses its backend namespace routes; unknown namespaces are ignored so frontend-only manifests work cleanly.
 
-At least one dashboard tab, `chat`, is registered only through this registry
-path. The other first-party shell routes use the same path so route edits are not
-needed for tab ordering or visibility changes.
+## Plugin bundles and `window.mimirPluginHost`
 
-## Backend API Namespaces
+Selected plugins can ship packaged React views and backend routes:
 
-`api_namespace` is optional. When present, it is a key into trusted backend
-hooks provided by mimir, not a dynamic import path. `web_ui.register_routes()`
-wires enabled manifests through `add_backend_namespace_routes()`.
-
-The first registered namespace is `ops`, which owns:
-
-- `GET /api/ops`
-- `GET /api/v1/ops`
-
-If the `ops` manifest is disabled, those API routes are not registered through
-the hook. Unknown namespaces are ignored, which lets a manifest be frontend-only.
-
-`GET /api/v1/web/bootstrap` includes the enabled manifest payload under
-`dashboard_extensions` for inspection by React clients and tests. This payload is
-metadata only; the browser does not execute code from it.
+- **Backend routes (`add_plugin_routes`):** mounted after core routes under `/api/v1/plugins/<owner>/...` with automatic authentication and role enforcement (`401` unauthenticated, `403` when `declaration.role == "admin"` and caller lacks admin). Route collisions fail startup.
+- **Packaged assets:** served from `GET /plugins/{plugin}/assets/{path:.+}` (confined to the plugin's packaged asset directory; symlinks are rejected).
+- **Frontend host (`loadPluginBundles` in `frontend/src/dashboardExtensions.ts`):** dynamically imports each plugin's local ES module and attaches its CSS `<link>` tags, exposing `window.mimirPluginHost` (`apiMajor: 1`, `react`, `reactDOM`, `reactDOMClient`, `uiKit`, `themeTokens`, `registerRoute`, `registerNavEntry`, and `authenticatedFetch`). Each plugin can register only routes and nav entries owned by its own declared manifests.

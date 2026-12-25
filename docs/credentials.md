@@ -1,461 +1,191 @@
-# Credentials — classification, rotation cost, verification
+# Credentials, Verification, and Rotation
 
-This document inventories every credential mimir consumes, classifies
-each by its consumer shape (which dictates rotation cost), and lists
-the verification probe that confirms a credential is live after
-rotation.
+This guide classifies every credential Mimir consumes, explains how to verify credentials with `mimir verify-cred` / `mimir verify-creds`, covers named web keys and OAuth reconciliation, and documents automated single-variable rotation via `mimir rotate`.
 
-It exists to close the first half of SPEC §16 item 14 (credential
-rotation protocol). Subsequent PRs ship the actual rotation machinery
-(`mimir verify-cred`, `mimir rotate`). Until those land, this doc
-serves as the manual runbook.
+Each Mimir deployment rotates its own credentials independently.
 
-Scope: single-install rotation. mimir is deliberately not multi-tenant;
-each deployment (mimirbot, muninn-mimir) rotates its own credentials
-independently.
+## Credential classification
 
-## Classification
+Rotation cost depends on how a consumer reads its credential:
 
-Rotation cost is dictated by where the credential's value gets read:
-
-| Type | Consumer shape | Rotation cost | Recovery from stale |
+| Type | Consumer behavior | Rotation cost | Recovery from stale value |
 |---|---|---|---|
-| **A. Subprocess re-spawn** | The tool re-reads the env var on every invocation (CLI subprocess, ephemeral HTTP client) | Cheap — update `compose.env`, recreate container, next call uses new value | Next call after rotation succeeds |
-| **B. Long-lived client** | Bridge holds an open WebSocket / HTTP session that was authenticated at startup | Costly — needs full reconnect; missed messages during the gap (typically 5–30s) | Recreate forces a reconnect |
-| **C. OAuth refresh dance** | The library holds a refresh token, auto-rotating access tokens behind the scenes; "rotation" means producing a new refresh token via a login flow, not swapping an env value | Different shape entirely — see per-cred notes | Login flow re-establishes |
-| **D. Static API key** | Cred captured at startup or per-call; behaves like A from a rotation standpoint but the consumer is the agent itself, not a subprocess | Same as A | Same as A |
+| **A. Subprocess re-spawn** | Re-reads the environment variable on each invocation (CLI subprocess or ephemeral HTTP client) | Low — update `compose.env` and recreate the container | Next invocation succeeds |
+| **B. Long-lived bridge client** | Holds an open WebSocket/HTTP session authenticated at startup | Higher — reconnect window causes 5–30s of missed inbound events | Recreate forces reconnect |
+| **C. OAuth refresh flow** | Holds a refresh token and rotates short-lived access tokens automatically | Run the provider's login flow instead of swapping an env var | Re-authenticate via login flow |
+| **D. Static API key** | Read by Mimir in-process at startup or per call | Low — same as Type A | Next call succeeds |
 
-All A/B/D rotations share the same compose flow:
+For Types A, B, and D in Docker Compose deployments, always **recreate** the container after editing `compose.env`:
 
 ```bash
-# 1. Edit compose.env in place (atomic write recommended)
-# 2. Force-recreate the container
 docker compose up -d --force-recreate
-# 3. Verify (see Verification probes below)
 ```
 
-A plain `docker compose restart` is **not** sufficient — Compose only
-re-reads `env_file` on container recreation, not restart. This is the
-single most common rotation footgun and is fingerprinted in operator
-memory under `feedback_mimirbot_env_reload`.
+`docker compose restart` does **not** reload `env_file` changes; container recreation is required.
 
-## Inventory
+---
 
-The consumer classification describes normal credential use, not the
-verification process's environment. CLI commands below are manual checks
-unless registered as probes. Automated subprocess probes do not inherit
-authentication or configuration from the parent environment; see
-[Probe execution policy](#probe-execution-policy).
+## Credential inventory
+
+Automated subprocess probes run in a minimal, secret-free child environment (see [Probe execution policy](#probe-execution-policy)). CLI commands listed below that are not registered probes are manual operator checks.
 
 ### Type A — Subprocess re-spawn
 
-| Env var(s) | Used by | Upstream regen | Verification probe |
+| Env var(s) | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `GITHUB_TOKEN` | `gh` CLI, git push to state repo | https://github.com/settings/tokens (PAT) or `gh auth refresh` | `mimir verify-cred GITHUB_TOKEN`: packaged in-process API token check against the fixed GitHub endpoint, not a `gh auth status` child |
-| `ACLI_TOKEN` (with `ACLI_EMAIL`, `ACLI_SITE`) | Atlassian CLI (Jira) | https://id.atlassian.com/manage-profile/security/api-tokens | `acli auth status` |
-| `GOG_KEYRING_PASSWORD` | `gog` keyring decryption | Operator-set; rotates with the keyring itself | `gog list` succeeds without prompting |
-| `OPENWEATHER_API_KEY` | `weather` skill / curl scripts | https://home.openweathermap.org/api_keys | `curl -fsSL "...?appid=$KEY"` returns 200 |
-| `OP_SERVICE_ACCOUNT_TOKEN` | `op` CLI (1Password) | 1Password admin — Service Accounts | `op whoami` |
-| `NTFY_TOPIC` | `ntfy` push notifications | Pick a new topic name (ntfy.sh has no revoke surface — this is a rename, not a token rotation) | Send a test message; check ntfy.sh subscription |
+| `GITHUB_TOKEN` | Git push to home repo, GitHub skills/tools, Worklink | GitHub PAT settings or `gh auth refresh` | `mimir verify-cred GITHUB_TOKEN` (core checks token presence/format; with `MIMIR_PLUGINS=cultivate`, runs a live in-process GitHub `/user` check) |
+| `ACLI_TOKEN` (+ `ACLI_EMAIL`, `ACLI_SITE`) | Atlassian Jira CLI (`acli`) | Atlassian API token settings | Manual: `acli auth status` |
+| `GOG_KEYRING_PASSWORD` | `gog` keyring decryption | Operator-set (rotates with keyring) | Manual: `gog list` succeeds without prompting |
+| `OPENWEATHER_API_KEY` | Bundled `weather` skill | OpenWeather API keys console | Manual: `curl -fsSL "...?appid=$OPENWEATHER_API_KEY"` returns HTTP 200 |
+| `OP_SERVICE_ACCOUNT_TOKEN` | 1Password CLI (`op`) | 1Password Service Accounts | Manual: `op whoami` |
+| `NTFY_TOPIC` | Watchdog and alert notifications | Choose a new topic name (ntfy.sh has no revoke API) | Send a test message and confirm delivery |
 
 ### Type B — Long-lived bridge clients
 
-| Env var(s) | Used by | Upstream regen | Verification probe |
+| Env var(s) | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `DISCORD_TOKEN` | `discord.py` client (Discord bridge) | https://discord.com/developers — Bot → Reset Token | `events.jsonl` shows `bridge_connected` for `discord` post-recreate; sending a test `send_message` to the operator channel returns success |
-| `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` | Slack bolt async client | https://api.slack.com/apps — OAuth & Permissions / Socket Mode | `events.jsonl` shows `bridge_connected` for `slack`; `slack_search_users` returns the bot's identity |
+| `DISCORD_TOKEN` | Discord bridge (`discord.py`) | Discord Developer Portal → Bot → Reset Token | After recreate, confirm `bridge_ready` in `logs/events.jsonl`; a bad token logs `discord_bridge_login_failure` |
+| `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` | Slack Socket Mode bridge (`slack-bolt`) | Slack App settings → OAuth & Permissions / Socket Mode | After recreate, send the bot a message: Slack logs no success event. A bad token logs `slack_bridge_auth_failure`, a missing scope `slack_bridge_scope_failure` |
 
-Important: Type B credentials cause **observable inbound message
-loss** during the reconnect window. Schedule rotation during low-
-traffic windows when possible.
+Schedule Type B rotations during low-traffic windows because inbound messages can be missed while the bridge reconnects.
 
-### Type C — OAuth refresh dance
+### Type C — OAuth refresh flows
 
-Cultivate's `claude-code:*` subscription route is separate from the legacy
-refresh and OpenCode-daemon mechanisms below. Use only the OAuth token produced
-by the official `claude setup-token`: `--claude-token-file PATH` (0600),
-`--claude-token-stdin`, or the hidden setup prompt. Setup saves it only as
-`CLAUDE_CODE_OAUTH_TOKEN` in private `compose.env`, never in YAML, manifests,
-build arguments or logs, and strips stale `ANTHROPIC_API_KEY`. Stored Claude
-login files, API keys and OpenCode authentication are not fallback credentials
-for Claude Worklink.
-
-Claude leaves and coding spawns receive OAuth explicitly and refuse
-`GH_TOKEN`, `GITHUB_TOKEN` and `FACTORY_PUBLISHING_IDENTITY`, even if requested
-through `pass_env`. Factory epics separately admit the OAuth token plus the
-explicit publishing token/identity, preserving alias and conflict checks.
-Private worker HOME/config projections contain no host login state. These
-launch-time environment checks are **not a same-uid secret boundary**. Claude
-leaves, coding spawns and factory epics share `worklink_uid` and the PID namespace;
-there is no `PR_SET_DUMPABLE=0` isolation. Arbitrary leaf/test code can read a
-concurrent factory's `/proc/<pid>/environ` (including its publishing token and
-identity) and its `CLAUDE_CONFIG_DIR`. Leaves also receive the subscription OAuth
-token directly and can read and exfiltrate it. `network_isolated=False` means
-network exfiltration is not prevented. Do not run mutually untrusted workloads
-or treat an epic-only launch projection as protection from another worker.
-These are contained subprocesses, not daemon sessions. Rotating a saved token
-requires explicitly reconciling the private deployment env. Changing who runs the
-builders requires a fresh deployment; an agent with OpenCode builders can switch
-between Codex and Claude, and the token is removed when it leaves Claude.
-
-| Env var / storage | Used by | Upstream regen | Verification probe |
+| Storage / env var | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `$MIMIR_HOME/.claude/.credentials.json` (path resolved by `MIMIR_CLAUDE_OAUTH_CREDENTIALS`; falls back to `$HOME/.claude/.credentials.json` only if MIMIR_HOME is unset) | Claude Max OAuth subprocess for `ANTHROPIC_BASE_URL`-routed deployments | `claude /login` from a terminal with access to the host browser | `mimir oauth-usage-check` (already exists); a non-failing `oauth_usage_polled` event in `events.jsonl` |
-| Gmail OAuth refresh tokens (gog keyring) | `gog` CLI for Gmail / Calendar | `gog auth login <account>` (interactive) | `gog gmail search 'newer_than:1h' --max 1 --account <name>` succeeds |
-| Google Workspace OAuth (gogcli) | Google Calendar, Drive | Same as above | `gog calendar list --account <name>` |
-| `/var/lib/mimir-worklink/daemon/data/opencode/opencode.db` | Worklink OpenCode 2 daemon; `openai` / `chatgpt-browser` OAuth (also accepts existing `chatgpt-headless`) | Automatically seeded from the agent's `~/.codex/auth.json` (`$CODEX_HOME/auth.json` if set); use setup's existing agent `codex login --device-auth` command | Controller reconciliation uses authenticated `/api/credential`, equivalent to pinned 2.5.1 `auth export`/`import`. Sanitized local health inspects the DB read-only as worklink. `locally_unexpired` and `refreshable_unverified` permit workloads; neither proves subscription, revocation or future refresh validity. OpenCode owns DB writes and migrations. |
+| `$MIMIR_HOME/.claude/.credentials.json` (or `MIMIR_CLAUDE_OAUTH_CREDENTIALS`; falls back to `$HOME/.claude/.credentials.json` if `MIMIR_HOME` is unset) | Claude Max OAuth subprocess and usage poller | `claude login` (or `claude setup-token`) | Confirm `claude -p 'ping'` succeeds and check `oauth_usage_ok` in `logs/events.jsonl` (a failed poll logs `oauth_usage_failed`) |
+| `gog` keyring (Gmail / Google Workspace) | `gmail-poller` and `gog` CLI | `gog auth login <account>` | Manual: `gog gmail search 'newer_than:1h' --max 1 --account <account>` |
+| `/var/lib/mimir-worklink/daemon/data/opencode/opencode.db` | Cultivate Worklink OpenCode 2 daemon (`openai` / `chatgpt-browser` OAuth; also accepts `chatgpt-headless`) | Seeded from the agent's `~/.codex/auth.json` (`$CODEX_HOME/auth.json` if set) via `codex login --device-auth` | Controller reconciles via authenticated `/api/credential` (equivalent to pinned 2.5.1 `auth export`/`import`); sanitized local health inspects the DB read-only as `worklink`. `locally_unexpired` and `refreshable_unverified` permit workloads but do not prove revocation or subscription status. |
 
-The controller (`mimir` uid) reconciles before leaf builds and factory epic launches,
-at startup, and every 15 minutes (`MIMIR_WORKLINK_CODEX_RECONCILE_CRON`, default
-`*/15 * * * *`). For the same account, newest access-token JWT expiry wins when
-migrating legacy credentials. Daemon-newer tokens replace only the agent
-access/refresh/account fields and `last_refresh`, preserving `id_token`, `oauth_provenance`,
-`login_owner_id` and all unknown keys. All daemon imports use `expires: 0`:
-OpenCode 2.5.1's no-refresh sentinel (reverified in the pinned native OAuth
-staleness predicate; see `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`).
-Equal expiries still normalize legacy
-positive-expiry entries; an identical normalized bundle does not write.
-Reads, atomic mode-0600 write-back and daemon propagation hold the same exclusive
-`auth.json.lock` flock as codex-plus and re-read after acquiring it.
+**Anchor OAuth storage on persistent mounts.** Keep OAuth files inside the bind-mounted `MIMIR_HOME` (which Mimir's `_oauth_credentials_path()` does by default for `$MIMIR_HOME/.claude/.credentials.json`); otherwise container rebuilds wipe refresh tokens. For `claude-code:*` inference, a CLI-managed `claude login` (including macOS Keychain) works when `claude -p 'ping'` succeeds, though quota polling still requires a readable `.credentials.json` file.
 
-After `codex login` changes the agent to a different account, run
-`mimir worklink codex-reconcile --adopt-agent-account` as the `mimir` controller
-in that deployment. Automatic reconciliation refuses and reports
-`agent_opencode_account_mismatch`. The operator command lists only account
-fingerprints and active status, then uses the credential API to remove the
-differing active credential and seed the agent's login.
+#### Cultivate Claude Code OAuth route
 
-Only codex-plus performs refresh HTTP requests. The controller proactively calls
-its coordinated refresh API when the access JWT expires within 20 minutes, so
-an idle agent does not need to receive a 401 first. That API acquires the lock
-itself and adopts an intervening on-disk rotation instead of reusing its stale
-refresh token. The controller releases its own flock before calling it, then
-reacquires and re-reads both stores to propagate the current bundle. The agent's
-401 recovery uses the same API. Keep the reconcile interval below the 20-minute
-margin for uninterrupted daemon access. No exported payload is logged or written
-to evidence or temporary export files.
+Cultivate's `claude-code:*` subscription route is separate from the OpenCode daemon flow below. Supply an OAuth token from `claude setup-token` via `--claude-token-file PATH` (mode `0600`), `--claude-token-stdin`, or the hidden setup prompt. Setup stores it only as `CLAUDE_CODE_OAUTH_TOKEN` in private `compose.env` (never in YAML, manifests, build args, or logs) and strips stale `ANTHROPIC_API_KEY`. Stored Claude login files, API keys, and OpenCode auth are never used as fallbacks.
 
-The daemon API password has a controller-only mode-0600 copy at
-`/run/mimir-worklink/agent/api.json` inside a mimir-owned 0700 directory; it never
-appears in argv. Preserve the `worklink-daemon` volume across
-container recreation. Daemon directories are worklink-owned 0700 and sensitive
-files 0600. On the OpenCode route, builds share that uid: they **can read** the daemon API password,
-native Codex login and bot publishing token, intentionally including leaf/spawn.
-This is not a same-uid secret boundary. Other agent secrets, compose.env,
-MIMIR_HOME, `/home/mimir`, the agent Codex file and OTLP headers remain mimir-private.
-Only the shared OAuth access/refresh/account bundle enters the daemon store.
-The no-refresh sentinel prevents simultaneous rotations by the agent and daemon.
-A delayed job, API failure or reactive agent refresh can temporarily leave a stale
-daemon access token until successful reconciliation, but the daemon cannot spend
-its superseded refresh token. Local health checks the real JWT expiry for sentinel
-credentials and refuses expired ones; zero is not an infinite-health claim.
-Do not share a deployment's login with another deployment.
+Claude leaves and coding spawns receive `CLAUDE_CODE_OAUTH_TOKEN` explicitly and refuse `GH_TOKEN`, `GITHUB_TOKEN`, and `FACTORY_PUBLISHING_IDENTITY` even if listed in `pass_env`. Factory epics admit the OAuth token plus the explicit publishing token and identity, preserving alias and conflict checks. Private worker `HOME` projections exclude host login state, **but launch-time env filtering is not a same-UID secret boundary**: Claude leaves, spawns, and factory epics share `worklink_uid` and the PID namespace without `PR_SET_DUMPABLE=0`. Arbitrary leaf or test code can read a concurrent factory's `/proc/<pid>/environ`, including its publishing token and identity, and its `CLAUDE_CONFIG_DIR`. Leaves also receive the subscription OAuth token directly and can read and exfiltrate it: `network_isolated=False` means that network exfiltration is not prevented. Do not run mutually untrusted workloads together, and do not assume that a publishing token is safe because only epics receive it. Rotating a saved token requires updating `compose.env` and recreating the container. Changing who runs the builders requires a fresh deployment. An agent with OpenCode builders can switch between Codex and Claude, and setup removes the token when the agent leaves Claude (see [Move an existing agent to or from Claude](plugins.md#move-an-existing-agent-to-or-from-claude)).
 
-The daemon projects only equal `GH_TOKEN`/`GITHUB_TOKEN` aliases and optional
-`FACTORY_PUBLISHING_IDENTITY` from canonical `MIMIR_FACTORY_PUBLISHING_IDENTITY`,
-plus its generated API auth. Conflicting nonempty tokens refuse startup. A
-GH-only daemon is allowed; epic admission still requires the agent's original
-`GITHUB_TOKEN` and canonical publishing identity. Apply rotated credentials by
-`docker compose up -d --force-recreate agent` with the project's normal env and
-interpolation options. Restart alone does not reload a changed host env_file.
+#### Cultivate OpenCode 2 daemon credential reconciliation
 
-For `claude-code:*` / Max OAuth inference, a CLI-managed `claude login`
-(including macOS Keychain storage) is accepted when a bounded
-`claude -p 'ping'` succeeds, even without `CLAUDE_CODE_OAUTH_TOKEN` or
-`~/.claude/.credentials.json`. Quota polling still needs a readable
-`.credentials.json` (or `MIMIR_CLAUDE_OAUTH_CREDENTIALS` pointing to one),
-because the poller reads the file's OAuth scopes. A Keychain-only login
-does not enable quota polling.
+The controller (`mimir` UID) reconciles Codex OAuth credentials at startup, before leaf builds and factory epic launches, and on `MIMIR_WORKLINK_CODEX_RECONCILE_CRON` (default `*/15 * * * *`):
 
-Critical Type C constraint: the storage path **must** live on the
-bind-mounted home or the refresh tokens get wiped on every container
-rebuild. mimir's `_oauth_credentials_path()` (config.py) already
-anchors Claude OAuth to `$MIMIR_HOME/.claude/.credentials.json`
-explicitly for this reason — see the docstring there. The
-`git-credential-store-erase-on-auth-failure.md` memory issue is the
-analogue for git credentials.
+- **Conflict resolution:** for the same account, newest access-token JWT expiry wins when migrating legacy credentials. Newer daemon tokens update only the agent's access/refresh/account fields and `last_refresh`, preserving `id_token`, `oauth_provenance`, `login_owner_id`, and unknown keys.
+- **Different account:** after `codex login` changes the agent to another ChatGPT account, automatic reconciliation refuses and reports `agent_opencode_account_mismatch`. Run `mimir worklink codex-reconcile --adopt-agent-account` as the `mimir` controller in that deployment. It lists account fingerprints and active status only, then removes the differing active credential and seeds the agent's login through the credential API.
+- **No-refresh sentinel:** all daemon imports write `expires: 0` (OpenCode 2.5.1's no-refresh sentinel, reverified in `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`). Equal expiries normalize legacy positive-expiry entries; unchanged normalized bundles skip disk writes.
+- **Locking and coordinated refresh:** reads, atomic mode-`0600` write-backs, and daemon propagation hold the same exclusive `auth.json.lock` flock as `codex-plus` and re-read after locking. Only `codex-plus` performs refresh HTTP requests. When the access JWT expires within 20 minutes, the controller releases its flock, calls the coordinated refresh API (which acquires the lock itself and adopts any intervening rotation), then reacquires and propagates the refreshed bundle. Keep `MIMIR_WORKLINK_CODEX_RECONCILE_CRON` below the 20-minute margin. No exported payload is logged or written to temporary files.
+- **Security boundary:** the daemon API password has a controller-only mode-`0600` copy at `/run/mimir-worklink/agent/api.json` inside a `mimir`-owned `0700` directory and never appears in argv. Preserve the `worklink-daemon` volume across container recreation. Daemon directories are `worklink`-owned `0700` and sensitive files `0600`. Because OpenCode builds run under the same `worklink` UID, builds **can read** the daemon API password, native Codex login, and bot publishing token (including leaves and spawns) — this is not a same-UID secret boundary. Other agent secrets, `compose.env`, `MIMIR_HOME`, `/home/mimir`, the agent Codex file, and OTLP headers remain `mimir`-private.
+- **Rotation safety:** the no-refresh sentinel prevents simultaneous rotations by the agent and daemon. Local health checks the real JWT expiry for sentinel credentials and refuses expired tokens (`0` does not mean infinite validity). Do not share one deployment's login with another deployment.
+- **Forge tokens:** the daemon projects equal `GH_TOKEN`/`GITHUB_TOKEN` aliases and optional `FACTORY_PUBLISHING_IDENTITY` from `MIMIR_FACTORY_PUBLISHING_IDENTITY` (conflicting non-empty tokens fail startup). Apply rotated tokens with `docker compose up -d --force-recreate <service>`.
 
-### Type D — Static API key (agent-internal)
+### Type D — Static API keys
 
-| Env var | Used by | Upstream regen | Verification probe |
+| Env var | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` | langchain-anthropic / ChatClaudeCode | https://console.anthropic.com/settings/keys | `mimir verify-cred ANTHROPIC_API_KEY` (TBD — Phase 2); for now a one-turn test message |
-| `MINIMAX_API_KEY`, `OPENROUTER_API_KEY` | Gateway routing (when `ANTHROPIC_BASE_URL` points there) | Provider console | Same — turn test |
-| `VOYAGE_API_KEY` | Voyage embedding provider (saga calibration) | https://dashboard.voyageai.com/api-keys | `mimir saga calibrate --dry-run` |
-| `OPENAI_API_KEY` | Alternate embedding provider | https://platform.openai.com/api-keys | `mimir saga calibrate --dry-run` |
-| `NVIDIA_API_KEY` / `NVIDIA_NIM_API_KEY` | NVIDIA NIM embedder (alternate) | NVIDIA NGC console | `mimir saga calibrate --dry-run` |
-| `TAVILY_API_KEY` | `web_search` / `fetch_url` tools | https://tavily.com/dashboard | One-turn `web_search` test |
-| `MIMIR_API_KEY` | mimir's own HTTP server's auth gate | Operator-chosen | `curl -H "X-API-Key: $KEY" http://localhost:8080/event` returns 200 (or 401 if wrong) |
-| `MOLTBOOK_API_KEY`, `THREADBORN_API_KEY` | muninn-only external services | Per-service operator | Service-specific probe (TBD per service) |
-| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET` | `social-cli` X provider (OAuth 1.0a) | https://developer.x.com/portal — Keys and tokens | `social-cli whoami -p x` |
-| `ATPROTO_APP_PASSWORD` (a.k.a. `BSKY_APP_PASSWORD` in some docs) | `social-cli` Bluesky provider | Bluesky app → Settings → App passwords | `social-cli whoami -p bsky` |
+| `ANTHROPIC_API_KEY` | `anthropic:*` models | Anthropic Console → API Keys | `mimir verify-cred ANTHROPIC_API_KEY` (format check: `sk-ant-`, len >= 20) + live turn test |
+| `MINIMAX_API_KEY`, `OPENROUTER_API_KEY` | Anthropic-compatible gateways | Provider console | Live turn test |
+| `VOYAGE_API_KEY` | Voyage AI embeddings (`saga.toml`) | Voyage AI dashboard | `mimir verify-cred VOYAGE_API_KEY` (format check: `pa-`, len >= 20) |
+| `OPENAI_API_KEY` | `openai:*` models and OpenAI embeddings | OpenAI platform API keys | `mimir verify-cred OPENAI_API_KEY` (format check: `sk-`, rejects `sk-ant-`, len >= 20) |
+| `TAVILY_API_KEY` | `web_search` tool | Tavily dashboard | `mimir verify-cred TAVILY_API_KEY` (format check: `tvly-`, len >= 20) |
+| `MIMIR_API_KEY` | Mimir HTTP server auth gate | `mimir regenerate-api-key` or operator-chosen | `mimir verify-cred MIMIR_API_KEY` (format check: len >= 16) or authenticated `GET /api/v1/whoami` |
+| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET` | `social-cli` X provider (OAuth 1.0a) | X Developer Portal | Manual: `social-cli whoami -p x` (rotate all four together; partial updates break signing) |
+| `ATPROTO_APP_PASSWORD` (alias `BSKY_APP_PASSWORD`) | `social-cli` Bluesky provider | Bluesky → Settings → App passwords | `mimir verify-cred` (when `social-cli` is installed) or `social-cli whoami -p bsky` |
+
+---
 
 ## Named web keys
 
-Web keys authenticate a canonical identity, unlike the shared `MIMIR_API_KEY`
-transport key. An identity can have multiple labelled web keys. On the server,
-use `mimir identities issue-key <who> --label <name>`; for example, replacing
-the uppercase placeholders:
+Unlike the shared `MIMIR_API_KEY` transport key, named web keys authenticate a specific canonical identity. One identity can hold multiple labeled keys:
 
 ```sh
 mimir identities issue-key --home /absolute/server/mimir-home CANONICAL --label CLIENT_NAME
 ```
 
-Issuing is additive: it does not invalidate existing keys or change an existing
-identity's roles. A new identity defaults to `user`; add `--admin` only when
-intentionally granting admin access, which ACP requires. Labels must be unique
-per identity; omitting `--label` assigns one automatically. The raw key is shown
-once and only its hash is stored on the server. Transfer it securely, never in
-argv, environment variables, editor configuration, or a checked-in file.
-
-On the client, `mimir acp credential add PROFILE` enrolls the key into the native
-OS keychain; `mimir acp credential replace PROFILE` replaces the locally stored
-key for that profile. Both prompt without echo from a controlling terminal,
-not stdin: run them in a terminal, not via a pipe. Issuing a server key does not
-automatically deliver it to a client. Replacing a client keychain entry does not
-revoke the old server key. Follow [ACP enrollment and verification](acp.md#profiles-and-credentials).
-
-To replace just one client's key, issue a new, distinct label, replace the client
-credential, reconnect and authenticate, then revoke the old label:
+- **Additive by default:** issuing a key does not revoke existing keys or change existing roles. New identities default to `user`; pass `--admin` only when granting admin access (required for ACP).
+- **One-time display:** the server stores only the key hash and prints the raw key once. Never place raw keys in argv, environment variables, editor configs, or version control.
+- **ACP client enrollment:** run `mimir acp credential add PROFILE` or `mimir acp credential replace PROFILE` in a controlling terminal (prompts without echo; does not read stdin pipes). Replacing a local keychain entry does not revoke the old server key (see [ACP profiles and credentials](acp.md#profiles-and-credentials)).
+- **Single-client rotation:** issue a new labeled key, update the client, reconnect to verify, then revoke only the old label:
 
 ```sh
 mimir identities revoke-key --home /absolute/server/mimir-home CANONICAL --label OLD_CLIENT_NAME
 ```
 
-`mimir identities list --home /absolute/server/mimir-home` lists labels without
-key material. Omitting `--label` from `revoke-key` revokes all keys for that
-identity, leaving roles intact. `issue-key --rotate-only` explicitly invalidates
-all prior keys and issues one replacement without changing roles; it is not the
-normal additive issuance path. Coordinate that outage with every affected
-client using the [ACP all-key rotation sequence](acp.md#profiles-and-credentials).
+Omitting `--label` revokes all keys for that identity while keeping its roles. `issue-key --rotate-only` immediately invalidates every prior key and issues one replacement; coordinate that outage across all affected clients. List labels without key material via `mimir identities list --home /absolute/server/mimir-home`.
 
-## Multi-credential rotation (X, Bluesky)
+---
 
-X requires four env vars to rotate **atomically** — partial updates
-leave the OAuth 1.0a signature broken in a way that doesn't return
-a clean 401 from `social-cli whoami`. Treat the four as a single
-unit:
+## Manual rotation checklists
 
-```bash
-# Update all four in compose.env, then:
-docker compose up -d --force-recreate
-docker exec <agent> social-cli whoami -p x   # confirms all four
-```
+- **Types A and D:** snapshot `compose.env` (`cp compose.env compose.env.bak.$(date +%s)`), atomically write the updated value (tmp file + `fsync` + `rename`), run `docker compose up -d --force-recreate`, and verify with `mimir verify-cred <NAME>`. On failure, restore the backup and recreate again.
+- **Type B (bridges):** follow the Type A/D flow during a low-traffic window, then check the bridge as described in its row above.
+- **Type C (OAuth):** run the provider's interactive login flow and confirm the refreshed token landed on the bind-mounted home path. No container recreate is needed when storage is anchored on `MIMIR_HOME`.
+- **Multi-var bundles (X OAuth 1.0a):** update all four `X_*` variables in `compose.env` before running `docker compose up -d --force-recreate`, then verify with `docker exec <service> social-cli whoami -p x`.
 
-Bluesky (`ATPROTO_APP_PASSWORD`) is single-value; rotation is
-single-var.
+### Common rotation pitfalls
 
-## Per-type rotation checklist
+- Running `docker compose restart` instead of `docker compose up -d --force-recreate` leaves the old `compose.env` values active in the container.
+- A GitHub token missing `repo` scope returns HTTP `404` (not `403`) on private repositories.
+- Putting `MIMIR_CLAUDE_OAUTH_CREDENTIALS` outside the bind-mounted `MIMIR_HOME` loses refresh tokens on container rebuild.
+- Git's `store` credential helper erases entries from `.git-credentials` on auth failure.
 
-### A or D — single-var rotation
+---
 
-1. Get new value from upstream
-2. Snapshot the current file *before* touching it:
-   ```bash
-   cp compose.env compose.env.bak.$(date +%s)
-   ```
-3. Atomic edit of `compose.env` (write to a sibling tmp, fsync, rename
-   over `compose.env` — the rename is the commit). The snapshot in
-   step 2 is what step 6 restores from; the tmp from step 3 is gone
-   after the rename
-4. `docker compose up -d --force-recreate`
-5. Run the verification probe; confirm success
-6. If probe fails: `mv compose.env.bak.<ts> compose.env`; `docker compose up -d --force-recreate` again to restore the prior working state
+## Credential probe registry
 
-### B — bridge reconnect rotation
+`mimir verify-cred <NAME>` and `mimir verify-creds [--type A|B|C|D]` build their registry strictly from installed package code — never from writable `<home>/skills/` files:
 
-Same as A, plus:
-- Schedule during a low-traffic window
-- Watch `events.jsonl` for the `bridge_connected` event post-recreate
-- If the bridge fails to reconnect (token invalid, network), the bridge worker logs `bridge_connect_failed`; agent continues running but that channel is dead until fixed
+1. **Core manifest:** `mimir/credentials.yaml` registers core model, HTTP, embedding, web-search, bridge, and GitHub presence/format checks.
+2. **Packaged optional skills:** directories under `<home>/skills/<skill>` or `<home>/.mimir_builtin_skills/<skill>` act only as selection signals; their `credentials.yaml` and probe scripts are loaded exclusively from the installed `mimir/optional-skills/<skill>/` directory.
+3. **Selected plugins:** trusted plugins can register in-process probes via `registrar.register_credential_probe(...)` (for example, Cultivate overrides the core `GITHUB_TOKEN` format probe with a live GitHub `/user` API check when `MIMIR_PLUGINS=cultivate` is set).
 
-### C — OAuth login rotation
+### Probe kinds
 
-1. Run the upstream login flow (`claude /login`, `gog auth login`, etc.) interactively
-2. Verify the new refresh token landed on the bind-mounted path
-3. No container recreate needed if the storage path is correctly anchored — the next access-token-refresh cycle picks up the new refresh token
-4. If the storage path is misconfigured (file goes to ephemeral container fs), refresh tokens are lost on every restart — fix the path anchoring, then re-login
-
-## Known gotchas
-
-| Gotcha | Fingerprinted at |
-|---|---|
-| `docker compose restart` doesn't reload `env_file` — must be `up -d --force-recreate` | memory `feedback_mimirbot_env_reload` |
-| GitHub token without `repo` scope returns 404 (not 403) for private repos | This session's GITHUB_TOKEN swap |
-| Claude Max OAuth refresh tokens get blown away on container rebuild if `MIMIR_CLAUDE_OAUTH_CREDENTIALS` resolves outside `MIMIR_HOME` | `_oauth_credentials_path()` docstring in `config.py` |
-| Git credential helper truncates `.git-credentials` on auth failure | memory `git-credential-store-erase-on-auth-failure.md` |
-| X OAuth 1.0a requires all four keys consistent — partial rotation breaks signing | Inferred from upstream OAuth 1.0a spec |
-| Slack bolt's WebSocket reconnect can take 5–30s; inbound DMs land but aren't surfaced until reconnect | Observed during prior token rotations |
-
-## Per-skill credential manifests (Phase 2.5)
-
-Automated probe definitions come only from the installed mimir package,
-not from writable home skill content. Discovery builds a single registry
-from these sources:
-
-1. `mimir/credentials.yaml` supplies core credentials: the model
-   provider, mimir's own HTTP gate, bridge tokens, and the state-repo PAT.
-2. Optional skills are selected by directory name existing under either
-   `<home>/skills/<skill>` or `<home>/.mimir_builtin_skills/<skill>`.
-   Their manifests and scripts are always loaded from the matching
-   installed `mimir/optional-skills/<skill>/` package directory.
-
-Home directories are selection signals only. Discovery never loads a
-home `credentials.yaml` or probe script, even when a home skill has the
-same name as a packaged skill. An unmatched operator skill cannot add
-credentials to the registry.
-
-The former operator use case of overriding bundled probes or registering
-custom credentials through home skills is explicitly retired. There is
-no operator override layer. Adding or changing probes now requires an
-installed package update, including the packaged manifest and any script.
-
-Manifest schema:
-
-```yaml
-credentials:
-  - name: ACLI_TOKEN            # registry key
-    cred_type: A                # A / B / C / D — see classification above
-    env_vars: [ACLI_TOKEN, ACLI_EMAIL, ACLI_SITE]
-    description: "..."
-    probe:
-      kind: subprocess          # one of: subprocess, format, all_env_set,
-                                # not_implemented, python
-      ...                       # kind-specific keys (see below)
-```
-
-Probe kinds:
-
-- **`subprocess`** — run a command; exit 0 = live.
-  Keys: ``binary`` (short-circuits to ``unavailable`` if not on PATH),
-  ``cmd``, optional ``success_detail``. Declared ``env_vars`` remain
-  presence preconditions in the parent; they are not passed to the child.
-  See [Probe execution policy](#probe-execution-policy).
-- **`format`** — env present + (optional) prefix / length / charset
-  / disallowed-prefix check.
-  Keys: ``env`` (the env var to check), ``prefix``, ``min_len``,
-  ``length``, ``charset`` (``"hex"``), ``disallowed_prefix``.
-- **`all_env_set`** — every name in ``env_vars`` must be non-empty.
-  Used for multi-var bundles (X OAuth quartet, ACLI's three vars)
-  where partial updates break signing.
-  Keys: optional ``note`` appended to success detail.
-- **`not_implemented`** — explicit Phase-3 stub. Reports the cred's
-  ``cred_type`` so the gap is grep-able.
-- **`python`** — trusted packaged code. Loads ``script`` relative to
-  the packaged ``credentials.yaml`` via importlib and calls ``function``
-  (default ``"probe"``) in process. The callable takes no args and returns
-  ``(ok: bool, detail: str)``. The resolved script path must remain inside
-  the packaged manifest directory: absolute paths outside it, `../`
-  traversal out of it, and symlink escapes are rejected. See
-  `mimir/optional-skills/social-cli/scripts/probe_bsky_password.py`
-  for an example.
-
-If a selected skill has no packaged ``credentials.yaml``, no credentials
-are registered on its behalf. Removing its directory from both home
-skill roots (or never installing it) means
-``mimir verify-creds`` won't list its credentials — which is the
-right behavior: a deployment that doesn't use jira has nothing to
-verify about ACLI_TOKEN.
+- **`subprocess`** — runs `cmd` (short-circuits to `unavailable` if `binary` is missing); exit `0` passes. Declared `env_vars` are checked for presence in the parent only and are not forwarded to the child.
+- **`format`** — validates presence plus optional `prefix`, `disallowed_prefix`, `min_len`, `length`, and `charset` (`hex`). Format checks do not prove live authentication.
+- **`all_env_set`** — requires every variable in `env_vars` to be non-empty.
+- **`python`** — runs a packaged callable `(ok: bool, detail: str)` located strictly inside the packaged manifest directory (path traversal and symlink escapes are rejected).
+- **`not_implemented`** — reports the credential type and is skipped by `mimir rotate` verification.
 
 ### Probe execution policy
 
-Subprocess probes use `contained_execution.base_worker_environment` for
-their child environment. It supplies a fixed minimal set of worker
-identity, shell, PATH, locale, and worker XDG directory variables, not a
-copy of `os.environ`. No parent credentials or parent authentication/config
-environment variables are forwarded, including credentials explicitly
-listed in `env_vars`. Those declarations only check presence before
-execution; they do not grant environment access. A CLI probe cannot rely
-on ambient tokens or parent configuration paths to authenticate.
+Subprocess probes execute inside `mimir.cred_verify.shell_gate_environment()`, which provisions a temporary mode-`0700` `HOME` and XDG directories with a fixed minimal environment (`USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_ALL`, `HOME`, `XDG_*`). No parent credentials or auth variables are forwarded, even those listed in `env_vars`.
 
-Python probes run in the mimir process and can read the target credential
-from its environment. Path confinement restricts which packaged script
-is loaded; it does not sandbox Python execution or restrict that code to
-reading only the target credential. Installing or updating a package that
-contains probes therefore requires trusting its code. The minimal child
-environment is not a sandbox guarantee either.
+Python probes run in-process with access to the Mimir environment (package path confinement is not a Python sandbox). When Cultivate is enabled, `mimir verify-cred GITHUB_TOKEN` runs a fixed-endpoint (`https://api.github.com/user`) in-process check without inheriting proxy or `.netrc` settings; it confirms token validity and login identity, not per-repository push permissions.
 
-GitHub verification uses a packaged, fixed-endpoint, in-process API token
-check instead of spawning `gh auth status`. It checks `GITHUB_TOKEN`
-directly rather than relying on a child CLI's authentication/config
-environment. Successful token verification does not prove access to every
-private repository or permission to push to the state repo.
+---
 
-## `mimir rotate` — automated rotation (Phase 3)
+## Automated rotation with `mimir rotate`
 
-Run from the deployment directory (where `compose.env` + `compose.yml`
-live). The CLI handles the snapshot-before-write rollback machinery,
-the force-recreate, and the post-rotation verify automatically.
+Run `mimir rotate` from the deployment directory containing `compose.env` and `compose.yml` (or pass `--deployment-dir`):
 
-```
-mimir rotate --env GITHUB_TOKEN                    # stdin (getpass'd if a TTY)
+```bash
+mimir rotate --env GITHUB_TOKEN                    # reads value from stdin (hidden if TTY)
 mimir rotate --env GITHUB_TOKEN --from-file new.txt
-mimir rotate --env GITHUB_TOKEN --service agent    # multi-service deployments
-mimir rotate --env GITHUB_TOKEN --no-recreate      # edit-only, skip docker
+mimir rotate --env GITHUB_TOKEN --service agent    # required when compose has multiple services
+mimir rotate --env GITHUB_TOKEN --no-recreate      # update compose.env only; skip Docker + verify
 ```
 
-What it does, in order:
+### Execution sequence
 
-1. **Resolve config.** Locates `compose.env` + the compose file
-   (`compose.yml` / `docker-compose.yml`) in the deployment dir.
-   Auto-detects the service name when there's only one service;
-   requires `--service` otherwise.
-2. **Look up the credential.** Walks the merged probe registry to
-   find which credential owns this env var (so the post-rotation
-   verify runs the right probe). If the env var isn't registered,
-   the CLI warns and still proceeds — verification is skipped, but
-   the compose.env edit + audit trail still happen.
-3. **Snapshot.** Copies `compose.env` → `compose.env.bak.<unix-ts>`
-   BEFORE the write. Rollback always has a target.
-4. **Atomic edit.** Writes the new value to a sibling tmp file,
-   `fsync`s, renames over `compose.env`. Only the matching
-   `<name>=...` line changes; surrounding lines, comments, and
-   ordering are preserved verbatim.
-5. **Audit start.** Appends `credential_rotation_started` to
-   `./rotations.jsonl` with the env var name, the credential it
-   belongs to, the credential's type (A/B/C/D), and SHA-256
-   12-char prefixes of the old and new values (enough to
-   distinguish without exposing the secret).
-6. **Recreate.** `docker compose up -d --force-recreate <service>`.
-   Per the §14 reload-semantics gotcha, plain `restart` doesn't
-   reload env_file — the recreate is mandatory.
-7. **Wait for ready.** Polls `docker compose ps --format json`
-   until the service reports `State=running` (60s timeout).
-8. **Verify in-container.** `docker compose exec -T <service> mimir
-   verify-cred <cred-name>` — the verifier sees the freshly rotated
-   env value for presence/format checks and trusted in-process probes.
-   Subprocess probes still receive only the fixed minimal worker
-   environment, never the rotated credential. Interpret success according
-   to the registered probe kind; a format check is not live authentication.
-9. **On success.** Appends `credential_rotation_completed` to
-   `rotations.jsonl` with `duration_s` + the verify probe's detail
-   line. Backup file is left in place; operator decides whether
-   to clean up.
-10. **On any failure** (recreate, wait, verify): restore
-    `compose.env` from the backup, recreate the service again to
-    bring the previous-good state back online, append
-    `credential_rotation_failed` to `rotations.jsonl` with the
-    failure stage + detail, exit non-zero. The backup file stays
-    so the operator can compare what was attempted.
+1. **Resolve files and service:** locates `compose.env` and `compose.yml` / `compose.yaml` / `docker-compose.yml` / `docker-compose.yaml`; auto-detects the service if only one is defined.
+2. **Match registry entry:** finds the owning credential and probe kind (unregistered env vars still rotate and audit, skipping post-rotation verification).
+3. **Prune and snapshot:** retains the newest 10 backups and creates a unique snapshot `compose.env.bak.<timestamp_ns>.<random>` before modifying `compose.env`.
+4. **Atomic replace:** writes the updated line to a sibling temp file, `fsync`s, and renames over `compose.env`, preserving all comments, ordering, and other lines.
+5. **Audit start:** appends `credential_rotation_started` to `./rotations.jsonl` (enforced mode `0600`) with a random UUID `rotation_id` — no secret values, hashes, or prefixes are logged.
+6. **Recreate container:** runs `docker compose up -d --force-recreate <service>` (skipped if `--no-recreate`).
+7. **Wait for running (`wait_for_running`):** polls `docker compose ps --format json` up to 60 seconds until `State=running`.
+8. **Verify in container:** runs `docker compose exec -T <service> mimir verify-cred <cred-name>` (skipped if the probe kind is `not_implemented` or the env var is unregistered).
+9. **Complete or roll back:** on success, appends `credential_rotation_completed` with `rotation_id`, `duration_s`, and `verify`. On failure at `recreate`, `wait_for_running`, or `verify`, restores `compose.env` from the backup, recreates the container back to the prior state, appends `credential_rotation_failed` with `rolled_back: true`, and exits non-zero.
 
-Audit-trail shape (`rotations.jsonl`):
+### Audit log format (`rotations.jsonl`)
 
 ```jsonl
-{"timestamp": "...", "type": "credential_rotation_started", "env": "GITHUB_TOKEN", "cred": "GITHUB_TOKEN", "cred_type": "A", "old_value_hash": "sha256:abc123def456", "new_value_hash": "sha256:fed987cba321", "backup": "compose.env.bak.1716480000", "service": "agent"}
-{"timestamp": "...", "type": "credential_rotation_completed", "env": "GITHUB_TOKEN", "duration_s": 18.4, "verify": "Logged in to github.com as mimir-carreira"}
-{"timestamp": "...", "type": "credential_rotation_failed", "env": "GITHUB_TOKEN", "stage": "verify", "detail": "...", "rolled_back": true}
+{"timestamp": "2026-12-19T12:00:00+00:00", "type": "credential_rotation_started", "env": "GITHUB_TOKEN", "cred": "GITHUB_TOKEN", "cred_type": "A", "rotation_id": "a1b2c3d4e5f6...", "backup": "compose.env.bak.1797681600000000000.abcd1234", "service": "agent"}
+{"timestamp": "2026-12-19T12:00:18+00:00", "type": "credential_rotation_completed", "env": "GITHUB_TOKEN", "rotation_id": "a1b2c3d4e5f6...", "duration_s": 18.4, "verify": "GitHub authenticated as my-agent-bot"}
+{"timestamp": "2026-12-19T12:05:12+00:00", "type": "credential_rotation_failed", "env": "GITHUB_TOKEN", "rotation_id": "f6e5d4c3b2a1...", "stage": "verify", "detail": "...", "rolled_back": true}
 ```
 
-The audit lives in the deployment dir, not in the container's
-`events.jsonl` — that's a deliberate scope choice for Phase 3
-(write-from-host, where the rotation actually runs). A later phase
-may cross-write into the container's event log if operators want
-the rotation events alongside agent activity.
+### Current limitations of `mimir rotate`
 
-## What this doc doesn't cover yet
-
-Future PRs in the credential-rotation series:
-
-- **Multi-var bundle rotation** — `mimir rotate --cred X_OAUTH` to update all 4 X OAuth env vars atomically (single-env rotation is the 90% case; bundle is the 10%)
-- **Drain mode** (later, opt-in) — pause new event dispatch while in-flight turns finish, then rotate. Useful for Type B (bridge) credentials where a reconnect window may drop inbound messages
-- **Live Type B/C probes** — replace the `not_implemented` stubs in the registry with real verification (e.g., parse `events.jsonl` for `bridge_connected` post-recreate)
+- Rotates one environment variable per invocation (rotate multi-variable bundles such as X OAuth 1.0a manually).
+- Does not pause event dispatch before recreating (rely on graceful drain or rotate Type B bridges during low traffic).
+- Credentials whose registry probe is `not_implemented` (Type B bridges and `CLAUDE_OAUTH`) skip post-rotation verification.

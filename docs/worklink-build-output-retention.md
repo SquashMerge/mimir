@@ -1,5 +1,9 @@
 # Retained attempt build outputs
 
+> **Prerequisite:** Attempt build-output cleanup is part of the optional
+> **Cultivate** plugin's Worklink reaper (`MIMIR_PLUGINS=cultivate`). See
+> [Code-building pipeline](code-building-pipeline.md).
+
 Worklink retains source and recovery evidence for autopsy. It reclaims rebuildable
 outputs when Worklink reconciles a leaf closure or archives a factory run, and
 on reaper ticks for closures made outside Worklink or missed by immediate cleanup.
@@ -110,8 +114,3 @@ objects shared across different attempts can appear in each attempt's usage.
 `directories`, and `bytes_freed`. Freed bytes exclude hardlinks whose peers survive
 outside the deleted outputs. Refusals/errors are recorded as
 `worklink_build_outputs_cleanup_failed`.
-
-After deployment, compare these figures and workspace disk use before/after a
-reaper tick, then verify a subsequent ended attempt retains source and evidence
-but no ignored `target/`. Live deployment and Docker runs are operator checks,
-not local builder tests.

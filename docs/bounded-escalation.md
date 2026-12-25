@@ -1,32 +1,20 @@
-# Autonomous escalation
+# Bounded Autonomous Escalation
 
-`operator_alert` and Cultivate's `unsupported_operation` have an escalation-only
-authorization path for internal poller and `repo_test_complete` turns. A typed,
-host-bound PR scope carried by the turn's auth context is sufficient; live
-checkout leases and write grants are deliberately not required. Completion auth
-inherits the queueing turn's service identity and scope through the existing
-same-channel in-process continuation carrier. Recovered jobs without that carrier
-gain no authority.
+`operator_alert` and Cultivate's `unsupported_operation` provide an escalation-only authorization path for autonomous poller and `repo_test_complete` turns so an agent can surface blockers without needing checkout leases or write grants.
 
-Alerts go only to the configured operator destination. A service with the explicit
-alert capability can also alert without a PR scope. Unsupported-operation reports
-must name an exact host-bound repository and PR. Neither tool mints grants.
+## Authorization and configuration requirements
 
-Only autonomous turns with **live untrusted active ingest** withhold caller prose.
-Trusted poller and completion turns retain their alert text, report descriptions
-and attempted operations under the existing notification/forge IFC sink rules.
-The decision includes live turn taint, not just the original auth snapshot, and
-content withholding applies in both shadow and enforced modes.
+- **Destination (`MIMIR_OPERATOR_ALERT_CHANNEL`):** `operator_alert` sends only to the single server-configured operator channel (refusal code `MIMIR_OPERATOR_ALERT_CHANNEL_unconfigured` if unset). Callers cannot choose a destination.
+- **PR scope & continuation:** a typed, host-bound PR scope on the turn's `AuthContext` suffices for escalation without live checkout leases. `repo_test_complete` turns inherit the queueing turn's service identity and scope via the in-process continuation carrier; recovered jobs without that carrier gain no authority.
+- **Unsupported operations:** Cultivate's `unsupported_operation` requires an exact host-bound repository and PR. A service with explicit `operator_alert` capability may alert without a PR scope. Neither tool mints new grants.
+- **Per-turn bounds:** `operator_alert` enforces at most **3 alerts per turn** (`OPERATOR_ALERT_MAX_PER_TURN = 3`) and **4,000 characters** per alert (`OPERATOR_ALERT_MAX_CHARS = 4000`).
 
-Tainted alerts and reports carry fixed prose plus host-derived turn ID, trigger,
-bound repository/PR/head (when present), admitted completion job ID (when present),
-and the latest registered blocker tool and machine-shaped refusal code. Caller
-arguments and exception bodies are not diagnostic fields. Tainted reports omit
-attempted operations. Their deduplication key uses blocker tool/reason, excluding
-turn/job IDs so repeated polls remain deduplicated while distinct blockers remain
-visible. Trusted reports continue deriving their key from the description.
+## Taint-based prose withholding
 
-Only this bounded-content path bypasses the general notification/forge IFC sink
-check, not the turn's labels: taint is preserved, and other tools still pass their
-normal authorization and IFC gates. Existing alert length/rate and unsupported
-report deduplication bounds remain in force.
+Only autonomous turns carrying **live untrusted active ingest** withhold model-authored prose (evaluating live turn taint in both shadow and enforced modes):
+
+- **Trusted turns:** retain caller alert text, descriptions, and attempted operations under standard notification/forge IFC sink checks.
+- **Tainted turns:** replace model text with fixed prose plus server-derived fields only: turn ID, trigger, bound repository/PR/head (omitted when more than one PR scope is attached to the turn), admitted completion job ID (when present), and the latest registered blocker tool and refusal code. Model arguments, exception bodies, and attempted operations are excluded.
+- **Deduplication:** tainted reports key on blocker tool and refusal reason (excluding turn/job IDs) so repeated poll cycles deduplicate while distinct blockers still surface. Trusted reports key on the description.
+
+Only this bounded-content path bypasses the general notification/forge IFC sink check. Turn taint labels remain intact, and every other tool still passes normal authorization and IFC gates.
