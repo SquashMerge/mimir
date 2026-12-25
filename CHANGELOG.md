@@ -8,6 +8,36 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc44] — 2026-12-24
+
+- Worklink now has one priority: that of the poller or scheduled tick that
+  starts the work. `worklink-ready-queue`, `github-activity` and
+  `github-ci-watch` ship at `high`, so quota pressure holds their work back only
+  at BLOCKED; change them in `pollers-overrides.yaml`. `defaults.priority` in
+  `worklink.yaml` is ignored, with a warning at startup. A turn that continues
+  after a background job keeps the priority of the turn that started it. Quota
+  pressure no longer refuses `worklink_run` and `worklink_resume` in interactive
+  turns (chat and editor sessions); a turn started by an HTTP `/event` call still
+  counts as `normal` (#2466).
+- A PR repair that quota pressure refuses now waits, and is offered again once
+  pressure allows it. The refusal does not use up one of its three attempts, and
+  the time under pressure does not count toward its 24-hour limit. A repair that
+  a collaborator handed over keeps its own deadline. If the reviewer approves the
+  PR or requests changes again meanwhile, the waiting request is dropped (#2466).
+
+- Limit the memory index in the system prompt to 30 KB. Core blocks and
+  `learnings-pending.md` come first, then the files changed last; the prompt
+  counts the files it leaves out per folder. `channels/`, `learnings-inbox/` and
+  `learnings-pending/` are only counted. `memory/INDEX.md` stays complete, and
+  `mimir memory doctor` warns when entries are left out. A failure while the
+  index is read no longer costs the prompt its core memory (#2498).
+
+- Approve a pull request once CI is green even when a comment, someone else's
+  review or a repeated review request made the bot review it early. Such a
+  review could not approve yet, and the bot never came back to it. While the bot
+  still handles a comment, or when its early review raised a question, it is no
+  longer asked to approve (#2507).
+
 ## [1.0.0rc43] — 2026-12-24
 
 - **Agent turns on `claude-code:*` run Mimir's own tools.** Claude Code now only
