@@ -250,10 +250,10 @@ changed either: use a **fresh deployment directory**.
   Message History, Add Reactions, Attach Files), and copy the bot token and
   numeric alert channel ID.
 - **Slack:** create an app at `api.slack.com/apps`, enable Socket Mode with an
-  `xapp-…` token (`connections:write`), grant bot scopes `chat:write`,
-  `channels:history`, `groups:history`, `im:history`, `im:write`,
-  `mpim:history`, `reactions:write`, `users:read`, `users:read.email`,
-  `files:write`, subscribe to `message.channels`, `message.groups`,
+  `xapp-…` token (`connections:write`), grant bot scopes
+  `app_mentions:read`, `chat:write`, `channels:history`, `groups:history`,
+  `im:history`, `im:write`, `mpim:history`, `reactions:read`, `reactions:write`,
+  `users:read`, `users:read.email`, `files:read`, `files:write`, subscribe to `message.channels`, `message.groups`,
   `message.im`, `message.mpim`, `app_mention`, and `reaction_added`, invite the
   bot to the alert channel, and copy the `xoxb-…` token and C/G channel ID.
 

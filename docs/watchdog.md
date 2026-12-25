@@ -37,11 +37,13 @@ The root `Dockerfile`, which `mimir cultivate setup` also builds from, runs `s6-
 
 When a beat goes stale, the watcher alerts and kills the agent so s6 restarts it in place. Whole-container exits are handled by Docker's `restart:` policy plus the clean-shutdown marker on reboot.
 
-**Images from `mimir scaffold-docker` don't include this watcher.** There, nothing outside the agent process watches the heartbeat or restarts a wedged agent, even with `NTFY_TOPIC` set. Use pattern 2 or 3 to be alerted. The [in-process loop-stall fallback](#in-process-loop-stall-fallback-and-complementary-layers) works in every image.
+**Images from `mimir scaffold-docker` don't include this watcher.** There, nothing outside the agent process watches the heartbeat or restarts a wedged agent. The [in-process loop-stall alert](#in-process-loop-stall-fallback-and-complementary-layers) still reaches your alert sinks, but it cannot report a dead process. Add pattern 2 (`--mode pypi` only) or pattern 3.
 
 ### 2. Docker Compose sidecar
 
-The sidecar alerts but cannot restart the agent, because it runs in its own PID namespace. Match the container home path to your image (`/mimir-home` for `mimir scaffold-docker`, or `/home/mimir/agent` for the root `Dockerfile`). Override `entrypoint`, not `command`: the images' own entrypoint would start a second agent. On a scaffold, put the sidecar in `compose.override.yml`, since `mimir scaffold-docker` rewrites `compose.yml`:
+The sidecar alerts but cannot restart the agent, because it runs in its own PID namespace. It needs an image with `mimir` on the `PATH`: the root `Dockerfile` or `mimir scaffold-docker --mode pypi`. The default workspace mode installs Mimir only while the agent starts, so use pattern 3 there.
+
+Match the container home path to your image (`/mimir-home` for `mimir scaffold-docker`, or `/home/mimir/agent` for the root `Dockerfile`). Override `entrypoint`, not `command`: the images' own entrypoint would start a second agent. On a scaffold, put the sidecar in `compose.override.yml`, since `mimir scaffold-docker` rewrites `compose.yml`:
 
 ```yaml
 services:
@@ -50,9 +52,7 @@ services:
   mimir-watchdog:
     image: mimir:latest   # the image your agent service runs
     entrypoint: ["mimir", "watchdog", "--home", "/mimir-home", "--stale-after", "180"]
-    environment:
-      NTFY_TOPIC: ${NTFY_TOPIC}
-      MIMIR_WATCHDOG_WEBHOOK_URL: ${MIMIR_WATCHDOG_WEBHOOK_URL}
+    env_file: [compose.env]   # NTFY_TOPIC and/or MIMIR_WATCHDOG_WEBHOOK_URL
     volumes:
       - .:/mimir-home:ro
     restart: unless-stopped
@@ -90,4 +90,4 @@ Within `stale_after + interval` seconds, the watcher delivers an out-of-band ale
 
 The scheduler also runs an **in-process daemon thread** that monitors the event-loop heartbeat independently of asyncio. If the heartbeat stalls past `MIMIR_LOOP_STALL_ALERT_SECONDS` (default `300`; `0` disables), the thread sends a bounded alert directly to ntfy/webhook.
 
-Setting `MIMIR_LOOP_STALL_SELF_TERMINATE=true` (opt-in) sends `SIGTERM` to PID 1 after alerting so the container supervisor restarts the agent. **Use this option in containers only:** on a non-Docker host running as an unprivileged user, signaling host PID 1 fails with `PermissionError`.
+Setting `MIMIR_LOOP_STALL_SELF_TERMINATE=true` (opt-in) also sends `SIGTERM` to PID 1 after alerting. **Don't rely on it to restart a wedged agent.** With `s6-overlay`, and on a host without Docker, PID 1 belongs to root and refuses the signal from the unprivileged agent. With `tini`, the signal reaches the agent, but its handler cannot run while the event loop is stalled. Use `mimir watchdog --restart-on-stale` where the watcher shares the agent's PID namespace.

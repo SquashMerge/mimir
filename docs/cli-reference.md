@@ -65,16 +65,16 @@ Arguments in square brackets are optional and all others are required. `(A \| B)
 |---|---|---|
 | `mimir skills list` | `[--home DIR]` | List bundled and installed skills in a home. |
 | `mimir skills list-optional` | `[--home DIR]` | List packaged optional skills available to install. |
-| `mimir skills install` | `[NAME] [--home DIR] [--force] [--forge FORGE] [--restore] [--configure] [--reconfigure] [--no-smoke-test]` | Install or restore an optional or plugin skill into `<home>/skills/`. |
+| `mimir skills install` | `(NAME [--force] [--restore] \| --forge FORGE) [--home DIR] [--configure] [--reconfigure] [--no-smoke-test]` | Install or restore an optional or plugin skill into `<home>/skills/`. |
 | `mimir skills configure` | `(NAME \| --all) [--home DIR] [--reconfigure] [--no-smoke-test]` | Run interactive or smoke-checked skill configuration. |
-| `mimir skills update` | `[NAME] [--all] [--apply] [--diff] [--force] [--home DIR] [--optional-skills-root DIR]` | Inspect or apply updates to installed optional skills. |
-| `mimir skills accept` | `[SKILL] [--file PATH] [--list] [--clear] [--home DIR] [--optional-skills-root DIR]` | Record accepted local overrides for skill files. |
+| `mimir skills update` | `[NAME \| --all] [--apply] [--diff] [--force] [--home DIR] [--optional-skills-root DIR]` | Inspect or apply updates to installed optional skills. |
+| `mimir skills accept` | `(SKILL [--file PATH]... \| --list \| --clear SKILL) [--home DIR] [--optional-skills-root DIR]` | Record accepted local overrides for skill files. |
 | `mimir skills required-extras` | `[--home DIR] [--as-uv-flags]` | Print optional package extras required by installed skills. |
 | `mimir skills catalog` | `[--out PATH] [--skills-root DIR] [--strict]` | Generate or validate a skill catalog. |
-| `mimir stats` | `[--home DIR] [--tools] [--egress-shadow] [--since ISO]` | Print recent cost, token, and cache hit stats (`--tools` adds 7d tool call/error counts; `--egress-shadow [--since]` reports egress veto shadow would-blocks). |
+| `mimir stats` | `[--home DIR] [--tools] [--egress-shadow [--since ISO]]` | Print recent cost, token, and cache hit stats (`--tools` adds 7d tool call/error counts; `--egress-shadow [--since]` reports egress veto shadow would-blocks). |
 | `mimir loops` | `[--home DIR]` | Print feedback-loop inventory and last-fire status. |
 | `mimir viability-report` | `[--home DIR] [--collapse-window-days N] [--curation-window-days N] [--no-write]` | Generate collapse-detection and curation-rate viability report under `state/reports/`. |
-| `mimir reflection most-retrieved` | `[--days N] [--count N] [--channel CH] [--contributed-only] [--trend]` | List most frequently retrieved SAGA atoms. |
+| `mimir reflection most-retrieved` | `[--days N] [--count N] [--channel CH] [--contributed-only] [--trend improving\|stable\|weakening\|stale]` | List most frequently retrieved SAGA atoms. |
 | `mimir reflection introspection-report` | `[--days N] [--output PATH] [--emit-algedonic] [--health-threshold FLOAT] [--home DIR]` | Generate behavioral and memory-health introspection report. |
 | `mimir reflection list-pending` | `[--json] [--home DIR]` | List pending proposals in `state/proposed-changes.md`. |
 | `mimir reflection mark-applied` | `ID_MATCH [--home DIR]` | Mark a pending proposed-changes entry as applied. |
@@ -122,14 +122,14 @@ Available when the optional `mimir-cultivate` package is installed (see [Plugins
 
 | Command | Arguments & options | Purpose |
 |---|---|---|
-| `mimir worklink run` | `ISSUE_ID [--backend NAME] [--dry-run] [--home DIR] [--repo SLUG] [--test-command CMD] [--base BRANCH] [--reattach] [--autonomous]` | Execute a single Worklink leaf attempt. |
-| `mimir worklink run-epic` | `ISSUE_ID [--home DIR] [--expected-signature S] [--expected-occurrence N] [--expected-run-id ID] [--expected-attempt N] [--expected-session ID] [--repo SLUG] [--autonomous]` | Execute or resume a feature-factory epic run. |
+| `mimir worklink run` | `ISSUE_ID [--backend NAME] [--dry-run] [--home DIR] [--repo PATH] [--test-command CMD] [--base BRANCH] [--reattach] [--autonomous]` | Execute a single Worklink leaf attempt. |
+| `mimir worklink run-epic` | `ISSUE_ID [--home DIR] [--expected-signature S] [--expected-occurrence N] [--expected-run-id ID] [--expected-attempt N] [--expected-session ID] [--repo PATH] [--autonomous]` | Execute or resume a feature-factory epic run. |
 | `mimir worklink status` | `[ISSUE_IDS...] [--home DIR] [--json]` | Inspect active and recent Worklink issue/factory runs. |
-| `mimir worklink config-describe` | `[--home DIR] [--deployment DIR] [--github-token-file PATH]` | Print effective Worklink config, project tools, and build-output retention settings. |
+| `mimir worklink config-describe` | `[--home DIR] [--deployment DIR [--github-token-file PATH]]` | Print effective Worklink config, project tools, and build-output retention settings. |
 | `mimir worklink grant-attempt` | `ISSUE_ID --reason TEXT [--home DIR]` | Grant an additional claim attempt beyond `defaults.max_claim_attempts`. |
 | `mimir worklink stop` | `ISSUE_ID [--home DIR]` | Cancel the verified active Worklink session or worker for an issue. |
 | `mimir worklink release-publication` | `ISSUE_ID --attempt N --reason TEXT [--from-ci-wait \| --no-pr] [--home DIR]` | Publish or release a completed build attempt. |
-| `mimir worklink reconcile-ci-checkpoint` / `reconcile-admission` | `ISSUE_ID [--home DIR]` (`reconcile-ci-checkpoint` also accepts `[--recover-transient-block REPO]`) | Reconcile retained CI checkpoint or admission state for an issue. `--recover-transient-block` restores a CI wait that an earlier version blocked after a transient GitHub read failure. |
+| `mimir worklink reconcile-ci-checkpoint` / `reconcile-admission` | `ISSUE_ID [--home DIR]` (`reconcile-ci-checkpoint` also accepts `[--recover-transient-block REPO_PATH]`) | Reconcile retained CI checkpoint or admission state for an issue. `--recover-transient-block` restores a CI wait that an earlier version blocked after a transient GitHub read failure. |
 | `mimir worklink codex-reconcile` | `--adopt-agent-account` (required) | Move the OpenCode daemon to the agent's current ChatGPT account after a re-login; run as the `mimir` controller (see [Credentials](credentials.md#cultivate-opencode-2-daemon-credential-reconciliation)). |
 | `mimir worklink clear-leaf-state` | `ISSUE_ID --worker-id ID [--home DIR]` | Clear stale leaf execution state. |
 | `mimir worklink archive-factory-run` | `ISSUE_ID [--home DIR]` | Archive a completed or abandoned factory run. |
@@ -137,5 +137,5 @@ Available when the optional `mimir-cultivate` package is installed (see [Plugins
 | `mimir worklink release-session` / `resume-session` / `rearm-session` | `ISSUE_ID --attempt N --confirm-quiescent [--home DIR]` (`resume`/`rearm` also accept `[--daemon-restarted] [--sync-base]`) | Recover or release a detached OpenCode daemon session. |
 | `mimir worklink clear-factory-runtime` | `ATTEMPT --confirm-quiescent [--home DIR]` | Clear retained factory runtime state for an attempt. |
 | `mimir worklink emit-work-item` | `ISSUE_ID` | Emit the resolved work-item JSON payload for an issue. |
-| `mimir worklink pr-drain` | `[--home DIR] [--repo SLUG]` | Run one admitted PR remediation (normally started by the ready-queue poller). |
+| `mimir worklink pr-drain` | `[--home DIR] [--repo PATH]` | Run one admitted PR remediation (normally started by the ready-queue poller). |
 | `mimir opencode-bootstrap` | `[--home DIR]` | Compatibility helper printing current daemon login instructions. |
