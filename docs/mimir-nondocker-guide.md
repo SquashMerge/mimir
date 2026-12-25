@@ -80,7 +80,7 @@ mimir run
 
 ### First-run onboarding
 
-On a new home, `mimir setup` creates `memory/core/01-init.md` pointing the agent at its onboarding skill. Send a message on any enabled bridge to start conversational setup; the agent writes its persona, communication, and schedule blocks and deletes `01-init.md` when finished.
+On a new home, `mimir setup` creates `memory/core/01-init.md` pointing the agent at its onboarding skill. Send a message on any enabled bridge to start conversational setup; the agent then opens one proposal that adds its persona, communication, and schedule blocks and removes `01-init.md`. Core memory is read-only during a turn, so onboarding repeats until you review and merge that proposal.
 
 ---
 

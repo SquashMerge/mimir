@@ -190,9 +190,11 @@ to back up and replace modified skills (backups go to
 - **`github-activity`** turns reviews, CI failures, and merge conflicts on the bot's own PRs into remediation turns.
 - **Environment filtering:** pollers strip `*_TOKEN`, `*_API_KEY`, `*_SECRET`, `*_PASSWORD`, and `MIMIR_*` unless listed in `pass_env` (tunable via `<home>/pollers-overrides.yaml`). Missing tokens fall back to `gh auth token`.
 
-**3. Add your test runner to the image.** The base PyPI-mode image ships without
-`uv`, so `uv run pytest -q` needs a skill fragment (stitched into the generated
-Dockerfile as root before the runtime user is created):
+**3. Add your test runner to the image.** The workspace image from step 4 already
+includes `uv`, so a `uv run pytest -q` gate needs nothing here. Add any other tool
+with a skill fragment, which is stitched into the generated Dockerfile as root
+before the runtime user is created. This one adds `uv` to a core-only
+`--mode pypi` image, which ships without it:
 
 ```bash
 mkdir -p ~/agents/my-agent/skills/uv-runtime
@@ -211,8 +213,11 @@ and refuses Cultivate — use `mimir cultivate setup` for PyPI Cultivate):
 
 ```bash
 mimir scaffold-docker --home ~/agents/my-agent --service-name my-agent --mode workspace \
-  --extras "codex-plus,discord,mcp"
+  --uv-extras "codex-plus,discord,mcp"
 ```
+
+Workspace mode ignores `--extras`; without `--uv-extras` the container starts
+without your model and chat dependencies.
 
 With Cultivate selected, the image runs s6 `/init` as root, supervising `mimir`
 (fixed UID/GID `1001:1001`) and the separate `worklink-execd` executor (UID

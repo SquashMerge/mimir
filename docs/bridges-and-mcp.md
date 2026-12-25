@@ -12,7 +12,7 @@ Install the `discord` extra (`pip install "mimir-agent[discord]"`) and set `DISC
 
 1. Create an application and add a **Bot** user.
 2. Under **Privileged Gateway Intents**, enable **Message Content Intent** (required to read guild messages).
-3. Invite the bot to your server with **View Channels**, **Send Messages**, **Read Message History**, and **Add Reactions** permissions.
+3. Invite the bot to your server with **View Channels**, **Send Messages**, **Read Message History**, **Add Reactions**, and **Attach Files** permissions.
 4. Copy the bot token into `DISCORD_TOKEN`.
 
 ### Channel IDs and scoping
@@ -30,8 +30,8 @@ Install the `slack` extra (`pip install "mimir-agent[slack]"`) and set **both** 
 ### Slack App setup
 
 1. Create a Slack app and enable **Socket Mode** under **Settings → Socket Mode**, generating an App-Level Token (`xapp-...`) with the `connections:write` scope.
-2. Under **OAuth & Permissions → Bot Token Scopes**, grant at least `app_mentions:read`, `channels:history`, `channels:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `reactions:write`, and `users:read` (add `groups:history` and `groups:read` for private channels).
-3. Under **Event Subscriptions**, enable events and subscribe to `app_mention`, `message.channels`, `message.im` (and `message.groups` for private channels).
+2. Under **OAuth & Permissions → Bot Token Scopes**, grant `app_mentions:read`, `channels:history`, `channels:read`, `chat:write`, `files:read`, `files:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `reactions:read`, `reactions:write`, `users:read`, and `users:read.email` (add `groups:history` and `groups:read` for private channels).
+3. Under **Event Subscriptions**, enable events and subscribe to `app_mention`, `message.channels`, `message.im`, `message.mpim`, and `reaction_added` (and `message.groups` for private channels).
 4. Install the app to your workspace and copy the Bot User OAuth Token (`xoxb-...`) into `SLACK_BOT_TOKEN` and the App-Level Token (`xapp-...`) into `SLACK_APP_TOKEN`.
 
 ### Channel IDs and scoping

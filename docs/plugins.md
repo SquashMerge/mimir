@@ -23,8 +23,12 @@ export MIMIR_PLUGINS=cultivate      # comma-separated names, or "all"
 ```
 
 - Unset or empty selects no plugins (core tools are unaffected).
-- Never put `MIMIR_PLUGINS` in `<home>/.env`: that file is agent-writable and
-  cannot grant plugin execution (a value there is ignored with a warning).
+- Never put `MIMIR_PLUGINS` in `<home>/.env`. Mimir ignores a value there with a
+  warning, because the agent may be able to write that file. Docker Compose does
+  not: in a scaffolded deployment the home is also the Compose project directory,
+  so when the shell doesn't set the variable, Compose takes it from `<home>/.env`
+  the next time it recreates the container. Keep `MIMIR_PLUGINS` exported wherever
+  you run Compose, even when it is empty, so that file cannot select plugins.
 - Selection is fixed for the process lifetime; restart Mimir to change it.
 - Disabled plugins are never imported into the agent process (invalid/duplicate
   manifests on disabled plugins are diagnostics only). Selected missing,
@@ -118,9 +122,14 @@ create a fresh deployment directory and migrate operator data explicitly.
 
 #### Key `mimir cultivate setup` options
 
-See [CLI reference](cli-reference.md) for the complete flag list and
-`MIMIR_CULTIVATE_*` unattended environment variables. Never pass secrets in
-argv; use `--*-file` (mode 0600), `--*-stdin`, or `MIMIR_CULTIVATE_*`.
+Run `mimir cultivate setup --help` for the complete flag list. For unattended
+runs you can set `MIMIR_CULTIVATE_REPO`, `MIMIR_CULTIVATE_BRANCH`,
+`MIMIR_CULTIVATE_BOT_LOGIN`, `MIMIR_CULTIVATE_BOT_EMAIL`,
+`MIMIR_CULTIVATE_OWNER`, `MIMIR_CULTIVATE_DISPLAY_NAME`,
+`MIMIR_CULTIVATE_OWNER_EMAIL`, `MIMIR_CULTIVATE_MODEL_SPEC`,
+`MIMIR_CULTIVATE_DEPLOY` and `MIMIR_CULTIVATE_PORT` instead of the matching
+flags. Never pass secrets in argv; use `--*-file` (mode 0600), `--*-stdin`, or a
+variable such as `MIMIR_CULTIVATE_GITHUB_TOKEN` or `MIMIR_CULTIVATE_MODEL_KEY`.
 
 | Option | Purpose |
 | --- | --- |
@@ -285,10 +294,15 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    - Tag memory-heavy builds of the same kind with one
      `MIMIR_HEAVY_EXCLUSIVE_CLASS` so they do not overlap (see
      [Medium-job exclusivity classes](configuration.md#medium-job-exclusivity-classes)).
-3. Wrap heavy repository commands in `sh scripts/heavy_run.sh …`. Worklink
-   holds a controller-managed lease (keeping queue time separate from run time)
-   for a gate only when the entire gate command is a standalone `heavy_run.sh`
-   invocation or an `&&` chain of them.
+3. Wrap heavy repository commands in `sh scripts/heavy_run.sh …`. The lease sees
+   only commands run that way, and a repository other than mimir needs its own copy
+   of `scripts/heavy_run.sh` and `scripts/heavy_run.py`. Worklink adds two cases
+   itself: `repo_test` legs (except focused Rust runs) and any `pytest` run that
+   isn't focused. For a gate, Worklink holds a controller-managed lease (keeping
+   queue time separate from run time) only when the entire gate command is a
+   standalone `heavy_run.sh` invocation or an `&&` chain of them. Any other shell
+   syntax, such as a pipe, redirection, `;`, variable or glob, or one unwrapped
+   leg, makes the whole gate run without that lease.
 4. Point host scripts/CI runners at `MIMIR_HEAVY_LOCK_FILE=<dir>/heavy.lock`
    with matching slot settings and GNU `timeout` (`gtimeout` on macOS). Update
    all participants together when upgrading `heavy_run` behavior: backfill and

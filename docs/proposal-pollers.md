@@ -33,7 +33,7 @@ Example research-poller manifest for reading papers from arXiv and proposing wik
 - **`approved_urls` and `fetch_url`:** listing one or more HTTPS URLs in `approved_urls` automatically enables `fetch_url` for the agent turn (omitting `approved_urls` rejects `fetch_url`). For `profile: "research"`, **host-root URLs** (`path == "/"` with no query, such as `https://arxiv.org/`) act as prefix grants covering all paths on that host, whereas **URLs with a non-root path or query are exact-match only**. This governs the agent's `fetch_url` tool, not the poller script's own feed fetch.
 - **`scoped_roots: ["state"]`:** grants file writes only under `<home>/state/pollers/<name>/`, never all of `<home>/state/`. Do not declare live `wiki:<slug>` write roots on a proposal poller.
 - **`proposal_surface`:** omit (or set `"wiki"`) to propose edits under `state/wiki/`; set `"social-outbox"` to propose rolling PRs under `state/social-outbox/<name>/` (see [Proposal PRs](proposals.md)).
-- **Activation:** after adding or editing `pollers.json`, run `reload_pollers` in an operator turn or restart Mimir. See [poller mechanics](../mimir/skills/pollers/SKILL.md) for the script contract.
+- **Activation:** after adding or editing `pollers.json`, run `reload_pollers` in an operator turn or restart Mimir. See [poller mechanics](https://github.com/SquashMerge/mimir/blob/main/mimir/skills/pollers/SKILL.md) for the script contract.
 
 ## 2. Interpolate `STATE_DIR` into emitted prompts
 

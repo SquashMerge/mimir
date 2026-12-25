@@ -44,8 +44,8 @@ Automated subprocess probes run in a minimal, secret-free child environment (see
 
 | Env var(s) | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `DISCORD_TOKEN` | Discord bridge (`discord.py`) | Discord Developer Portal → Bot → Reset Token | Confirm `bridge_connected` for `discord` in `logs/events.jsonl` after recreate |
-| `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` | Slack Socket Mode bridge (`slack-bolt`) | Slack App settings → OAuth & Permissions / Socket Mode | Confirm `bridge_connected` for `slack` in `logs/events.jsonl` after recreate |
+| `DISCORD_TOKEN` | Discord bridge (`discord.py`) | Discord Developer Portal → Bot → Reset Token | After recreate, confirm `bridge_ready` in `logs/events.jsonl`; a bad token logs `discord_bridge_login_failure` |
+| `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` | Slack Socket Mode bridge (`slack-bolt`) | Slack App settings → OAuth & Permissions / Socket Mode | After recreate, send the bot a message: Slack logs no success event. A bad token logs `slack_bridge_auth_failure`, a missing scope `slack_bridge_scope_failure` |
 
 Schedule Type B rotations during low-traffic windows because inbound messages can be missed while the bridge reconnects.
 
@@ -53,7 +53,7 @@ Schedule Type B rotations during low-traffic windows because inbound messages ca
 
 | Storage / env var | Consumer | Upstream rotation | Verification |
 |---|---|---|---|
-| `$MIMIR_HOME/.claude/.credentials.json` (or `MIMIR_CLAUDE_OAUTH_CREDENTIALS`; falls back to `$HOME/.claude/.credentials.json` if `MIMIR_HOME` is unset) | Claude Max OAuth subprocess and usage poller | `claude login` (or `claude setup-token`) | Confirm `claude -p 'ping'` succeeds and check `oauth_usage_polled` in `logs/events.jsonl` |
+| `$MIMIR_HOME/.claude/.credentials.json` (or `MIMIR_CLAUDE_OAUTH_CREDENTIALS`; falls back to `$HOME/.claude/.credentials.json` if `MIMIR_HOME` is unset) | Claude Max OAuth subprocess and usage poller | `claude login` (or `claude setup-token`) | Confirm `claude -p 'ping'` succeeds and check `oauth_usage_ok` in `logs/events.jsonl` (a failed poll logs `oauth_usage_failed`) |
 | `gog` keyring (Gmail / Google Workspace) | `gmail-poller` and `gog` CLI | `gog auth login <account>` | Manual: `gog gmail search 'newer_than:1h' --max 1 --account <account>` |
 | `/var/lib/mimir-worklink/daemon/data/opencode/opencode.db` | Cultivate Worklink OpenCode 2 daemon (`openai` / `chatgpt-browser` OAuth; also accepts `chatgpt-headless`) | Seeded from the agent's `~/.codex/auth.json` (`$CODEX_HOME/auth.json` if set) via `codex login --device-auth` | Controller reconciles via authenticated `/api/credential` (equivalent to pinned 2.5.1 `auth export`/`import`); sanitized local health inspects the DB read-only as `worklink`. `locally_unexpired` and `refreshable_unverified` permit workloads but do not prove revocation or subscription status. |
 
@@ -63,7 +63,7 @@ Schedule Type B rotations during low-traffic windows because inbound messages ca
 
 Cultivate's `claude-code:*` subscription route is separate from the OpenCode daemon flow below. Supply an OAuth token from `claude setup-token` via `--claude-token-file PATH` (mode `0600`), `--claude-token-stdin`, or the hidden setup prompt. Setup stores it only as `CLAUDE_CODE_OAUTH_TOKEN` in private `compose.env` (never in YAML, manifests, build args, or logs) and strips stale `ANTHROPIC_API_KEY`. Stored Claude login files, API keys, and OpenCode auth are never used as fallbacks.
 
-Claude leaves and coding spawns receive `CLAUDE_CODE_OAUTH_TOKEN` explicitly and refuse `GH_TOKEN`, `GITHUB_TOKEN`, and `FACTORY_PUBLISHING_IDENTITY` even if listed in `pass_env`. Factory epics admit the OAuth token plus the explicit publishing token and identity, preserving alias and conflict checks. Private worker `HOME` projections exclude host login state, **but launch-time env filtering is not a same-UID secret boundary**: Claude leaves, spawns, and factory epics share `worklink_uid` and the PID namespace without `PR_SET_DUMPABLE=0` or network isolation (`network_isolated=False`). Do not run mutually untrusted workloads together. Rotating a saved token requires updating `compose.env` and recreating the container. Changing who runs the builders requires a fresh deployment. An agent with OpenCode builders can switch between Codex and Claude, and setup removes the token when the agent leaves Claude (see [Move an existing agent to or from Claude](plugins.md#move-an-existing-agent-to-or-from-claude)).
+Claude leaves and coding spawns receive `CLAUDE_CODE_OAUTH_TOKEN` explicitly and refuse `GH_TOKEN`, `GITHUB_TOKEN`, and `FACTORY_PUBLISHING_IDENTITY` even if listed in `pass_env`. Factory epics admit the OAuth token plus the explicit publishing token and identity, preserving alias and conflict checks. Private worker `HOME` projections exclude host login state, **but launch-time env filtering is not a same-UID secret boundary**: Claude leaves, spawns, and factory epics share `worklink_uid` and the PID namespace without `PR_SET_DUMPABLE=0`. Arbitrary leaf or test code can read a concurrent factory's `/proc/<pid>/environ`, including its publishing token and identity, and its `CLAUDE_CONFIG_DIR`. Leaves also receive the subscription OAuth token directly and can read and exfiltrate it: `network_isolated=False` means that network exfiltration is not prevented. Do not run mutually untrusted workloads together, and do not treat the narrower environment of an epic as protection from another worker. Rotating a saved token requires updating `compose.env` and recreating the container. Changing who runs the builders requires a fresh deployment. An agent with OpenCode builders can switch between Codex and Claude, and setup removes the token when the agent leaves Claude (see [Move an existing agent to or from Claude](plugins.md#move-an-existing-agent-to-or-from-claude)).
 
 #### Cultivate OpenCode 2 daemon credential reconciliation
 
@@ -116,7 +116,7 @@ Omitting `--label` revokes all keys for that identity while keeping its roles. `
 ## Manual rotation checklists
 
 - **Types A and D:** snapshot `compose.env` (`cp compose.env compose.env.bak.$(date +%s)`), atomically write the updated value (tmp file + `fsync` + `rename`), run `docker compose up -d --force-recreate`, and verify with `mimir verify-cred <NAME>`. On failure, restore the backup and recreate again.
-- **Type B (bridges):** follow the Type A/D flow during a low-traffic window, then confirm `bridge_connected` in `logs/events.jsonl` (failures log `bridge_connect_failed`).
+- **Type B (bridges):** follow the Type A/D flow during a low-traffic window, then check the bridge as described in its row above.
 - **Type C (OAuth):** run the provider's interactive login flow and confirm the refreshed token landed on the bind-mounted home path. No container recreate is needed when storage is anchored on `MIMIR_HOME`.
 - **Multi-var bundles (X OAuth 1.0a):** update all four `X_*` variables in `compose.env` before running `docker compose up -d --force-recreate`, then verify with `docker exec <service> social-cli whoami -p x`.
 

@@ -60,7 +60,6 @@ pinned checkout FD and `contained_process_tree` teardown:
 - Completion events (`repo_exec`) log scrubbed argv, exit code, duration, byte
   counts, and SHA-256 digests — never raw output text.
 - Controller and executor enforce a matching `EXECUTOR_PROTOCOL_IDENTITY`
-  (currently `worklink-executor-v34-factory-build-outputs` in
-  `plugins/cultivate/mimir_cultivate/worklink/worker_client.py`); rebuild and
+  (defined in `plugins/cultivate/mimir_cultivate/worklink/worker_client.py`); rebuild and
   restart the executor image together with controller updates or calls fail
   closed.

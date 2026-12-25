@@ -26,7 +26,7 @@ mimir scaffold-docker \
 
 `mimir scaffold-docker` writes (or idempotently updates):
 
-- `Dockerfile` — installs `mimir-agent` (plus per-skill `dockerfile.fragment` snippets from installed skills), `s6-overlay` as PID 1, and `MIMIR_HOME=/mimir-home`.
+- `Dockerfile` — installs `mimir-agent` (plus per-skill `dockerfile.fragment` snippets from installed skills) and sets `MIMIR_HOME=/mimir-home`. PID 1 is `tini`, or `s6-overlay` when a selected plugin such as Cultivate brings its own services. Neither includes the in-container liveness watcher (see [Liveness watchdog](watchdog.md)).
 - `compose.yml` — mounts the home at `/mimir-home`, binds `127.0.0.1:<web-port>:8080`, sets `stop_grace_period: 45s`, and loads `compose.env`.
 - `compose.env` — mode `0600` runtime secrets/env file (automatically appended to `.gitignore`; never commit it).
 - `start.sh` — container startup entrypoint.
@@ -91,7 +91,7 @@ To include Cultivate in a source-mode root build, pass **both** `--build-arg MIM
 ## 3. Runtime configuration & security checklist
 
 - **API key & bind security:** `mimir run` refuses to bind a non-loopback address (such as `0.0.0.0`) unless `MIMIR_API_KEY` is set. Keep the host port bound to `127.0.0.1` unless you terminate TLS in front of it and require authentication (see [Web UI authentication](web-ui-auth.md)).
-- **Process-only env vars:** `MIMIR_PLUGINS` and `MIMIR_WEB_DEFAULT_SKIN` are ignored in `<home>/.env`; set them in `compose.env` or `compose.yml` `environment:`.
+- **Process-only env vars:** Mimir ignores `MIMIR_PLUGINS` and `MIMIR_WEB_DEFAULT_SKIN` in `<home>/.env`. Set the skin in `compose.env`. On a scaffold, export `MIMIR_PLUGINS` in the shell where you run `mimir scaffold-docker` and every `docker compose` command: the generated `compose.yml` fills it from there, so a value in `compose.env` has no effect. Export it even when it is empty, because Compose otherwise takes it from `<home>/.env`, which the agent may be able to write (see [Discovery and enablement](plugins.md#discovery-and-enablement)).
 - **Host repositories (`MIMIR_FILE_TOOL_ROOTS`):** bind-mount each host directory into the container and set `MIMIR_FILE_TOOL_ROOTS` to the **in-container** paths (see [Non-Docker guide §4](mimir-nondocker-guide.md#4-file-tool-access-outside-the-home-mimir_file_tool_roots)).
 - **Graceful restarts:** keep `stop_grace_period` above `MIMIR_HTTP_SHUTDOWN_TIMEOUT_SECONDS` (default `5`) + `MIMIR_DRAIN_TIMEOUT_SECONDS` (default `30`) + cleanup margin (`45s` by default; see [Graceful restarts](graceful-restart.md)).
-- **Watchdog alerts:** set `NTFY_TOPIC` and/or `MIMIR_WATCHDOG_WEBHOOK_URL` in `compose.env` so the in-container s6 watcher can page you when it restarts a stalled agent (see [Liveness watchdog](watchdog.md)).
+- **Watchdog alerts:** with the root `Dockerfile`, set `NTFY_TOPIC` and/or `MIMIR_WATCHDOG_WEBHOOK_URL` in the container's environment so the in-container s6 watcher can page you when it restarts a stalled agent. A scaffold has no such watcher: add a sidecar or a host cron job (see [Liveness watchdog](watchdog.md#deployment-patterns)).

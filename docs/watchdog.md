@@ -31,23 +31,25 @@ If neither variable is set, `mimir watchdog` logs a warning and continues checki
 
 ## Deployment patterns
 
-### 1. In-container `s6-overlay` watcher (default in Docker images)
+### 1. In-container `s6-overlay` watcher (root `Dockerfile`)
 
-Both the root `Dockerfile` and `mimir scaffold-docker` run `s6-overlay` as PID 1, supervising `mimir run` and `mimir watchdog --restart-on-stale` side by side (`deploy/s6-overlay/`). Tune the staleness threshold with `MIMIR_WATCHDOG_STALE_AFTER` (default `300` seconds).
+The root `Dockerfile`, which `mimir cultivate setup` also builds from, runs `s6-overlay` as PID 1, supervising `mimir run` and `mimir watchdog --restart-on-stale` side by side (`deploy/s6-overlay/`). Tune the staleness threshold with `MIMIR_WATCHDOG_STALE_AFTER` (default `300` seconds).
 
 When a beat goes stale, the watcher alerts and kills the agent so s6 restarts it in place. Whole-container exits are handled by Docker's `restart:` policy plus the clean-shutdown marker on reboot.
 
+**Images from `mimir scaffold-docker` don't include this watcher.** There, nothing outside the agent process watches the heartbeat or restarts a wedged agent, even with `NTFY_TOPIC` set. Use pattern 2 or 3 to be alerted. The [in-process loop-stall fallback](#in-process-loop-stall-fallback-and-complementary-layers) works in every image.
+
 ### 2. Docker Compose sidecar
 
-Match the container home path to your image (`/mimir-home` for `mimir scaffold-docker`, or `/home/mimir/agent` for the root `Dockerfile`):
+The sidecar alerts but cannot restart the agent, because it runs in its own PID namespace. Match the container home path to your image (`/mimir-home` for `mimir scaffold-docker`, or `/home/mimir/agent` for the root `Dockerfile`). Override `entrypoint`, not `command`: the images' own entrypoint would start a second agent. On a scaffold, put the sidecar in `compose.override.yml`, since `mimir scaffold-docker` rewrites `compose.yml`:
 
 ```yaml
 services:
   mimir:
     # ... agent service ...
   mimir-watchdog:
-    image: mimir:latest
-    command: ["mimir", "watchdog", "--home", "/mimir-home", "--stale-after", "180"]
+    image: mimir:latest   # the image your agent service runs
+    entrypoint: ["mimir", "watchdog", "--home", "/mimir-home", "--stale-after", "180"]
     environment:
       NTFY_TOPIC: ${NTFY_TOPIC}
       MIMIR_WATCHDOG_WEBHOOK_URL: ${MIMIR_WATCHDOG_WEBHOOK_URL}

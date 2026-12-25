@@ -16,7 +16,7 @@ To detect whole-host outages, pair systemd with an external uptime check polling
 
 ## Install the unit files
 
-Templates live in [`deploy/systemd/`](../deploy/systemd/): `mimir.service` and `mimir-alert@.service`.
+Templates live in [`deploy/systemd/`](https://github.com/SquashMerge/mimir/tree/main/deploy/systemd): `mimir.service` and `mimir-alert@.service`.
 
 The shipped `mimir.service` already sets `StartLimitIntervalSec=60`, `StartLimitBurst=5`, and `OnFailure=mimir-alert@%n.service` in `[Unit]`, where systemd enforces the crash-loop cap and triggers failure notifications.
 
@@ -83,10 +83,12 @@ units).
 
 ## Comparison with Docker deployment
 
-| Concern | systemd (host) | Docker |
+| Concern | systemd (host) | Docker (root `Dockerfile`) |
 |---|---|---|
 | Restart on exit | `Restart=on-failure` | `restart: unless-stopped` |
 | PID 1 / zombie reaping | systemd | `s6-overlay` |
 | Notify on failure | `OnFailure=` oneshot (`mimir notify-restart`) | Clean-shutdown marker on next boot + in-container `mimir watchdog` |
 | Detect a wedged loop | `mimir watchdog` (cron/service) or external `/health` monitor | In-container s6 `mimir watchdog` or external `/health` monitor |
 | Recover a wedged loop | `mimir watchdog --restart-on-stale` (or external kill) | In-container s6 `mimir watchdog --restart-on-stale` (restarts the agent in place) |
+
+Images from `mimir scaffold-docker` have no in-container watchdog, and core-only ones use `tini` instead of `s6-overlay` (see [Liveness watchdog](watchdog.md#deployment-patterns)).

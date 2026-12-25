@@ -141,7 +141,7 @@ must be finished or discarded on 0.14.3 first.
 The daemon receives command `feature` with exactly
 `--autonomous --max-retries 5 chainlink-<id>`. `MIMIR_FACTORY_MAX_RETRIES`
 defaults to `5`, accepts exactly ASCII `[0-9]+` in range `1..9007199254740991`,
-and falls back to `5` for absent or invalid values. feature-factory 0.7.5 stages
+and falls back to `5` for absent or invalid values. feature-factory stages
 the workflow inside the run directory; exact token `--auto` is never passed.
 Worklink's base selects the checkout start point and PR target; it is not
 factory `--base`, which is never passed.

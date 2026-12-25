@@ -60,7 +60,7 @@ mutation writes a durable start record first:
 Uncertain states never retry blindly: an absent audit marker after submission is
 not reposted automatically, and an open or unreadable issue after close
 submission is not re-closed automatically. In Python API usage,
-`reconcile_merged_prs(..., dry_run=True)` inspects without taking locks or
+`reconcile_merged_leaves(..., dry_run=True)` inspects without taking locks or
 writing tracker, ledger, receipt, or archive state (`dry_run` is a Python API
 parameter, not a `mimir worklink` CLI flag).
 

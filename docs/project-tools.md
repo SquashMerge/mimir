@@ -10,7 +10,7 @@ installation declaration, not a worker-checkout configuration or a permission
 grant. Installing a command **does not add bash permissions** to OpenCode,
 Claude, or Worklink. Existing authorization and allowlists still apply.
 
-Start with [the annotated example](project-tools.example.toml). It is deliberately
+Start with [the annotated example](https://github.com/SquashMerge/mimir/blob/main/docs/project-tools.example.toml). It is deliberately
 **NONDEPLOYABLE**: its identities, URLs, versions and replacement hashes are
 illustrative, not verified release pins. Supply independently verified artifacts
 and the actual Python dependency closure before using it.

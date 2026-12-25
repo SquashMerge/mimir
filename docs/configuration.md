@@ -8,7 +8,7 @@ and regular expressions do not match the exact-name shape and are excluded by
 construction rather than by an ignore list. A second AST scan covers non-Mimir
 environment reads and explicitly excludes variables owned by the OS or an
 external process.
-[`.env.example`](../.env.example) is a copy-paste starter that covers the common
+[`.env.example`](https://github.com/SquashMerge/mimir/blob/main/.env.example) is a copy-paste starter that covers the common
 ones; this file is the exhaustive reference.
 
 **Not included** (owned/documented elsewhere; those that core reads are on the
@@ -190,7 +190,7 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_MODEL_REASONING_EFFORT` | str | `""` | Reasoning effort forwarded to supported model providers. Codex-Plus accepts `none`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`; unset/`""` uses the model default. Other providers retain their provider-specific values and behavior. |
 | `MIMIR_WORKLINK_MODEL_SPEC` | str | `""` | Model of the OpenCode builders (leaves, epics, coding spawns), in the form of `MIMIR_MODEL_SPEC`. Unset or empty: they follow `MIMIR_MODEL_SPEC`. Set it in the container environment. Cultivate setup writes it when an agent with OpenCode builders moves to `claude-code:*`. |
 | `MIMIR_WORKLINK_HOST` | str | from the model | Who runs the builders: `opencode` or `claude_code`. Root images set it at build time; do not change it at runtime. When unset, `claude-code:*` agents use `claude_code` and all others `opencode`. |
-| `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for Worklink OpenCode leaf builds only. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. `none` omits `--variant`, as does an unset effort. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory runs use their declared efforts unless overridden by [operator factory profiles](#opencode-factory-profiles). |
+| `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for everything OpenCode builds: Worklink leaves, `spawn_open_code`, and the default session model of the OpenCode daemon and factory epics. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. With `none`, or with no effort set at all, no model variant is sent. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory specialists use their declared efforts unless overridden by [operator factory profiles](#opencode-factory-profiles). |
 | `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_WORKLINK_MODEL_SPEC`, else `MIMIR_MODEL_SPEC`, to a session model; an explicit spawn model overrides it. |
 | `MIMIR_EFFORT` | str | `high` | Effort level recorded on the config. |
 | `MIMIR_EMBED_MODEL` | str | `BAAI/bge-small-en-v1.5` | Embedding model id. |
@@ -705,7 +705,7 @@ repository files and model-generated values never add permission entries.
 | `PYTEST_ADDOPTS` | pytest arguments | unset | Existing pytest options are preserved by the Worklink gate alongside its fresh JUnit/cache reporting options. Failed-node reruns override selection and use `-n 0`, retaining execution settings such as warning policies. |
 | `MIMIR_WORKLINK_REAPER_CRON` | cron | `*/30 * * * *` on homes with `worklink.yaml` | Cultivate's scheduled stale-claim reaper also reconciles merged Worklink leaves. The runtime default applies to fresh setups and upgrades without changing `compose.env` or operator values; an explicitly empty value disables the job. Homes without `worklink.yaml` register no reaper job. |
 | `MIMIR_WORKLINK_CODEX_RECONCILE_CRON` | cron | `*/15 * * * *` | Cultivate's periodic Codex OAuth credential reconciliation schedule (`worklink-codex-reconcile`). Empty disables. |
-| `MIMIR_WORKLINK_GATE_TMPDIR` | path | unset | Optional temporary directory override for Worklink gate JUnit/evidence artifacts. |
+| `MIMIR_WORKLINK_GATE_TMPDIR` | path | unset | Optional temporary directory override for Worklink gate JUnit/evidence artifacts. It must be an existing absolute directory, owned by the worker user (`worklink`), with mode `0700`; Worklink never creates or repairs it, and a gate fails when the directory doesn't qualify. |
 | `MIMIR_PR_WRITE_RETIREMENT` | str | unset | Cultivate process-env toggle for retiring or rolling back the legacy PR write path; managed with `mimir cultivate pr-retirement` (see [PR checkout recovery](pr-checkout-recovery.md)). |
 | `MIMIR_NPM_REGISTRY` | URL | `https://registry.npmjs.org` | Operator-owned npm registry URL used by Cultivate's package-comparison review tooling. |
 | `MIMIR_SCRATCH_JANITOR_CRON` | cron | `13 4 * * *` (on) | Daily scratch-retention sweep of the home's ephemeral roots; empty disables. |
@@ -728,7 +728,7 @@ repository files and model-generated values never add permission entries.
 The daemon receives command `feature` with exactly `--autonomous --max-retries 5
 chainlink-<id>`. `MIMIR_FACTORY_MAX_RETRIES` defaults to `5`, accepts exactly ASCII
 `[0-9]+` in range `1..9007199254740991`, and falls back to `5` for absent or
-invalid values. feature-factory 0.7.5 stages the workflow inside the run
+invalid values. feature-factory stages the workflow inside the run
 directory; exact token `--auto` is never passed. Worklink's base selects the
 checkout start point and PR target; it is not factory `--base`, which is never
 passed.
@@ -1227,7 +1227,7 @@ bypass that gate; the default Python suite remains required.
 | `defaults.timeout_s` | int | `1800` | Maximum seconds allowed for the backend/compute run. | `timeout_s: 3600` |
 | `defaults.test_command` | command string | `uv run pytest -q` | Command Worklink uses for observed test evidence. Granting the typed `repo_test` capability lets a remediation turn run this same configured command, shell-free, in its authorized PR checkout lease. | `test_command: "/usr/bin/npm test"` |
 | `defaults.gate_rerun_max_failures` | nonnegative int | `10` | Maximum failed pytest node IDs eligible for one serial rerun per gate observation; `0` disables reruns. Above the bound, unsupported commands, collection errors, or incomplete rerun reports retain the failed gate. A complete rerun separates `flaky_tests` from persistent `failed_tests` and emits `worklink_gate_flaky_tests`. Both pre-commit and post-commit gate observations retain their evidence. | `gate_rerun_max_failures: 10` |
-| `defaults.max_ci_repair_rounds` | positive int | `3` | Maximum CI-gated repair rounds attempted per leaf before escalating. | `max_ci_repair_rounds: 3` |
+| `defaults.max_ci_repair_rounds` | nonnegative int | `3` | Maximum CI-gated repair rounds attempted per leaf before escalating. | `max_ci_repair_rounds: 3` |
 | `defaults.ci_wait_timeout_s` | positive int | `3600` | Maximum seconds Worklink waits for CI checks in CI-gated mode. | `ci_wait_timeout_s: 3600` |
 | `defaults.ci_requests_per_hour` | positive int | `1800` | Hourly GitHub API request budget shared by Worklink CI waits and recovery probes in this home. | `ci_requests_per_hour: 1800` |
 | `defaults.ci_starved_reruns` | nonnegative int | `2` | Maximum runner-starved CI reruns before labelling `worklink:ci-runner-starved`. | `ci_starved_reruns: 2` |
@@ -1242,7 +1242,7 @@ bypass that gate; the default Python suite remains required.
 | `defaults.reaper_ttl_s` | positive int | `86400` | Lost-heartbeat recovery grace in seconds. Minimum `2 * timeout_s` (3600 for a 1800-second leaf); lower values warn and are raised at load. Backend waiting and finalization, including gate reruns, heartbeat throughout; this is not a total-runtime bound or atomic publication fence. Factory claims are excluded from the leaf reaper. | `reaper_ttl_s: 86400` |
 | `defaults.workspace_min_free_gib` | nonnegative int | `0` | Minimum free GiB threshold for Worklink workspace disk-pressure alerts (`0` disables; see [Worklink build output retention](worklink-build-output-retention.md)). | `workspace_min_free_gib: 20` |
 | `defaults.factory_resumable_retention_s` | positive int | `86400` | Seconds to retain resumable factory run state (must be `>= reaper_ttl_s`). | `factory_resumable_retention_s: 86400` |
-| `defaults.preserved_attempts_keep` | nonnegative int | `3` | Number of unpublished attempt refs (`refs/worklink/<issue>/<attempt>`) retained per issue; pruned on close. | `preserved_attempts_keep: 3` |
+| `defaults.preserved_attempts_keep` | positive int | `3` | Number of unpublished attempt refs (`refs/worklink/<issue>/<attempt>`) retained per issue; pruned on close. | `preserved_attempts_keep: 3` |
 | `defaults.allow_autonomous_local_subprocess` | bool | `false` | Allows autonomous use of `local_subprocess`, which has shared filesystem access and no network isolation. This accepts that blast radius; the operator CLI is unaffected. | `allow_autonomous_local_subprocess: true` |
 | `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.15.1 runtime consumes it. | `epic_branch_prefix: "epic/"` |
 | `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_review_retries: 3` |

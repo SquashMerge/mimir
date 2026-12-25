@@ -359,7 +359,7 @@ executor together by rebuilding the executor image before enabling this layout.
   never terminated or vacuumed for a run.
 - **Retry and staging**: `MIMIR_FACTORY_MAX_RETRIES` defaults to `5`, accepts
   exactly ASCII `[0-9]+` in range `1..9007199254740991`, and falls back to `5`
-  for absent or invalid values. feature-factory 0.7.5 stages the workflow inside
+  for absent or invalid values. feature-factory stages the workflow inside
   the run directory; exact token `--auto` is never passed. Worklink's base
   selects the checkout start point and PR target; it is not factory `--base`,
   which is never passed.
