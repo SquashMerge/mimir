@@ -265,7 +265,9 @@ def test_queue_timeout_is_distinct_and_does_not_start_pytest(session):
     assert completed.returncode == 124
     assert completed.stdout == ""
     assert "queue/run timeout exits 124" in completed.stderr
-    assert not list(Path(base + ".queue").iterdir())
+    # The overall timeout can fire before the helper creates the queue.
+    # Either way, it must leave no tickets behind.
+    assert not list(Path(base + ".queue").glob("*"))
 
 
 def test_broken_guard_fails_closed(session):
