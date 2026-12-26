@@ -735,6 +735,82 @@ async def test_checkout_that_cannot_read_the_base_is_deferred_and_ends_nothing(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["exact", "changed", "missing"])
+async def test_worklink_run_queued_repair_requires_exact_receipt_for_cleanup_and_comment(turn, monkeypatch, receipt):
+    from mimir import access_control
+    from mimir_cultivate import registration
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    [hint] = await _repair_hints(turn, monkeypatch, "pr_review", (turn.alternate,))
+    event, _ = await turn.fire(hint)
+    [candidate] = event.repo_pr_action_scope
+    changes = "Fix the file cited in the review."
+    acknowledgment = "Queued a repair for this feedback."
+    expected = f"worklink_run PR {REPO}#372 at {turn.head}: queued"
+    if receipt == "changed":
+        submit = registration._submit_pr_remediation
+
+        def change_response(*args, **kwargs):
+            response = submit(*args, **kwargs)
+            return response + "!" if isinstance(response, str) else response
+
+        monkeypatch.setattr(registration, "_submit_pr_remediation", change_response)
+        expected += "!"
+    elif receipt == "missing":
+        publish = access_control.publish_protected_result
+
+        def drop_receipt(sources, **kwargs):
+            if "pr_remediation_receipt" not in kwargs:
+                publish(sources, **kwargs)
+
+        monkeypatch.setattr(access_control, "publish_protected_result", drop_receipt)
+
+    turn.tools = [
+        ("worklink_run", {"pr_remediation": {
+            "candidate_id": candidate.candidate_id, "decision": "code_change", "requested_changes": changes,
+        }}),
+        # The comment uses the live review lease; release it afterward.
+        ("pr_comment", {**TARGET, "body": acknowledgment}),
+        ("repo_cleanup", TARGET),
+    ]
+    await turn.run(event)
+
+    queued, comment, cleanup = turn.results
+    assert queued.status == "success" and queued.content == expected
+    delivery = read_pr_ledger(turn.home)["deliveries"][candidate.delivery_id]
+    assert delivery["status"] == "queued" and delivery["order"]["requested_changes"] == changes
+    if receipt != "exact":
+        assert turn.context.ifc_state.has_untrusted_active_ingest()
+        assert comment.status == cleanup.status == "error"
+        assert not turn.posted
+        return
+
+    assert comment.status == "success", comment.content
+    assert turn.posted == [acknowledgment]
+    assert cleanup.status == "success", cleanup.content
+    assert json.loads(cleanup.content)["removed"] is True
+
+
+@pytest.mark.asyncio
+async def test_worklink_run_issue_result_with_builder_text_taints_turn(turn, monkeypatch):
+    from mimir_cultivate.worklink import autonomy, orchestrator
+
+    [hint] = await _repair_hints(turn, monkeypatch, "pr_review", (turn.alternate,))
+    event, auth = await turn.fire(hint)
+    monkeypatch.setattr(autonomy, "check_concurrency", lambda _: autonomy.ConcurrencyCheck(True, 0, 2))
+    monkeypatch.setattr(orchestrator, "run_worklink", lambda **_: SimpleNamespace(
+        issue_id=41, status="completed", attempt=1, review_ready=False,
+        pr_url=None, evidence_path=None, reason="builder diagnostic",
+    ))
+
+    assert not auth.ifc_state.has_untrusted_active_ingest()
+    result, _ = await _review_tool(turn, auth, "worklink_run", {"issue_id": 41, "backend": "opencode"})
+    assert result.status == "success", result.content
+    assert "reason=builder diagnostic" in result.content
+    assert auth.ifc_state.has_untrusted_active_ingest()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind,silent,during,starts,returned,said", [
     # The CI repair checks its base before the turn, and the repair of a review when it asks for the work.
     ("pr_ci_failure", BASE, False, False, True, None),
