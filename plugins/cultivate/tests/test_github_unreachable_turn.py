@@ -735,6 +735,35 @@ async def test_checkout_that_cannot_read_the_base_is_deferred_and_ends_nothing(t
 
 
 @pytest.mark.asyncio
+async def test_worklink_run_queued_repair_allows_cleanup_and_comment(turn, monkeypatch):
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    [hint] = await _repair_hints(turn, monkeypatch, "pr_review", (turn.alternate,))
+    event, _ = await turn.fire(hint)
+    [candidate] = event.repo_pr_action_scope
+    changes = "Fix the file cited in the review."
+    acknowledgment = "Queued a repair for this feedback."
+    turn.tools = [
+        ("worklink_run", {"pr_remediation": {
+            "candidate_id": candidate.candidate_id, "decision": "code_change", "requested_changes": changes,
+        }}),
+        # The comment uses the live review lease; release it afterward.
+        ("pr_comment", {**TARGET, "body": acknowledgment}),
+        ("repo_cleanup", TARGET),
+    ]
+    await turn.run(event)
+
+    queued, comment, cleanup = turn.results
+    assert queued.status == "success" and queued.content == f"worklink_run PR {REPO}#372 at {turn.head}: queued"
+    delivery = read_pr_ledger(turn.home)["deliveries"][candidate.delivery_id]
+    assert delivery["status"] == "queued" and delivery["order"]["requested_changes"] == changes
+    assert comment.status == "success", comment.content
+    assert turn.posted == [acknowledgment]
+    assert cleanup.status == "success", cleanup.content
+    assert json.loads(cleanup.content)["removed"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind,silent,during,starts,returned,said", [
     # The CI repair checks its base before the turn, and the repair of a review when it asks for the work.
     ("pr_ci_failure", BASE, False, False, True, None),

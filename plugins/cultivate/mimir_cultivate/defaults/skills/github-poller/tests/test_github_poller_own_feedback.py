@@ -3381,8 +3381,7 @@ async def test_pr_remediation_dispatch_ingress(fork_review, monkeypatch, case):
         if status == "queued":
             assert row["order"]["head_oid"] == api.head
             assert row["order"]["reviews"][0]["provider_id"] == 101
-        # The unchanged middleware may veto another SPAWN once this turn
-        # ingests a tool result. Either way there must be no second effect.
+        # Repeating the same decision must not create another delivery.
         await _dispatch_tool(api, auth, decision, **args)
         assert read_pr_ledger(api.home) == ledger
     else:
@@ -3390,6 +3389,7 @@ async def test_pr_remediation_dispatch_ingress(fork_review, monkeypatch, case):
         assert response.status == "error", response.content
         if case == "tainted":
             assert effects == []
+            assert auth.ifc_state.has_untrusted_active_ingest()
 
 
 @pytest.mark.asyncio
@@ -3525,7 +3525,7 @@ async def test_pr_remediation_dispatch_issue_form_and_mixed_denial(fork_review, 
     def run(**kwargs):
         calls.append(kwargs)
         return SimpleNamespace(issue_id=41, status="completed", attempt=1, review_ready=False,
-                               pr_url=None, evidence_path=None, reason=None)
+                               pr_url=None, evidence_path=None, reason="builder diagnostic")
 
     monkeypatch.setattr(autonomy, "check_concurrency", lambda _: autonomy.ConcurrencyCheck(True, 0, 2))
     monkeypatch.setattr(orchestrator, "run_worklink", run)
@@ -3536,9 +3536,13 @@ async def test_pr_remediation_dispatch_issue_form_and_mixed_denial(fork_review, 
         result, _ = await _review_tool(api, api.authorize(event), "worklink_run", form)
         assert result.status == "error", result.content
     assert not calls and not read_pr_ledger(api.home)["deliveries"]
-    result, _ = await _review_tool(api, api.authorize(event), "worklink_run", issue)
+    issue_auth = api.authorize(event)
+    assert not issue_auth.ifc_state.has_untrusted_active_ingest()
+    result, _ = await _review_tool(api, issue_auth, "worklink_run", issue)
     assert result.status == "success", result.content
+    assert "reason=builder diagnostic" in result.content
     assert calls == [{**issue, "home": api.home, "repo": api.source, "autonomous": True}]
+    assert issue_auth.ifc_state.has_untrusted_active_ingest()
 
 
 @pytest.mark.asyncio
