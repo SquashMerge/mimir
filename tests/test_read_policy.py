@@ -8,7 +8,9 @@ from mimir.read_policy import (
     _has_protected_read_name,
     configured_non_admin_read_roots,
     derived_pr_checkout_read_root,
+    is_memory_read_path,
     is_memory_read_path_allowed,
+    is_operator_secret_read_path,
     is_protected_read_path,
     protected_read_denial_reason,
     resolve_non_admin_read_target,
@@ -22,6 +24,36 @@ def _require_cultivate_plugin() -> None:
     if not any(candidate.name == "cultivate" for candidate in discover_plugins(enable="")):
         pytest.skip("Cultivate plugin entry point is not installed")
     pytest.importorskip("mimir_cultivate")
+
+
+def _simulate_case_aliases(
+    monkeypatch: pytest.MonkeyPatch, *entries: Path, resolve_aliases: bool = False,
+) -> None:
+    """Give selected entries case-insensitive identity, retaining lexical spellings."""
+    samefile = Path.samefile
+    by_name = {str(entry).casefold(): entry for entry in entries}
+
+    def on_disk(path: Path) -> Path:
+        for prefix in (path, *path.parents):
+            if (entry := by_name.get(str(prefix).casefold())) is not None:
+                return entry / path.relative_to(prefix)
+        return path
+
+    def same_inode(path: Path, other: Path) -> bool:
+        return samefile(on_disk(path), on_disk(Path(other)))
+
+    monkeypatch.setattr(Path, "samefile", same_inode)
+    if resolve_aliases:
+        resolve = Path.resolve
+
+        def resolve_with_aliases(path: Path, *, strict: bool = False) -> Path:
+            entry = on_disk(path)
+            resolved = resolve(entry, strict=strict)
+            # POSIX resolution can keep the caller's spelling when the entry
+            # itself is not a symlink, even though strict resolution succeeds.
+            return path if resolved == entry else resolved
+
+        monkeypatch.setattr(Path, "resolve", resolve_with_aliases)
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -134,7 +166,10 @@ def _upgrade(home: Path):
     )
 
 
-def _file_tools(home: Path, event, *, enforce: bool, external_roots: dict[str, Path] | None = None):
+def _file_tools(
+    home: Path, event, *, enforce: bool, external_roots: dict[str, Path] | None = None,
+    resolver=None,
+):
     """Call the live file tools behind the live tool gate, as one turn does.
 
     ``external_roots`` maps a mount point to the folder that stands in for it.
@@ -158,7 +193,7 @@ def _file_tools(home: Path, event, *, enforce: bool, external_roots: dict[str, P
     from mimir.tools.budget_gate import BudgetGateMiddleware
 
     labels = _initialize_ifc_labels(event)
-    auth = create_auth_context(event, enforce=enforce, ifc_labels=labels)
+    auth = create_auth_context(event, resolver, enforce=enforce, ifc_labels=labels)
     turn = TurnContext(
         turn_id="t-files", session_id=event.channel_id, trigger=event.trigger,
         channel_id=event.channel_id, started_at=time.monotonic(), tool_call_budget=1000,
@@ -344,6 +379,343 @@ def test_refused_memory_path_does_not_disclose_whether_it_exists(
     assert "not found" not in "".join(missing.values())
 
 
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("namespace", ["memory/Channels", "Memory/Channels"])
+def test_channel_case_aliases_refuse_file_tools_and_shell(
+    enforce, namespace, tmp_path, monkeypatch, middleware_event_logger,
+):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import _service_shell_read_operand_refusal, create_auth_context
+
+    home = tmp_path.resolve() / "home"
+    channels = home / namespace
+    own = channels / "Scheduler:Heartbeat"
+    own.mkdir(parents=True)
+    (home / "state").mkdir()
+    own_note = own / "own.md"
+    own_note.write_text("needle: my own notes\n", encoding="utf-8")
+    _simulate_case_aliases(monkeypatch, channels.parent, channels, own)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    event = _heartbeat(home)
+    auth = create_auth_context(event, enforce=enforce)
+    call = _file_tools(home, event, enforce=enforce)
+    other = channels / "other"
+    other_note = other / "private.md"
+
+    def shell(path: Path) -> str | None:
+        return _service_shell_read_operand_refusal(
+            event.service_authority, ["cat", str(path)], auth_context=auth, read_cwd=home,
+        )
+
+    def answers() -> dict[str, str]:
+        prefix = "/" + other.relative_to(home).as_posix()
+        return {
+            "read_file": call("read_file", file_path=f"{prefix}/private.md"),
+            "ls": call("ls", path=prefix),
+            "glob": call("glob", pattern="*.md", path=prefix),
+            "grep": call("grep", pattern="needle", path=prefix),
+        }
+
+    missing = answers()
+    missing_shell = shell(other_note)
+    missing_policy = is_memory_read_path_allowed(other_note, auth)
+    other.mkdir()
+    other_note.write_text("needle: another channel's notes\n", encoding="utf-8")
+    assert answers() == missing
+    assert missing_shell == "a filesystem operand is outside the read roots or withheld"
+    assert shell(other_note) == missing_shell
+    assert not missing_policy
+    assert not is_memory_read_path_allowed(other_note, auth)
+    for name in ("read_file", "ls", "glob"):
+        assert "denied" in missing[name] or "requires an admin identity" in missing[name]
+    # In shadow mode grep's result filter withholds matches silently.
+    if enforce:
+        assert "requires an admin identity" in missing["grep"]
+    else:
+        assert missing["grep"] == "No matches found"
+    assert "not found" not in "".join(missing.values())
+
+    assert is_memory_read_path_allowed(own_note, auth)
+    assert shell(own_note) is None
+    assert "my own notes" in call("read_file", file_path="/" + own_note.relative_to(home).as_posix())
+    # The operator's bounded shell reads use the non-admin file target resolver.
+    token = set_current_turn(SimpleNamespace(turn_id="bounded-shell-case-aliases", auth_context=auth))
+    try:
+        assert resolve_non_admin_read_target(str(own_note), scan_file=True) == own_note
+        assert resolve_non_admin_read_target(str(other_note), scan_file=True) is None
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("turn", ["user", "user-shadow", "scheduled", "scheduled-shadow"])
+def test_typed_reads_filter_protected_descendants_of_memory_alias(
+    turn, tmp_path, monkeypatch, middleware_event_logger,
+):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.identities import IdentityResolver
+    from mimir.models import AgentEvent
+
+    home = tmp_path.resolve() / "home"
+    memory = home / "Memory"
+    state = home / "state"
+    state.mkdir(parents=True)
+    own = memory / "channels" / "Room"
+    own.mkdir(parents=True)
+    (own / "own.md").write_text("needle: my own notes\n", encoding="utf-8")
+    (memory / "shared.md").write_text("needle: shared notes\n", encoding="utf-8")
+    protected = ("config", "prompts", "secrets")
+    for folder in protected:
+        directory = memory / folder
+        directory.mkdir()
+        (directory / "guarded.md").write_text("needle: withheld notes\n", encoding="utf-8")
+    (memory / "config" / "linked").symlink_to(own, target_is_directory=True)
+    _simulate_case_aliases(monkeypatch, memory, own)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    resolver = None
+    if turn.startswith("user"):
+        (state / "identities.yaml").write_text(
+            "people: [{canonical: reader, aliases: [slack-reader], access: {roles: [user]}}]\n",
+            encoding="utf-8",
+        )
+        resolver = IdentityResolver(home)
+        resolver.reload()
+        event = AgentEvent(trigger="user_message", channel_id="room", author="slack-reader")
+        auth = create_auth_context(event, resolver, enforce=True)
+        assert auth.roles == ("user",)
+        token = set_current_turn(SimpleNamespace(turn_id="indexed-memory-alias", auth_context=auth))
+        try:
+            # Indexed results exercise the general HOME carve-out directly.
+            assert not is_protected_read_path(own / "own.md")
+        finally:
+            reset_current_turn(token)
+    else:
+        event = _scheduled_tick(home)
+    call = _file_tools(home, event, enforce=not turn.endswith("-shadow"), resolver=resolver)
+
+    # Keep both the shared root and the caller's own memory usable.
+    assert "my own notes" in call("read_file", file_path="/Memory/channels/Room/own.md")
+    for answer in (
+        call("ls", path="/Memory"),
+        call("glob", pattern="*.md", path="/Memory"),
+        call("grep", pattern="needle", path="/Memory"),
+    ):
+        assert "shared.md" in answer
+        assert "guarded.md" not in answer
+        assert "withheld notes" not in answer
+        assert not any(f"/Memory/{folder}" in answer for folder in protected)
+    for folder in protected:
+        answer = call("read_file", file_path=f"/Memory/{folder}/guarded.md")
+        assert "withheld notes" not in answer
+        assert any(word in answer for word in ("denied", "refused", "requires an admin identity"))
+        for answer in (
+            call("ls", path=f"/Memory/{folder}"),
+            call("glob", pattern="*.md", path=f"/Memory/{folder}"),
+            call("grep", pattern="needle", path=f"/Memory/{folder}"),
+        ):
+            assert "guarded.md" not in answer
+            assert "withheld notes" not in answer
+    # Resolving an in-root symlink must not discard the protected component of
+    # the request. The same note is readable through its own channel above.
+    linked = "/Memory/config/linked"
+    assert "my own notes" not in call("read_file", file_path=f"{linked}/own.md")
+    assert "own.md" not in call("ls", path=linked)
+    assert "own.md" not in call("glob", pattern="*.md", path=linked)
+    assert "my own notes" not in call("grep", pattern="needle", path=linked)
+
+
+def test_protected_memory_alias_matches_lexical_and_resolved_roots(tmp_path, monkeypatch):
+    from mimir.read_policy import is_current_service_protected_read_path
+
+    home = tmp_path.resolve()
+    memory = home / "Memory"
+    (memory / "prompts").mkdir(parents=True)
+    (memory / "secrets").mkdir()
+    safe = memory / "shared.md"
+    safe.write_text("shared notes\n", encoding="utf-8")
+    protected = memory / "secrets" / "guarded.md"
+    protected.write_text("fixture notes\n", encoding="utf-8")
+    lexical = memory / "prompts" / "link.md"
+    lexical.symlink_to(safe)
+    resolved = home / "link.md"
+    resolved.symlink_to(protected)
+    linked_directory = home / "linked"
+    linked_directory.symlink_to(protected.parent, target_is_directory=True)
+    _simulate_case_aliases(monkeypatch, memory, resolve_aliases=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    assert is_current_service_protected_read_path(lexical)
+    assert is_current_service_protected_read_path(resolved)
+    assert is_current_service_protected_read_path(linked_directory / "not-created.md")
+    assert not is_current_service_protected_read_path(safe)
+    assert is_protected_read_path(resolved)
+
+
+def test_absolute_home_alias_keeps_read_boundaries(tmp_path, monkeypatch, middleware_event_logger):
+    from mimir.access_control import _trigger_service_read_target_is_allowed, create_auth_context
+    from mimir.read_policy import is_mimir_home_root
+
+    home = tmp_path.resolve() / "Home"
+    configured_home = home.with_name("home")
+    (home / "state").mkdir(parents=True)
+    shared = home / "memory" / "shared.md"
+    shared.parent.mkdir()
+    shared.write_text("shared notes\n", encoding="utf-8")
+    private = home / "operator.md"
+    private.write_text("fixture notes\n", encoding="utf-8")
+    _simulate_case_aliases(monkeypatch, home, resolve_aliases=True)
+    monkeypatch.setenv("MIMIR_HOME", str(configured_home))
+
+    assert is_mimir_home_root(home)
+    assert is_protected_read_path(private)
+    assert resolve_non_admin_read_target(str(private)) is None
+    assert resolve_non_admin_read_target(str(home)) is None
+    assert resolve_non_admin_read_target(str(home), allow_home_root=True) == home
+    assert resolve_non_admin_read_target(str(shared), scan_file=True) == shared
+    event = _scheduled_tick(home)
+    auth = create_auth_context(event, enforce=True)
+    assert _trigger_service_read_target_is_allowed(
+        event.service_authority, "read_file", {"file_path": str(shared)}, auth_context=auth,
+    )
+    assert not _trigger_service_read_target_is_allowed(
+        event.service_authority, "read_file", {"file_path": str(private)}, auth_context=auth,
+    )
+
+
+def test_general_home_filter_does_not_treat_a_distinct_directory_as_a_memory_alias(
+    tmp_path, monkeypatch,
+):
+    private = tmp_path / "private"
+    private.mkdir()
+    note = private / "note.md"
+    note.write_text("fixture notes\n", encoding="utf-8")
+    (tmp_path / "memory").symlink_to(private, target_is_directory=True)
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+
+    assert is_protected_read_path(note)
+
+
+def test_case_distinct_channels_keep_distinct_owners(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    channels = tmp_path / "memory" / "channels"
+    upper, lower = channels / "Room", channels / "room"
+    upper.mkdir(parents=True)
+    if lower.exists():
+        pytest.skip("test requires distinct directory entries for Room and room")
+    lower.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    for folder in (upper, lower):
+        (folder / "note.md").write_text(f"{folder.name} notes", encoding="utf-8")
+    for own, other in ((upper, lower), (lower, upper)):
+        auth = SimpleNamespace(channel_id=own.name)
+        assert is_memory_read_path_allowed(own / "note.md", auth)
+        assert not is_memory_read_path_allowed(other / "note.md", auth)
+        assert not is_memory_read_path_allowed(other / "missing.md", auth)
+
+
+def test_channel_ownership_does_not_follow_symlinks_or_path_ids(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    channels = tmp_path / "memory" / "channels"
+    notes = channels / "notes"
+    notes.mkdir(parents=True)
+    (channels / "alias").symlink_to(notes, target_is_directory=True)
+    other = channels / "other"
+    other.mkdir()
+    (other / "to-notes").symlink_to(notes, target_is_directory=True)
+    (tmp_path / "memory-link").symlink_to(channels.parent, target_is_directory=True)
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+
+    assert not is_memory_read_path_allowed(
+        channels / "alias" / "missing.md", SimpleNamespace(channel_id="notes"),
+    )
+    assert not is_memory_read_path_allowed(
+        notes / "missing.md", SimpleNamespace(channel_id="alias"),
+    )
+    assert not is_memory_read_path_allowed(
+        notes / "missing.md", SimpleNamespace(channel_id=str(notes)),
+    )
+    assert not is_memory_read_path_allowed(
+        tmp_path / "memory-link/channels/other/to-notes/missing.md",
+        SimpleNamespace(channel_id="notes"),
+    )
+
+
+def test_unavailable_identity_does_not_allow_a_memory_or_secret_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    memory = tmp_path / "Memory"
+    private_note = memory / "Channels" / "other" / "private.md"
+    private_note.parent.mkdir(parents=True)
+    secret = tmp_path / "op-token.txt"
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.delenv("MIMIR_MCP_SERVERS_PATH", raising=False)
+    samefile = Path.samefile
+
+    def stat_failure(path: Path, other: Path) -> bool:
+        if (path, other) in {
+            (memory, tmp_path / "memory"),
+            (secret, tmp_path / "OP-token.txt"),
+        }:
+            raise PermissionError("fixture could not verify identity")
+        return samefile(path, other)
+
+    monkeypatch.setattr(Path, "samefile", stat_failure)
+    assert is_memory_read_path(private_note)
+    assert not is_memory_read_path_allowed(private_note, SimpleNamespace(channel_id="own"))
+    assert protected_read_denial_reason(private_note) == "mimir_home_read_boundary"
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret.with_name("OP-token.txt")))
+    assert is_operator_secret_read_path(secret)
+
+
+@pytest.mark.asyncio
+async def test_file_search_filters_case_aliased_channel_results(
+    tmp_path, monkeypatch, middleware_event_logger,
+):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.search import HashEmbedder, Indexer
+    from mimir.tools.extra import _SEARCH_STATE, file_search
+
+    home = tmp_path.resolve()
+    channels = home / "memory" / "Channels"
+    other_note = channels / "other" / "private.md"
+    own_note = channels / "own" / "own.md"
+    for note in (other_note, own_note):
+        note.parent.mkdir(parents=True)
+    _simulate_case_aliases(monkeypatch, channels)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    indexer = Indexer(home, embedder=HashEmbedder())
+    await indexer.start(run_initial_sweep=False, sweep_loop=False)
+    monkeypatch.setitem(_SEARCH_STATE, "indexer", indexer)
+    auth = SimpleNamespace(channel_id="own", roles=("user",), is_service=False)
+    token = set_current_turn(SimpleNamespace(turn_id="search-case-aliases", auth_context=auth))
+    try:
+        args = {"scope": "memory", "path_prefix": "memory/CHANNELS/OTHER", "query": "needle"}
+        missing = await file_search.ainvoke(args)
+        other_note.write_text("needle: another channel's notes\n", encoding="utf-8")
+        other_rel = other_note.relative_to(home).as_posix()
+        assert await indexer.reindex_path(other_rel)
+        unfiltered = await indexer.search("needle", scope="memory", path_prefix=args["path_prefix"])
+        assert [result.path for result in unfiltered] == [other_rel]
+        assert await file_search.ainvoke(args) == missing == "(no matches)"
+        own_note.write_text("needle: my own notes\n", encoding="utf-8")
+        assert await indexer.reindex_path(own_note.relative_to(home).as_posix())
+        assert "my own notes" in await file_search.ainvoke({
+            **args, "path_prefix": "memory/CHANNELS/OWN",
+        })
+    finally:
+        reset_current_turn(token)
+        await indexer.stop()
+
+
 @pytest.mark.parametrize("mount", ["/memory", "/memory/ext"])
 @pytest.mark.parametrize("path", [
     "/memory/ext/x.md", "memory/ext/x.md", "/memory/ext\\x.md", "memory\\ext\\x.md",
@@ -478,6 +850,11 @@ def test_shell_operand_in_memory_must_exist(tmp_path, monkeypatch):
     assert not _trigger_service_read_target_is_allowed(
         service, "read_file", {"path": "/memory/gone.md"}, auth_context=auth, shell_roots=True,
     )
+    # The absolute shell operand remains literal even when the configured
+    # spelling of the same home directory differs.
+    _simulate_case_aliases(monkeypatch, home)
+    monkeypatch.setenv("MIMIR_HOME", str(home.with_name("HOME")))
+    assert refusal("cat", str(own / "note.md")) is None
 
 
 @pytest.mark.parametrize("stem", [
@@ -551,6 +928,156 @@ def test_template_does_not_bypass_other_boundaries(boundary, tmp_path, monkeypat
     assert _has_protected_read_name(target)
 
 
+@pytest.mark.parametrize("spelling", ["state/OP-token.txt", "State/op-token.txt", "StAtE/oP-ToKeN.TxT"])
+def test_configured_secret_is_protected_by_file_identity(spelling, tmp_path, monkeypatch):
+    home = tmp_path.resolve()
+    target = home / spelling
+    target.parent.mkdir()
+    target.write_text("fixture content with no credential pattern", encoding="utf-8")
+    ordinary = target.with_name("ordinary.txt")
+    ordinary.write_text("ordinary content", encoding="utf-8")
+    _simulate_case_aliases(monkeypatch, target.parent, target)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(home / "state/op-token.txt"))
+
+    assert is_operator_secret_read_path(target)
+    assert protected_read_denial_reason(target) == "protected_name_match"
+    assert not is_operator_secret_read_path(ordinary)
+
+
+@pytest.mark.parametrize("configure_impossible_path", [False, True])
+def test_non_directory_ancestor_cannot_name_configured_secret(
+    tmp_path, monkeypatch, configure_impossible_path,
+):
+    regular_file = tmp_path / "operator.json"
+    regular_file.write_text("operator fixture", encoding="utf-8")
+    impossible = regular_file / "not-an-entry"
+    secret = impossible if configure_impossible_path else regular_file
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+
+    assert not is_operator_secret_read_path(impossible)
+
+
+def test_missing_secret_check_does_not_probe_readonly_directory(tmp_path, monkeypatch):
+    import errno
+
+    secret = tmp_path / "operator.json"
+    probes = []
+
+    def readonly_probe(*args, **kwargs):
+        probes.append((args, kwargs))
+        raise OSError(errno.EROFS, "fixture is read-only")
+
+    monkeypatch.setattr("mimir.memory_proposals.tempfile.TemporaryDirectory", readonly_probe)
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+
+    assert not is_operator_secret_read_path(tmp_path / "unrelated.json")
+    # There is no on-disk identity to distinguish these absent spellings.
+    assert is_operator_secret_read_path(tmp_path / "OPERATOR.json")
+    assert probes == []
+
+
+def test_existing_case_distinct_entry_is_not_the_missing_configured_secret(tmp_path, monkeypatch):
+    secret = tmp_path / "operator.json"
+    ordinary = secret.with_name("OPERATOR.json")
+    ordinary.write_text("ordinary fixture", encoding="utf-8")
+    if secret.exists():
+        pytest.skip("test requires case-distinct filenames")
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+
+    assert not is_operator_secret_read_path(ordinary)
+    assert is_operator_secret_read_path(secret)
+
+
+def test_configured_secret_is_not_exempted_as_an_artifact(tmp_path, monkeypatch):
+    from mimir.access_control import _trigger_service_read_target_is_allowed
+    from mimir.read_policy import framework_large_tool_results_root, protected_read_result_reason
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    artifacts = framework_large_tool_results_root(home)
+    artifacts.mkdir(parents=True)
+    secret = artifacts / "OP-token.txt"
+    secret.write_text("fixture content with no credential pattern", encoding="utf-8")
+    _simulate_case_aliases(monkeypatch, secret)
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(artifacts / "op-token.txt"))
+
+    assert protected_read_result_reason(secret) == "protected_name_match"
+    assert not _trigger_service_read_target_is_allowed(
+        _heartbeat(home).service_authority, "read_file", {"file_path": str(secret)},
+    )
+
+
+@pytest.mark.parametrize("path", ["core", "Core/note.md", "CORE/dir/new.md"])
+def test_static_service_write_guard_protects_case_variants_of_core(path):
+    from mimir.access_control import _is_static_service_protected_write_path
+
+    assert _is_static_service_protected_write_path(Path(path), under_memory_root=True)
+    assert not _is_static_service_protected_write_path(Path(path))
+    assert not _is_static_service_protected_write_path(Path("core-notes"), under_memory_root=True)
+
+
+@pytest.mark.parametrize("operation,args", [
+    ("write", ("changed",)), ("edit", ("initial", "changed")), ("replace", ("changed",)),
+    ("upload_files", ()),
+])
+@pytest.mark.parametrize("protected", ["scheduler", "scheduler-absolute", "git", "git-pointer"])
+def test_backend_write_vetoes_match_filesystem_aliases(
+    protected, operation, args, tmp_path, monkeypatch,
+):
+    from mimir.readonly_backend import WriteGuardBackend, _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    if protected.startswith("scheduler"):
+        target = home / "SCHEDULER.yaml"
+        home_alias = home.with_name("HOME")
+        _simulate_case_aliases(monkeypatch, home, target, resolve_aliases=True)
+        monkeypatch.setenv("MIMIR_HOME", str(home_alias))
+        backend = WriteGuardBackend(home, ["memory"])
+        backend._writable_roots.append(home)
+        reason = "scheduler.yaml is managed"
+        requested = (
+            str(home_alias / target.name)
+            if protected == "scheduler-absolute" else f"/{target.name}"
+        )
+    else:
+        metadata = home / ".GIT"
+        target = metadata
+        if protected == "git":
+            metadata.mkdir()
+            target = metadata / "config"
+        _simulate_case_aliases(monkeypatch, metadata)
+        backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+        reason = "git_metadata_readonly"
+        requested = "/" + target.relative_to(home).as_posix()
+    target.write_text("initial", encoding="utf-8")
+    if operation == "upload_files":
+        result = backend.upload_files([(requested, b"changed")])[0]
+        assert result.error == "permission_denied"
+    else:
+        result = getattr(backend, operation)(requested, *args)
+        assert reason in result.error
+    assert target.read_text(encoding="utf-8") == "initial"
+    assert backend.write("/memory/allowed.md", "allowed").error is None
+
+
+def test_distinct_git_directory_on_case_sensitive_disk_stays_writable(tmp_path):
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    metadata = tmp_path / ".git"
+    separate = tmp_path / ".GIT"
+    metadata.mkdir()
+    if separate.exists():
+        pytest.skip("test requires distinct directory entries for .git and .GIT")
+    separate.mkdir()
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    assert backend.write("/.GIT/ordinary.md", "allowed").error is None
+    assert (separate / "ordinary.md").read_text(encoding="utf-8") == "allowed"
+    assert backend.write("/.git/ordinary.md", "withheld").error == "Write denied: git_metadata_readonly"
+
+
 @pytest.mark.parametrize("virtual", [False, True])
 def test_non_admin_can_read_attachments_without_widening_home(
     virtual: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -575,8 +1102,9 @@ def test_non_admin_can_read_attachments_without_widening_home(
     assert resolve_non_admin_read_target(str(scratch), scan_file=True) is None
 
 
+@pytest.mark.parametrize("cache_name", ["fetch-cache", "Fetch-Cache"])
 def test_non_admin_attachment_root_refuses_symlink_escape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cache_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "home"
     attachments = home / "attachments"
@@ -591,6 +1119,20 @@ def test_non_admin_attachment_root_refuses_symlink_escape(
 
     assert resolve_non_admin_read_target(
         "/attachments/escape/private.txt", scan_file=True,
+    ) is None
+
+    # Being independently readable as memory does not authorize leaving the
+    # specific attachment root selected by the caller.
+    note = home / "memory" / "shared.md"
+    note.parent.mkdir()
+    note.write_text("shared notes", encoding="utf-8")
+    fetch_cache = attachments / cache_name
+    fetch_cache.mkdir()
+    _simulate_case_aliases(monkeypatch, fetch_cache)
+    (fetch_cache / "escape-to-memory").symlink_to(note.parent, target_is_directory=True)
+    assert resolve_non_admin_read_target(str(note), scan_file=True) == note
+    assert resolve_non_admin_read_target(
+        str(fetch_cache / "escape-to-memory" / note.name), scan_file=True,
     ) is None
 
 

@@ -939,23 +939,36 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _resolve_read_path(self, key: str) -> Path:
         from ._context import get_current_turn
-        from .read_policy import is_current_service_scoped_read_path, non_admin_read_filter_enabled
+        from .read_policy import (
+            is_current_service_protected_read_path,
+            is_current_service_scoped_read_path,
+            non_admin_read_filter_enabled,
+        )
 
         resolved = self._resolve_path(key)
         from .memory_proposals import is_protected_model_path
 
         if is_protected_model_path(resolved):
             raise ValueError("Read denied: protected_memory_proposal_path")
+        if not non_admin_read_filter_enabled():
+            return resolved
+        lexical = Path(key)
+        if self.virtual_mode and not lexical.is_relative_to(self.cwd):
+            lexical = self.cwd / key.lstrip("/")
+        if lexical == resolved:
+            return resolved
         auth = getattr(get_current_turn(), "auth_context", None)
         authority = getattr(auth, "service_authority", None)
-        if non_admin_read_filter_enabled() and getattr(authority, "authority_profile", None) == "github":
-            # Composite routes strip the shared lease parent, not the caller's
-            # selected lease. Check that spelling before resolution loses it.
-            lexical = Path(key)
-            if self.virtual_mode and not lexical.is_relative_to(self.cwd):
-                lexical = self.cwd / key.lstrip("/")
-            if lexical != resolved and not is_current_service_scoped_read_path(lexical):
-                raise ValueError("Read denied: service_scoped_read_boundary")
+        # Composite routes strip the shared lease parent, not the caller's
+        # lease. Preserve that scope and protected path components before
+        # following symlinks.
+        if (
+            getattr(authority, "authority_profile", None) == "github"
+            and not is_current_service_scoped_read_path(lexical)
+        ):
+            raise ValueError("Read denied: service_scoped_read_boundary")
+        if is_current_service_protected_read_path(lexical):
+            raise ValueError("Read denied: protected_name_match")
         return resolved
 
     def _is_excluded(
@@ -1989,14 +2002,38 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         symlink cannot make lease integrity records model-writable. This also
         protects .git pointer files and routes rooted inside a Git directory.
         """
+        from .memory_proposals import same_model_target
+
+        def contains_git_metadata(path: Path) -> bool:
+            for component in (path, *path.parents):
+                if not component.name:
+                    continue
+                if component.name == ".git":
+                    return True
+                git_entry = component.with_name(".git")
+                case_variant = component.name.casefold() == ".git"
+                try:
+                    matches = (
+                        same_model_target(component, git_entry)
+                        if case_variant else component.samefile(git_entry)
+                    )
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    continue
+                except OSError:
+                    # An unverified case alias must not allow a metadata write.
+                    matches = case_variant
+                if matches:
+                    return True
+            return False
+
         root = str(self.cwd).rstrip("/")
         key = file_path
         if key == root or key.startswith(root + "/"):
             key = key[len(root):]
         lexical = self.cwd / key.lstrip("/")
-        denied = ".git" in lexical.parts
+        denied = contains_git_metadata(lexical)
         try:
-            denied = denied or ".git" in lexical.resolve(strict=False).parts
+            denied = denied or contains_git_metadata(lexical.resolve(strict=False))
         except (OSError, RuntimeError, ValueError):
             # Existing path-confinement guards own unresolved/outside paths.
             # Do not mislabel their refusals as Git metadata violations.
@@ -2483,11 +2520,25 @@ class WriteGuardBackend(_ReadForwardingBackend):
 
     def _is_scheduler_write(self, file_path: str) -> bool:
         configured_home = os.environ.get("MIMIR_HOME", "").strip()
-        if not configured_home or self._root != Path(configured_home).resolve():
+        if not configured_home:
             return False
-        candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+        from .read_policy import _relative_to_same_target
+
         try:
-            return candidate.resolve(strict=False) == (self._root / "scheduler.yaml").resolve(strict=False)
+            if not self._same_write_target(self._root, Path(configured_home).resolve()):
+                return False
+            candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+            scheduler = (self._root / "scheduler.yaml").resolve()
+            if self._same_write_target(candidate.resolve(), scheduler):
+                return True
+            # Also screen an absolute spelling of HOME by identity. The write
+            # router and its writable-root check still use their original keys.
+            requested = Path(file_path)
+            if requested == candidate or _relative_to_same_target(
+                requested, self._root, lexical_route=True,
+            ) is None:
+                return False
+            return self._same_write_target(requested.resolve(), scheduler)
         except (OSError, RuntimeError):
             return True
 
