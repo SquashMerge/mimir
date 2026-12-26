@@ -2677,6 +2677,13 @@ def test_git_status_summary_clean_repo(home_repo: Path) -> None:
     assert health.git_status_summary(home_repo) == (0, [])
 
 
+def test_git_status_summary_git_not_found_returns_zero(
+    home_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    assert health.git_status_summary(home_repo) == (0, [])
+
+
 def test_git_status_summary_dirty_truncates(home_repo: Path) -> None:
     (home_repo / "memory").mkdir()
     for c in "abcdef":
@@ -2709,21 +2716,24 @@ async def test_git_status_summary_timeout_leaves_no_index_lock(
     ignore = directory / ".gitignore"
     # With no writer, Git blocks opening this FIFO during its untracked scan.
     os.mkfifo(ignore)
-    trace = tmp_path / "git-trace.jsonl"
-    with monkeypatch.context() as probe:
-        probe.setenv("GIT_OPTIONAL_LOCKS", "1")
-        probe.setenv("GIT_TRACE2_EVENT", str(trace))
-        assert health.git_status_summary(home_repo) == (0, [])
+    try:
+        trace = tmp_path / "git-trace.jsonl"
+        with monkeypatch.context() as probe:
+            probe.setattr(health, "_next_timeout_warning_at", float("-inf"))
+            probe.setenv("GIT_OPTIONAL_LOCKS", "1")
+            probe.setenv("GIT_TRACE2_EVENT", str(trace))
+            assert health.git_status_summary(home_repo) == (0, [])
 
-    events = [json.loads(line) for line in trace.read_text().splitlines()]
-    scan = [
-        event["event"] for event in events
-        if event.get("category") == "status" and event.get("label") == "untracked"
-    ]
-    assert scan == ["region_enter"], "Git must time out during the untracked scan"
-    assert not (home_repo / ".git" / "index.lock").exists()
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        scan = [
+            event["event"] for event in events
+            if event.get("category") == "status" and event.get("label") == "untracked"
+        ]
+        assert scan == ["region_enter"], "Git must time out during the untracked scan"
+        assert not (home_repo / ".git" / "index.lock").exists()
+    finally:
+        ignore.unlink()  # Unblock subsequent scans; don't touch any Git lock.
 
-    ignore.unlink()  # Unblock subsequent scans; don't touch any Git lock.
     try:
         await git_tracking.commit_turn_changes(
             turn_id="after-timeout", trigger="user_message", home=home_repo,

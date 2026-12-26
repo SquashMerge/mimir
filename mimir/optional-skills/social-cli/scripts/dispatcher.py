@@ -182,7 +182,10 @@ def dispatch_merged(home: Path, state_dir: Path, poller: str, bin_path: str) -> 
             rel = path.relative_to(home).as_posix()
             try:
                 tracked = _run(["git", "ls-files", "--stage", "--", rel], home)
-                clean = _run(["git", "diff", "HEAD", "--quiet", "--", rel], home)
+                # Skip writing the refreshed index so a timeout can't strand index.lock.
+                status = _run(
+                    ["git", "--no-optional-locks", "status", "--porcelain", "--", rel], home,
+                )
                 staged = _run(["git", "diff", "--cached", "HEAD", "--quiet", "--", rel], home)
                 text = path.read_bytes().decode("utf-8")
             except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
@@ -190,7 +193,7 @@ def dispatch_merged(home: Path, state_dir: Path, poller: str, bin_path: str) -> 
                 print(f"social-cli: outbox check failed for {rel}: {exc}", file=sys.stderr)
                 continue
             if (tracked.returncode != 0 or not tracked.stdout.startswith("100644 ")
-                    or clean.returncode != 0 or staged.returncode != 0):
+                    or status.returncode != 0 or status.stdout or staged.returncode != 0):
                 _withheld(poller, "untracked_or_content_changed", rel)
                 print(f"social-cli: skipping unmerged or dirty outbox {rel}", file=sys.stderr)
                 continue
