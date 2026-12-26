@@ -891,6 +891,10 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
     target.write_text("needle awaiting provenance\n")
     (directory / "b.txt").symlink_to(target)
     (directory / "c.txt").write_text("needle too late\n")
+    late_source = access_control.protected_result_source(
+        None, principal="filesystem", domain="filesystem",
+        resource_id=str(target), bridge_instance="filesystem",
+    )
     collecting = threading.Event()
     release = threading.Event()
     worker_futures = []
@@ -905,6 +909,9 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
         if Path(path) == target:
             collecting.set()
             assert release.wait(timeout=10)
+            # Simulate a nested read publishing as it finishes after the timeout.
+            access_control.publish_protected_result((late_source,))
+            return (late_source,)
         return ()
 
     def wait_at_deadline(futures, *, timeout):
@@ -939,6 +946,7 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
     finally:
         provenance = end_protected_result_capture(token)
 
+    assert isinstance(worker_futures[0].exception(), readonly_backend._TraversalDeadlineExceeded)
     assert message.status == "success"
     assert "incomplete" in message.content
     assert "/state/a.txt" in message.content

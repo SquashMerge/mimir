@@ -156,7 +156,13 @@ async def test_builtin_staging_never_parsed_by_deepagents(skill_home, caplog, vi
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, monkeypatch, caplog, use_async):
+@pytest.mark.parametrize(
+    "before_timeout", [("demo", "stale.tmp"), ("stale.tmp",), ()],
+    ids=["usable-skill", "staging-only", "no-verified-entries"],
+)
+async def test_skill_loader_uses_verified_entries_from_slow_catalog(
+    skill_home, monkeypatch, caplog, use_async, before_timeout,
+):
     source = skill_home / ".mimir_builtin_skills"
     slow = source / "unfinished"
     slow.mkdir()
@@ -170,12 +176,13 @@ async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, 
     real_scandir = os.scandir
     real_check = read_policy.protected_read_result_reason
     checked = []
+    order = {name: index for index, name in enumerate((*before_timeout, slow.name))}
 
     @contextmanager
     def scandir(path):
         with real_scandir(path) as entries:
             if Path(path) == source:
-                yield iter(sorted(entries, key=lambda entry: (entry.name == "unfinished", entry.name)))
+                yield iter(sorted(entries, key=lambda entry: order.get(entry.name, len(order))))
             else:
                 yield entries
 
@@ -195,11 +202,14 @@ async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, 
     else:
         update = middleware.before_agent({}, None, None)
 
-    assert {source / "demo", source / "stale.tmp", slow} <= set(checked)
-    assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == [
-        ("demo", "BUILTIN"),
-    ]
-    assert f"Skill catalog at {source} is incomplete" in caplog.text
+    assert [path.name for path in checked if path.parent == source] == [*before_timeout, slow.name]
+    assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == (
+        [("demo", "BUILTIN")] if "demo" in before_timeout else []
+    )
+    warning = f"Cannot load skills from '{source}': ls timed out after 2s; listing is incomplete"
+    assert len(update["skills_load_errors"]) == 1
+    assert update["skills_load_errors"][0].startswith(warning)
+    assert warning in caplog.text
 
 
 @pytest.mark.parametrize("structured", [False, True])

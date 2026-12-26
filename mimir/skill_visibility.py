@@ -22,7 +22,6 @@ from deepagents.backends.protocol import LsResult
 from deepagents.middleware.skills import SkillsMiddleware
 
 from .plugins.defaults import selected_plugin_owners, unselected_seeded_skills
-from .readonly_backend import _IncompleteLsResult
 from .skill_defs import home_skills_dir, is_builtin_skill_staging
 
 if TYPE_CHECKING:
@@ -70,24 +69,21 @@ class _StagingFilteredSkillBackend:
         return getattr(self._backend, name)
 
     @staticmethod
-    def _filter(result: Any, path: str | None = None) -> Any:
+    def _filter(result: Any) -> Any:
         entries = result.entries if isinstance(result, LsResult) else result
         if entries is None:
             return result
         kept = [entry for entry in entries
                 if not is_builtin_skill_staging(PurePosixPath(entry["path"]))]
-        if isinstance(result, _IncompleteLsResult) and kept:
-            # Give discovery just the verified entries, even if the loader
-            # treats a listing error as a failed source.
-            log.warning("Skill catalog at %s is incomplete: %s", path, result.error)
-            return LsResult(entries=kept)
+        # DeepAgents loads the supplied entries even when ls reports an error.
+        # Preserve that error so it logs the incomplete catalog and warns the model.
         return replace(result, entries=kept) if isinstance(result, LsResult) else kept
 
     def ls(self, path: str) -> Any:
-        return self._filter(self._backend.ls(path), path)
+        return self._filter(self._backend.ls(path))
 
     async def als(self, path: str) -> Any:
-        return self._filter(await self._backend.als(path), path)
+        return self._filter(await self._backend.als(path))
 
 
 class SeedFilteredSkillsMiddleware(SkillsMiddleware):
