@@ -50,7 +50,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from threading import Lock
@@ -58,10 +58,12 @@ from types import UnionType
 from typing import Annotated, Any, Awaitable, Callable, Iterator, Union, get_args, get_origin
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.errors import GraphBubbleUp, NodeCancelledError, NodeTimeoutError
 from langgraph.types import Command
+from pydantic import TypeAdapter, ValidationError
 import yaml
 
 from ..env import env_bool
@@ -105,6 +107,7 @@ from ..access_control import (
     _OPERATOR_SHELL_BINDING_ISSUER,
     _OWN_PR_REVIEW_REFUSAL,
     _declared_command_execution_argv,
+    _git_arguments_without_restrictive_global_options,
     _issue_operator_shell_binding,
     _live_untrusted_active_ingest,
     _operator_can_invoke_admin_shell,
@@ -2798,7 +2801,10 @@ def _authorize_tool_call(
         auth.reason or "admin_required",
         ctx=ctx,
         enforcement_enabled=enforce,
-        detail=auth.refusal_detail,
+        detail=(
+            _released_pr_checkout_guidance(tool_name, ctx, arguments, auth, policy=policy)
+            or auth.refusal_detail
+        ),
         target=target_channel or (arguments or {}).get("file_path") or (arguments or {}).get("path"),
     )
 
@@ -3640,9 +3646,19 @@ def _tool_call_refusal(
     )
 
 
-def _scoped_pr_refusal_text(authorization: Any) -> str:
+def _scoped_pr_refusal_text(
+    authorization: Any, call: _ToolCallReview | _PreparedToolCall | None = None, *,
+    grant_refusal: str | None = None, policy: Any = None,
+) -> str:
     """Use only policy-generated guidance, never an adapter exception body."""
     detail = getattr(authorization, "refusal_detail", None)
+    if call is not None:
+        retry = _released_pr_checkout_guidance(
+            call.tool_name, call.auth_context, call.arguments, authorization,
+            grant_refusal=grant_refusal, policy=policy,
+        )
+        if retry is not None:
+            return retry
     if (getattr(authorization, "reason", None) == "repo_pr_grant_denied"
             and detail == "Call repo_checkout(repository, pull_request) for this repository and PR first."):
         return detail
@@ -3781,7 +3797,7 @@ def _prepare_tool_call_execution(
             auth_context=auth_context,
         )
         return _tool_call_refusal(
-            call, _scoped_pr_refusal_text(authorization), arguments=None,
+            call, _scoped_pr_refusal_text(authorization, call, policy=policy), arguments=None,
             record_outcome=True,
         )
     if arguments is None:
@@ -4353,25 +4369,21 @@ def _scoped_pr_dispatch_refusal(call: _PreparedToolCall) -> ToolMessage | None:
     protocol = (call.policy.scoped_actions.get(registered.owner)
                 if call.policy is not None else None)
     scope = getattr(call.authorization, "repo_pr_action_scope", None)
-    discovered = getattr(call.auth_context, "server_discovered_pr_states", None)
-    registry = getattr(call.auth_context, "repo_pr_scope_registry", None)
-    state = (
-        discovered.resolve(call.arguments.get("repository"), call.arguments.get("pull_request"))
-        if discovered is not None else None
-    )
-    if state is None and registry is not None:
-        state = registry.resolve(call.arguments.get("repository"), call.arguments.get("pull_request"))
+    state = _scoped_pr_call_state(call.auth_context, call.arguments)
+    diagnostics: list[str] = []
     if (state is None or state.action_scope is not scope
             or not _valid_scoped_pr_grant(
                 call.auth_context, registered.owner, registered.typed_action,
-                protocol, scope, state, tool_name=call.tool_name,
+                protocol, scope, state, tool_name=call.tool_name, diagnostics=diagnostics,
             )):
         _emit_hard_boundary_denied(
             tool=call.tool_name, boundary="scoped_pr_grant",
             reason="repo_pr_grant_denied", auth_context=call.auth_context,
         )
         return _tool_call_refusal(
-            call, _scoped_pr_refusal_text(call.authorization), arguments=None,
+            call, _scoped_pr_refusal_text(
+                call.authorization, call, grant_refusal=next(iter(diagnostics), None), policy=call.policy,
+            ), arguments=None,
             record_outcome=True,
         )
     return None
@@ -4455,15 +4467,75 @@ def _capture_retained_result(call: _PreparedToolCall, capture: _ToolExecutionCap
 _FRAMEWORK_CHECKOUT_RESUME = object()
 
 
-def _scoped_pr_call_state(call: _PreparedToolCall) -> Any:
-    discovered = getattr(call.auth_context, "server_discovered_pr_states", None)
-    registry = getattr(call.auth_context, "repo_pr_scope_registry", None)
-    repository = call.arguments.get("repository")
-    pull_request = call.arguments.get("pull_request")
+def _scoped_pr_call_state(auth: AuthContext | None, arguments: Mapping[str, Any] | None) -> Any:
+    if arguments is None:
+        return None
+    discovered = getattr(auth, "server_discovered_pr_states", None)
+    registry = getattr(auth, "repo_pr_scope_registry", None)
+    repository = arguments.get("repository")
+    pull_request = arguments.get("pull_request")
     state = discovered.resolve(repository, pull_request) if discovered is not None else None
     if state is None and registry is not None:
         state = registry.resolve(repository, pull_request)
     return state
+
+
+def rearm_released_pr_checkout(auth_context: AuthContext | None, state: Any, lease: Any) -> None:
+    """Re-arm the turn's checkout grant only after explicit cleanup releases its lease."""
+    from ..access_control import ScopedPRGrants
+
+    grants = getattr(auth_context, "scoped_pr_grants", None)
+    if not isinstance(grants, ScopedPRGrants):
+        return
+    scope = state.action_scope
+    owner = scope.owner
+    protocol = grants._protocols.get(owner)
+    if protocol is None:
+        return
+    action = protocol.checkout_action.value
+    key = (owner, scope.scope_id)
+    expected = grants._grant(owner, scope, action, lease)
+    with grants._lock:
+        if (state.checkout_lease is not None or key in grants._prelease or key in grants._pending
+                or time.monotonic() >= expected.expires_at
+                or grants._follow.get(key, {}).get(action) != expected):
+            return
+        # Keep the old follow-on grants bound to the released lease: they still
+        # fail closed, and a freshly observed checkout replaces them together.
+        grants._prelease[key] = replace(expected, lease_identity=None)
+
+
+def _released_pr_checkout_guidance(
+    tool_name: str, auth: AuthContext | None, arguments: Mapping[str, Any] | None,
+    authorization: Any, *, policy: Any, grant_refusal: str | None = None,
+) -> str | None:
+    from ..access_control import _valid_scoped_pr_grant
+
+    if (getattr(authorization, "reason", None) not in {None, "repo_pr_grant_denied"} or
+            (grant_refusal or getattr(authorization, "grant_refusal_reason", None)) != "lease_invalid"):
+        return None
+    scope = authorization.repo_pr_action_scope
+    selected = policy if policy is not None else selected_policy_registry()
+    registered = _plugin_tool(tool_name, selected)
+    if (registered is None or registered.owner != "cultivate"
+            or registered.resource_scope != "repo_pr" or scope is None):
+        return None
+    state = _scoped_pr_call_state(auth, arguments)
+    protocol = selected.scoped_actions.get(registered.owner)
+    if (
+        protocol is not None and state is not None
+        and state.action_scope is scope and state.checkout_lease is None
+        and registered.typed_action.value in scope.allowed_operations
+        and _valid_scoped_pr_grant(
+            auth, registered.owner, protocol.checkout_action, protocol,
+            scope, state, tool_name=protocol.checkout_tool,
+        )
+    ):
+        return (
+            "The checkout for this PR was released. Call repo_checkout(repository, pull_request) "
+            "for the same PR, then repeat this call."
+        )
+    return None
 
 
 def _framework_checkout_resume(call: _PreparedToolCall) -> bool:
@@ -4473,7 +4545,7 @@ def _framework_checkout_resume(call: _PreparedToolCall) -> bool:
     registered = _plugin_tool(call.tool_name, call.policy)
     if scope is None or registered is None:
         return False
-    state = _scoped_pr_call_state(call)
+    state = _scoped_pr_call_state(call.auth_context, call.arguments)
     return (
         state is not None and state.action_scope is scope
         and framework_checkout_resumable(
@@ -4694,6 +4766,196 @@ def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage
     )
 
 
+_pr_cleanup_batch_lock = Lock()
+_pr_number_adapter = TypeAdapter(int)
+_REVIEW_SUBMISSION_TOOLS = {"pr_submit_review", "pr_inline_review_comment"}
+
+
+def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: Any) -> tuple[str, int] | None:
+    name = tool_call["name"]
+    arguments = tool_call.get("args")
+    if not isinstance(arguments, Mapping):
+        return None
+    registered = _plugin_tool(name, policy)
+    if registered is not None and registered.owner == "cultivate" and registered.resource_scope == "repo_pr":
+        repo = arguments.get("repository")
+        if not isinstance(repo, str):
+            return None
+        try:
+            return repo.lower(), _pr_number_adapter.validate_python(arguments.get("pull_request"))
+        except ValidationError:
+            return None
+    if name in {"shell_exec", "bash_async"}:
+        path = arguments.get("cwd")
+        command = arguments.get("command")
+        try:
+            argv = shlex.split(command) if isinstance(command, str) else []
+        except ValueError:
+            return None
+        if argv[:1] == ["git"]:
+            git_args = _git_arguments_without_restrictive_global_options(argv[1:])
+            if git_args[:1] == ["-C"] and len(git_args) >= 2:
+                path = git_args[1]
+        if path is None:
+            service = get_trusted_service_from_auth_context(auth)
+            shell_policy = service.sink_policy_for(name) if service is not None else None
+            if shell_policy is None or shell_policy.destination != "repo_review":
+                return None
+            state, _ = resolve_repository_review_state(auth, command=command)
+            scope = getattr(state, "action_scope", None)
+            if scope is not None and state.checkout_lease is not None:
+                return scope.canonical_repo.lower(), scope.pr_number
+    elif name in {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "replace_file"}:
+        path = arguments.get("file_path") or arguments.get("path")
+        if path is None and name == "glob":
+            path = arguments.get("pattern")
+    else:
+        return None
+    if not isinstance(path, str):
+        return None
+    candidate = Path(path)
+    if ".." in candidate.parts:
+        return None
+    if not candidate.is_absolute():
+        home = os.environ.get("MIMIR_HOME")
+        if not home or name in {"shell_exec", "bash_async"}:
+            return None
+        candidate = Path(home) / candidate
+    try:
+        candidate = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # Scheduling needs only the attached path. A live-lease probe here could
+    # contact GitHub or invalidate a pinned review before the tools run.
+    states = [auth.repo_review_state]
+    for registry in (auth.server_discovered_pr_states, auth.repo_pr_scope_registry):
+        if registry is not None:
+            states.extend(registry.review_states)
+    for state in states:
+        lease = getattr(state, "checkout_lease", None)
+        if lease is not None:
+            try:
+                if candidate.is_relative_to(lease.path.resolve()):
+                    return state.action_scope.canonical_repo.lower(), state.action_scope.pr_number
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return None
+
+
+def _pr_cleanup_dependencies(
+    message: AIMessage, auth: AuthContext, policy: Any,
+) -> dict[str, list[tuple[str, str]]]:
+    """Identify checkout users from the batch, before any cleanup can run."""
+    cleanup = [call for call in message.tool_calls if call["name"] == "repo_cleanup" and call["id"]]
+    if not cleanup:
+        return {}
+    peers: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    for call in message.tool_calls:
+        if call["name"] != "repo_cleanup" and call["id"]:
+            if (target := _checkout_target(call, auth, policy)) is not None:
+                peers.setdefault(target, []).append((call["id"], call["name"]))
+    return {
+        call["id"]: peers[target]
+        for call in cleanup
+        if (target := _checkout_target(call, auth, policy)) in peers
+    }
+
+
+def _queue_dependent_cleanups_last(response: Any, auth: Any, policy: Any) -> Any:
+    """Avoid occupying a bounded executor's slots before its dependencies start."""
+    model_response = response.model_response if isinstance(response, ExtendedModelResponse) else response
+    if not isinstance(model_response, ModelResponse) or not isinstance(auth, AuthContext):
+        return response
+    for index, message in enumerate(model_response.result):
+        if not isinstance(message, AIMessage):
+            continue
+        dependencies = _pr_cleanup_dependencies(message, auth, policy)
+        if dependencies:
+            messages = list(model_response.result)
+            messages[index] = message.model_copy(update={"tool_calls": sorted(
+                message.tool_calls, key=lambda call: call["id"] in dependencies,
+            )})
+            model_response = replace(model_response, result=messages)
+            return (replace(response, model_response=model_response)
+                    if isinstance(response, ExtendedModelResponse) else model_response)
+    return response
+
+
+@dataclass
+class _PRCleanupBatch:
+    dependencies: dict[str, list[tuple[str, str]]]
+    finished: dict[str, concurrent.futures.Future[bool]]
+
+
+def _pr_cleanup_barrier(
+    request: ToolCallRequest, policy: Any,
+) -> tuple[concurrent.futures.Future[bool] | None, list[concurrent.futures.Future[bool]]]:
+    """Return this checkout user's completion and any results cleanup must await."""
+    auth = _auth_context_from_request(request)
+    state = request.state
+    if auth is None or not isinstance(state, Mapping):
+        return None, []
+    answered = {}
+    for message in reversed(state.get("messages") or ()):
+        if isinstance(message, AIMessage):
+            break
+        if isinstance(message, ToolMessage):
+            answered[message.tool_call_id] = message
+    else:
+        return None, []
+    if not any(call["name"] == "repo_cleanup" for call in message.tool_calls):
+        return None, []
+
+    tool_call_id = _tool_call_id(request)
+    execution = getattr(request.runtime, "execution_info", None)
+    key = (getattr(execution, "checkpoint_id", None), message.id or id(message))
+    # This cache lives on the turn, never on the shared middleware or graph state.
+    with _pr_cleanup_batch_lock:
+        batches = getattr(auth.ifc_state, "_pr_cleanup_batches", None)
+        if batches is None:
+            batches = auth.ifc_state._pr_cleanup_batches = {}
+        batch = batches.get(key)
+        if batch is None:
+            dependencies = _pr_cleanup_dependencies(message, auth, policy)
+            available = {tool.name for tool in getattr(request.runtime, "tools", ()) or ()}
+            finished = {}
+            for peers in dependencies.values():
+                for peer_id, peer_name in peers:
+                    if peer_id in finished:
+                        continue
+                    # Calls already answered upstream (e.g. an approval rejection)
+                    # will not enter this wrapper. Unavailable tools cannot use the lease.
+                    completion: concurrent.futures.Future[bool] = concurrent.futures.Future()
+                    if peer_id in answered:
+                        completion.set_result(
+                            peer_name in _REVIEW_SUBMISSION_TOOLS
+                            and _result_is_error(peer_name, answered[peer_id], policy=policy)
+                        )
+                    elif available and peer_name not in available:
+                        completion.set_result(peer_name in _REVIEW_SUBMISSION_TOOLS)
+                    finished[peer_id] = completion
+            batch = batches[key] = _PRCleanupBatch(dependencies, finished)
+
+    return batch.finished.get(tool_call_id), [
+        batch.finished[peer_id]
+        for peer_id, _ in batch.dependencies.get(tool_call_id, ())
+    ]
+
+
+def _cleanup_after_incomplete_work(request: ToolCallRequest) -> ToolMessage:
+    return _tool_refusal_message(request, ToolException(
+        "repo_cleanup skipped because a review failed or another call on this checkout did not finish. "
+        "Cleanup did not release the checkout; fix the failed call and retry before cleanup."
+    ))
+
+
+def _finish_pr_batch_peer(completion: concurrent.futures.Future[bool] | None, failed: bool) -> None:
+    if completion is not None:
+        with _pr_cleanup_batch_lock:
+            if not completion.done():
+                completion.set_result(failed)
+
+
 class BudgetGateMiddleware(AgentMiddleware):
     """Intercept model and tool calls at their exact LangGraph boundaries."""
 
@@ -4757,7 +5019,9 @@ class BudgetGateMiddleware(AgentMiddleware):
         request = _request_with_ingest_trust_notice(request)
         request = self._available_after_budget(request)
         get_tool_registry().register_runtime_tools(getattr(request, "tools", ()))
-        return handler(request)
+        return _queue_dependent_cleanups_last(
+            handler(request), getattr(getattr(request, "runtime", None), "context", None), self._policy,
+        )
 
     async def awrap_model_call(
         self,
@@ -4768,10 +5032,31 @@ class BudgetGateMiddleware(AgentMiddleware):
         request = _request_with_ingest_trust_notice(request)
         request = self._available_after_budget(request)
         get_tool_registry().register_runtime_tools(getattr(request, "tools", ()))
-        return await handler(request)
+        return _queue_dependent_cleanups_last(
+            await handler(request), getattr(getattr(request, "runtime", None), "context", None), self._policy,
+        )
 
     @scoped_policy_call(lambda bound: bound.arguments["self"]._policy)
     def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command],
+    ) -> ToolMessage | Command:
+        completion, wait_for = _pr_cleanup_barrier(request, self._policy)
+        failures = [peer.result() for peer in wait_for]
+        if any(failures):
+            return _cleanup_after_incomplete_work(request)
+        name = _tool_name_from_request(request)
+        failed = True  # Exception or cancellation: a sibling may still be unwinding.
+        try:
+            result = self._run_tool_call(request, handler)
+            failed = (completion is not None and name in _REVIEW_SUBMISSION_TOOLS
+                      and _result_is_error(name, result, policy=self._policy))
+            return result
+        finally:
+            _finish_pr_batch_peer(completion, failed)
+
+    def _run_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
@@ -4854,6 +5139,26 @@ class BudgetGateMiddleware(AgentMiddleware):
 
     @scoped_policy_call(lambda bound: bound.arguments["self"]._policy)
     async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+    ) -> ToolMessage | Command:
+        completion, wait_for = _pr_cleanup_barrier(request, self._policy)
+        if wait_for and any(await asyncio.gather(*(
+            asyncio.shield(asyncio.wrap_future(peer)) for peer in wait_for
+        ))):
+            return _cleanup_after_incomplete_work(request)
+        name = _tool_name_from_request(request)
+        failed = True
+        try:
+            result = await self._run_tool_call_async(request, handler)
+            failed = (completion is not None and name in _REVIEW_SUBMISSION_TOOLS
+                      and _result_is_error(name, result, policy=self._policy))
+            return result
+        finally:
+            _finish_pr_batch_peer(completion, failed)
+
+    async def _run_tool_call_async(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],

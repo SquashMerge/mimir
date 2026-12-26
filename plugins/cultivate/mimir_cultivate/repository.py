@@ -10836,6 +10836,10 @@ def repo_cleanup(
     except (OSError, RuntimeError, ValueError) as exc:
         detail = _redact_git_output(str(exc))
         raise ToolException(f"repository cleanup rejected: {detail}") from exc
+    if removed:
+        from mimir.tools.budget_gate import rearm_released_pr_checkout
+
+        rearm_released_pr_checkout(getattr(runtime, "context", None), state, lease)
     return {"status": "cleaned", "removed": removed, "scope_id": state.action_scope.scope_id}
 
 
