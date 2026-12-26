@@ -215,9 +215,26 @@ async def test_skill_loader_keeps_complete_catalog(skill_home, monkeypatch, use_
 
     clock.now = 100.0
     listing = await backend.als(str(source)) if use_async else backend.ls(str(source))
-    assert "listing is incomplete" in listing.error
+    assert listing.error is None
+    assert "listing is incomplete" in listing.incomplete_notice
     if obstacle == "busy-pool":
         acquire.assert_called_once_with(timeout=60)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_skill_loader_omits_stale_link_without_load_error(skill_home, caplog, use_async):
+    source = skill_home / "skills"
+    (source / "stale").symlink_to("removed-skill", target_is_directory=True)
+    backend = FileToolRouter(default=WriteGuardBackend(skill_home, writable_dirs=["state"]), routes={})
+    middleware = SeedFilteredSkillsMiddleware(
+        backend=backend, sources=[str(source)], home=skill_home, policy=None,
+    )
+
+    update = await middleware.abefore_agent({}, None, None) if use_async else middleware.before_agent({}, None, None)
+
+    assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == [("demo", "OPERATOR")]
+    assert update["skills_load_errors"] == []
+    assert "Cannot load skills from" not in caplog.text
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
