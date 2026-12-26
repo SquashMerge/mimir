@@ -37,7 +37,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar, Token
+from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -134,24 +134,21 @@ async def run_pr_trust_check(
             provenance = _protected_result_provenance.get()
             _pr_trust_worker.reset(token)
 
-    worker = asyncio.create_task(asyncio.to_thread(run))
+    worker = loop.run_in_executor(None, copy_context().run, run)
     cancellation = None
     try:
-        while True:
+        while not worker.done():
             try:
-                result = await asyncio.shield(worker)
-                break
+                await asyncio.shield(worker)
             except asyncio.CancelledError as exc:
-                if worker.cancelled():
-                    raise
                 cancellation = exc
                 cancelled.set()
+        return worker.result()
     finally:
         _github_author_trust_cause.set(cause)
         if cancellation is not None:
             raise cancellation
         _protected_result_provenance.set(provenance)
-    return result
 
 
 _MAX_REQUESTED_TARGET_LENGTH = 1024
