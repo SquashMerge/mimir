@@ -6897,6 +6897,13 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
     from mimir import repo_test_jobs
     from unittest.mock import AsyncMock
 
+    # Checkout validation can yield to the job; keep it pending for this assertion.
+    finish_job = asyncio.Event()
+
+    async def run(_job):
+        await finish_job.wait()
+        return {"ok": True}
+
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     scope, lease = state.action_scope, state.checkout_lease
     queued_head = scope.observed_head_sha
@@ -6921,7 +6928,7 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
         head_sha="b" * 40 if case == "other_head" else queued_head,
         suite="other" if case == "other_suite" else "python", selectors=(),
         channel_id=auth.channel_id, starting_turn_id="queue-turn", auth=auth,
-        labels=auth.ifc_labels, run=AsyncMock(return_value={"ok": True}),
+        labels=auth.ifc_labels, run=run,
         grant_binding=SimpleNamespace(
             queue_grants=grants, lease_identity=(str(lease.path), lease.recovery_id),
         ),
@@ -6944,6 +6951,7 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
         assert len(registry.jobs) == 1
     finally:
         reset_current_turn(token)
+        finish_job.set()
         await registry.jobs[queued["job_id"]].task
 
 

@@ -527,6 +527,44 @@ async def test_live_review_trust_keeps_loop_responsive(turn, checked_out_review,
     assert all(thread != loop_thread for _, thread in calls)
 
 
+async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop(
+    turn, checked_out_review, monkeypatch, tmp_path,
+):
+    from mimir import access_control, repo_test_jobs
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+    from tests.test_repo_tools import _lineage_turn, _repo_scope_and_state
+    from unittest.mock import AsyncMock
+
+    review_auth, _, _ = checked_out_review
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    _, _, scope, state = _repo_scope_and_state(writable, pull_request_author="mimir-bot")
+    auth = replace(_lineage_turn(scope, state), repo_pr_scope_registry=RepoPRScopeRegistry((
+        review_auth.repo_review_state, state,
+    )))
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: REPO)
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    queued = {"status": "queued", "job_id": "rt_1"}
+    monkeypatch.setattr(repository, "_queue_repo_test", AsyncMock(return_value=queued))
+    caller = threading.get_ident()
+    threads = []
+    request = turn.http
+
+    def track_request(endpoint, *args, **kwargs):
+        if endpoint == PULL:
+            threads.append(threading.get_ident())
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", track_request)
+    with policy_scope(turn.policy), _review_turn(auth):
+        result = await repository.repo_test.coroutine(REPO, scope.pr_number, runtime=SimpleNamespace(context=auth))
+
+    assert result == queued
+    assert threads and caller not in threads
+
+
 async def test_live_review_trust_withdrawn_before_checkout_hold(turn, checked_out_review, monkeypatch):
     auth, lease, launched = checked_out_review
     hold = budget_gate._hold_scoped_pr_dispatch_async

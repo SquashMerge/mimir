@@ -11007,7 +11007,7 @@ async def _repo_test_unlocked(
         failure_summary = result.pop("failure_summary", None)
         if result["pytest_summary"] is None:
             result.pop("pytest_summary")
-        await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+        await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
             # Compact summaries omit output and most per-leg diagnostics.
@@ -11059,7 +11059,7 @@ async def _repo_test_unlocked(
             isinstance(exc, ProjectTestRefusal) and exc.fixed_message
             and str(exc) in _FIXED_TEST_REFUSALS.get(exc.code, ())
         ):
-            await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         raise _project_test_refusal(
             exc, selectors, pinned_review=state is not None and state.action_scope.pinned_review,
         ) from exc
@@ -11239,8 +11239,13 @@ async def _queue_repo_test_locked(
     from mimir.access_control import pr_checkout_lease_attestation
 
     labels = auth.ifc_state.current(auth.ifc_labels)
-    attestation = (None if retained or pinned_review else
-                   pr_checkout_lease_attestation(auth, scope, state.checkout_lease))
+    # Path resolution can check other pinned leases in the same turn, even
+    # when this job's checkout is writable.
+    attestation = None
+    if not retained and not pinned_review:
+        attestation = await run_pr_trust_check(
+            pr_checkout_lease_attestation, auth, scope, state.checkout_lease,
+        )
     principal = auth.canonical_principal
     if auth.is_service and principal:
         principal = f"service:{principal}"
@@ -11568,7 +11573,7 @@ async def repo_test(
         # Pinned admission already attested before enqueueing; a later refusal
         # cannot undo a job reservation. Legacy runs keep their result label.
         if not state.action_scope.pinned_review:
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         return queued
     lease = getattr(state, "checkout_lease", None)
     if not isinstance(lease, PRCheckoutLease) or not await _check_review_checkout(
@@ -12277,19 +12282,19 @@ async def repo_exec(
         state = await run_pr_trust_check(_state, runtime, repository, pull_request)
         context = getattr(runtime, "context", None)
         async with _hold_pr_checkout_lease_async(state.checkout_lease):
-            attestation = await _check_review_checkout(
-                state.action_scope, pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
+            attestation = await run_pr_trust_check(
+                pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
             )
             if not attestation.ok:
                 raise LeaseAttestationRefusal(attestation.reason)
             result = await _exec_in_lease(
                 state, argv, timeout_s, auth_context=context, heavy=heavy, audit=audit,
             )
-            await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
             return result
     except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
         if state is not None:
-            await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         code = getattr(exc, "code", "exec_unavailable")
         raise ToolPolicyRefusal(f"repository exec rejected ({code}): {_redact_git_output(str(exc))}") from None
     finally:
@@ -12457,18 +12462,18 @@ async def repo_format(
     context = getattr(runtime, "context", None)
     from mimir.access_control import pr_checkout_lease_attestation
 
-    attestation = await _check_review_checkout(
-        state.action_scope, pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
+    attestation = await run_pr_trust_check(
+        pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
     )
     if not attestation.ok:
         raise LeaseAttestationRefusal(attestation.reason)
     try:
         async with _hold_pr_checkout_lease_async(state.checkout_lease):
             result = await _format_in_lease(state, auth_context=context)
-            await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
             return result
     except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
-        await _check_review_checkout(state.action_scope, _publish_attested_lease_result, runtime, state)
+        await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         code = getattr(exc, "code", "format_unavailable")
         raise ToolPolicyRefusal(f"repository format rejected ({code}): {_redact_git_output(str(exc))}") from None
 
