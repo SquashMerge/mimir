@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -216,6 +218,46 @@ async def test_skill_loader_keeps_complete_catalog(skill_home, monkeypatch, use_
     assert "listing is incomplete" in listing.error
     if obstacle == "busy-pool":
         acquire.assert_called_once_with(timeout=60)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "before_error", [("demo", "stale.tmp"), ("stale.tmp",), ()],
+    ids=["usable-skill", "staging-only", "no-verified-entries"],
+)
+async def test_skill_loader_reports_listing_errors_with_verified_entries(
+    skill_home, monkeypatch, caplog, use_async, before_error,
+):
+    source = skill_home / ".mimir_builtin_skills"
+    backend = FileToolRouter(default=WriteGuardBackend(skill_home, writable_dirs=["state"]), routes={})
+    middleware = SeedFilteredSkillsMiddleware(
+        backend=backend, sources=[str(source)], home=skill_home, policy=None,
+    )
+    real_scandir = os.scandir
+
+    def interrupted(entries):
+        for entry in entries:
+            if entry.name in before_error:
+                yield entry
+        raise OSError("directory scan interrupted")
+
+    @contextmanager
+    def scandir(path):
+        with real_scandir(path) as entries:
+            yield interrupted(entries) if Path(path) == source else entries
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    if use_async:
+        update = await middleware.abefore_agent({}, None, None)
+    else:
+        update = middleware.before_agent({}, None, None)
+
+    assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == (
+        [("demo", "BUILTIN")] if "demo" in before_error else []
+    )
+    warning = f"Cannot load skills from '{source}': Listing of '{source}' aborted: directory scan interrupted"
+    assert update["skills_load_errors"] == [warning]
+    assert warning in caplog.text
 
 
 @pytest.mark.parametrize("structured", [False, True])
