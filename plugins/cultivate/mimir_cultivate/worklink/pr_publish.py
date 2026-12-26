@@ -164,7 +164,7 @@ def order_from_ledger(data: dict[str, Any]):
     """Rebuild the immutable order exactly as admitted into the protected ledger."""
     from .compute import (
         PRRemediationCI, PRRemediationCILimit, PRRemediationCIOverride, PRRemediationFailure,
-        PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
+        PRRemediationFeedback, PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
     )
 
     def build(kind: type, raw: Any) -> Any:
@@ -180,6 +180,9 @@ def order_from_ledger(data: dict[str, Any]):
         if data.get("kind") != "pr_remediation":
             raise PRPublishDeferred("the admitted order is not a PR remediation")
         values["reviews"] = tuple(PRRemediationReview(**build(PRRemediationReview, row)) for row in data["reviews"])
+        values["feedback"] = tuple(
+            PRRemediationFeedback(**build(PRRemediationFeedback, row)) for row in data.get("feedback", ())
+        )
         cis = []
         for row in data["ci"]:
             item = build(PRRemediationCI, row)
@@ -462,6 +465,7 @@ class _Generation:
     # Earlier sends of this owner that may still land (superseded when the
     # base moved before a resend). Each is recognized as ours if it lands.
     priors: list[dict[str, Any]] = field(default_factory=list)
+    omitted_excerpts: set[tuple[str, int]] | None = None
 
     @property
     def repo(self) -> str:
@@ -490,9 +494,9 @@ class _Generation:
             raise PRPublishDeferred("the generation exhausted its checkout sequences")
         return self.generation * _SEQUENCE_STRIDE + self.sequence
 
-    def update(self, phase: str, **updates: Any) -> None:
-        update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
-                        generation=self.generation, phase=phase, **updates)
+    def update(self, phase: str, **updates: Any) -> bool:
+        return update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
+                               generation=self.generation, phase=phase, **updates)
 
 
 def _live(gen: _Generation) -> dict[str, Any]:
@@ -812,6 +816,12 @@ async def _build(
     # marker-like text it adds.
     for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
+    # A conflict builder starts from the earlier candidate, so either brief
+    # can supply an excerpt. Preserve that coverage if the send must resume.
+    if gen.omitted_excerpts is None:
+        gen.omitted_excerpts = set(prepared.omitted_excerpts)
+    else:
+        gen.omitted_excerpts.intersection_update(prepared.omitted_excerpts)
     return candidate
 
 
@@ -1048,6 +1058,7 @@ def _publish(
                 "kind": "push", "expected": expected, "candidate": candidate, "gate": gate,
                 "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None,
                 "gated_base": base,  # A resend revalidates against it at its own write boundary.
+                "omitted_excerpts": sorted(gen.omitted_excerpts or ()),
             })
             _last_check(gen, cas, lambda: _final_base_check(gen, base))
             try:
@@ -1409,6 +1420,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             # The candidate is already built; the race below merges the moved
             # base into it and re-gates it (#2414).
             candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
+            gen.omitted_excerpts = {tuple(item) for item in resume.get("omitted_excerpts", ())}
         else:
             if base is not None:
                 _require_base(gen)  # Spend no builder on an order whose base already moved.
@@ -1491,7 +1503,11 @@ def observe_parked_ci(runtime: PRPublishRuntime) -> dict[str, str]:
         if row["owner_kind"] != "pr" or row["phase"] != "parked_ci" or not (row.get("ci") or {}).get("head"):
             continue
         with owner_lock(runtime.home, key) as held:
-            if held:
+            if not held:
+                continue
+            # Another controller may have taken over since the scan.
+            row = read_pr_ledger(runtime.home)["prs"][key]
+            if row["owner_kind"] == "pr" and row["phase"] == "parked_ci" and (row.get("ci") or {}).get("head"):
                 outcomes[key] = _observe_one(runtime, key, row)
     return outcomes
 
@@ -1505,23 +1521,22 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
     live = runtime.provider.live_pr(repo, number)
     if isinstance(live, dict) and live.get("state") == "closed":
-        _readmit_parked(runtime, key, row)  # Confirmed: the next generation settles the closed PR.
-        return "readmitted"
+        return _readmit_parked(gen)  # Confirmed: the next generation settles the closed PR.
     current = isinstance(live, dict) and live.get("state") == "open" and live.get("head_oid") == sha
     if not current:
         # A PR read trailing the parked SHA while its branch is at it is a lag, not a move.
         tip = _head_tip(runtime, order)
         if tip not in (None, sha):
-            _readmit_parked(runtime, key, row)  # Confirmed: the branch moved off the parked SHA.
-            return "readmitted"
+            return _readmit_parked(gen)  # Confirmed: the branch moved off the parked SHA.
         current = tip == sha
     if not current:
         # Inconclusive (no PR read, or a stale one with no branch read): stay
         # parked and look again next cycle; only the park deadline ends it.
         if row["ci"]["deadline"] <= runtime.clock():
-            _readmit_parked(runtime, key, row)
-            return "readmitted"
+            return _readmit_parked(gen)
         return "deferred"
+    if gen.update("parked_ci", yield_to_review_at=sha):
+        return "review_requested"
     attested = runtime.provider.handoff_attested(order, sha)
     required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
     try:
@@ -1532,32 +1547,35 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     # Only a proven failure is a reason to rebuild. Missing attestation, an
     # unproven generation or a required check that has not reported waits,
     # bounded by the park deadline.
+    # Recheck for attachments when applying the verdict: one may have arrived
+    # while the provider reads were in progress.
     if attested is True and generation is not None and generation.failed:
-        _readmit_parked(runtime, key, row, charge=True)  # The repair's own failure: charged.
-        return "readmitted"
+        return _readmit_parked(gen, charge=True, yield_to_review_at=sha)
     if attested is True and required is not None and generation is not None and generation.green and required <= names:
         with contextlib.suppress(PRPublishDeferred):
             _comment(gen, f"ci-green-{sha}", f"Hosted CI is green for `{sha}`.")
-        gen.update("terminal", disposition="consumed", ci={**row["ci"], "outcome": "green"})
+        if gen.update("terminal", ci={**row["ci"], "outcome": "green"}, yield_to_review_at=sha):
+            return "review_requested"
         return "green"
     if row["ci"]["deadline"] <= runtime.clock():
-        _readmit_parked(runtime, key, row)
-        return "readmitted"
+        return _readmit_parked(gen, yield_to_review_at=sha)
+    if gen.update("parked_ci", yield_to_review_at=sha):
+        return "review_requested"
     return "deferred"
 
 
-def _readmit_parked(runtime: PRPublishRuntime, key: str, row: dict[str, Any], *, charge: bool = False) -> None:
+def _readmit_parked(gen: _Generation, *, charge: bool = False, yield_to_review_at: str | None = None) -> str:
     """Readmit a parked owner; only a charged failure can exhaust the retry budget."""
-    repo, number = _key_parts(key)
+    exhausted = charge and gen.row["charged"] + 1 >= MAX_GENERATIONS
     try:
-        if charge and row["charged"] + 1 >= MAX_GENERATIONS:
-            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=True,
-                            generation=row["launch_generation"], phase="terminal", disposition="stale")
-        else:
-            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=charge,
-                            generation=row["launch_generation"], phase="queued")
+        if gen.update(
+            "terminal" if exhausted else "queued", disposition="stale" if exhausted else "consumed",
+            charge=charge, yield_to_review_at=yield_to_review_at,
+        ):
+            return "review_requested"
     except PRControlError:
         pass
+    return "readmitted"
 
 
 def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, int, dict[str, Any]]:

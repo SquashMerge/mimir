@@ -100,6 +100,26 @@ class PRRemediationReview:
 
 
 @dataclass(frozen=True)
+class PRRemediationFeedback:
+    """Provider evidence for settlement, separate from bounded builder excerpts."""
+
+    source_type: str
+    provider_id: int
+    version: str
+    changes_requested_at: str | None = None
+    has_text: bool | None = None  # Older orders did not distinguish empty and omitted bodies.
+
+    def __post_init__(self) -> None:
+        _pr_text(self.source_type, 64)
+        _pr_id(self.provider_id)
+        _pr_digest(self.version)
+        if self.changes_requested_at is not None:
+            _pr_oid(self.changes_requested_at)
+        if self.has_text is not None and type(self.has_text) is not bool:
+            raise ValueError("invalid feedback body flag")
+
+
+@dataclass(frozen=True)
 class PRRemediationFailure:
     test_path: str
     imported_modules: tuple[str, ...]
@@ -273,6 +293,7 @@ class PRRemediationOrder:
     # update-branch pinned to the head. ``merge``: a conflicting PR; the builder
     # merges base_oid. None: no base update (review or CI remediation).
     base_update: Literal["update_branch", "merge"] | None = None
+    feedback: tuple[PRRemediationFeedback, ...] = field(default=(), repr=False)
     kind: Literal["pr_remediation"] = field(default="pr_remediation", init=False)
 
     def __post_init__(self) -> None:
@@ -294,6 +315,8 @@ class PRRemediationOrder:
         reviews = _pr_items(self.reviews, 8, PRRemediationReview)
         if len({(item.source_type, item.provider_id) for item in reviews}) != len(reviews):
             raise ValueError("duplicate PR review source")
+        # The provider reads at most three pages of review rows and three of comments.
+        feedback = _pr_items(self.feedback, 600, PRRemediationFeedback)
         ci = _pr_items(self.ci, 4, PRRemediationCI)
         if (any((item.repo_slug, item.head_oid) != (self.repo_slug, self.head_oid) for item in ci)
                 or len({(item.run_id, item.job_id) for item in ci}) != len(ci)):
@@ -317,6 +340,7 @@ class PRRemediationOrder:
         ):
             raise ValueError("invalid PR remediation base update")
         object.__setattr__(self, "reviews", reviews)
+        object.__setattr__(self, "feedback", feedback)
         object.__setattr__(self, "ci", ci)
         object.__setattr__(self, "suite_ids", suite_ids)
 
@@ -566,6 +590,7 @@ class PreparedPRRemediation:
     spec: WorkSpec
     suites: tuple[PRRemediationSuite, ...]
     projection: PREvidenceProjection | None = field(default=None, repr=False)
+    omitted_excerpts: tuple[tuple[str, int], ...] = ()
 
 
 def prepare_pr_remediation_leaf(
@@ -654,6 +679,10 @@ def prepare_pr_remediation_leaf(
     wire_limit = _pr_admission_wire_limit()
     records = [*evidence["reviews"], *ci]
     excerpts = [record["excerpt"] for record in records]
+    review_excerpts = {(item.source_type, item.provider_id) for item in order.reviews if item.excerpt.strip()}
+    feedback_with_text = review_excerpts | {
+        (item.source_type, item.provider_id) for item in order.feedback if item.has_text is True
+    }
     paths = order.ci_limit.requested_edit_paths if order.ci_limit else ()
     for edit_limit, manifest in _pr_edit_limit_forms(paths):
         for excerpt_limit in (4096, 2048, 1024, 512, 256, 128, 0):
@@ -663,6 +692,15 @@ def prepare_pr_remediation_leaf(
                     record["excerpt_truncated"] = True
                 else:
                     record.pop("excerpt_truncated", None)
+            included_excerpts = {
+                (record["source_type"], record["provider_id"])
+                for record in evidence["reviews"] if record["excerpt"].strip()
+            }
+            omitted_texts = len(feedback_with_text - included_excerpts)
+            if omitted_texts:
+                evidence["omitted_review_texts"] = omitted_texts
+            else:
+                evidence.pop("omitted_review_texts", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
                 order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
                 base_tip=base_tip, focused=focused,
@@ -683,6 +721,7 @@ def prepare_pr_remediation_leaf(
     projection = _project_pr_remediation_evidence(checkout, files)
     return PreparedPRRemediation(
         work_order, replace(spec, pr_remediation_projection=projection), suites, projection,
+        omitted_excerpts=tuple(sorted(review_excerpts - included_excerpts)),
     )
 
 

@@ -31,7 +31,8 @@ if TYPE_CHECKING:
 
     from .policy import RepoReviewState
     from .worklink.compute import (
-        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationOrder, PRRemediationReview,
+        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationFeedback, PRRemediationOrder,
+        PRRemediationReview,
     )
 
 
@@ -2568,6 +2569,13 @@ def remediation_feedback_version(raw: dict) -> str:
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
+def _remediation_settlement_version(kind: str, raw: dict) -> str:
+    if kind == "pr_review_comment":
+        # GitHub can relocate an inline comment without editing its text.
+        raw = {**raw, "commit_id": None, "line": None}
+    return remediation_feedback_version(raw)
+
+
 def remediation_check_version(rows: list[dict]) -> str:
     failures = sorted({
         (row["id"], row["conclusion"], row.get("completed_at") or "", row.get("details_url") or "")
@@ -4883,9 +4891,9 @@ def _observed_dispatch_review(
 
 def _remediation_reviews(
     binding: GithubPRReviewBinding, sources: list[tuple[str, dict]], token: str,
-) -> tuple[PRRemediationReview, ...]:
+) -> tuple[tuple[PRRemediationReview, ...], tuple[PRRemediationFeedback, ...]]:
     from mimir.pollers import _github_author_is_trusted
-    from .worklink.compute import PRRemediationReview
+    from .worklink.compute import PRRemediationFeedback, PRRemediationReview
 
     review_ids = {raw["id"] for kind, raw in sources if kind == "pr_review"}
     if review_ids:
@@ -4897,14 +4905,26 @@ def _remediation_reviews(
                     and _github_author_is_trusted(binding.head.repo, actor, token) is True):
                 sources.append(("pr_review_comment", raw))
     excerpts = []
+    feedback = []
     for kind, raw in sources:
         body = raw.get("body")
-        if isinstance(body, str) and body.strip():
+        has_text = None
+        if isinstance(body, str):
+            has_text = bool(body.strip())
+        elif "body" in raw and body is None:
+            has_text = False
+        if has_text and len(excerpts) < 8:
             text, truncated = _bounded_remediation_excerpt(body)
-            excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
-        if len(excerpts) == 8:
-            break
-    return tuple(excerpts)
+            if text.strip():
+                excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
+        # Keep blocking-review evidence even when there is no excerpt.
+        change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        feedback.append(PRRemediationFeedback(
+            kind, raw["id"], _remediation_settlement_version(kind, raw),
+            changes_requested_at=raw.get("commit_id") if change_request else None,
+            has_text=has_text,
+        ))
+    return tuple(excerpts), tuple(feedback)
 
 
 _ACTIONS_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
@@ -5078,7 +5098,7 @@ def prepare_pr_remediation_delivery(
     limit = _remediation_proof(
         state.ci_remediation_limit, "no verified relevant CI failure and edit scope on the reviewed head",
     ) if ci_only else None
-    reviews = _remediation_reviews(binding, sources, token)
+    reviews, feedback = _remediation_reviews(binding, sources, token)
     ci = ()
     if limit is not None:
         ci = current_ci().jobs
@@ -5101,7 +5121,7 @@ def prepare_pr_remediation_delivery(
         # A CI edit limit binds the base it was derived at. The live tip descends
         # from that base, and Worklink merges the tip before it builds (#2414).
         f"refs/heads/{scope.base_ref}", limit.base_oid if limit else base_oid, basis, requested_changes,
-        reviews=reviews, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
+        reviews=reviews, feedback=feedback, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
         suite_ids=suites, ci_limit=limit,
         handoff=PRRemediationHandoff(
             "assignment" if proof.kind == "assigned" else "tag", proof.provider_event_id, proof.version_digest,
