@@ -6290,42 +6290,44 @@ def pr_spec(
 ) -> dict[str, Any]:
     """Read the armed Chainlink spec of record bound by Worklink evidence to this PR."""
     scope = _scope(runtime, repository, pull_request)
-    if scope.pinned_review:
-        # The tracker document is not an object from the reviewed Git tree.
-        _trusted_pr_head(runtime, scope, _client(scope), "pr_spec")
-    else:
-        _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
 
-    home = os.environ.get("MIMIR_HOME", "").strip()
-    issue_id = _issue_bound_to_pr(Path(home), scope.canonical_repo, scope.pr_number) if home else None
-    if issue_id is None:
-        return {"error": "no_bound_spec"}
-    try:
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                [os.environ.get("CHAINLINK_BIN") or "chainlink", "issue", "show", str(issue_id), "--json"],
-                cwd=home, stdout=output, stderr=subprocess.DEVNULL, timeout=5, check=False,
-            )
-            if result.returncode != 0 or output.tell() > 131_072:
+    def read_spec() -> dict[str, Any]:
+        home = os.environ.get("MIMIR_HOME", "").strip()
+        issue_id = _issue_bound_to_pr(Path(home), scope.canonical_repo, scope.pr_number) if home else None
+        if issue_id is None:
+            return {"error": "no_bound_spec"}
+        try:
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run(
+                    [os.environ.get("CHAINLINK_BIN") or "chainlink", "issue", "show", str(issue_id), "--json"],
+                    cwd=home, stdout=output, stderr=subprocess.DEVNULL, timeout=5, check=False,
+                )
+                if result.returncode != 0 or output.tell() > 131_072:
+                    return {"error": "spec_read_failed"}
+                output.seek(0)
+                payload = json.load(output)
+            if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != issue_id:
                 return {"error": "spec_read_failed"}
-            output.seek(0)
-            payload = json.load(output)
-        if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != issue_id:
+            labels = payload.get("labels")
+            if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+                return {"error": "spec_read_failed"}
+            if not any(label.startswith("worklink:") for label in labels):
+                return {"error": "spec_not_armed"}
+            if not all(isinstance(payload.get(key), str) for key in ("title", "status", "description")):
+                return {"error": "spec_read_failed"}
+            spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
+            spec["description"] = strip_external_record(payload["description"])
+            return spec
+        except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
             return {"error": "spec_read_failed"}
-        labels = payload.get("labels")
-        if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
-            return {"error": "spec_read_failed"}
-        if not any(label.startswith("worklink:") for label in labels):
-            return {"error": "spec_not_armed"}
-        if not all(isinstance(payload.get(key), str) for key in ("title", "status", "description")):
-            return {"error": "spec_read_failed"}
-        spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
-        spec["description"] = strip_external_record(payload["description"])
-        if scope.pinned_review:
-            _confirm_pr_head(scope, _client(scope), "pr_spec", scope.observed_head_sha, context=runtime.context)
-        return spec
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        return {"error": "spec_read_failed"}
+
+    if scope.pinned_review:
+        # Attest the pinned PR around the tracker read, including fixed diagnostics.
+        return _read_pr_content(
+            runtime, scope, _client(scope), "pr_spec", read_spec, label_head=scope.observed_head_sha,
+        )
+    _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
+    return read_spec()
 
 
 @tool
