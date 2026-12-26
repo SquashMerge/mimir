@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from deepagents import create_deep_agent
+from deepagents.backends import StateBackend
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from mimir import access_control
-from mimir.models import AuthContext
+from mimir import access_control, event_logger
+from mimir.models import AuthContext, SourceLabel, TurnInteractivity
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
 from mimir.tools import budget_gate
@@ -91,17 +96,21 @@ def review_turn(tmp_path, monkeypatch):
     return SimpleNamespace(policy=policy, auth=auth, states=states, client=client, posts=posts)
 
 
-def _graph(turn, *steps, gate=None):
+def _graph(turn, *steps, gate=None, backend=None):
     model = _ReviewModel(
         messages=iter([*(AIMessage(content="", tool_calls=step) for step in steps), AIMessage(content="Done")]),
         disable_streaming=True,
     )
-    return create_agent(
-        model, context_schema=AuthContext,
+    create = create_agent if backend is None else create_deep_agent
+    options = {} if backend is None else {"backend": backend}
+    return create(
+        model=model, context_schema=AuthContext,
         tools=[turn.policy.tools[name].factory() for name in (
-            "repo_checkout", "repo_cleanup", "repo_status", "pr_submit_review", "pr_comment",
+            "repo_checkout", "repo_cleanup", "repo_status",
+            "pr_submit_review", "pr_inline_review_comment", "pr_comment",
         )],
         middleware=[gate or BudgetGateMiddleware(turn.policy)],
+        **options,
     )
 
 
@@ -115,6 +124,202 @@ async def _invoke(graph, turn, *, max_concurrency=None):
             timeout=HANG_GUARD_SECONDS,
         )
     return {msg.tool_call_id: msg for msg in result["messages"] if isinstance(msg, ToolMessage)}
+
+
+def _assert_cleanup_deferred(message, turn, reason):
+    assert message.status == "error", message.content
+    assert reason in message.content
+    assert "did not release the checkout" in message.content
+    assert "verify whether the post already exists" in message.content
+    lease = turn.states[7].checkout_lease
+    assert lease is not None and lease.is_active and lease.path.is_dir()
+
+
+def _batch_requests(turn, *calls, answered=(), unavailable=()):
+    """ToolNode-style requests sharing one model batch and runtime tool inventory."""
+    tools = {
+        call["name"]: turn.policy.tools[call["name"]].factory()
+        for call in calls if call["name"] not in unavailable
+    }
+    runtime = SimpleNamespace(context=turn.auth, tools=list(tools.values()))
+    state = {"messages": [AIMessage(content="", tool_calls=list(calls)), *answered]}
+    return [
+        replace(
+            _make_request(call["name"], call["id"], turn.auth, call["args"]),
+            tool=tools.get(call["name"]), runtime=runtime, state=state,
+        )
+        for call in calls
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+@pytest.mark.parametrize("write_count", [1, 2], ids=["single-write", "same-path-writes"])
+async def test_deepagents_outer_file_refusal_defers_cleanup(review_turn, monkeypatch, tmp_path, write_count):
+    # Exercise real file writes from an authenticated operator turn. An admin
+    # role alone cannot send the checkout's protected result to a file sink.
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(tmp_path / "events.jsonl", "review"))
+    auth = review_turn.auth
+    review_turn.auth = replace(
+        auth, interactivity=TurnInteractivity.INTERACTIVE, slack_channel_type="channel",
+        ifc_labels=auth.ifc_labels.with_source(SourceLabel(
+            principal=auth.canonical_principal, domain=auth.domain,
+            resource_id=auth.resource_id, bridge_instance=auth.bridge_instance,
+            sensitivity="public", authorized_principals=frozenset({auth.canonical_principal}),
+            integrity="trusted", integrity_effect="active_ingest",
+        )),
+    )
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    lease_path = review_turn.states[7].checkout_lease.path
+    path = lease_path / "findings.txt"
+    writes = [
+        {"name": "write_file", "id": f"write-{i}", "args": {"file_path": str(path), "content": str(i)}}
+        for i in range(write_count)
+    ]
+    gate = BudgetGateMiddleware(review_turn.policy)
+    wrap = gate.awrap_tool_call
+    entered = set()
+
+    async def observe_gate(request, handler):
+        entered.add(request.tool_call["id"])
+        return await wrap(request, handler)
+
+    monkeypatch.setattr(gate, "awrap_tool_call", observe_gate)
+    results = await _invoke(_graph(
+        review_turn, [_call("repo_cleanup"), *writes, _review()], gate=gate,
+        # Use DeepAgents' real virtual filesystem so the writes don't dirty
+        # the pinned review checkout and invalidate its lease.
+        backend=StateBackend(),
+    ), review_turn, max_concurrency=1 if write_count == 1 else None)
+
+    assert results["pr_submit_review-7"].status == "success", results["pr_submit_review-7"].content
+    assert len(review_turn.posts) == 1
+    cleanup = results["repo_cleanup-7"]
+    if write_count == 1:
+        assert "write-0" in entered and results["write-0"].status == "success", results["write-0"].content
+        assert json.loads(cleanup.content)["removed"] is True
+        assert review_turn.states[7].checkout_lease is None
+        return
+
+    refused, = [
+        result for result in (results[write["id"]] for write in writes)
+        if "parallel file mutations to the same path are not allowed" in result.content
+    ]
+    assert refused.tool_call_id not in entered
+    accepted, = (write["id"] for write in writes if write["id"] != refused.tool_call_id)
+    assert accepted in entered and results[accepted].status == "success", results[accepted].content
+    _assert_cleanup_deferred(cleanup, review_turn, "outcome is unknown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+@pytest.mark.parametrize("cleanup_shares_id", [True, False])
+async def test_duplicate_tool_call_ids_defer_only_affected_cleanup(review_turn, cleanup_shares_id):
+    review = _review(call_id="duplicate")
+    cleanup = _call("repo_cleanup", call_id="duplicate" if cleanup_shares_id else "cleanup")
+    calls = [cleanup, review, _call("repo_cleanup", 8)]
+    if not cleanup_shares_id:
+        calls.append(_call("repo_status", call_id="duplicate"))
+    results = await _invoke(_graph(
+        review_turn, [_call("repo_checkout"), _call("repo_checkout", 8)], calls,
+    ), review_turn)
+
+    _assert_cleanup_deferred(results[cleanup["id"]], review_turn, "IDs were missing or duplicated")
+    assert json.loads(results["repo_cleanup-8"].content)["removed"] is True
+    assert review_turn.states[8].checkout_lease is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_outcome", ["answered-success", "answered-error", "unavailable"])
+async def test_cleanup_handles_already_answered_or_unavailable_peer(review_turn, monkeypatch, peer_outcome):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    review = _review()
+    answered = []
+    if peer_outcome != "unavailable":
+        success = peer_outcome == "answered-success"
+        answered = [ToolMessage(
+            content=(
+                '{"id": "1"}' if success else '{"id": "1", "error": "Delivery was not confirmed"}'
+            ),
+            name=review["name"], tool_call_id=review["id"], status="success" if success else "error",
+        )]
+    cleanup, _ = _batch_requests(
+        review_turn, _call("repo_cleanup"), review, answered=answered,
+        unavailable=(review["name"],) if peer_outcome == "unavailable" else (),
+    )
+    gate = BudgetGateMiddleware(review_turn.policy)
+    # A known terminal outcome requires no completion from a wrapper invocation.
+    monkeypatch.setattr(budget_gate, "_PR_CLEANUP_WAIT_SECONDS", 0)
+    expected = ToolMessage(content="cleanup handler ran", tool_call_id=cleanup.tool_call["id"])
+
+    async def execute_cleanup(_request):
+        assert peer_outcome == "answered-success", "cleanup ran without a confirmed review"
+        return expected
+
+    result = await gate.awrap_tool_call(cleanup, execute_cleanup)
+    if peer_outcome == "answered-success":
+        assert result is expected
+    else:
+        reason = "a related tool is unavailable" if peer_outcome == "unavailable" else "a PR post was not confirmed"
+        _assert_cleanup_deferred(result, review_turn, reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+@pytest.mark.parametrize("cancelled", [False, True], ids=["exception", "cancelled"])
+@pytest.mark.parametrize("async_mode", [True, False])
+async def test_exception_and_cancellation_complete_batch_peer(review_turn, monkeypatch, cancelled, async_mode):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    # An ordinary checkout user that raises is also unsafe; it need not be a post.
+    cleanup, status = _batch_requests(review_turn, _call("repo_cleanup"), _call("repo_status"))
+    gate = BudgetGateMiddleware(review_turn.policy)
+    monkeypatch.setattr(budget_gate, "_PR_CLEANUP_WAIT_SECONDS", 0)
+
+    def unexpected_cleanup(_request):
+        pytest.fail("cleanup ran after interrupted checkout work")
+
+    message = "checkout operation interrupted"
+    if async_mode:
+        started = asyncio.Event()
+
+        async def fail_async(_request):
+            started.set()
+            if cancelled:
+                await asyncio.Future()
+            raise RuntimeError(message)
+
+        task = asyncio.create_task(gate.awrap_tool_call(status, fail_async))
+        if cancelled:
+            await asyncio.wait_for(started.wait(), HANG_GUARD_SECONDS)
+            task.cancel(message)
+        with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError, match=message):
+            await task
+        result = await gate.awrap_tool_call(cleanup, unexpected_cleanup)
+    else:
+        failure = CancelledError if cancelled else RuntimeError
+
+        def fail_peer(_request):
+            raise failure(message)
+
+        with pytest.raises(failure, match=message):
+            gate.wrap_tool_call(status, fail_peer)
+        result = gate.wrap_tool_call(cleanup, unexpected_cleanup)
+    _assert_cleanup_deferred(result, review_turn, "another call was interrupted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+async def test_sync_cleanup_retains_checkout_if_peer_never_enters_gate(review_turn, monkeypatch):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    cleanup, _ = _batch_requests(review_turn, _call("repo_cleanup"), _call("repo_status"))
+    monkeypatch.setattr(budget_gate, "_PR_CLEANUP_WAIT_SECONDS", 0)
+
+    def unexpected_cleanup(_request):
+        pytest.fail("cleanup ran without a known same-checkout outcome")
+
+    result = BudgetGateMiddleware(review_turn.policy).wrap_tool_call(cleanup, unexpected_cleanup)
+    _assert_cleanup_deferred(result, review_turn, "outcome is unknown")
 
 
 @pytest.mark.asyncio
@@ -183,8 +388,7 @@ async def test_review_and_cleanup_in_same_step(review_turn, monkeypatch, cleanup
     if review_fails:
         assert events == ["review ended", "status ended"]
         assert review.status == "error" and "review was not accepted" in review.content
-        assert cleanup.status == "error" and "did not release the checkout" in cleanup.content
-        assert state.checkout_lease.is_active and state.checkout_lease.path.exists()
+        _assert_cleanup_deferred(cleanup, review_turn, "a PR post was not confirmed")
         assert review_turn.posts == []
     else:
         assert events == ["review ended", "status ended", "cleanup started"]
@@ -192,6 +396,45 @@ async def test_review_and_cleanup_in_same_step(review_turn, monkeypatch, cleanup
         assert json.loads(cleanup.content)["removed"] is True
         assert state.checkout_lease is None
         assert review_turn.posts == [(7, state.action_scope.observed_head_sha)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_name", "endpoint", "arguments"), [
+    ("pr_inline_review_comment", "pulls/7/comments", {"path": "file.txt", "line": 1}),
+    ("pr_comment", "issues/7/comments", {}),
+    ("pr_submit_review", "pulls/7/reviews", {"verdict": "comment"}),
+])
+@pytest.mark.parametrize("delivery", ["failed", "unconfirmed", "confirmed"])
+async def test_cleanup_requires_confirmed_post(
+    review_turn, monkeypatch, tool_name, endpoint, arguments, delivery,
+):
+    attempts = []
+
+    def post(method, path, *, body):
+        assert method == "POST" and path == f"/repos/owner/repo/{endpoint}"
+        assert review_turn.states[7].checkout_lease.is_active
+        attempts.append(body["body"])
+        if delivery == "failed":
+            raise forge.ForgeError("post response was lost")
+        if delivery == "unconfirmed":
+            return {}  # A response without a post ID can't confirm delivery.
+        return {"id": 1, "body": body["body"], "state": "COMMENTED"}
+
+    monkeypatch.setattr(review_turn.client, "_request", post)
+    results = await _invoke(_graph(
+        review_turn, [_call("repo_checkout")],
+        [_call("repo_cleanup"), _call(tool_name, body="No blockers", **arguments)],
+    ), review_turn)
+    assert attempts == ["No blockers"]
+    cleanup = results["repo_cleanup-7"]
+    if delivery == "confirmed":
+        assert results[f"{tool_name}-7"].status == "success"
+        assert json.loads(cleanup.content)["removed"] is True
+        assert review_turn.states[7].checkout_lease is None
+        return
+    if delivery == "failed":
+        assert results[f"{tool_name}-7"].status == "error"
+    _assert_cleanup_deferred(cleanup, review_turn, "a PR post was not confirmed")
 
 
 @pytest.mark.asyncio
@@ -237,6 +480,38 @@ async def test_cleanup_waits_for_file_tools_addressing_the_same_checkout(review_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "args"), [
+    pytest.param("shell_exec", {"command": "git status", "cwd": "{checkout}"}, id="shell-cwd"),
+    pytest.param("bash_async", {"command": "git status", "cwd": "{checkout}"}, id="async-cwd"),
+    pytest.param("shell_exec", {
+        "command": "git -C {quoted_checkout} status", "cwd": "{other}",
+    }, id="git-C"),
+    pytest.param("shell_exec", {"command": "git status"}, id="scoped-shell-without-cwd"),
+    pytest.param("glob", {"pattern": "{checkout}/**/*.py"}, id="glob-pattern"),
+])
+async def test_checkout_dependency_matches_shell_and_glob_targets(review_turn, monkeypatch, name, args):
+    await _invoke(_graph(review_turn, [_call("repo_checkout"), _call("repo_checkout", 8)]), review_turn)
+    checkout = review_turn.states[7].checkout_lease.path
+    other = review_turn.states[8].checkout_lease.path
+    if name == "shell_exec" and "cwd" not in args:
+        review_turn.auth = replace(review_turn.auth, repo_pr_scope_registry=RepoPRScopeRegistry((
+            review_turn.states[7],
+        )))
+        service = SimpleNamespace(sink_policy_for=lambda _: SimpleNamespace(destination="repo_review"))
+        monkeypatch.setattr(budget_gate, "get_trusted_service_from_auth_context", lambda _: service)
+    message = AIMessage(content="", tool_calls=[
+        _call("repo_cleanup"), _call("repo_cleanup", 8),
+        {"name": name, "id": "peer", "args": {
+            key: value.format(checkout=checkout, quoted_checkout=shlex.quote(str(checkout)), other=other)
+            for key, value in args.items()
+        }},
+    ])
+    assert _pr_cleanup_dependencies(message, review_turn.auth, review_turn.policy) == {
+        "repo_cleanup-7": [("peer", name)],
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [True, False])
 async def test_cleanup_releases_and_allows_same_turn_checkout_for_review(review_turn, enforced):
     review_turn.auth = replace(review_turn.auth, enforcement_enabled=enforced)
@@ -257,7 +532,10 @@ async def test_cleanup_releases_and_allows_same_turn_checkout_for_review(review_
 
 
 @pytest.mark.asyncio
-async def test_review_waiting_for_permission_gets_checkout_retry_hint(review_turn, monkeypatch):
+@pytest.mark.parametrize("released", [True, False], ids=["released", "still-attached"])
+async def test_review_waiting_for_permission_only_gets_hint_for_released_checkout(
+    review_turn, monkeypatch, released,
+):
     await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
     gate = BudgetGateMiddleware(review_turn.policy)
     review = _review()
@@ -266,29 +544,61 @@ async def test_review_waiting_for_permission_gets_checkout_retry_hint(review_tur
         tool=review_turn.policy.tools[review["name"]].factory(),
     )
     original = budget_gate._request_permission_async
+    lease = review_turn.states[7].checkout_lease
+    late_policy_checks = []
 
-    async def release_while_waiting(request, *args):
+    async def invalidate_while_waiting(request, *args):
         if request.tool_call["name"] == "pr_submit_review":
-            results = await _invoke(_graph(review_turn, [_call("repo_cleanup")]), review_turn)
-            assert json.loads(results["repo_cleanup-7"].content)["removed"] is True
+            if released:
+                results = await _invoke(_graph(review_turn, [_call("repo_cleanup")]), review_turn)
+                assert json.loads(results["repo_cleanup-7"].content)["removed"] is True
+            else:
+                lease.revoke()
+                authorize = access_control.authorize_repo_pr_tool
+
+                def observe_late_policy(*args, **kwargs):
+                    late_policy_checks.append(kwargs["review_state"])
+                    return authorize(*args, **kwargs)
+
+                monkeypatch.setattr(access_control, "authorize_repo_pr_tool", observe_late_policy)
         return await original(request, *args)
 
     async def unexpected_review(_request):
         pytest.fail("review executed without a checkout")
 
-    monkeypatch.setattr(budget_gate, "_request_permission_async", release_while_waiting)
+    monkeypatch.setattr(budget_gate, "_request_permission_async", invalidate_while_waiting)
     refused = await gate.awrap_tool_call(request, unexpected_review)
     assert refused.status == "error"
-    assert "checkout for this PR was released" in refused.content
-    assert "repo_checkout(repository, pull_request)" in refused.content and "repeat" in refused.content
+    if released:
+        assert "checkout for this PR was released" in refused.content
+        assert "repo_checkout(repository, pull_request)" in refused.content and "repeat" in refused.content
+    else:
+        assert review_turn.states[7].checkout_lease is lease and lease.path.is_dir()
+        assert "checkout for this PR was released" not in refused.content
+        assert late_policy_checks == []
     assert review_turn.posts == []
 
 
 @pytest.mark.asyncio
+async def test_review_on_never_acquired_checkout_does_not_claim_release(review_turn):
+    results = await _invoke(_graph(review_turn, [_review()]), review_turn)
+    refused = results["pr_submit_review-7"]
+    assert refused.status == "error"
+    assert "for this repository and PR first" in refused.content
+    assert "checkout for this PR was released" not in refused.content
+    assert review_turn.states[7].checkout_lease is None and review_turn.posts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
 @pytest.mark.parametrize("async_mode", [True, False])
-async def test_cleanup_first_with_single_worker_still_runs_after_review(review_turn, async_mode):
+@pytest.mark.parametrize("cleanup_first", [True, False])
+async def test_cleanup_with_single_worker_still_runs_after_review(review_turn, async_mode, cleanup_first):
+    calls = [_call("repo_cleanup"), _review()]
+    if not cleanup_first:
+        calls.reverse()
     graph = _graph(
-        review_turn, [_call("repo_checkout")], [_call("repo_cleanup"), _review()],
+        review_turn, [_call("repo_checkout")], calls,
     )
     if async_mode:
         results = await _invoke(graph, review_turn, max_concurrency=1)
@@ -301,6 +611,43 @@ async def test_cleanup_first_with_single_worker_still_runs_after_review(review_t
         results = {msg.tool_call_id: msg for msg in result["messages"] if isinstance(msg, ToolMessage)}
     assert results["pr_submit_review-7"].status == "success"
     assert json.loads(results["repo_cleanup-7"].content)["removed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+async def test_sync_cleanup_waits_for_in_flight_review(review_turn, monkeypatch):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    cleanup, review = _batch_requests(review_turn, _call("repo_cleanup"), _review())
+    gate = BudgetGateMiddleware(review_turn.policy)
+    review_started = Event()
+    finish_review = Event()
+    review_finished = Event()
+    wait = budget_gate.concurrent.futures.wait
+
+    def start_waiting(futures, *, timeout):
+        assert len(futures) == 1 and not futures[0].done()
+        finish_review.set()
+        return wait(futures, timeout=timeout)
+
+    def run_scripted_tool(request, _handler):
+        if request.tool_call["name"] == "pr_submit_review":
+            review_started.set()
+            assert finish_review.wait(HANG_GUARD_SECONDS)
+            review_finished.set()
+        else:
+            assert review_finished.is_set(), "cleanup ran before review finished"
+        return ToolMessage(content='{"id": "1"}', tool_call_id=request.tool_call["id"])
+
+    monkeypatch.setattr(budget_gate.concurrent.futures, "wait", start_waiting)
+    monkeypatch.setattr(gate, "_run_tool_call", run_scripted_tool)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        review_task = executor.submit(gate.wrap_tool_call, review, None)
+        try:
+            assert review_started.wait(HANG_GUARD_SECONDS)
+            assert gate.wrap_tool_call(cleanup, None).status == "success"
+        finally:
+            finish_review.set()
+        assert review_task.result(timeout=HANG_GUARD_SECONDS).status == "success"
 
 
 @pytest.mark.asyncio
