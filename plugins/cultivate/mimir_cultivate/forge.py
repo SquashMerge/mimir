@@ -4899,9 +4899,14 @@ def _remediation_reviews(
     excerpts = []
     for kind, raw in sources:
         body = raw.get("body")
-        if isinstance(body, str) and body.strip():
-            text, truncated = _bounded_remediation_excerpt(body)
-            excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
+        change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        if change_request or isinstance(body, str) and body.strip():
+            text, truncated = _bounded_remediation_excerpt(body or "")
+            excerpts.append(PRRemediationReview(
+                kind, raw["id"], text, truncated,
+                version=remediation_feedback_version(raw),
+                changes_requested_at=raw.get("commit_id") if change_request else None,
+            ))
         if len(excerpts) == 8:
             break
     return tuple(excerpts)

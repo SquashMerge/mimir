@@ -921,9 +921,43 @@ def commit_publication_release(
         del state["pending_leaves"][owner]
 
 
+def _review_versions(order: dict[str, Any]) -> frozenset[tuple[str, int, str]]:
+    reviews = order.get("reviews", ())
+    if any(not review.get("version") for review in reviews):
+        return frozenset()  # An old order can't prove which version its builder saw.
+    return frozenset((review["source_type"], review["provider_id"], review["version"]) for review in reviews)
+
+
+def _review_already_repaired(state: dict[str, Any], key: str, order: dict[str, Any]) -> bool:
+    versions = _review_versions(order)
+    return bool(versions) and any(
+        delivery["status"] == "consumed" and delivery["key"] == key
+        and versions <= _review_versions(delivery["order"])
+        for delivery in state["deliveries"].values()
+    )
+
+
+def _attached_review_at_head(state: dict[str, Any], row: dict[str, Any], head: str, now: int) -> str | None:
+    """Pick the oldest new change request bound to this published commit."""
+    covered = _review_versions(row["order"])
+    for delivery_id in row["attachments"]:
+        delivery = state["deliveries"][delivery_id]
+        # The ledger allows an order only for an admitted code change.
+        order = delivery["order"]
+        if delivery["expires"] <= now or order.get("head_oid") != head:
+            continue
+        if any(review.get("changes_requested_at") == head for review in order.get("reviews", ())):
+            versions = _review_versions(order)
+            if versions and not versions <= covered:
+                return delivery_id
+    return None
+
+
 def _advance_owner(
     state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
+    published: bool = False, preferred: str | None = None,
 ) -> None:
+    repaired = _review_versions(row["order"]) if published else frozenset()
     remaining = []
     for delivery_id in row["attachments"]:
         delivery = state["deliveries"][delivery_id]
@@ -933,10 +967,15 @@ def _advance_owner(
             delivery["status"] = "expired"
         elif delivery.get("mode") == "attach_only":
             delivery["status"] = "owner_finished"
+        elif repaired and (versions := _review_versions(delivery["order"])) and versions <= repaired:
+            delivery["status"] = "consumed"
         else:
             remaining.append(delivery_id)
     row.update(phase="terminal", slot=False, ready_sequence=None, attachments=[])
-    if remaining:
+    if preferred is not None:
+        remaining.remove(preferred)
+        _queue_delivery(state, row, preferred, remaining)
+    elif remaining:
         _queue_delivery(state, row, remaining[0], remaining[1:])
 
 
@@ -986,6 +1025,8 @@ def admit_or_attach(
         row = state["prs"].get(key)
         if stale or mode == "no_job":
             status = "refused_stale" if stale else "no_job"
+        elif mode == "code_change" and _review_already_repaired(state, key, order):
+            status = "consumed"
         elif row is None or row["phase"] == "terminal":
             if _unbound_pr_defers_admission(
                 home, repository, number, state, head_repo=head_repo, head_ref=head_ref, check_legacy=row is None,
@@ -1039,12 +1080,15 @@ def retire_pending_pr_delivery(
 def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
+    yield_to_review_at: str | None = None,
     **updates: Any,
-) -> None:
+) -> bool:
     """Checkpoint one exact protected generation, park it, or settle and transfer.
 
     ``charge`` spends one unit of the retry budget: only for the repair's own
     failures, never for a provider outage or other system failure.
+    Return true when a review takes over a parked publication instead of the
+    requested transition. Inspect the current attachments under the same lock.
     """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
@@ -1065,6 +1109,15 @@ def update_pr_owner(
         if (row is None or (row["owner_kind"], row["owner_id"], row["launch_generation"]) !=
                 ("pr", owner_id, generation) or phase not in transitions.get(row["phase"], set())):
             raise PRControlError("PR generation is no longer owned")
+        now = int(time.time())
+        if yield_to_review_at is not None:
+            if row["phase"] != "parked_ci" or row["ci"]["head"] != yield_to_review_at:
+                raise PRControlError("review handoff must match the parked publication")
+            preferred = _attached_review_at_head(state, row, yield_to_review_at, now)
+            if preferred is not None:
+                state["deliveries"][owner_id]["status"] = "consumed"
+                _advance_owner(state, row, covered=(), now=now, published=True, preferred=preferred)
+                return True
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
             raise PRControlError("cannot park without a protected CI checkpoint")
         freed = row["slot"] and phase in {"parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
@@ -1075,7 +1128,7 @@ def update_pr_owner(
             row["ready_sequence"] = _next_sequence(state)
         if phase == "terminal":
             state["deliveries"][owner_id]["status"] = disposition
-            _advance_owner(state, row, covered=covered, now=int(time.time()))
+            _advance_owner(state, row, covered=covered, now=now, published=disposition == "consumed")
         elif covered:
             for delivery_id in tuple(row["attachments"]):
                 if delivery_id in covered:
@@ -1085,6 +1138,7 @@ def update_pr_owner(
         from mimir.poller_triggers import notify_poller
 
         notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+    return False
 
 
 def charged_pr_slots(state: dict[str, Any]) -> int:

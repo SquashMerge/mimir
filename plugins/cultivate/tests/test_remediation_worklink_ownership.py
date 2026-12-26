@@ -2463,6 +2463,7 @@ async def test_pr_remediation_publish_parked_ci_readmits_only_on_proven_need(pub
         assert outcomes == {f"{_SLUG}#31": "readmitted"}
     row = case.row()
     assert row["phase"] == "queued" and row["result"]["published"] == published
+    assert row["owner_id"] == "delivery-1" and row["charged"] == (1 if ci == "red" else 0)
 
     def repair(work, prepared):
         (work / "app.py").write_text("value = 5\n")
@@ -2491,6 +2492,275 @@ async def test_pr_remediation_publish_generations_are_bounded(publish_case, monk
     row = case.row()
     assert row["phase"] == "terminal"
     assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+@pytest.fixture
+def review_case(publish_case, monkeypatch):
+    """Feed provider review records through the real order-evidence capture."""
+    from mimir import pollers
+
+    case = publish_case
+    first = {
+        "id": 101, "user": {"login": "first-reviewer"}, "body": "Set the starting value to three.",
+        "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-26T08:00:00Z", "commit_id": case.reviewed,
+    }
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", lambda *_: True)
+
+    def make_order(delivery_id, *reviews, head=None, source_type="pr_review", comments=()):
+        head = head or case.reviewed
+        binding = SimpleNamespace(head=pollers.GithubPRHead(_SLUG, 31, "mimir-bot", _SLUG, "fix/bug", head))
+        with monkeypatch.context() as patch:
+            patch.setattr(forge, "_remediation_pr_rows", lambda *_: comments)
+            evidence = forge._remediation_reviews(binding, [(source_type, review) for review in reviews], "token")
+        return replace(case.order, order_id=delivery_id, head_oid=head, reviews=evidence,
+                       base_oid=case.provider.base_tip(_SLUG, case.order.base_ref))
+
+    case.order = make_order("delivery-1", first)
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["prs"][f"{_SLUG}#31"]["order"] = asdict(case.order)
+        state["deliveries"]["delivery-1"]["order"] = asdict(case.order)
+    case.first_review = first
+    case.make_order = make_order
+    return case
+
+
+def _admit_review_order(case, incoming, **overrides):
+    delivery = dict(order=asdict(incoming), expires=int(time.time()) + 3600)
+    delivery.update(overrides)
+    return ownership.admit_or_attach(
+        case.home, _SLUG, incoming.pr_number, head_repo=incoming.head_repo, head_ref=incoming.head_ref,
+        delivery_id=incoming.order_id, **delivery,
+    )
+
+
+def _repair_notes(work, _prepared):
+    (work / "notes.txt").write_text("Follow-up fixed.\n")
+    _sh(work, "commit", "-qam", "Address follow-up feedback")
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ci", [
+    "pending", "red", "green", "pending_during_observation", "red_during_observation", "green_during_observation",
+])
+async def test_parked_ci_yields_to_new_attached_review_at_published_head(review_case, ci):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    older = case.make_order("older-review", {**case.first_review, "id": 103, "body": "Review of the old head."})
+    assert _admit_review_order(case, older) == "attached"
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    text = "Update the notes instead."
+    review = {**case.first_review, "id": 102, "user": {"login": "second-reviewer"},
+              "body": text, "commit_id": published}
+    comments = ()
+    if ci == "pending":
+        # A blocking review can have no summary and ask for changes inline.
+        review["body"] = None
+        comments = ({
+            "id": 301, "user": review["user"], "body": text, "commit_id": published,
+            "pull_request_review_id": review["id"], "pull_request_url": f"https://api.github.com/repos/{_SLUG}/pulls/31",
+        },)
+    followup = case.make_order("published-review", review, head=published, comments=comments)
+    during_observation = ci.endswith("_during_observation")
+    case.provider.ci = ci.removesuffix("_during_observation")
+    read_checks = case.provider.ci_generation
+    check_reads = []
+
+    def observe_checks(repo, head):
+        check_reads.append((repo, head))
+        if during_observation:
+            assert _admit_review_order(case, followup) == "attached"
+        return read_checks(repo, head)
+
+    case.provider.ci_generation = observe_checks
+    if not during_observation:
+        assert _admit_review_order(case, followup) == "attached"
+
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "review_requested"}
+    assert check_reads == ([(_SLUG, published)] if during_observation else [])
+    state = ownership.read_pr_ledger(case.home)
+    assert state["deliveries"]["delivery-1"]["status"] == "consumed"
+    row = state["prs"][f"{_SLUG}#31"]
+    assert (row["owner_id"], row["phase"], row["charged"]) == (followup.order_id, "queued", 0)
+    assert row["attachments"] == [older.order_id]
+
+    case.builder.hook = _repair_notes
+    assert await case.drain() == "parked_ci"
+    first, second = case.builds
+    assert case.first_review["body"] in first.spec.session_request.text
+    assert case.first_review["body"] not in second.spec.session_request.text
+    assert text in second.spec.session_request.text
+    assert followup.reviews[0].version not in second.spec.session_request.text
+    assert second.spec.base_ref == published and case.row()["cas"]["expected"] == published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feedback", ["old_review", "old_order", "comment", "commented_review", "attach_only", "expired"])
+async def test_parked_ci_rejects_ineligible_attached_feedback(review_case, feedback):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    review = {**case.first_review, "id": 102, "body": "Follow-up.",
+              "state": "COMMENTED" if feedback == "commented_review" else "CHANGES_REQUESTED",
+              "commit_id": case.reviewed if feedback == "old_review" else published}
+    order = case.make_order("follow-up", review, head=case.reviewed if feedback == "old_order" else published,
+                            source_type="pr_review_comment" if feedback == "comment" else "pr_review")
+    if feedback == "attach_only":
+        assert _admit_review_order(
+            case, order, order={}, mode="attach_only", submission="witness",
+            attachment={"source_type": "pr_review", "head_oid": published},
+        ) == "attached"
+    else:
+        assert _admit_review_order(case, order) == "attached"
+    if feedback == "expired":
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["deliveries"]["follow-up"]["expires"] = int(time.time()) - 1
+
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "deferred"}
+    assert case.row()["owner_id"] == "delivery-1" and case.row()["phase"] == "parked_ci"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["wrong_head", "running"])
+async def test_review_handoff_requires_the_protected_parked_head(review_case, boundary):
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    head = case.reviewed if boundary == "wrong_head" else case.provider.head()
+    followup = case.make_order("follow-up", {**case.first_review, "id": 102, "commit_id": head}, head=head)
+    assert _admit_review_order(case, followup) == "attached"
+    row = case.row()
+    if boundary == "running":
+        ownership.update_pr_owner(case.home, _SLUG, 31, owner_id=row["owner_id"],
+                                  generation=row["launch_generation"], phase="queued")
+        claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+        row = ownership.try_arm_pr(case.home, _SLUG, 31, claims=claims, cap=1, controller_identity={"pid": 1})
+    with pytest.raises(ownership.PRControlError, match="match the parked publication"):
+        ownership.update_pr_owner(case.home, _SLUG, 31, owner_id=row["owner_id"],
+                                  generation=row["launch_generation"], phase="parked_ci", yield_to_review_at=head)
+    assert case.row() == row
+
+
+@pytest.mark.asyncio
+async def test_attached_review_event_repeats_across_base_changes_share_one_repair(review_case):
+    case = review_case
+    review = case.first_review
+    derived = case.make_order("pr_changes_requested_stale", review)
+    assert _admit_review_order(case, derived) == "attached"
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+
+    _advance_base(case)
+    renewed = case.make_order("pr_changes_requested_stale:new-base", review, head=published)
+    assert renewed.base_oid != derived.base_oid
+    assert _admit_review_order(case, renewed) == "attached"
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    state = ownership.read_pr_ledger(case.home)
+    assert {key: delivery["status"] for key, delivery in state["deliveries"].items()} == {
+        "delivery-1": "consumed", derived.order_id: "consumed", renewed.order_id: "consumed",
+    }
+    assert case.row()["phase"] == "terminal" and case.row()["ci"]["outcome"] == "green"
+    assert len(case.builds) == len(case.pushes) == 1 and case.provider.head() == published
+
+    _advance_base(case, "later.txt")
+    late = case.make_order("pr_changes_requested_stale:later-base", review, head=published)
+    assert _admit_review_order(case, late) == "consumed"
+    assert await case.drain() is None and len(case.builds) == 1
+    # A receipt on one PR cannot settle another PR's order.
+    assert _admit_review_order(case, replace(late, order_id="different-pr", pr_number=32)) == "queued"
+    # Even equal version tokens must not substitute for the provider ID.
+    distinct = replace(late, order_id="different-id", reviews=(replace(late.reviews[0], provider_id=102),))
+    assert _admit_review_order(case, distinct) == "queued"
+    comment = replace(late.reviews[0], source_type="issue_comment", changes_requested_at=None)
+    assert _admit_review_order(case, replace(late, order_id="different-type", reviews=(comment,))) == "attached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feedback", ["second_reviewer", "edited_review", "new_comment"])
+async def test_distinct_attached_feedback_on_same_head_gets_its_own_repair(review_case, feedback):
+    case = review_case
+    first = case.first_review
+    text = "Explain the new value in the notes."
+    comments = ()
+    if feedback == "second_reviewer":
+        review = {**first, "id": 102, "user": {"login": "second-reviewer"}, "body": text}
+    elif feedback == "edited_review":
+        review = {**first, "body": text}
+    else:
+        review = first
+        comments = ({
+            "id": 301, "user": first["user"], "body": text, "commit_id": case.reviewed,
+            "pull_request_review_id": first["id"], "pull_request_url": f"https://api.github.com/repos/{_SLUG}/pulls/31",
+        },)
+    followup = case.make_order("follow-up", review, comments=comments)
+    duplicate = replace(followup, order_id="follow-up-repeat")
+
+    def attach_while_building(work, _prepared):
+        assert _admit_review_order(case, followup) == "attached"
+        assert _admit_review_order(case, duplicate) == "attached"
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Handle first review")
+        return True
+
+    case.builder.hook = attach_while_building
+    assert await case.drain() == "parked_ci"
+    case.provider.ci = "green"
+    case.builder.hook = _repair_notes
+    assert await case.drain() == "parked_ci"
+    assert case.row()["owner_id"] == followup.order_id
+    assert await case.drain() is None
+    first_build, second_build = case.builds
+    assert first["body"] in first_build.spec.session_request.text
+    assert text not in first_build.spec.session_request.text
+    assert text in second_build.spec.session_request.text
+    assert len(case.pushes) == 2
+    assert ownership.pr_delivery_disposition(case.home, _SLUG, 31, duplicate.order_id) == "consumed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["builder_refused", "ci_failed"])
+async def test_failed_repair_leaves_attached_repeat_eligible(review_case, monkeypatch, failure):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    repeat = case.make_order("repeat", case.first_review)
+    assert _admit_review_order(case, repeat) == "attached"
+    if failure == "builder_refused":
+        case.builder.hook = lambda *_: False
+        assert await case.drain() == "refused:builder_incomplete"
+    else:
+        monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 1)
+        assert await case.drain() == "parked_ci"
+        case.provider.ci = "red"
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert ownership.pr_delivery_disposition(case.home, _SLUG, 31, "delivery-1") == "stale"
+    assert (case.row()["owner_id"], case.row()["phase"]) == (repeat.order_id, "queued")
+    assert _admit_review_order(case, replace(repeat, order_id="late-repeat")) == "attached"
+
+    case.builder.hook = _repair_notes
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 2 and case.first_review["body"] in case.builds[1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_attached_orders_load_without_proving_a_review_version(review_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    with ownership.pr_ledger_transaction(case.home) as state:
+        for order in (state["prs"][f"{_SLUG}#31"]["order"], state["deliveries"]["delivery-1"]["order"]):
+            del order["reviews"][0]["version"]
+            del order["reviews"][0]["changes_requested_at"]
+    repeat = case.make_order("old-repeat", case.first_review)
+    assert _admit_review_order(case, repeat, order={**case.row()["order"], "order_id": repeat.order_id}) == "attached"
+    assert await case.drain() == "parked_ci"
+    case.provider.ci = "green"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "green"}
+    assert (case.row()["owner_id"], case.row()["phase"]) == (repeat.order_id, "queued")
 
 
 def _provider_reads(monkeypatch, responses):
@@ -4388,6 +4658,8 @@ async def test_pr_remediation_publish_parked_closed_pr_is_a_confirmed_transition
     case.provider.live_pr = lambda repo, number: {**real(repo, number), "state": "closed"}
     assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
     assert case.row()["charged"] == 0
+    assert await case.drain() == "refused:pr_closed"
+    assert case.row()["phase"] == "terminal" and len(case.builds) == 1
 
 
 @pytest.mark.asyncio

@@ -90,6 +90,9 @@ class PRRemediationReview:
     provider_id: int
     excerpt: str
     truncated: bool = False
+    # Provider evidence retained with the protected order, independent of the excerpt.
+    version: str | None = None
+    changes_requested_at: str | None = None
 
     def __post_init__(self) -> None:
         _pr_text(self.source_type, 64)
@@ -97,6 +100,10 @@ class PRRemediationReview:
         _pr_text(self.excerpt, 4096, required=False)
         if type(self.truncated) is not bool:
             raise ValueError("invalid review truncation flag")
+        if self.version is not None:
+            _pr_digest(self.version)
+        if self.changes_requested_at is not None:
+            _pr_oid(self.changes_requested_at)
 
 
 @dataclass(frozen=True)
@@ -629,7 +636,11 @@ def prepare_pr_remediation_leaf(
         ci.append(entry)
     evidence = {
         "requested_changes": order.requested_changes,
-        "reviews": [asdict(item) for item in order.reviews],
+        "reviews": [
+            {"source_type": item.source_type, "provider_id": item.provider_id,
+             "excerpt": item.excerpt, "truncated": item.truncated}
+            for item in order.reviews
+        ],
         "ci": ci,
     }
     work_order = WorkOrder(
