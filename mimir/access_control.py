@@ -7398,6 +7398,21 @@ def _slack_source_can_leave(
     )
 
 
+def _trusted_channel_routing_source(source: Any, requester: str | None) -> bool:
+    """Recognize the restricted channel registry projection for PR reviews."""
+    return (
+        source.domain == "channel_metadata"
+        and source.domain_qualifier is None
+        and source.principal == "mimir:channel-registry"
+        and source.bridge_instance == "mimir"
+        and source.source_kind == SourceKind.PROTECTED_TOOL
+        and source.integrity == "trusted"
+        and source.sensitivity == "internal"
+        and source.is_complete
+        and requester in source.authorized_principals
+    )
+
+
 def _forge_repository_scope_mismatch(
     ifc_labels: Any,
     scope: Any,
@@ -8488,15 +8503,30 @@ class SinkGate:
                 getattr(repo_pr_action_scope, "canonical_repo", None)
                 if sink_category == SinkCategory.FORGE else None
             )
+            clean_verified_admin = verified_admin and not has_untrusted_active_ingest
+            # An authorized, bound PR review can follow a routing lookup.
+            # Internal channel metadata still cannot flow to chat or other sinks.
+            allow_review_routing = (
+                clean_verified_admin
+                and tool_name == "pr_submit_review"
+                and bool(same_forge_repository)
+            )
             can_flow = (
-                (can_flow or (verified_admin and not has_untrusted_active_ingest))
+                (can_flow or clean_verified_admin)
                 and normalized_target is not None
                 and bool(ifc_labels.sources)
                 and ifc_labels.labels == {source.sensitivity for source in ifc_labels.sources}
-                and all(_slack_source_can_leave(
-                    source, auth_context, verified_admin=verified_admin,
-                    same_forge_repository=same_forge_repository,
-                ) for source in ifc_labels.sources)
+                and all(
+                    (
+                        allow_review_routing
+                        and _trusted_channel_routing_source(source, auth_context.canonical_principal)
+                    )
+                    or _slack_source_can_leave(
+                        source, auth_context, verified_admin=verified_admin,
+                        same_forge_repository=same_forge_repository,
+                    )
+                    for source in ifc_labels.sources
+                )
             )
 
         if not can_flow:
