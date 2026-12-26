@@ -892,9 +892,9 @@ def test_scoped_pr_reads_attest_before_fallible_fetch():
         return [node for node in ast.walk(function) if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name) and node.func.id == name]
 
-    # Checks and review requests are sanitized projections, but they still
-    # follow the PR verdict and are fetched only through the same reader (#2119).
-    verdict_first = content | {"pr_checks", "pr_review_requests"}
+    # Checks and review requests are sanitized projections, and the spec is
+    # tracker text, but they also use this reader for pinned PRs.
+    verdict_first = content | {"pr_checks", "pr_review_requests", "pr_spec"}
     checked = set()
     for name, function in functions.items():
         if not name.startswith("pr_") or name in writes | author_filtered | {"pr_list"}:
@@ -2006,21 +2006,41 @@ def _stub_pr_spec_tracker(monkeypatch, home, scope, error, *, on_read=None):
     return payload, reads
 
 
-@pytest.mark.parametrize("error", [
-    None, "no_bound_spec", "spec_read_failed", "spec_not_armed",
-], ids=["spec", "no_bound_spec", "spec_read_failed", "spec_not_armed"])
+@pytest.mark.parametrize(("error", "checkout_ends", "head_moves"), [
+    pytest.param(None, False, False, id="spec"),
+    pytest.param("no_bound_spec", False, False, id="no_bound_spec"),
+    pytest.param("spec_read_failed", False, False, id="spec_read_failed"),
+    pytest.param("spec_not_armed", False, False, id="spec_not_armed"),
+    pytest.param(None, True, False, id="spec_after_cleanup"),
+    pytest.param("spec_read_failed", True, False, id="diagnostic_after_cleanup"),
+    pytest.param("spec_read_failed", True, True, id="diagnostic_after_cleanup_and_head_move"),
+])
 async def test_pr_spec_review_checkout_stays_clean_for_worklink(
-    pr_spec_review_checkout, monkeypatch, error,
+    pr_spec_review_checkout, monkeypatch, error, checkout_ends, head_moves,
 ):
     from mimir.models import TurnContext
     from mimir.plugins.core import selected_policy_registry
     from mimir.tools import registry as core_tools
-    from mimir_cultivate import forge
+    from mimir_cultivate import forge, repository
     from mimir_cultivate.worklink import pr_ownership
 
-    auth, state, _, home = pr_spec_review_checkout
+    auth, state, provider, home = pr_spec_review_checkout
     scope, binding = state.action_scope, state.dispatch_binding
-    payload, reads = _stub_pr_spec_tracker(monkeypatch, home, scope, error)
+
+    def move_head():
+        provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
+
+    payload, reads = _stub_pr_spec_tracker(
+        monkeypatch, home, scope, error, on_read=move_head if head_moves else None,
+    )
+    published = []
+    publish = access_control.publish_protected_result
+
+    def record_sources(sources, **kwargs):
+        published.extend(sources)
+        publish(sources, **kwargs)
+
+    monkeypatch.setattr(access_control, "publish_protected_result", record_sources)
     monkeypatch.delitem(core_tools._STATE, "arbiter", raising=False)
     # Keep middleware, tool validation and dispatch authority checks real; use
     # a stand-in for the provider evidence and the queue write.
@@ -2045,6 +2065,13 @@ async def test_pr_spec_review_checkout_stays_clean_for_worklink(
         )
 
         async def invoke(req):
+            if name == "pr_spec" and checkout_ends:
+                # The gate admitted this call with a live lease. End it before
+                # invoking the tool, as a parallel cleanup could.
+                lease = state.checkout_lease
+                assert lease is not None and lease.is_active
+                assert repository.cleanup_pr_checkout_lease(lease, review_state=state)
+                assert state.checkout_lease is None
             runtime = ToolRuntime(
                 state={}, context=auth, config={}, stream_writer=lambda _: None,
                 tool_call_id=name, store=None,
@@ -2061,20 +2088,27 @@ async def test_pr_spec_review_checkout_stays_clean_for_worklink(
     ))
     try:
         spec = await call("pr_spec", {"repository": scope.canonical_repo, "pull_request": scope.pr_number})
-        assert spec.status == "success", spec.content
-        assert json.loads(spec.content) == ({"error": error} if error else payload)
         assert len(reads) == int(error != "no_bound_spec")
         labels = auth.ifc_state.current(auth.ifc_labels)
+        assert not labels.has_untrusted_active_ingest
+        if head_moves:
+            assert spec.status == "error" and "nothing was returned" in spec.content
+            assert error not in spec.content
+            assert not published and not labels.sources
+            return
+
+        assert spec.status == "success", spec.content
+        assert json.loads(spec.content) == ({"error": error} if error else payload)
+        [source] = labels.sources
+        assert source.integrity == "trusted"
+        assert source.resource_id == f"{scope.canonical_repo}#pull/{scope.pr_number}@{scope.observed_head_sha}"
+        assert published == [source]
         result = await call("worklink_run", {"pr_remediation": {
             "candidate_id": binding.candidate_id, "decision": "code_change",
             "requested_changes": "Fix tracked.txt.",
         }})
         assert result.status == "success", result.content
         assert admissions == [(scope.canonical_repo, scope.pr_number, "code_change", binding.delivery_id)]
-        assert not labels.has_untrusted_active_ingest
-        [source] = labels.sources
-        assert source.integrity == "trusted"
-        assert source.resource_id == f"{scope.canonical_repo}#pull/{scope.pr_number}@{scope.observed_head_sha}"
     finally:
         reset_current_turn(token)
 

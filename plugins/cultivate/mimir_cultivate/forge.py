@@ -6289,8 +6289,7 @@ def pr_spec(
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
     """Read the armed Chainlink spec of record bound by Worklink evidence to this PR."""
-    state = resolve_review_state(runtime, repository, pull_request)
-    scope = state.action_scope
+    scope = _scope(runtime, repository, pull_request)
 
     def read_spec() -> dict[str, Any]:
         home = os.environ.get("MIMIR_HOME", "").strip()
@@ -6322,20 +6321,11 @@ def pr_spec(
         except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
             return {"error": "spec_read_failed"}
 
-    if not scope.pinned_review:
-        _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
-        return read_spec()
-
-    # Before checkout, pinned review results stay unlabelled. With a checkout,
-    # confirm the pinned PR again even for fixed diagnostics.
-    has_review_checkout = state.checkout_lease is not None
-    _trusted_pr_head(runtime, scope, _client(scope), "pr_spec")
-    spec = read_spec()
-    if has_review_checkout or "error" not in spec:
-        _confirm_pr_head(scope, _client(scope), "pr_spec", scope.observed_head_sha, context=runtime.context)
-    if has_review_checkout:
-        _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
-    return spec
+    if scope.pinned_review:
+        # Attest the pinned PR around the tracker read, including fixed diagnostics.
+        return _read_pr_content(runtime, scope, _client(scope), "pr_spec", read_spec)
+    _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
+    return read_spec()
 
 
 @tool
