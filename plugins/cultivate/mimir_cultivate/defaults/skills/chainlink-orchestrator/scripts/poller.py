@@ -457,14 +457,20 @@ def _dispatch(
 
 
 def _kick_pr_drain(home: Path, repo: str, state_dir: Path) -> bool:
-    """Kick one detached PR remediation drain while the protected ledger holds work.
+    """Kick a detached PR remediation drain if there may be work.
 
     The drain arms only through the shared arbiter and cap, observes parked CI
     without a slot, and recovers dead owners; overlapping kicks are harmless.
     """
     from mimir_cultivate.worklink.pr_publish import drain_needed
 
-    if not repo or not drain_needed(home):
+    if not repo:
+        return False
+    try:
+        if not drain_needed(home):
+            return False
+    except (OSError, PRControlError, ValueError) as exc:
+        _emit({"signal": "worklink_pr_drain_failed", "reason": str(exc), "error_type": type(exc).__name__})
         return False
     run_bin = shlex.split(os.environ.get("WORKLINK_RUN_BIN") or "mimir")
     try:
