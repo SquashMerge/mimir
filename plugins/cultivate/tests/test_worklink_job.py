@@ -1341,7 +1341,7 @@ async def test_listener_shutdown_retires_connection_accepted_as_stop_is_set(monk
         try:
             async with asyncio.timeout(5):
                 await ready.wait()
-                _, writer = await asyncio.open_unix_connection(jobs.address(reference["socket"]))
+                reader, writer = await asyncio.open_unix_connection(jobs.address(reference["socket"]))
                 writer.write(b'{"auth":"own","op":"wait","id":"queued-job","timeout":600}\n')
                 await writer.drain()
                 handler = await asyncio.shield(accepted)
@@ -1351,6 +1351,7 @@ async def test_listener_shutdown_retires_connection_accepted_as_stop_is_set(monk
                     await asyncio.shield(serving)
                     # On 3.11, wait_closed can return with the client still connected.
                     await asyncio.shield(handler)
+                    assert await reader.read() == b""
             except TimeoutError:
                 pytest.fail("listener did not promptly retire a connection accepted during shutdown")
         finally:
