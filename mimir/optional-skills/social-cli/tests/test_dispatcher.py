@@ -376,6 +376,14 @@ def test_unmerged_files_never_dispatch(setup, case, capsys):
     }]
 
 
+def test_failing_status_withholds(setup):
+    home, _, root, calls, module = setup
+    commit_file(home, root / "outbox-one.yaml")
+    git(home, "config", "status.showUntrackedFiles", "bogus")
+    assert module.main() == 0
+    assert dispatches(calls) == []
+
+
 def freeze_dispatch_clock(monkeypatch, now: datetime) -> None:
     import dispatcher
 
