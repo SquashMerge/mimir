@@ -13,6 +13,8 @@ The main pool (v2, 2026-11-21) has two slots.
   new small job queues in the main FIFO as medium instead, so it never runs beside
   the large job. It keeps the small execution profile (nice +10, tool limits, the
   Linux CPU quota where available) and loses only the small lane and its cap.
+  Worklink's controller-owned holders stay in the small FIFO during a large job;
+  the job service enforces the cap on the real payload once it starts.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -75,7 +77,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Mapping
 import uuid
 
 
@@ -84,6 +86,7 @@ _pending_signal: int | None = None
 TIERS = ("medium", "large")
 EXCLUSIVE_CLASS_ENV = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
 SMALL_CAP_EXIT = 125
+SMALL_NICE = 10
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _HOST_MEMORY_SOURCE = "macos-memory-pressure"
 _HOST_MEMORY_MAX_AGE = 60
@@ -109,11 +112,16 @@ def _check_signal() -> None:
         raise Interrupted(_pending_signal)
 
 
-def _seconds(name: str, default: str) -> float:
-    value = float(os.environ.get(name, default))
+def _seconds(name: str, default: str, *, environ: Mapping[str, str] | None = None) -> float:
+    environ = os.environ if environ is None else environ
+    value = float(environ.get(name, default))
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return value
+
+
+def small_run_limit(environ: Mapping[str, str] | None = None) -> float:
+    return _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900", environ=environ)
 
 
 def validate_exclusive_class(value: str) -> str:
@@ -983,8 +991,8 @@ class SmallMemoryGate:
 
 
 def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat,
-                   memory_gate: SmallMemoryGate | None = None) -> bool:
-    """Take a small-lane slot; False (holding nothing) when a large job became active."""
+                   memory_gate: SmallMemoryGate | None = None, *, wait_for_large: bool = False) -> bool:
+    """Take a small slot; return False to promote unless asked to stay in this lane."""
     stale = max(stale, 3 * interval)
     main = base
     base += ".small"
@@ -1013,6 +1021,9 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
             hb.beat()
             next_beat = time.monotonic() + interval
         if _large_active(main, stale):
+            if wait_for_large:
+                time.sleep(min(interval, 0.1))
+                continue
             drop(ticket)
             return False
         at_head = queue.at_head(ticket)
@@ -1027,12 +1038,15 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
                     continue
                 hb.held[lease.path] = fd
                 _hold(fd, "small", f"slot{number}", interval)
-                drop(ticket)
                 # Re-check after taking the slot: a large job that arrived meanwhile
                 # either sees this slot and waits for it, or is seen here.
                 if _large_active(main, stale):
                     drop(lease.path)
+                    if wait_for_large:
+                        break
+                    drop(ticket)
                     return False
+                drop(ticket)
                 return True
         time.sleep(min(interval, 0.1))
 
@@ -1148,7 +1162,7 @@ def _write_cgroup(path: Path, value: str) -> None:
 def _small_child(cgroup: Path | None) -> None:
     # Popen invokes this in the single-threaded helper's child, before exec
     # and before the command can spawn descendants outside the quota.
-    os.nice(10)
+    os.nice(SMALL_NICE)
     if cgroup is not None:
         try:
             _write_cgroup(cgroup / "cgroup.procs", str(os.getpid()))
@@ -1282,7 +1296,7 @@ def _relay_run(command: list[str], tier: str, exclusive_class: str | None) -> in
             # Closing the connection releases only after the command is reaped.
 
 
-def run(command: list[str]) -> int:
+def run(command: list[str], *, hold_small_lease: bool = False) -> int:
     tier = os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium"
     small = tier == "small"
     relay = os.environ.get("WORKLINK_LEASE_SOCKET")
@@ -1291,14 +1305,14 @@ def run(command: list[str]) -> int:
         validate_exclusive_class(exclusive_class)
     if relay:
         if small:
-            raise ValueError("Worklink lease relay does not support the small lane")
+            raise ValueError("relayed small-lane jobs require a controller-configured test step")
         return _relay_run(command, tier, exclusive_class)
     main_class = (exclusive_class or None) if tier == "medium" else None
     base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
             else os.environ["MIMIR_HEAVY_LOCK_FILE"])
     memory_gate = None
     if small:
-        cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
+        cap = small_run_limit()
         grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
         # Two small slots by default (the shared host runs two). A participant with a
         # lower count only uses the lower slots, so a mismatch never over-admits.
@@ -1349,11 +1363,14 @@ def run(command: list[str]) -> int:
     acquired = started = None
     cap_killed = False
     promoted = False
-    small_profile = small  # nice +10 and the CPU quota, independent of queue placement
+    # For a relay holder, the Worklink job service owns the payload's clock and
+    # cleanup. The dummy child must keep the lease until the service disconnects.
+    small_profile = small and not hold_small_lease
     cgroup = None
     try:
         if base or not small:
-            if small and not _acquire_small(base, slots, stale, interval, hb, memory_gate):
+            if small and not _acquire_small(base, slots, stale, interval, hb, memory_gate,
+                                            wait_for_large=hold_small_lease):
                 # A large job holds the machine: wait for it in the main queue as
                 # medium, uncapped, instead of running beside it (Jason, 2026-12-15).
                 print("heavy_run: a large job holds the machine; this small-lane job "
@@ -1381,7 +1398,7 @@ def run(command: list[str]) -> int:
         while True:
             _check_signal()
             wait = min(interval, 0.1)
-            if small:
+            if small and small_profile:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     cap_killed = True
@@ -1442,6 +1459,8 @@ if __name__ == "__main__":
                 _publish_host_memory()
             except KeyboardInterrupt:
                 sys.exit(130)
+        elif sys.argv[1:] == ["--hold-small-lease"]:
+            sys.exit(run([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"], hold_small_lease=True))
         else:
             sys.exit(run(sys.argv[1:]))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

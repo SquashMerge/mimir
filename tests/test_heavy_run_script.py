@@ -2136,12 +2136,12 @@ def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: st
     assert result.stdout == "" and not _slot(tmp_path, "small.queue").exists()
 
 
-def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypatch) -> None:
+def test_small_relay_requires_a_configured_worklink_step(tmp_path: Path, monkeypatch) -> None:
     module = _helper()
     monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
     monkeypatch.setattr(module, "_relay_run", lambda *args: pytest.fail("relayed a small job"))
-    with pytest.raises(ValueError, match="relay does not support the small lane"):
+    with pytest.raises(ValueError, match="require a controller-configured test step"):
         module.run(["true"])
 
 

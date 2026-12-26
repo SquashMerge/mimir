@@ -479,6 +479,7 @@ def _pr_worker_test_commands(
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
             validate_configured_job_environment(directives.environment, ordinary)
             routing = suite.selector_routing if not leg.is_setup else None
+            tier = "small" if routing is not None else leg.tier
             resolved, *args = leg.command
             for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]
@@ -489,19 +490,19 @@ def _pr_worker_test_commands(
                     continue
                 # JobService and its listener use a 64 KiB JSON line, including
                 # the fixed-width token and the checkout cwd.
-                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": leg.tier, "argv": argv}
+                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": tier, "argv": argv}
                 if len(json.dumps(request)) <= 65536:
                     break
             else:
                 raise ValueError(
                     f"configured PR suite {suite.name!r} is outside the ordinary leaf shell allowlist or job limits"
                 )
-            step: dict[str, object] = {"name": leg.name, "tier": leg.tier, "setup": leg.is_setup}
+            step: dict[str, object] = {"name": leg.name, "tier": tier, "setup": leg.is_setup}
             if directives.environment or routing is not None:
                 # Keep env and argv together in the controller-to-worker request.
                 # The prompt only needs a reference; the job CLI cannot supply env.
                 step_id = str(len(configured) + 1)
-                job: ConfiguredJobStep = {"argv": argv, "tier": leg.tier, "environment": dict(directives.environment)}
+                job: ConfiguredJobStep = {"argv": argv, "tier": tier, "environment": dict(directives.environment)}
                 if routing is not None:
                     job["selector_routing"] = routing
                     step["selectors"] = {
@@ -807,16 +808,19 @@ def _pr_admission_wire_limit() -> int:
 
 
 def _pr_admission_size(spec: WorkSpec, *, reserve_lease: bool = False) -> int:
-    from .lease_wait import AUTH_ENV, SOCKET_ENV
+    from .lease_wait import AUTH_ENV, SOCKET_ENV, with_small_lease_auth
     from .worker_client import EXECUTOR_PROTOCOL_IDENTITY
 
-    checkout, request = spec.pr_remediation_checkout, spec.session_request
-    assert checkout is not None and request is not None
+    checkout = spec.pr_remediation_checkout
+    assert checkout is not None
     if reserve_lease:
         # Use the Unix path limit, the relay's hex credential width and its
         # maximum deadline extension. _launch checks the real values again.
         spec = with_worker_environment(spec, {SOCKET_ENV: "/" + "x" * 106, AUTH_ENV: "0" * 64})
+        spec = with_small_lease_auth(spec, "0" * 64)
         spec = replace(spec, timeout_s=spec.timeout_s + 14400)
+    request = spec.session_request
+    assert request is not None
     # This is the existing WorkerClient session_create envelope. The generation
     # validated by daemon health is a fixed-width UUID. Size its JSON escaping,
     # not just the prompt; the transport regression checks the real serializer.

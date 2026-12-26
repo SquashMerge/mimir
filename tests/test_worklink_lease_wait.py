@@ -354,7 +354,7 @@ async def test_daemon_ceiling_snapshots_queue_before_cleanup(lease_environment, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forgery", [
     "wrong_auth", "reported_wait", "reported_acquired", "bad_tier", "garbage_tier",
-    "bad_class", "class_not_string",
+    "bad_class", "class_not_string", "ordinary_auth_for_small", "small_duration", "small_state",
 ])
 async def test_forged_builder_wait_reports_grant_no_extension(lease_environment, forgery, monkeypatch):
     # An invalid tier can also be refused by the installed helper itself. Zero
@@ -367,6 +367,12 @@ async def test_forged_builder_wait_reports_grant_no_extension(lease_environment,
         request = {"auth": relay.token, "tier": "large"}
         if forgery == "wrong_auth":
             request["auth"] = "another-run"
+        elif forgery == "ordinary_auth_for_small":
+            request["tier"] = "small"
+        elif forgery == "small_duration":
+            request = {"auth": relay.small_token, "tier": "small", "duration": 14400}
+        elif forgery == "small_state":
+            request = {"auth": relay.small_token, "tier": "small", "state": "acquired"}
         elif forgery == "bad_tier":
             request["tier"] = "unknown"
         elif forgery == "garbage_tier":

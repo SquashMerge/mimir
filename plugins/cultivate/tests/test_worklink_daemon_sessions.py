@@ -163,9 +163,9 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     if uses_uv_runner:
         backend = OpenCodeBackend(bash_allowlist=(*backend.bash_allowlist, "./uv *"))
     expected_argv = [["git", "rev-parse", "HEAD"]]
-    expected_tier = "medium"
     expected_overrides = []
     focused = case == "ci_focused_steps"
+    expected_tier = "small" if focused else "medium"
     selectors = ["tests/test_widget.py::test_widget", "test_other.py"]
     if case == "unicode_paths":
         # A normally permitted argv makes the required inline payload exceed
@@ -443,7 +443,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         relay.queued_since = time.monotonic()
         await asyncio.sleep(0)
         relay._stop_wait()
-        writer.write(b"acquired\n")
+        writer.write(b"acquired 900\n" if tier == "small" else b"acquired\n")
         await writer.drain()
         await disconnected
 
@@ -624,7 +624,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             with pytest.raises(ValueError, match="outside session shell allowlist"):
                 await job_request("start", argv=["printf", "unapproved"], cwd=str(lease.path), tier="medium")
             with pytest.raises(ValueError, match="outside session checkout"):
-                await job_request("start", argv=expected_argv[0], cwd=str(source), tier=steps[0]["tier"])
+                await job_request("start", argv=expected_argv[0], cwd=str(source), tier="medium")
             if expected_overrides:
                 assert all(name not in env for overrides in expected_overrides for name in overrides)
                 with pytest.raises(ValueError, match="unknown configured job step"):
@@ -652,7 +652,10 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                     job = await job_request("start", argv=step["argv"], cwd=str(lease.path), tier=step["tier"])
                 finished = await job_request("wait", id=job["id"], timeout=10)
                 assert finished["exit_code"] == 0 and finished["log"] == "fixture result"
+                assert finished["tier"] == expected_tier
             assert lease_requests == [(expected_tier, "rust-lib")] * len(steps)
+            if focused:
+                expected_argv = [["/usr/bin/nice", "-n", "10", "--", *argv] for argv in expected_argv]
             assert [argv for argv, _, _ in job_launches] == expected_argv
             for _, cwd, job_env in job_launches:
                 assert cwd == lease.path
