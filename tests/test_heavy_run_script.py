@@ -80,8 +80,14 @@ def _wait(predicate, seconds: float = 15) -> None:
 def start(tmp_path: Path):
     children = []
 
-    def launch(*args: str, script: Path = SCRIPT, **extra: str):
-        child = subprocess.Popen(["sh", str(script), *args], env=_env(tmp_path, **extra),
+    def launch(*args: str, script: Path = SCRIPT, hold_small_lease: bool = False, **extra: str):
+        if hold_small_lease:
+            argv = [sys.executable, str(SCRIPT.with_suffix(".py")), "--hold-small-lease"]
+            extra["MIMIR_HEAVY_TIER"] = "small"
+        else:
+            argv = ["sh", str(script), *args]
+        child = subprocess.Popen(argv, env=_env(tmp_path, **extra),
+                                 stdin=subprocess.PIPE if hold_small_lease else None,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         children.append(child)
         return child
@@ -1454,6 +1460,106 @@ def _tickets(queue: Path) -> list[Path]:
     return sorted(path for path in queue.glob("*") if path.name.isdigit())
 
 
+def test_focused_step_passes_an_inactive_large_with_both_main_slots_busy(tmp_path: Path, start) -> None:
+    mediums = [_hold_job(start, tmp_path, f"medium-{n}", MIMIR_HEAVY_TIER="medium") for n in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    queue = _slot(tmp_path, "queue")
+    _wait(lambda: any(queue.glob("*/owner")))
+
+    focused = start(hold_small_lease=True)
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert not large_in.exists()
+    assert all(_published_tier(_slot(tmp_path, name)) == "medium" for name in ("lease", "lease2"))
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+    for medium, _, release in mediums:
+        release.touch()
+        assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_all_focused_waiters_keep_priority_over_later_large_arrivals(tmp_path: Path, start) -> None:
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", MIMIR_HEAVY_TIER="large")
+    _wait(active_in.exists)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    focused = []
+    for count in range(1, 4):
+        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_SLOTS="1"))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == count)
+        assert len(_tickets(small_queue)) == count
+    priority_tickets = _tickets(main_queue)
+    later = []
+    for count in range(1, 3):
+        later.append(_hold_job(start, tmp_path, f"later-{count}", MIMIR_HEAVY_TIER="large"))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == len(focused) + count)
+    active_go.touch()
+    assert active.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+    for child, priority_ticket in zip(focused, priority_tickets, strict=True):
+        _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+        assert _slot_owner_pid(tmp_path, "small.lease") == child.pid
+        _wait(lambda: not priority_ticket.exists())  # Retired at admission, before this step exits.
+        assert child.poll() is None and not any(entered.exists() for _, entered, _ in later)
+        _, stderr = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert child.returncode == 0, stderr
+    for child, entered, release in later:
+        _wait(entered.exists)
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_focused_waiters_give_up_main_priority_until_memory_recovers(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 25)
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", MIMIR_HEAVY_TIER="large")
+    _wait(active_in.exists)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    focused = []
+    for count in range(1, 3):
+        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25"))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == count)
+    small_tickets = _tickets(small_queue)
+    assert len(small_tickets) == 2
+
+    module._write_host_memory(snapshot, 24)
+    _wait(lambda: not _tickets(main_queue))
+    for ticket in small_tickets:
+        assert (ticket / "wait_reason").read_text().strip() == "host_memory"
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    active_go.touch()
+    assert active.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert _tickets(small_queue) == small_tickets
+    heartbeat = small_tickets[0] / "heartbeat"
+    seen = int(heartbeat.read_text())
+    _wait(lambda: int(heartbeat.read_text()) >= seen + 2)
+    assert not list(tmp_path.glob("heavy.lock.small.lease*"))
+
+    module._write_host_memory(snapshot, 25)
+    for child, ticket in zip(focused, small_tickets, strict=True):
+        _wait(lambda: not ticket.exists())
+        assert child.poll() is None
+        _, stderr = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert child.returncode == 0, stderr
+    assert not _tickets(main_queue)
+
+
+def test_focused_step_recovers_a_stale_large_holder(tmp_path: Path, start) -> None:
+    slot = _slot(tmp_path, "lease3")
+    _legacy_lease(slot, "large", "slot3")  # Its former owner no longer heartbeats.
+    focused = start(hold_small_lease=True, MIMIR_HEAVY_STALE_SECONDS="0.3")
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert not slot.exists()
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+
+
 def test_host_memory_wait_keeps_small_fifo_position_and_heartbeat(tmp_path: Path, start) -> None:
     module = _helper()
     snapshot = _slot(tmp_path, "hostmem")
@@ -2051,7 +2157,11 @@ def test_small_refuses_xdist_before_running(
     assert not _slot(tmp_path, "small.queue").exists()
 
 
-def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("requested,expected", [
+    (("32", "auto", "0"), ("4", "4", "4")),
+    (("1", "2", "3"), ("1", "2", "3")),
+])
+def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path, requested, expected) -> None:
     config = tmp_path / "pytest.ini"
     config.write_text("[pytest]\naddopts = -n auto\n")
     selection = tmp_path / "test_serial.py"
@@ -2059,14 +2169,14 @@ def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> No
         "import os\n"
         "def test_small_limits(pytestconfig):\n"
         "    assert pytestconfig.pluginmanager.is_blocked('xdist')\n"
-        "    for name in ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS'):\n"
-        "        assert os.environ[name] == '4'\n"
+        "    names = ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS')\n"
+        f"    assert tuple(os.environ[name] for name in names) == {expected!r}\n"
         "    assert os.getpriority(os.PRIO_PROCESS, 0) == min(19, "
         + str(os.getpriority(os.PRIO_PROCESS, 0) + 10) + ")\n"
     )
     result = _run(tmp_path, sys.executable, "-m", "pytest", "-c", str(config), "-q", str(selection),
-                  script=SMALL_SCRIPT, CARGO_BUILD_JOBS="32", NEXTEST_TEST_THREADS="32",
-                  UV_CONCURRENT_BUILDS="32", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+                   script=SMALL_SCRIPT, CARGO_BUILD_JOBS=requested[0], NEXTEST_TEST_THREADS=requested[1],
+                   UV_CONCURRENT_BUILDS=requested[2], PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     assert result.returncode == 0 and "1 passed" in result.stdout, result
 
 
@@ -2134,6 +2244,12 @@ def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: st
                   **{name: value})
     assert result.returncode != 0 and name in result.stderr
     assert result.stdout == "" and not _slot(tmp_path, "small.queue").exists()
+
+
+def test_empty_small_settings_use_defaults() -> None:
+    module = _helper()
+    assert module.small_slots({"MIMIR_HEAVY_SMALL_SLOTS": ""}) == 2
+    assert module.small_run_limit({"MIMIR_HEAVY_SMALL_MAX_S": ""}) == 900
 
 
 def test_small_relay_requires_a_configured_worklink_step(tmp_path: Path, monkeypatch) -> None:
@@ -2646,6 +2762,25 @@ def _admit_main(module, tmp_path: Path, monkeypatch, tier: str, *,
         for path, fd in reversed(held.held.items()):
             module._release(path, fd)
             os.close(fd)
+
+
+def test_medium_ignores_focused_ticket_but_respects_head_large(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    focused = _seed_main_ticket(tmp_path, 1, "small")
+    with _admit_main(module, tmp_path, monkeypatch, "medium") as medium:
+        assert list(medium.held) == [_lease(tmp_path)]
+        assert not medium.backfill and _tickets(focused.parent) == [focused]
+
+    large = _seed_main_ticket(tmp_path, 2, "large")
+
+    def stop_follower():
+        assert not _lease(tmp_path).exists()
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=stop_follower):
+            pytest.fail("medium overtook the first main-queue job")
+    assert _tickets(focused.parent) == [focused, large]
 
 
 def test_backfill_replays_the_class_blocked_host_snapshot(tmp_path: Path, monkeypatch) -> None:

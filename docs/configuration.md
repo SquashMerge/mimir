@@ -394,9 +394,9 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:owner/repo tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Worklink forwards the agent's setting with a configured lease. Invalid values fail closed; unset or empty uses the helper default. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
-| `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
+| `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Unset or empty uses the default. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
 | `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` | int | `0` (off) | Minimum host free memory in GiB to admit a job to a small slot. Must be a nonnegative integer. Set the same value for every participant sharing the lock directory; `25` is recommended on the shared 64 GiB host. Requires a macOS snapshot publisher for the gate to take effect. |
-| `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
+| `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Unset or empty uses the default. Nonempty values must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped standalone small command group. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_CGROUP` | path | unset | Optional delegated cgroup v2 parent for the standalone helper on Linux, with the CPU controller enabled for its children and permission to migrate the command into a child. Defaults to trying the helper's current cgroup. |
 | `MIMIR_HEAVY_HEARTBEAT_SECONDS` | float | `1` | Shared heavy-run helper heartbeat interval in seconds; must be finite, positive, and less than the stale threshold. Not implicitly forwarded to pollers. |
@@ -461,27 +461,36 @@ With a shared lease configured, the Worklink controller admits only configured
 PR repair test steps that require selectors to the relay's small tier. Setup,
 selector-free steps, and ordinary builder jobs use their main tier; the builder
 cannot choose the small tier or its cap. Both the builder and the payload run
-without the small credential. Without a shared lease, focused steps use the
-suite's normal tier and execution settings.
+without the small credential. Without a shared lease, focused steps keep the
+suite's normal tier.
 
-Focused steps stay in the small FIFO while a large job holds the machine. The
-head repair, once eligible under the memory gate, takes a place against large
-jobs in the main FIFO. It uses no main slot: it waits for the active large job
-and earlier large tickets, and later large arrivals cannot keep overtaking it.
-If host memory drops below the threshold, the repair keeps its small ticket
-but gives up its place against large jobs until memory recovers.
+A focused step at the head of the small FIFO can start once memory and a small
+slot are available and no large job holds or reserves a main slot. An earlier
+large ticket alone does not block it. Every memory-eligible focused waiter
+takes a priority ticket in the main queue so later large jobs cannot keep
+overtaking it. This ticket uses no main slot and is ignored by mediums: it
+does not let them pass a large at the head of the main queue. A focused waiter
+keeps its small FIFO position but drops its priority ticket while memory is
+low or once it acquires a small slot.
+
+Upgrade all helpers sharing the lease together. Older queue-based helpers
+may treat focused priority tickets as main-queue entries, blocking an
+otherwise runnable medium or letting one overtake a head large. Jobs also
+serialize within each repair session, so a queued medium step in that session
+can hold up a focused step submitted after it.
 
 Set `MIMIR_HEAVY_LOCK_FILE`, `MIMIR_HEAVY_SMALL_SLOTS`,
 `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` and `MIMIR_HEAVY_SMALL_MAX_S` in the agent's
 deployment environment to configure repairs. The small settings pass through
 the ready-queue poller and `pr-drain` to the controller relay. A leased focused
-payload gets `nice +10`, serial pytest defaults, and `CARGO_BUILD_JOBS=4`,
-`NEXTEST_TEST_THREADS=4`, and `UV_CONCURRENT_BUILDS=4`. Queue time is separate
-from the run cap. A capped step exits `125`; retry the configured step with
-fewer selectors and report a single selector that still exceeds the cap to the
-operator. The relay releases the shared small lease at most five seconds after
-the cap, plus helper shutdown, even if the client stays connected. Normally
-the job service reaps the payload and releases the lease sooner.
+payload gets `nice +10` and `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
+`UV_CONCURRENT_BUILDS` capped at four. Focused pytest steps strip xdist options
+from the suite command and `PYTEST_ADDOPTS` while keeping unrelated options.
+Queue time is separate from the run cap. A capped step exits `125`; retry the
+configured step with fewer selectors and report a single selector that still
+exceeds the cap to the operator. The relay releases the shared small lease at
+most five seconds after the cap, plus helper shutdown, even if the client stays
+connected. Normally the job service reaps the payload and releases the lease sooner.
 
 #### Medium-job exclusivity classes
 
@@ -556,22 +565,25 @@ usual. The standalone helper logs the first such reason per job. A failed host
 sample leaves the last successful snapshot in place until it expires.
 
 The head ticket's `<lock>.small.queue/<ticket>/wait_reason` file contains
-`host_memory` while the gate is holding it; ordinary FIFO and slot waits have no
-such marker. A job delayed by the gate records `wait_reason: "host_memory"` in
-its final metrics entry, even if it later also waits on a slot.
+`host_memory` while the gate is holding it. Focused followers also report
+`host_memory` while low memory prevents them from keeping a main-queue priority
+ticket. Ordinary FIFO and slot waits have no such marker. A job delayed by the
+gate records `wait_reason: "host_memory"` in its final metrics entry, even if
+it later also waits on a slot.
 
 #### Small-job execution and lease metrics
 
-Small commands run at `nice +10` with `CARGO_BUILD_JOBS=4`,
-`NEXTEST_TEST_THREADS=4`, and `UV_CONCURRENT_BUILDS=4`. The standalone helper
-also uses a four-CPU quota on Linux where the cgroup CPU controller is writable
-and migration is allowed. When launching pytest, the small profile refuses
-`-n`/xdist options in the command or `PYTEST_ADDOPTS`. For other payloads it
-strips ambient xdist defaults before launch. It also clears configured pytest
-`addopts` and disables the xdist plugin. Pass any needed serial test options
-explicitly. The standalone helper applies the profile even without a shared
-lease; Worklink applies it only to leased focused repair steps. A wrapper
-invoked inside an already-held lease executes directly to avoid a nested lease.
+Small commands run at `nice +10`. `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`,
+and `UV_CONCURRENT_BUILDS` are capped at four, keeping lower positive values. The
+standalone helper also uses a four-CPU quota on Linux where the cgroup CPU
+controller is writable and migration is allowed. When launching pytest, the
+standalone helper refuses `-n`/xdist options in the command or `PYTEST_ADDOPTS`.
+For other payloads it strips ambient xdist options before launch. It also clears
+configured pytest `addopts` and disables the xdist plugin. Pass any needed
+serial test options explicitly. The standalone helper applies the profile even
+without a shared lease; Worklink applies it only to leased focused repair steps.
+A wrapper invoked inside an already-held lease executes directly to avoid a
+nested lease.
 
 Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
 seconds, run seconds (including any cap grace), whether the cap fired, and for

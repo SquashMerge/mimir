@@ -25,6 +25,7 @@ import sys
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Protocol, Sequence
 
+from mimir.heavy_run.heavy_run import PYTEST_OPTIONS_WITH_VALUE, pytest_command_index, without_pytest_xdist
 from mimir.output_capture import OutputSink, open_output_pair
 from mimir.otel_credentials import filter_otlp_env, is_sensitive_otlp_env
 from ..contained_execution import (
@@ -430,32 +431,19 @@ def _pr_focused_test_argv(argv: list[str]) -> list[str]:
     # Unlike default_paths, positional pytest targets written into the command
     # would still run alongside the new selectors. Replace that selection, and
     # keep focused runs serial even on repos with xdist in pytest's ini addopts.
-    pytest = {"pytest", "py.test"}
-    if runner in pytest:
-        index = 0
-    elif runner == "uv" and argv[1:2] == ["run"]:
-        index = next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
-    elif re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
-        index = 2
-    else:
-        return argv
+    index = pytest_command_index(argv)
     if index is None:
         return argv
     focused = argv[:index + 1]
     # Preserve common whitespace-separated option values. Other value-taking
     # options use the --option=value spelling so they cannot be mistaken for paths.
-    options_with_value = {"-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
-                          "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
-                          "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture"}
-    options = iter(argv[index + 1:])
+    options = iter(without_pytest_xdist(argv[index + 1:]))
     for arg in options:
         if arg == "--":
             break
-        if arg in {"-n", "--numprocesses", "--dist"}:
-            next(options, None)
-        elif arg.startswith("-") and not arg.startswith(("-n", "--numprocesses=", "--dist=")):
+        if arg.startswith("-"):
             focused.append(arg)
-            if arg in options_with_value:
+            if arg in PYTEST_OPTIONS_WITH_VALUE:
                 value = next(options, None)
                 if value is None:
                     raise ValueError(f"configured PR pytest option {arg} requires a value")

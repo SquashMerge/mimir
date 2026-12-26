@@ -14,8 +14,9 @@ The main pool (v2, 2026-11-21) has two slots.
   the large job. It keeps the small execution profile (nice +10, tool limits, the
   Linux CPU quota where available) and loses only the small lane and its cap.
   Worklink's controller-owned holders stay in the small FIFO during a large job
-  and register the eligible head's priority against later large arrivals. The job
-  service enforces the payload cap, and the relay limits the holder's lifetime.
+  and register every memory-eligible waiter's priority against later large
+  arrivals. The job service enforces the payload cap, and the relay limits the
+  holder's lifetime.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -113,10 +114,9 @@ def _check_signal() -> None:
         raise Interrupted(_pending_signal)
 
 
-def _seconds(name: str, default: str, *, environ: Mapping[str, str] | None = None) -> float:
-    environ = os.environ if environ is None else environ
+def _positive_seconds(name: str, raw: str) -> float:
     try:
-        value = float(environ.get(name, default))
+        value = float(raw)
     except ValueError:
         raise ValueError(f"{name} must be finite and positive") from None
     if not math.isfinite(value) or value <= 0:
@@ -124,14 +124,20 @@ def _seconds(name: str, default: str, *, environ: Mapping[str, str] | None = Non
     return value
 
 
+def _seconds(name: str, default: str) -> float:
+    return _positive_seconds(name, os.environ.get(name, default))
+
+
 def small_run_limit(environ: Mapping[str, str] | None = None) -> float:
-    return _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900", environ=environ)
+    environ = os.environ if environ is None else environ
+    name = "MIMIR_HEAVY_SMALL_MAX_S"
+    return _positive_seconds(name, environ.get(name, "") or "900")
 
 
 def small_slots(environ: Mapping[str, str]) -> int:
     name = "MIMIR_HEAVY_SMALL_SLOTS"
     try:
-        slots = int(environ.get(name, "2"))
+        slots = int(environ.get(name, "") or "2")
     except ValueError:
         slots = 0
     if slots < 1:
@@ -649,9 +655,16 @@ class Queue:
             path = self.dir / name
             ahead = self._ahead[path] = previous.get(path) or Lease(path, self.stale)
             ahead.probe_stale()
+            if can_bypass is None:
+                return None
+            owner = ahead.owner() or {}
+            if owner.get("tier") == "small":
+                # Only large jobs honor focused priority tickets. A medium must
+                # still see the first medium or large as the head of its queue.
+                continue
             # If the record is missing, wait for the name to leave the queue.
             # An initializing ticket can belong to any tier or class.
-            if can_bypass is None or not can_bypass(ahead.owner() or {}, not bypassed):
+            if not can_bypass(owner, not bypassed):
                 return None
             bypassed.append(name)
         return bypassed
@@ -753,8 +766,6 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         earlier_tier = owner.get("tier")
         if earlier_tier == "large":
             return not at_head
-        if earlier_tier == "small":
-            return True  # A focused step's ticket only orders it against large jobs.
         if earlier_tier != "medium":
             return False
         earlier_class = _medium_class(owner)
@@ -1072,26 +1083,22 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
             drop(ticket)
             return False
         at_head = queue.at_head(ticket)
-        blocked = at_head and memory_gate is not None and memory_gate.blocked()
+        blocked = (at_head or wait_for_large) and memory_gate is not None and memory_gate.blocked()
         if blocked != memory_blocked:
             memory_blocked = blocked
             _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
         ready = at_head and not blocked
         if main_queue is not None:
-            # Only the memory-eligible head of the small FIFO registers priority. It
-            # keeps its place against later large arrivals, even while an active
-            # large holds the machine. Do not block the main queue for low memory.
-            # Registering in small FIFO order also avoids inverted queue orders.
-            if ready and priority_ticket is None:
+            # Every memory-eligible focused waiter keeps its place against later
+            # large arrivals. Only a large with a slot can hold up the small head.
+            if not blocked and priority_ticket is None:
                 priority_ticket, fd = main_queue.enqueue()
                 hb.held[priority_ticket] = fd
                 _hold(fd, "small", "ticket", interval)
-            elif not ready and priority_ticket is not None:
+            elif blocked and priority_ticket is not None:
                 drop(priority_ticket)
                 priority_ticket = None
-            ready = (priority_ticket is not None and main_queue.turn(
-                priority_ticket, lambda owner, _: owner.get("tier") == "medium",
-            ) is not None and not _large_active(main, stale, large_probes))
+            ready = ready and not _large_active(main, stale, large_probes)
         if ready:
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
@@ -1114,15 +1121,66 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         time.sleep(min(interval, 0.1))
 
 
-def _uses_xdist(args: list[str]) -> bool:
-    xdist_options = {
-        "-d", "-f", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir",
-        "--rsyncignore", "--maxprocesses", "--max-worker-restart", "--maxschedchunk",
-        "--loadscopes-reorder", "--no-loadscopes-reorder", "--testrunuid", "--looponfail",
-    }
-    return any(arg.startswith(("-n", "-pxdist")) or arg.split("=", 1)[0] in xdist_options
-               or (arg == "-p" and value.split(".", 1)[0] == "xdist")
-               for arg, value in zip(args, args[1:] + [""]))
+PYTEST_OPTIONS_WITH_VALUE = {
+    "-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
+    "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
+    "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture",
+}
+_XDIST_OPTIONS_WITH_VALUE = {
+    "-n", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir", "--rsyncignore",
+    "--maxprocesses", "--max-worker-restart", "--maxschedchunk", "--testrunuid", "--ramp",
+}
+_XDIST_SWITCHES = {
+    "-d", "-f", "--loadscopes-reorder", "--no-loadscopes-reorder", "--looponfail",
+}
+
+
+def pytest_command_index(argv: list[str]) -> int | None:
+    """Find the pytest executable or module in a supported configured command."""
+    if not argv:
+        return None
+    pytest = {"pytest", "py.test"}
+    runner = Path(argv[0]).name
+    if runner in pytest:
+        return 0
+    if runner == "uv" and argv[1:2] == ["run"]:
+        return next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
+        return 2
+    return None
+
+
+def without_pytest_xdist(args: list[str]) -> list[str]:
+    """Remove xdist options and their operands from a pytest argument list."""
+    kept = []
+    options = iter(args)
+    for arg in options:
+        if arg == "--":
+            kept.extend([arg, *options])
+            break
+        name, equals, _ = arg.partition("=")
+        if name in _XDIST_OPTIONS_WITH_VALUE:
+            if not equals:
+                next(options, None)
+        elif name in _XDIST_SWITCHES or arg.startswith("-n"):
+            continue
+        elif arg == "-p":
+            plugin = next(options, None)
+            if plugin is None:
+                kept.append(arg)
+            elif plugin.split(".", 1)[0] != "xdist":
+                kept.extend((arg, plugin))
+        elif arg.startswith("-p") and arg[2:].lstrip("=").split(".", 1)[0] == "xdist":
+            continue
+        else:
+            kept.append(arg)
+            if arg in PYTEST_OPTIONS_WITH_VALUE and (value := next(options, None)) is not None:
+                kept.append(value)
+    return kept
+
+
+def serial_pytest_addopts(addopts: str) -> str:
+    return shlex.join([*without_pytest_xdist(shlex.split(addopts)), "-o", "addopts=", "-p", "no:xdist"])
 
 
 def _medium_cargo_jobs() -> int:
@@ -1156,25 +1214,32 @@ def _medium_environment() -> dict[str, str]:
     return env
 
 
-def small_execution_environment(command: list[str], environ: Mapping[str, str]) -> dict[str, str]:
+def small_execution_environment(
+    command: list[str], environ: Mapping[str, str], *, configured_step: bool = False,
+) -> dict[str, str]:
     addopts = environ.get("PYTEST_ADDOPTS", "")
-    inherited_xdist = _uses_xdist(shlex.split(addopts))
-    for index, token in enumerate(command):
-        if Path(token).name in ("pytest", "py.test"):
-            if inherited_xdist or _uses_xdist(command[index + 1:]):
+    if not configured_step:
+        options = shlex.split(addopts)
+        for index, token in enumerate(command):
+            if Path(token).name not in ("pytest", "py.test"):
+                continue
+            args = command[index + 1:]
+            if without_pytest_xdist(options) != options or without_pytest_xdist(args) != args:
                 raise ValueError("small lane refuses pytest -n/xdist arguments; rerun as medium")
             break
-    if inherited_xdist:
-        # A non-pytest payload (e.g. lint) can still run. Its subprocesses
-        # must not inherit the parallel defaults.
-        addopts = ""
-    return {
+    env = {
         **environ, "MIMIR_HEAVY_LOCK_HELD": "1",
-        "CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4", "UV_CONCURRENT_BUILDS": "4",
         # The repository's pytest config defaults to -n auto. Clear config
         # addopts and disable xdist for pytest subprocesses as well.
-        "PYTEST_ADDOPTS": f"{addopts} -o addopts= -p no:xdist",
+        "PYTEST_ADDOPTS": serial_pytest_addopts(addopts),
     }
+    for name in ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "UV_CONCURRENT_BUILDS"):
+        try:
+            requested = int(env.get(name, ""))
+        except ValueError:
+            requested = 0
+        env[name] = str(requested if 0 < requested < 4 else 4)
+    return env
 
 
 def _small_cgroup() -> Path | None:

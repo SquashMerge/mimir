@@ -29,7 +29,8 @@ import time
 from typing import NotRequired, TypedDict
 
 from mimir.heavy_run.heavy_run import (
-    EXCLUSIVE_CLASS_ENV, SMALL_CAP_EXIT, SMALL_NICE, small_execution_environment, small_run_limit,
+    EXCLUSIVE_CLASS_ENV, SMALL_CAP_EXIT, SMALL_NICE, pytest_command_index, serial_pytest_addopts,
+    small_execution_environment, small_run_limit,
 )
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
 from .rust_environment import disable_rustup_auto_install
@@ -425,6 +426,7 @@ class Job:
     oom_killed: int = 0
     env_overrides: Mapping[str, str | None] = field(default_factory=dict, repr=False)
     small_lease_auth: str | None = field(default=None, repr=False)
+    focused_pytest: bool = False
 
     def finish(self) -> None:
         self.state = "done"
@@ -509,7 +511,8 @@ class JobService:
         if overrides:
             validate_configured_job_environment(overrides, self.environment)
         job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier, env_overrides=overrides,
-                  small_lease_auth=configured_step.get("small_lease_auth") if focused else None)
+                  small_lease_auth=configured_step.get("small_lease_auth") if focused else None,
+                  focused_pytest=focused and pytest_command_index(argv) is not None)
         self.jobs[job.identifier] = job
         job.task = asyncio.create_task(self.run(job))
         return job
@@ -560,6 +563,8 @@ class JobService:
                             raise ValueError("controller refused heavy lease")
                         if job.tier == "small":
                             seconds = response.removeprefix(expected).decode("ascii").strip()
+                            if not seconds:
+                                raise ValueError("controller omitted small lease time limit")
                             small_limit = small_run_limit({"MIMIR_HEAVY_SMALL_MAX_S": seconds})
                     elif environment.get("MIMIR_HEAVY_LOCK_FILE"):
                         raise ValueError("heavy jobs require the controller lease relay")
@@ -582,8 +587,10 @@ class JobService:
                     oom_before = read_oom_kill()
                     argv = job.argv
                     if small_limit is not None:
-                        environment = small_execution_environment(argv, environment)
+                        environment = small_execution_environment(argv, environment, configured_step=True)
                         argv = ["/usr/bin/nice", "-n", str(SMALL_NICE), "--", *argv]
+                    elif job.focused_pytest:
+                        environment["PYTEST_ADDOPTS"] = serial_pytest_addopts(environment.get("PYTEST_ADDOPTS", ""))
                     run_timeout = asyncio.timeout(small_limit)
                     async with run_timeout:
                         launch = asyncio.create_task(asyncio.create_subprocess_exec(

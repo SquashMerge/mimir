@@ -307,6 +307,8 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    all participants together when upgrading `heavy_run` behavior: backfill and
    exclusivity are guaranteed only among helpers that know them, and
    `MIMIR_HEAVY_MAIN_SLOTS` may exceed 2 only once every helper supports it.
+   Older helpers may count focused priority tickets in the main queue,
+   blocking a runnable medium or allowing one to overtake a head large.
 5. For focused PR repairs, set `MIMIR_HEAVY_SMALL_SLOTS` (default `2`),
    `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` (default `0`, off), and
    `MIMIR_HEAVY_SMALL_MAX_S` (default `900`) in the agent environment alongside
@@ -320,14 +322,17 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    use the relay's small tier. Their configured commands and wrappers must
    accept the appended selectors and run only the selected tests. The small
    credential is private to the job service; setup and selector-free steps use
-   the ordinary main tiers. A focused step waits in the small FIFO during a
-   large job, with priority over later large arrivals once it is eligible at
-   the head. A `worklink-job wait` started while queued can return as soon as
+   the ordinary main tiers. A focused step waits in the small FIFO during an
+   active large job, with priority over later large arrivals while memory
+   permits. A queued large without any main slots does not block a focused
+   step. Jobs serialize within each repair session: a queued medium step can
+   hold up a focused step submitted after it in that session. A
+   `worklink-job wait` started while queued can return as soon as
    the step is running; wait again for the final exit status. Standalone small
    jobs can instead promote to medium. The repair cap starts when the payload
    is launched; the relay also bounds the lease after admission, allowing time
    for payload cleanup. Without a shared lease, the focused step uses its
-   configured tier and ordinary execution settings.
+   configured tier. Focused pytest steps run serially in either case.
 
 ### Upgrading a coding deployment
 

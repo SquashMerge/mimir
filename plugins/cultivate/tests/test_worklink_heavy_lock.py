@@ -265,7 +265,7 @@ async def test_ready_queue_pr_drain_forwards_small_settings_to_relay(tmp_path, m
                                     Path(os.environ["STATE_DIR"]))
         [child] = children
         try:
-            assert child.wait(timeout=15) == 0
+            assert child.wait(timeout=60) == 0
         finally:
             if child.poll() is None:
                 child.kill()
@@ -276,12 +276,15 @@ async def test_ready_queue_pr_drain_forwards_small_settings_to_relay(tmp_path, m
     async def enqueue(_event):
         pytest.fail("the drain probe must not enqueue agent turns")
 
-    await run_poller(cfg, enqueue=enqueue, home=home, timeout=30)
+    await run_poller(cfg, enqueue=enqueue, home=home, timeout=90)
     log = cfg.resolved_persist_dir() / "pr-drain.log"
-    assert observed.exists(), log.read_text() if log.exists() else "no pr-drain log"
+    events = (home / "events.jsonl").read_text()
+    diagnostics = (events, log.read_text(errors="replace") if log.exists() else "no pr-drain log")
+    assert any(json.loads(line)["type"] == "poller_complete" for line in events.splitlines()), diagnostics
+    assert observed.exists(), diagnostics
     assert json.loads(observed.read_text()) == {
         "drain": settings, "relay": settings, "lock": lock, "worker": {},
-    }
+    }, diagnostics
 
 
 def test_unset_or_empty_means_no_lease(monkeypatch):

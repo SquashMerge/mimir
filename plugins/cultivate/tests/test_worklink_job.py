@@ -695,6 +695,14 @@ async def test_worklink_job_refuses_disallowed_payload(service, tmp_path):
     assert (await jobs.rpc(reference, "active")) == {"active": False, "jobs": 0}
 
 
+@pytest.mark.parametrize("fields", [{"duration": 86400}, {"state": "acquired"}])
+async def test_worklink_job_start_refuses_service_owned_fields(service, tmp_path, fields):
+    _, reference, _ = await service()
+    with pytest.raises(ValueError, match="refused"):
+        await start_job(reference, tmp_path, **fields)
+    assert (await jobs.rpc(reference, "active")) == {"active": False, "jobs": 0}
+
+
 async def test_worklink_job_original_policy_not_client_environment(service, tmp_path):
     _, reference, values = await service(policy=["git status"])
     process = await asyncio.create_subprocess_exec(
@@ -806,6 +814,49 @@ def test_pr_remediation_frontend_step_forwards_focused_files_to_npm(tmp_path):
         jobs._configured_step_argv(step, [f"{path}::test_app"], tmp_path)
 
 
+def test_small_lease_credential_only_routes_to_configured_small_selector_steps():
+    base = {"argv": ["pytest"], "environment": {}, "tier": "medium"}
+    routed = {**base, "selector_routing": {"name": "python", "selector_prefixes": ("tests/",),
+                                          "selector_suffixes": ()}}
+    steps = {
+        "setup": base,
+        "unrouted-small": {**base, "tier": "small"},
+        "routed-medium": routed,
+        "routed-small": {**routed, "tier": "small"},
+    }
+    request = SessionRequest("leaf", {"providerID": "fixture", "id": "fixture"}, "", configured_job_steps=steps)
+    spec = WorkSpec(1, 1, "", "main", "test", "", None, "", "opencode", 30, session_request=request)
+    updated = lease_wait.with_small_lease_auth(spec, "small-credential")
+    assert updated.session_request.configured_job_steps == {
+        **steps, "routed-small": {**steps["routed-small"], "small_lease_auth": "small-credential"},
+    }
+    assert all("small_lease_auth" not in step for step in steps.values())
+    assert updated.env == spec.env
+
+
+@pytest.mark.parametrize("missing", ["relay", "credential"])
+async def test_configured_small_step_requires_controller_lease_authority(service, tmp_path, missing):
+    selector = "test_repair.py"
+    (tmp_path / selector).touch()
+    step = {
+        "argv": [sys.executable, "-c", "print('payload ran without authority')"],
+        "tier": "small", "environment": {},
+        "selector_routing": {"name": "python", "selector_prefixes": (), "selector_suffixes": (".py",)},
+    }
+    environment = {}
+    if missing == "relay":
+        step["small_lease_auth"] = "a" * 64
+    else:
+        # The ordinary credential cannot substitute, and admission must reject
+        # it before attempting to connect to the relay (which would raise OSError).
+        environment = {lease_wait.SOCKET_ENV: str(tmp_path / "not-listening"), lease_wait.AUTH_ENV: "b" * 64}
+    _, reference, _ = await service(environment=environment, configured_steps={"1": step})
+    job = await jobs.rpc(reference, "start-step", step="1", selectors=[selector])
+    result = await done(reference, job["id"])
+    assert result["exit_code"] == 1, result
+    assert result["log"].startswith("worklink-job: JobExecutionError: controller lease relay: ValueError;"), result
+
+
 @asynccontextmanager
 async def occupying_lease(environment, tier):
     process = await holder({**environment, "MIMIR_HEAVY_TIER": tier})
@@ -822,7 +873,8 @@ def repair_jobs(service, tmp_path, monkeypatch):
     (tmp_path / selector).touch()
 
     @asynccontextmanager
-    async def start(environment, *, code="print('focused step')", test_tier="medium"):
+    async def start(environment, *, code="print('focused step')", test_tier="medium",
+                    pytest_args=None, test_env=None):
         small_settings = ("MIMIR_HEAVY_SMALL_SLOTS", "MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "MIMIR_HEAVY_SMALL_MAX_S")
         for name in small_settings:
             if name in environment:
@@ -836,7 +888,9 @@ def repair_jobs(service, tmp_path, monkeypatch):
             "setup", (sys.executable, "-c", "import os; print(os.environ['REPAIR_SETUP'])"),
             env=(("REPAIR_SETUP", "setup"),), is_setup=True, tier="large",
         )
-        test = _ResolvedTestLeg("test", (sys.executable, "-c", code), tier=test_tier)
+        argv = ((sys.executable, "-c", code) if pytest_args is None
+                else (sys.executable, "-m", "pytest", *pytest_args))
+        test = _ResolvedTestLeg("test", argv, tier=test_tier)
         full = _ResolvedTestLeg("full", (sys.executable, "-c", "print('full step')"))
         suites = (
             PRRemediationSuite(
@@ -851,7 +905,7 @@ def repair_jobs(service, tmp_path, monkeypatch):
         request = SessionRequest("leaf", {"providerID": "fixture", "id": "fixture"}, "",
                                  shell_allowlist=policy, configured_job_steps=configured)
         spec = WorkSpec(1, 1, "", "main", "test", "", None, "", "opencode", 30,
-                        session_request=request, builder_lease_credit=True)
+                        env=test_env or {}, session_request=request, builder_lease_credit=True)
 
         class Repair(BuilderLeaseCompute):
             async def _launch(self, spec):
@@ -878,6 +932,33 @@ def repair_jobs(service, tmp_path, monkeypatch):
             await repair.cleanup(handle)
 
     return start
+
+
+@pytest.mark.parametrize("shared_lease,addopts", [
+    (True, "-n 6"),
+    (True, "-n 6 -k 'serial or unused'"),
+    (False, "-n 6 -k 'serial or unused'"),
+])
+async def test_configured_focused_pytest_strips_xdist_and_keeps_other_options(
+    repair_jobs, lease_env, tmp_path, shared_lease, addopts,
+):
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -n auto\n")
+    (tmp_path / "test_other.py").write_text("def test_wrong_selection(): assert False\n")
+    test_env = {"PYTEST_ADDOPTS": addopts, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    pytest_args = ("-p", "xdist.plugin", "--maxprocesses=2", "-d", "--tx", "popen", "--ramp", "10s",
+                   "-q", "--tb", "short", "test_other.py")
+    async with repair_jobs(lease_env if shared_lease else {}, pytest_args=pytest_args, test_env=test_env) as (repair, _):
+        keyword = "serial or unused" if "-k" in addopts else ""
+        (tmp_path / "test_repair.py").write_text(textwrap.dedent(f"""\
+            def test_serial(pytestconfig):
+                assert pytestconfig.pluginmanager.is_blocked("xdist")
+                assert pytestconfig.getoption("tbstyle") == "short"
+                assert pytestconfig.getoption("keyword") == {keyword!r}
+        """))
+        job = await repair.focused()
+        result = await done(repair.reference, job["id"])
+        assert result["tier"] == ("small" if shared_lease else "medium")
+        assert result["exit_code"] == 0 and "1 passed" in result["log"], result
 
 
 async def test_repair_focused_step_bypasses_full_main_pool(repair_jobs, lease_env, tmp_path, scheduler_key):
