@@ -1969,7 +1969,7 @@ def pr_spec_review_checkout(tmp_path, monkeypatch):
         review_validator=lambda: forge.pr_trust_verdict(auth, scope, client),
     )
     try:
-        assert lease.pinned_review and lease.is_active
+        assert lease.pinned_review and lease.review_only and lease.is_active
         assert access_control.observe_scoped_pr_checkout(
             auth, scope, state, checkout_token, "cultivate", policy.scoped_actions["cultivate"],
         )
@@ -2080,7 +2080,8 @@ async def test_pr_spec_review_checkout_stays_clean_for_worklink(
 
 
 @pytest.mark.parametrize(("failure", "error"), [
-    ("author", None),
+    ("author_before", None),
+    ("author_after", None),
     ("head_before", None),
     ("head_after", None),
     ("head_after", "spec_read_failed"),
@@ -2091,28 +2092,31 @@ def test_pr_spec_review_checkout_refuses_without_provenance(
 ):
     auth, state, provider, home = pr_spec_review_checkout
     scope = state.action_scope
-    if failure == "author":
+    if failure == "author_before":
         provider.trusted = False
     if failure == "head_before":
         provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
     if failure == "other_pr":
         provider.snapshot = replace(provider.snapshot, number=scope.pr_number + 1)
 
-    def move_head():
-        provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
+    def change_authority():
+        if failure == "author_after":
+            provider.trusted = False
+        else:
+            provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
 
-    moved_during_read = failure == "head_after"
+    changed_during_read = failure in {"author_after", "head_after"}
     _, reads = _stub_pr_spec_tracker(
-        monkeypatch, home, scope, error, on_read=move_head if moved_during_read else None,
+        monkeypatch, home, scope, error, on_read=change_authority if changed_during_read else None,
     )
-    message = "nothing was returned" if moved_during_read else "no content was fetched"
+    message = "nothing was returned" if changed_during_read else "no content was fetched"
     token = access_control.begin_protected_result_capture()
     try:
         with pytest.raises(ToolPolicyRefusal, match=message):
             pr_spec.func(scope.canonical_repo, scope.pr_number, runtime=Runtime(context=auth))
     finally:
         provenance = access_control.end_protected_result_capture(token)
-    assert len(reads) == int(moved_during_read)
+    assert len(reads) == int(changed_during_read)
     assert provenance is None or not provenance.sources
 
 
