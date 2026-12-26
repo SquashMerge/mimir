@@ -75,6 +75,8 @@ class _StagingFilteredSkillBackend:
             return result
         kept = [entry for entry in entries
                 if not is_builtin_skill_staging(PurePosixPath(entry["path"]))]
+        # DeepAgents loads the supplied entries even when ls reports an error.
+        # Preserve that error so it logs the incomplete catalog and warns the model.
         return replace(result, entries=kept) if isinstance(result, LsResult) else kept
 
     def ls(self, path: str) -> Any:
