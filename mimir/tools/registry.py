@@ -60,6 +60,7 @@ from ..pollers import (
 from ..models import AuthContext, Integrity, IntegrityEffect, TurnInteractivity
 from ..scheduler import SchedulerJob
 from ..plugins.core import scoped_policy_call, selected_policy_registry
+from ..web_channels import DEFAULT_WEB_CHANNEL, WEB_CHANNEL_PREFIX, web_channel_for_identity
 
 # Per-task ContextVar for channel_id — isolated across concurrent asyncio
 # Tasks so concurrent turns on different channels don't race (S2-1 fix).
@@ -1336,88 +1337,125 @@ async def fetch_channel_history(
     return json.dumps(history, indent=2, ensure_ascii=False, default=str)
 
 
+# The trusted view accepts only the current bridges' routing namespaces and
+# ID shapes. Web chat IDs are derived from the identity registry below.
+_CHANNEL_LIST_PREFIXES = {
+    "slack": ("slack-", "dm-slack-"),
+    "discord": ("discord-", "dm-discord-"),
+    "web": (WEB_CHANNEL_PREFIX,),
+    "acp": ("acp:",),
+    "bench": ("bench",),
+}
+_CHANNEL_LIST_ID = re.compile(
+    r"slack-[CG][A-Z0-9]+|dm-slack-[CDG][A-Z0-9]+|(?:dm-)?discord-[1-9][0-9]*"
+    r"|acp:(?:stdio|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"
+    r"|bench(?:-[A-Za-z0-9_-]+)?"
+)
+_CHANNEL_LIST_KINDS = frozenset({"public", "private", "dm", "guild-meta"})
+
+
 @tool
-async def list_channels(platform: Optional[str] = None) -> str:
-    """List the channels you know about — use this to find where to send,
-    especially to DM a person by name. Read-only.
+async def list_channels(platform: Optional[str] = None, include_names: bool = False) -> str:
+    """List known channels and per-person DM routing IDs. Read-only; results are internal.
+
+    The default listing is trusted routing metadata, but it can restrict later
+    sends and published writes in this turn. In a clean, verified interactive
+    Slack admin turn, authorized local forge operations (including checkout and
+    cleanup) and a bound ``pr_submit_review`` still work. Do not include channel
+    IDs or people from the listing in a published review. Other published
+    writes such as ``pr_comment``, ``pr_inline_review_comment``, and
+    ``repo_push`` remain restricted. Send only to destinations allowed by the
+    existing audience rules; sends to public channels or another person's DM
+    remain restricted after the default listing.
+
+    Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes.
 
     Args:
         platform: Optional bridge filter — e.g. ``"slack"`` or ``"discord"``.
-            When set, returns only that bridge's channels/DMs/prefixes
-            (matching ids ``<platform>-…`` and ``dm-<platform>-…``). Omit
-            for everything.
+            When set, returns only that bridge's channels, DMs and prefixes.
+        include_names: Add display names and channel notes. This text can
+            come from platform users, so the result is untrusted and can
+            block later writes in this turn. Defaults to false (trusted metadata).
 
     Returns JSON with:
-      - ``channels``: operator-curated channels (channel_id, display_name, kind, notes).
-      - ``dms``: per-person DM channels (person, display_name, platform, channel_id),
+      - ``channels``: known channels (validated channel_id and kind, or null
+        for a kind outside the standard kinds in the default view).
+      - ``dms``: per-person DM channels (canonical person, platform, channel_id),
         auto-captured the first time each person messaged you on a bridge.
       - ``live_prefixes``: the channel-id prefixes the connected bridges serve
         (e.g. ``discord-`` / ``dm-slack-``). A ``channel_id`` must carry one of
         these or ``send_message`` raises UnknownChannelError.
 
-    To DM a person, send to their ``dms[].channel_id`` (a prefix-qualified id
+    For an allowed DM, send to the person's ``dms[].channel_id`` (a prefix-qualified id
     like ``dm-slack-D…``) — never their user id.
     """
     resolver = _STATE["identity_resolver"]
     channels = _STATE["channel_registry"]
     plat = (platform or "").strip().lower() or None
-
-    def _belongs(channel_id: str) -> bool:
-        if plat is None:
-            return True
-        return channel_id.startswith(f"{plat}-") or channel_id.startswith(f"dm-{plat}-")
+    prefixes = (
+        tuple(prefix for supported in _CHANNEL_LIST_PREFIXES.values() for prefix in supported)
+        if plat is None
+        else _CHANNEL_LIST_PREFIXES.get(plat, ())
+    )
 
     out: dict[str, Any] = {"channels": [], "dms": [], "live_prefixes": []}
-    if plat is not None:
+    if plat in _CHANNEL_LIST_PREFIXES:
         out["platform"] = plat
     if resolver is not None:
+        identities = resolver.all_identities()
+        web_ids = {DEFAULT_WEB_CHANNEL} | {
+            web_channel_for_identity(ident.canonical) for ident in identities
+        }
         for ch in resolver.all_channels():
-            if not _belongs(ch.canonical):
+            if not ch.canonical.startswith(prefixes):
                 continue
-            out["channels"].append(
-                {
-                    "channel_id": ch.canonical,
-                    "display_name": ch.display_name,
-                    "kind": ch.kind,
-                    "notes": ch.notes,
-                }
-            )
-        for ident in resolver.all_identities():
+            if ch.canonical not in web_ids and not _CHANNEL_LIST_ID.fullmatch(ch.canonical):
+                continue
+            kind = ch.kind if include_names or ch.kind in _CHANNEL_LIST_KINDS else None
+            row = {"channel_id": ch.canonical, "kind": kind}
+            if include_names:
+                row.update(display_name=ch.display_name, notes=ch.notes)
+            out["channels"].append(row)
+        for ident in identities:
             for dm_platform, cid in (ident.dm_channels or {}).items():
-                if plat is not None and dm_platform.strip().lower() != plat:
+                dm_platform = dm_platform.strip().lower()
+                if not cid.startswith(prefixes):
                     continue
-                out["dms"].append(
-                    {
-                        "person": ident.canonical,
-                        "display_name": ident.display_name,
-                        "platform": dm_platform,
-                        "channel_id": cid,
-                    }
-                )
+                if not cid.startswith(f"dm-{dm_platform}-") or not _CHANNEL_LIST_ID.fullmatch(cid):
+                    continue
+                row = {"person": ident.canonical, "platform": dm_platform, "channel_id": cid}
+                if include_names:
+                    row["display_name"] = ident.display_name
+                out["dms"].append(row)
     if channels is not None and hasattr(channels, "prefixes"):
-        out["live_prefixes"] = [p for p in channels.prefixes() if _belongs(p)]
+        out["live_prefixes"] = [p for p in channels.prefixes() if p in prefixes]
     from .._context import get_current_turn
     from ..access_control import protected_result_source, publish_protected_result
 
     turn = get_current_turn()
     auth_context = getattr(turn, "auth_context", None)
     resource_ids = [
-        str(item["channel_id"])
+        item["channel_id"]
         for collection in (out["channels"], out["dms"])
         for item in collection
-        if item.get("channel_id")
     ] + [f"prefix:{prefix}" for prefix in out["live_prefixes"]]
-    publish_protected_result(tuple(
+    sources = tuple(
         protected_result_source(
             auth_context,
             principal="mimir:channel-registry",
             domain="channel_metadata",
             resource_id=resource_id,
             bridge_instance="mimir",
+            sensitivity="internal",
         )
         for resource_id in resource_ids
-    ))
-    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+    )
+    if not include_names:
+        # Trust only the restricted projection built above; retain the read ACL
+        # and audience, and leave the text-bearing projection untrusted.
+        sources = tuple(replace(source, integrity=Integrity.TRUSTED) for source in sources)
+    publish_protected_result(sources)
+    return json.dumps(out, indent=2, ensure_ascii=False)
 
 
 @tool

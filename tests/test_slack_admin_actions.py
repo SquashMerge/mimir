@@ -284,6 +284,80 @@ async def test_admin_publishes_from_the_requesting_turn(forge_case, channel_type
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("include_names", "listing_first"), [
+    pytest.param(False, False, id="default"),
+    pytest.param(True, False, id="names"),
+    pytest.param(False, True, id="list-before-checkout"),
+])
+async def test_slack_admin_review_after_channel_listing(
+    forge_case, monkeypatch, include_names, listing_first,
+):
+    case, forge = forge_case
+    resolver = case.agent._identity_resolver
+    identities = case.agent._config.home / "state" / "identities.yaml"
+    with identities.open("a", encoding="utf-8") as file:
+        file.write("channels:\n  - canonical: slack-CORIGIN\n    display_name: Review requests\n")
+    resolver.reload()
+    monkeypatch.setitem(registry._STATE, "identity_resolver", resolver)
+    case.tools.append(registry.list_channels)
+
+    listing_args = {"include_names": True} if include_names else {}
+    list_channels = _call("list_channels", **listing_args)
+    checkout = _call("repo_checkout", **TARGET)
+    model = await _request(case, [
+        *([list_channels, checkout] if listing_first else [checkout, list_channels]),
+        _call("pr_submit_review", **TARGET, verdict="comment", body=BODY),
+        _call("repo_cleanup", **TARGET),
+    ], text="Review owner/repo#17, please.")
+
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert results["repo_checkout"].status == "success", results["repo_checkout"].content
+    listing = results["list_channels"]
+    assert listing.status == "success", listing.content
+    assert json.loads(listing.content)["channels"][0]["channel_id"] == "slack-CORIGIN"
+    review = results["pr_submit_review"]
+    reviews = [entry for entry in forge.calls if entry[0] == "review"]
+    if include_names:
+        assert review.status == "error", review.content
+        assert "channel_metadata: slack-CORIGIN" in review.content
+        assert reviews == []
+        audits = [
+            json.loads(line)
+            for line in (case.agent._config.home / "logs" / "events.jsonl").read_text().splitlines()
+        ]
+        assert any(
+            event["type"] == "write_blocked_by_untrusted_ingest" and event["tool"] == "pr_submit_review"
+            for event in audits
+        )
+    else:
+        assert review.status == "success", review.content
+        cleanup = results["repo_cleanup"]
+        assert cleanup.status == "success", cleanup.content
+        assert json.loads(cleanup.content)["removed"] is True
+        [review_write] = reviews
+        assert review_write[1].canonical_repo == TARGET["repository"]
+        assert review_write[1].pr_number == TARGET["pull_request"]
+        assert review_write[-1] == BODY
+
+
+@pytest.mark.asyncio
+async def test_default_channel_listing_stays_internal_in_public_slack(slack_case, monkeypatch):
+    monkeypatch.setitem(registry._STATE, "identity_resolver", slack_case.agent._identity_resolver)
+    slack_case.tools = [registry.list_channels, registry.send_message]
+    model = await _request(slack_case, [
+        _call("list_channels"),
+        _call("send_message", channel_id="slack-CORIGIN", text="Live prefix: slack-"),
+    ])
+
+    results = {message.name: message for message in model.prompts[-1] if isinstance(message, ToolMessage)}
+    assert results["list_channels"].status == "success"
+    assert "slack-" in json.loads(results["list_channels"].content)["live_prefixes"]
+    assert results["send_message"].status == "error"
+    assert "ifc_label_blocked:same_channel" in results["send_message"].content
+    assert not _audits(slack_case)
+
+
+@pytest.mark.asyncio
 async def test_public_turn_recall_excludes_dm_atoms_even_for_an_admin(slack_case):
     slack_case.tools = [registry.send_message]
     model = await _request(slack_case, [])
