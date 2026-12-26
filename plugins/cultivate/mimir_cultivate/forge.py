@@ -31,7 +31,8 @@ if TYPE_CHECKING:
 
     from .policy import RepoReviewState
     from .worklink.compute import (
-        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationOrder, PRRemediationReview,
+        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationFeedback, PRRemediationOrder,
+        PRRemediationReview,
     )
 
 
@@ -4883,9 +4884,9 @@ def _observed_dispatch_review(
 
 def _remediation_reviews(
     binding: GithubPRReviewBinding, sources: list[tuple[str, dict]], token: str,
-) -> tuple[PRRemediationReview, ...]:
+) -> tuple[tuple[PRRemediationReview, ...], tuple[PRRemediationFeedback, ...]]:
     from mimir.pollers import _github_author_is_trusted
-    from .worklink.compute import PRRemediationReview
+    from .worklink.compute import PRRemediationFeedback, PRRemediationReview
 
     review_ids = {raw["id"] for kind, raw in sources if kind == "pr_review"}
     if review_ids:
@@ -4897,19 +4898,20 @@ def _remediation_reviews(
                     and _github_author_is_trusted(binding.head.repo, actor, token) is True):
                 sources.append(("pr_review_comment", raw))
     excerpts = []
+    feedback = []
     for kind, raw in sources:
-        body = raw.get("body")
+        # Keep identity even when there's no summary text, or the brief has
+        # already reached its excerpt limit. Neither means the review is absent.
         change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
-        if change_request or isinstance(body, str) and body.strip():
-            text, truncated = _bounded_remediation_excerpt(body or "")
-            excerpts.append(PRRemediationReview(
-                kind, raw["id"], text, truncated,
-                version=remediation_feedback_version(raw),
-                changes_requested_at=raw.get("commit_id") if change_request else None,
-            ))
-        if len(excerpts) == 8:
-            break
-    return tuple(excerpts)
+        feedback.append(PRRemediationFeedback(
+            kind, raw["id"], remediation_feedback_version(raw),
+            changes_requested_at=raw.get("commit_id") if change_request else None,
+        ))
+        body = raw.get("body")
+        if len(excerpts) < 8 and isinstance(body, str) and body.strip():
+            text, truncated = _bounded_remediation_excerpt(body)
+            excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
+    return tuple(excerpts), tuple(feedback)
 
 
 _ACTIONS_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
@@ -5083,7 +5085,7 @@ def prepare_pr_remediation_delivery(
     limit = _remediation_proof(
         state.ci_remediation_limit, "no verified relevant CI failure and edit scope on the reviewed head",
     ) if ci_only else None
-    reviews = _remediation_reviews(binding, sources, token)
+    reviews, feedback = _remediation_reviews(binding, sources, token)
     ci = ()
     if limit is not None:
         ci = current_ci().jobs
@@ -5106,7 +5108,7 @@ def prepare_pr_remediation_delivery(
         # A CI edit limit binds the base it was derived at. The live tip descends
         # from that base, and Worklink merges the tip before it builds (#2414).
         f"refs/heads/{scope.base_ref}", limit.base_oid if limit else base_oid, basis, requested_changes,
-        reviews=reviews, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
+        reviews=reviews, feedback=feedback, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
         suite_ids=suites, ci_limit=limit,
         handoff=PRRemediationHandoff(
             "assignment" if proof.kind == "assigned" else "tag", proof.provider_event_id, proof.version_digest,

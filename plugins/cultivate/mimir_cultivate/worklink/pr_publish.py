@@ -164,7 +164,7 @@ def order_from_ledger(data: dict[str, Any]):
     """Rebuild the immutable order exactly as admitted into the protected ledger."""
     from .compute import (
         PRRemediationCI, PRRemediationCILimit, PRRemediationCIOverride, PRRemediationFailure,
-        PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
+        PRRemediationFeedback, PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
     )
 
     def build(kind: type, raw: Any) -> Any:
@@ -180,6 +180,9 @@ def order_from_ledger(data: dict[str, Any]):
         if data.get("kind") != "pr_remediation":
             raise PRPublishDeferred("the admitted order is not a PR remediation")
         values["reviews"] = tuple(PRRemediationReview(**build(PRRemediationReview, row)) for row in data["reviews"])
+        values["feedback"] = tuple(
+            PRRemediationFeedback(**build(PRRemediationFeedback, row)) for row in data.get("feedback", ())
+        )
         cis = []
         for row in data["ci"]:
             item = build(PRRemediationCI, row)

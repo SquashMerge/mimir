@@ -922,10 +922,10 @@ def commit_publication_release(
 
 
 def _review_versions(order: dict[str, Any]) -> frozenset[tuple[str, int, str]]:
-    reviews = order.get("reviews", ())
-    if any(not review.get("version") for review in reviews):
-        return frozenset()  # An old order can't prove which version its builder saw.
-    return frozenset((review["source_type"], review["provider_id"], review["version"]) for review in reviews)
+    # Older orders have excerpts but no proof of the provider version.
+    return frozenset(
+        (item["source_type"], item["provider_id"], item["version"]) for item in order.get("feedback", ())
+    )
 
 
 def _review_already_repaired(state: dict[str, Any], key: str, order: dict[str, Any]) -> bool:
@@ -946,10 +946,9 @@ def _attached_review_at_head(state: dict[str, Any], row: dict[str, Any], head: s
         order = delivery["order"]
         if delivery["expires"] <= now or order.get("head_oid") != head:
             continue
-        if any(review.get("changes_requested_at") == head for review in order.get("reviews", ())):
-            versions = _review_versions(order)
-            if versions and not versions <= covered:
-                return delivery_id
+        if (any(item.get("changes_requested_at") == head for item in order.get("feedback", ()))
+                and not _review_versions(order) <= covered):
+            return delivery_id
     return None
 
 

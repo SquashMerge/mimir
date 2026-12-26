@@ -90,9 +90,6 @@ class PRRemediationReview:
     provider_id: int
     excerpt: str
     truncated: bool = False
-    # Provider evidence retained with the protected order, independent of the excerpt.
-    version: str | None = None
-    changes_requested_at: str | None = None
 
     def __post_init__(self) -> None:
         _pr_text(self.source_type, 64)
@@ -100,8 +97,21 @@ class PRRemediationReview:
         _pr_text(self.excerpt, 4096, required=False)
         if type(self.truncated) is not bool:
             raise ValueError("invalid review truncation flag")
-        if self.version is not None:
-            _pr_digest(self.version)
+
+
+@dataclass(frozen=True)
+class PRRemediationFeedback:
+    """Provider evidence for settlement, separate from bounded builder excerpts."""
+
+    source_type: str
+    provider_id: int
+    version: str
+    changes_requested_at: str | None = None
+
+    def __post_init__(self) -> None:
+        _pr_text(self.source_type, 64)
+        _pr_id(self.provider_id)
+        _pr_digest(self.version)
         if self.changes_requested_at is not None:
             _pr_oid(self.changes_requested_at)
 
@@ -280,6 +290,7 @@ class PRRemediationOrder:
     # update-branch pinned to the head. ``merge``: a conflicting PR; the builder
     # merges base_oid. None: no base update (review or CI remediation).
     base_update: Literal["update_branch", "merge"] | None = None
+    feedback: tuple[PRRemediationFeedback, ...] = field(default=(), repr=False)
     kind: Literal["pr_remediation"] = field(default="pr_remediation", init=False)
 
     def __post_init__(self) -> None:
@@ -301,6 +312,8 @@ class PRRemediationOrder:
         reviews = _pr_items(self.reviews, 8, PRRemediationReview)
         if len({(item.source_type, item.provider_id) for item in reviews}) != len(reviews):
             raise ValueError("duplicate PR review source")
+        # The provider reads at most three pages of review rows and three of comments.
+        feedback = _pr_items(self.feedback, 600, PRRemediationFeedback)
         ci = _pr_items(self.ci, 4, PRRemediationCI)
         if (any((item.repo_slug, item.head_oid) != (self.repo_slug, self.head_oid) for item in ci)
                 or len({(item.run_id, item.job_id) for item in ci}) != len(ci)):
@@ -324,6 +337,7 @@ class PRRemediationOrder:
         ):
             raise ValueError("invalid PR remediation base update")
         object.__setattr__(self, "reviews", reviews)
+        object.__setattr__(self, "feedback", feedback)
         object.__setattr__(self, "ci", ci)
         object.__setattr__(self, "suite_ids", suite_ids)
 
@@ -636,11 +650,7 @@ def prepare_pr_remediation_leaf(
         ci.append(entry)
     evidence = {
         "requested_changes": order.requested_changes,
-        "reviews": [
-            {"source_type": item.source_type, "provider_id": item.provider_id,
-             "excerpt": item.excerpt, "truncated": item.truncated}
-            for item in order.reviews
-        ],
+        "reviews": [asdict(item) for item in order.reviews],
         "ci": ci,
     }
     work_order = WorkOrder(

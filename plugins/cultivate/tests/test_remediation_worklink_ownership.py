@@ -2511,8 +2511,9 @@ def review_case(publish_case, monkeypatch):
         binding = SimpleNamespace(head=pollers.GithubPRHead(_SLUG, 31, "mimir-bot", _SLUG, "fix/bug", head))
         with monkeypatch.context() as patch:
             patch.setattr(forge, "_remediation_pr_rows", lambda *_: comments)
-            evidence = forge._remediation_reviews(binding, [(source_type, review) for review in reviews], "token")
-        return replace(case.order, order_id=delivery_id, head_oid=head, reviews=evidence,
+            sources = [(source_type, review) for review in reviews]
+            excerpts, evidence = forge._remediation_reviews(binding, sources, "token")
+        return replace(case.order, order_id=delivery_id, head_oid=head, reviews=excerpts, feedback=evidence,
                        base_oid=case.provider.base_tip(_SLUG, case.order.base_ref))
 
     case.order = make_order("delivery-1", first)
@@ -2556,13 +2557,18 @@ async def test_parked_ci_yields_to_new_attached_review_at_published_head(review_
               "body": text, "commit_id": published}
     comments = ()
     if ci == "pending":
-        # A blocking review can have no summary and ask for changes inline.
+        # A bodyless blocking review keeps all eight excerpt slots for its
+        # inline comments, while settlement tracks every comment version.
         review["body"] = None
-        comments = ({
-            "id": 301, "user": review["user"], "body": text, "commit_id": published,
+        comments = tuple({
+            "id": 301 + index, "user": review["user"], "body": text if not index else f"Follow-up {index}.",
+            "commit_id": published,
             "pull_request_review_id": review["id"], "pull_request_url": f"https://api.github.com/repos/{_SLUG}/pulls/31",
-        },)
+        } for index in range(9))
     followup = case.make_order("published-review", review, head=published, comments=comments)
+    if comments:
+        assert [item.provider_id for item in followup.reviews] == list(range(301, 309))
+        assert [item.provider_id for item in followup.feedback] == [102, *range(301, 310)]
     during_observation = ci.endswith("_during_observation")
     case.provider.ci = ci.removesuffix("_during_observation")
     read_checks = case.provider.ci_generation
@@ -2592,7 +2598,7 @@ async def test_parked_ci_yields_to_new_attached_review_at_published_head(review_
     assert case.first_review["body"] in first.spec.session_request.text
     assert case.first_review["body"] not in second.spec.session_request.text
     assert text in second.spec.session_request.text
-    assert followup.reviews[0].version not in second.spec.session_request.text
+    assert followup.feedback[0].version not in second.spec.session_request.text
     assert second.spec.base_ref == published and case.row()["cas"]["expected"] == published
 
 
@@ -2673,10 +2679,10 @@ async def test_attached_review_event_repeats_across_base_changes_share_one_repai
     # A receipt on one PR cannot settle another PR's order.
     assert _admit_review_order(case, replace(late, order_id="different-pr", pr_number=32)) == "queued"
     # Even equal version tokens must not substitute for the provider ID.
-    distinct = replace(late, order_id="different-id", reviews=(replace(late.reviews[0], provider_id=102),))
+    distinct = replace(late, order_id="different-id", feedback=(replace(late.feedback[0], provider_id=102),))
     assert _admit_review_order(case, distinct) == "queued"
-    comment = replace(late.reviews[0], source_type="issue_comment", changes_requested_at=None)
-    assert _admit_review_order(case, replace(late, order_id="different-type", reviews=(comment,))) == "attached"
+    comment = replace(late.feedback[0], source_type="issue_comment", changes_requested_at=None)
+    assert _admit_review_order(case, replace(late, order_id="different-type", feedback=(comment,))) == "attached"
 
 
 @pytest.mark.asyncio
@@ -2753,8 +2759,7 @@ async def test_legacy_attached_orders_load_without_proving_a_review_version(revi
     case = review_case
     with ownership.pr_ledger_transaction(case.home) as state:
         for order in (state["prs"][f"{_SLUG}#31"]["order"], state["deliveries"]["delivery-1"]["order"]):
-            del order["reviews"][0]["version"]
-            del order["reviews"][0]["changes_requested_at"]
+            del order["feedback"]
     repeat = case.make_order("old-repeat", case.first_review)
     assert _admit_review_order(case, repeat, order={**case.row()["order"], "order_id": repeat.order_id}) == "attached"
     assert await case.drain() == "parked_ci"
