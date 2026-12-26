@@ -8,9 +8,11 @@ files (which are writable by participants) are trusted as timing evidence.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -24,6 +26,45 @@ from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_cl
 
 SOCKET_ENV = "WORKLINK_LEASE_SOCKET"
 AUTH_ENV = "WORKLINK_LEASE_AUTH"
+
+
+async def credit_status(environment: Mapping[str, str]) -> dict:
+    """Read a session credit snapshot without joining the lease queue."""
+    if SOCKET_ENV not in environment:
+        return {"lease_extension_status": "unavailable", "lease_extension_s": 0,
+                "queue_notice": "No controller lease credit is available for this session."}
+    try:
+        async with asyncio.timeout(1):
+            reader, writer = await asyncio.open_unix_connection(environment[SOCKET_ENV], limit=1024)
+            try:
+                request = {"auth": environment[AUTH_ENV], "op": "credit"}
+                writer.write(json.dumps(request).encode() + b"\n")
+                await writer.drain()
+                waited, credited, cap = json.loads(await reader.readline())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        if any(type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0
+               for seconds in (waited, credited, cap)) or credited > min(waited, cap):
+            raise ValueError("invalid lease credit snapshot")
+    except (KeyError, OSError, TypeError, ValueError, OverflowError, TimeoutError):
+        return {"lease_extension_status": "unavailable",
+                "queue_notice": "The controller refused or could not report lease credit; "
+                                "do not assume this queue time extends the builder window."}
+
+    capped = credited == cap
+    notice = (
+        f"The builder window has been extended by {credited:.1f}s of {waited:.1f}s "
+        "in the controller's heavy-lease queue across this session."
+    )
+    if capped:
+        notice += f" The extension is capped at {cap:.1f}s; further queue time is not credited."
+    else:
+        notice += " Only time in the controller's heavy-lease queue is added to the builder window."
+    return {"lease_extension_status": "capped" if capped else "available",
+            "lease_wait_s": round(waited, 3), "lease_extension_s": round(credited, 3),
+            "lease_extension_cap_s": cap, "queue_notice": notice}
+
 
 if TYPE_CHECKING:
     from .compute import WorkSpec, ComputeResult
@@ -109,9 +150,15 @@ class LeaseRelay:
         self.tasks.add(task)
         try:
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            if (not isinstance(request, dict) or request.keys() - {"auth", "tier", "exclusive_class"}
-                    or not isinstance(request.get("auth"), str)
-                    or not hmac.compare_digest(request["auth"], self.token)
+            if (not isinstance(request, dict) or not isinstance(request.get("auth"), str)
+                    or not hmac.compare_digest(request["auth"], self.token)):
+                return
+            if request.keys() == {"auth", "op"} and request["op"] == "credit":
+                waited = self.wait_s
+                writer.write(json.dumps([waited, min(waited, self.cap), self.cap]).encode() + b"\n")
+                await writer.drain()
+                return
+            if (request.keys() - {"auth", "tier", "exclusive_class"}
                     or not isinstance(request.get("tier"), str)
                     or request["tier"] not in {"medium", "large"}):
                 return

@@ -80,6 +80,9 @@ def capture(binary: Path, factory: Path, scratch: Path) -> None:
     })
 
     config = daemon_configuration({}, resolve_daemon_credentials({})).config
+    # This historical capture verifies the published packages, including a
+    # strict policy for their package names; local Worklink hooks have their own tests.
+    config["plugins"] = [entry for entry in config["plugins"] if not entry["package"].startswith("file:")]
     production = registration(probe, binary, config)
     policy = [{"action": "plugin.use", "resource": resource, "effect": effect}
               for resource, effect in [

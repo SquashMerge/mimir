@@ -19,7 +19,7 @@ import uuid
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
 from .factory_ownership import FactorySandboxOwnershipError
-from .jobs import JobServiceReadyTimeout
+from .jobs import MAX_WAIT_S, SHELL_WAIT_MARGIN_S, JobServiceReadyTimeout
 from .lease_wait import SOCKET_ENV
 from .order_timing import render_session_deadline
 from .session_diagnostics import DIAGNOSTIC_OPERATIONS, SessionOperationError
@@ -468,6 +468,13 @@ class SessionController:
                         note += (
                             " This is the daemon ceiling. Plan around the base builder budget; "
                             "the controller only credits time actually spent waiting for a heavy-job lease."
+                        )
+                    if "HOME" in environment:
+                        shell_timeout_ms = int((MAX_WAIT_S + SHELL_WAIT_MARGIN_S) * 1000)
+                        note += (
+                            f"\nFor `worklink-job wait <id>`, use a foreground shell call with "
+                            f"the shell tool's `timeout` set to {shell_timeout_ms} milliseconds "
+                            "(not a command-line argument)."
                         )
                     text = f"{note}\n\n{text}"
                 admitted = await controller._bounded(client.prompt(sid, text, resume=True))
