@@ -7409,6 +7409,48 @@ async def test_repo_test_freezes_snapshot_before_queue_returns(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_repo_test_cancelling_queue_publication_does_not_run_job(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mimir import repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="cancel-publication"))
+    runner = AsyncMock(side_effect=AssertionError("test execution started before queue publication"))
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+
+    publishing = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def publish(*_args):
+        loop.call_soon_threadsafe(publishing.set)
+        assert release.wait(timeout=10)
+
+    monkeypatch.setattr(repository, "_publish_attested_lease_result", publish)
+    call = asyncio.create_task(repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=5)
+        [job] = registry.jobs.values()
+        assert job.record["status"] == "queued"
+        runner.assert_not_awaited()
+    finally:
+        call.cancel()
+        release.set()
+        await asyncio.gather(call, return_exceptions=True)
+        await asyncio.gather(*(job.task for job in registry.jobs.values()))
+    assert call.cancelled()
+    assert job.record["status"] == "cancelled"
+    runner.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_repo_test_background_failure_detail_reaches_event_and_record(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from mimir import repo_test_jobs

@@ -11135,7 +11135,8 @@ def _reusable_repo_test_legs(
 
 async def _queue_repo_test(
     registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
-    selectors: tuple[str, ...], suite: str | None,
+    selectors: tuple[str, ...], suite: str | None, *,
+    publication_complete: asyncio.Future[bool] | None = None,
 ) -> dict[str, Any]:
     # Freeze under checkout authority, but release its root flock before any
     # heavy-lease wait: another turn's synchronous acquisition could deadlock
@@ -11178,12 +11179,15 @@ async def _queue_repo_test(
                 "test_snapshot_unavailable", "project test snapshot is unavailable",
                 execution_started=False, fixed_message=True, detail=detail,
             ) from exc
-        return await _queue_repo_test_locked(registry, runtime, state, selectors, suite)
+        return await _queue_repo_test_locked(
+            registry, runtime, state, selectors, suite, publication_complete=publication_complete,
+        )
 
 
 async def _queue_repo_test_locked(
     registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
-    selectors: tuple[str, ...], suite: str | None,
+    selectors: tuple[str, ...], suite: str | None, *,
+    publication_complete: asyncio.Future[bool] | None = None,
 ) -> dict[str, Any]:
     from mimir._context import get_current_turn, is_same_turn_auth_carrier
     from .forge import _client, _live_pr_head, _pinned_review_result_refusal
@@ -11268,6 +11272,11 @@ async def _queue_repo_test_locked(
             if worker is not None:
                 updates["workers"] = [*job.record["workers"], worker]
             registry.save(job, **updates)
+
+        # The queue receipt is still being attested. A cancelled caller must
+        # not start this job, and cancelling the job must not cancel the check.
+        if publication_complete is not None and not await asyncio.shield(publication_complete):
+            raise asyncio.CancelledError
 
         # Use the frozen scoped carrier, not whatever channel is currently active.
         # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
@@ -11566,15 +11575,25 @@ async def repo_test(
         registry = get_registry()
         if registry is None:
             raise ToolPolicyRefusal("project test rejected: background job registry unavailable")
+        # Pinned reviews already attest before enqueueing. Writable PRs
+        # attest the queue receipt after reservation but before the job runs.
+        publication_complete = (
+            None if state.action_scope.pinned_review else asyncio.get_running_loop().create_future()
+        )
         try:
-            queued = await _queue_repo_test(registry, runtime, state, selectors, suite)
-        except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
-            raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
-        # Pinned admission already attested before enqueueing; a later refusal
-        # cannot undo a job reservation. Legacy runs keep their result label.
-        if not state.action_scope.pinned_review:
-            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
-        return queued
+            try:
+                queued = await _queue_repo_test(
+                    registry, runtime, state, selectors, suite, publication_complete=publication_complete,
+                )
+            except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
+                raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
+            if publication_complete is not None:
+                await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
+                publication_complete.set_result(True)
+            return queued
+        finally:
+            if publication_complete is not None and not publication_complete.done():
+                publication_complete.set_result(False)
     lease = getattr(state, "checkout_lease", None)
     if not isinstance(lease, PRCheckoutLease) or not await _check_review_checkout(
         state.action_scope, lambda: lease.is_active,
