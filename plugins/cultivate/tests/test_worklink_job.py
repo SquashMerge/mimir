@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 from mimir.heavy_run import helper_path
-from mimir_cultivate.worklink import jobs, lease_wait
+from mimir_cultivate.worklink import job_listener, jobs, lease_wait
 from mimir_cultivate.worklink.backends.base import SessionRequest
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
@@ -360,6 +360,38 @@ def service_clock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
     return trigger
+
+
+@pytest.fixture
+def long_waits_entered(tmp_path, monkeypatch):
+    """Record actual long requests reaching the installed lifetime host."""
+    observed = tmp_path / "long-waits"
+    spawn = asyncio.create_subprocess_exec
+    entrypoint = "from mimir_cultivate.worklink.jobs import service_main; service_main()"
+    instrumented = textwrap.dedent(f"""
+        from mimir_cultivate.worklink.jobs import JobService, service_main
+
+        dispatch = JobService.dispatch
+        async def observe(self, request):
+            if request.get("op") == "wait" and request.get("timeout", 0) >= 600:
+                with open({str(observed)!r}, "a") as log:
+                    log.write(request["id"] + "\\n")
+            return await dispatch(self, request)
+        JobService.dispatch = observe
+        service_main()
+    """)
+
+    async def start(*argv, **kwargs):
+        if argv == (sys.executable, "-I", "-c", entrypoint):
+            argv = (*argv[:3], instrumented)
+        return await spawn(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+
+    async def wait_for_calls(identifier, count):
+        await until(lambda: observed.exists() and observed.read_text().splitlines().count(identifier) >= count)
+
+    return wait_for_calls
 
 
 async def start_job(reference, tmp_path, code="print('complete')", **extra):
@@ -982,17 +1014,166 @@ async def test_worklink_job_cancel_queued_never_executes(service, tmp_path, leas
         await relay.close()
 
 
+async def test_worklink_job_30_minutes_queued_needs_at_most_three_waits(tmp_path, monkeypatch):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    job = jobs.Job("known", [], tmp_path, "medium", queued_at=0)
+    service.jobs[job.identifier] = job
+    elapsed = 0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        return asyncio.timeout(0)  # Expire the real wait without wall-clock delay.
+
+    monkeypatch.setattr(jobs, "asyncio", SimpleNamespace(timeout=advance))
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    # Use the normal requested duration from a shell that can sustain the long wait.
+    request = {"auth": "own", "op": "wait", "id": "known", "timeout": jobs.shell_wait_limit("625000")}
+    for _ in range(3):
+        result = await service.dispatch(request)
+        assert result["state"] == "queued"
+        assert result["queue_wait_s"] == elapsed
+        if elapsed >= 30 * 60:
+            break
+    assert elapsed >= 30 * 60, "30 minutes of queueing required more than three waits"
+
+
+async def test_worklink_job_60_second_cap_mutation_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "bounded_timeout", mutant(
+        jobs.bounded_timeout, "float(min(value, MAX_WAIT_S))", "float(min(value, 60))"))
+    with pytest.raises(AssertionError, match="more than three waits"):
+        await test_worklink_job_30_minutes_queued_needs_at_most_three_waits(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("shell_timeout_ms, expected", [(None, 60), ("120000", 60), ("40000", 15)])
+def test_worklink_job_cli_honors_short_backend_limit(monkeypatch, shell_timeout_ms, expected):
+    if shell_timeout_ms is None:
+        monkeypatch.delenv(jobs.SHELL_TIMEOUT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(jobs.SHELL_TIMEOUT_ENV, shell_timeout_ms)
+    monkeypatch.setenv(jobs.SOCKET_ENV, "socket")
+    monkeypatch.setenv(jobs.AUTH_ENV, "owner")
+    rpc = AsyncMock(return_value={"state": "queued"})
+    monkeypatch.setattr(jobs, "rpc", rpc)
+    for args in ([], ["--timeout", "99999"]):
+        monkeypatch.setattr(sys, "argv", ["worklink-job", "wait", "owned", *args])
+        assert jobs.main() == 0
+        assert rpc.await_args.kwargs["timeout"] == expected, "wait ignored the backend's actual shell limit"
+
+
+def test_worklink_job_ignoring_backend_limit_mutation_killed(monkeypatch):
+    monkeypatch.setattr(jobs, "shell_wait_limit", mutant(
+        jobs.shell_wait_limit, "return MAX_WAIT_S if available >= MAX_WAIT_S else min(SHORT_WAIT_S, available)",
+        "return MAX_WAIT_S"))
+    with pytest.raises(AssertionError, match="ignored the backend"):
+        test_worklink_job_cli_honors_short_backend_limit(monkeypatch, "120000", 60)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+async def test_worklink_job_long_wait_wakes_for_start_refusal_and_exit_status(
+    service, tmp_path, long_waits_entered, admitted,
+):
+    # Hold the lease reply until a long request has reached the host, so this
+    # cannot pass by starting a wait after the job has already changed state.
+    release_lease = asyncio.Event()
+    relay = LeaseRelay({})
+
+    async def hold(tier, exclusive_class, writer, disconnected):
+        await release_lease.wait()
+        writer.write(b"acquired\n" if admitted else b"refused\n")
+        await writer.drain()
+        await disconnected
+
+    relay._hold = hold
+    await relay.start()
+    release_command = tmp_path / "finish"
+    waiting = None
+    try:
+        _, reference, _ = await service(environment=relay.env)
+        job = await start_job(reference, tmp_path, "import time; from pathlib import Path\n"
+                              f"while not Path({str(release_command)!r}).exists(): time.sleep(0.01)\n"
+                              "raise SystemExit(17)")
+        identifier = job["id"]
+        waiting = asyncio.create_task(jobs.rpc(reference, "wait", id=identifier, timeout=600))
+        await long_waits_entered(identifier, 1)
+        assert not waiting.done()
+        release_lease.set()
+        result = await asyncio.wait_for(waiting, 8)
+        if not admitted:
+            assert result["state"] == "done" and result["exit_code"] == 1
+            assert "refused" in result["queue_notice"]
+            return
+        assert result["state"] == "running" and result["exit_code"] is None, result
+        waiting = asyncio.create_task(jobs.rpc(reference, "wait", id=identifier, timeout=600))
+        await long_waits_entered(identifier, 2)
+        assert not waiting.done()
+        release_command.touch()
+        result = await asyncio.wait_for(waiting, 8)
+        assert result["state"] == "done" and result["exit_code"] == 17
+    finally:
+        release_lease.set()
+        release_command.touch()
+        if waiting is not None:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await relay.close()
+
+
+@pytest.mark.parametrize("waited,capped,extension", [(80, False, 80), (130, True, 120)])
+async def test_worklink_job_queue_result_reports_controller_credit(
+    service, tmp_path, lease_env, builder_clock, waited, capped, extension,
+):
+    relay = LeaseRelay({**lease_env, "MIMIR_HEAVY_LOCK_TIMEOUT": "120"})
+    await relay.start()
+    occupying = await holder(lease_env)
+    try:
+        _, reference, _ = await service(environment={**lease_env, **relay.env})
+        job = await start_job(reference, tmp_path)
+        await until(lambda: relay.queued_since is not None)
+        builder_clock.now = waited
+        result = await jobs.rpc(reference, "wait", id=job["id"], timeout=0)
+        assert result["state"] == "queued"
+        assert result["queue_wait_s"] > 0
+        assert result["lease_wait_s"] == waited and result["lease_extension_s"] == extension
+        assert result["lease_extension_status"] == ("capped" if capped else "available")
+        assert f"builder window has been extended by {extension:.1f}s" in result["queue_notice"]
+        assert ("capped at 120.0s" in result["queue_notice"]) is capped
+    finally:
+        await relay.close()
+        occupying.stdin.close()
+        await occupying.wait()
+
+
+async def test_worklink_job_queue_credit_auth_and_mutation(monkeypatch):
+    async def assert_refused():
+        relay = LeaseRelay({})
+        relay.total = 100
+        await relay.start()
+        try:
+            assert (await lease_wait.credit_status(relay.env))["lease_extension_s"] == 100
+            result = await lease_wait.credit_status({**relay.env, lease_wait.AUTH_ENV: "foreign"})
+            assert result["lease_extension_status"] == "unavailable", "foreign session read lease credit"
+            assert "refused" in result["queue_notice"]
+        finally:
+            await relay.close()
+
+    await assert_refused()
+    monkeypatch.setattr(LeaseRelay, "_accept", mutant(
+        LeaseRelay._accept, 'or not hmac.compare_digest(request["auth"], self.token)', "or False"))
+    with pytest.raises(AssertionError, match="foreign session read lease credit"):
+        await assert_refused()
+
+
 async def test_worklink_job_wait_never_exceeds_server_bound(tmp_path, monkeypatch):
     # Exercise the wait branch directly: changing bounded_timeout's cap makes
     # this wait exceed the loose outer hang guard, not just a numeric assertion.
-    monkeypatch.setattr(jobs, "MAX_WAIT_S", 0.03)
+    monkeypatch.setattr(job_listener, "MAX_WAIT_S", 0.03)
     service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
     job = jobs.Job("known", [], tmp_path, "medium", state="running")
     service.jobs[job.identifier] = job
     result = await asyncio.wait_for(service.dispatch(
         {"auth": "own", "op": "wait", "id": "known", "timeout": 999999}), 0.5)
     assert result["state"] == "running" and not job.done.is_set()
-    assert jobs.MAX_WAIT_S < 1200
     for invalid in (-1, float("inf"), float("nan"), "1", True):
         with pytest.raises(ValueError):
             await service.dispatch({"auth": "own", "op": "wait", "id": "known", "timeout": invalid})
@@ -1253,7 +1434,7 @@ def test_worklink_job_log_bound_mutations_killed(tmp_path, monkeypatch, target, 
 async def test_worklink_job_wait_bound_mutation_killed(tmp_path, monkeypatch):
     await test_worklink_job_wait_never_exceeds_server_bound(tmp_path, monkeypatch)
     monkeypatch.setattr(jobs, "bounded_timeout", mutant(
-        jobs.bounded_timeout, "min(float(value), MAX_WAIT_S)", "float(value)"))
+        jobs.bounded_timeout, "float(min(value, MAX_WAIT_S))", "float(value)"))
     with pytest.raises(TimeoutError):
         await test_worklink_job_wait_never_exceeds_server_bound(tmp_path, monkeypatch)
 
@@ -1505,7 +1686,7 @@ async def test_worklink_job_uses_session_rustup_and_cargo_home(tmp_path, monkeyp
 
 
 @pytest.fixture
-async def watchdog_controller(tmp_path, monkeypatch):
+async def watchdog_controller(tmp_path, monkeypatch, scheduler_key):
     from mimir_cultivate.worklink import daemon_sessions
 
     home = tmp_path / "private"
@@ -1513,6 +1694,7 @@ async def watchdog_controller(tmp_path, monkeypatch):
     # Whole seconds make the millisecond-boundary assertions deterministic.
     clock = [int(time.time())]
     monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: scheduler_key)
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await SessionController.create(
             client, tmp_path / "controller.json",
@@ -1525,6 +1707,58 @@ async def watchdog_controller(tmp_path, monkeypatch):
             yield controller, daemon, clock
         finally:
             await jobs.session_jobs(controller.path, controller.record.opencode_session_id, close=True)
+
+
+async def test_worklink_job_long_wait_survives_idle_checks_and_is_reaped_at_session_close(
+    long_waits_entered, watchdog_controller, tmp_path, scheduler_key,
+):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    sid = controller.record.opencode_session_id
+    reference = jobs._job_reference(controller.path, sid)
+    listener = (await jobs._rpc({**reference, "socket": reference["host_socket"]}, "recover"))["listener"][0]
+    environment = daemon.sessions[sid].environment
+    prompt = next(body["text"] for method, path, _, body in daemon.requests
+                  if method == "POST" and path.endswith("/prompt"))
+    assert "foreground shell call" in prompt and "`timeout` set to 625000 milliseconds" in prompt
+    slot = jobs.LocalJobSlot(scheduler_key, "large")
+    process = None
+    marker = tmp_path / "queued-job-ran"
+    try:
+        assert slot.poll()
+        job = await start_job(reference, tmp_path, f"from pathlib import Path; Path({str(marker)!r}).touch()")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs", "wait", job["id"],
+            cwd=tmp_path, env={**os.environ, **environment, jobs.SHELL_TIMEOUT_ENV: "625000"},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await long_waits_entered(job["id"], 1)
+        identity = _process(process.pid)
+        assert identity is not None
+        daemon.finish(sid)
+        messages = list(daemon.sessions[sid].messages)
+        for _ in range(2):
+            clock[0] += max(SESSION_ADMISSION_GRACE_MS, IDLE_WINDOW_MS) // 1000 + 1
+            outcome = await controller.observe()
+            assert outcome.execution_state == "started" and outcome.error is None
+            assert not outcome.output_overflow and controller.record.job_down_since_ms == 0
+            assert process.returncode is None
+        assert daemon.sessions[sid].messages == messages
+        assert await controller.cancel(timeout_s=5), controller.record.cleanup_error
+        await asyncio.wait_for(process.communicate(), 8)
+        assert not _alive([process.pid, identity[1]])
+        assert not _alive([reference["pid"], reference["ticks"]])
+        assert not _alive(listener)
+        assert not marker.exists()
+        jobs.require_jobs_closed(controller.path, sid)
+    finally:
+        if process is not None and process.returncode is None:
+            process.kill()
+            await process.communicate()
+        await jobs.session_jobs(controller.path, sid, close=True)
+        slot.close()
 
 
 async def test_worklink_job_watchdog_does_not_arm_on_healthy_service(watchdog_controller):

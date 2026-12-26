@@ -13,6 +13,7 @@ import unicodedata
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -23,6 +24,7 @@ from mimir.worklink_daemon_activation import DAEMON_PATH
 DAEMON_ROOT = "/var/lib/mimir-worklink/daemon"
 CONFIG_PATH = f"{DAEMON_ROOT}/config/opencode/opencode.json"
 DAEMON_URL = "http://127.0.0.1:4096"
+JOB_WAIT_SHELL_PLUGIN = Path(__file__).with_name("job_wait_shell").as_uri()
 TelemetryState = Literal["off", "metrics_only", "content_on", "disabled_sensitive_otlp"]
 
 
@@ -281,8 +283,6 @@ def deployment_model(environ: Mapping[str, object]) -> dict[str, str] | None:
     resolves the same model before it can create a session, so no factory
     specialist can run without it.
     """
-    from pathlib import Path
-
     from mimir.config import model_spec_at_call_time
     from ..opencode import OpenCodeConfigError, resolve_daemon_model
 
@@ -301,7 +301,7 @@ def daemon_configuration(
     *, model: Mapping[str, str] | None = None,
     factory_profiles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> DaemonConfiguration:
-    """Generate the two pinned plugin entries, with no OTLP carriers in output.
+    """Generate the installed and pinned plugin entries, with no OTLP carriers in output.
 
     ``model`` (from ``deployment_model``) becomes the feature-factory adapter's
     ``profile`` model (each agent keeps its declared effort unless overridden by
@@ -339,6 +339,7 @@ def daemon_configuration(
     factory: dict[str, object] = {"package": "opencode2-feature-factory@0.15.1"}
     config: dict[str, object] = {"plugins": [
         factory, {"package": "@devtheops/opencode-plugin-otel@2.1.0", "options": options},
+        {"package": JOB_WAIT_SHELL_PLUGIN},
     ]}
     if model is not None:
         provider, name, variant = model.get("providerID"), model.get("id"), model.get("variant")
