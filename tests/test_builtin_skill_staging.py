@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.backends.protocol import LsResult
 
+from mimir import read_policy, readonly_backend
+from mimir.readonly_backend import WriteGuardBackend
 from mimir.skill_defs import installed_skill_names, is_builtin_skill_staging
 from mimir.skill_visibility import SeedFilteredSkillsMiddleware, _StagingFilteredSkillBackend
 
@@ -148,6 +153,53 @@ async def test_builtin_staging_never_parsed_by_deepagents(skill_home, caplog, vi
     assert middleware.before_agent(checkpoint, None, None)["skills_metadata"] == loaded
     assert (await middleware.abefore_agent(checkpoint, None, None))["skills_metadata"] == loaded
     assert middleware.before_agent({"skills_metadata": loaded}, None, None) is None
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, monkeypatch, caplog, use_async):
+    source = skill_home / ".mimir_builtin_skills"
+    slow = source / "unfinished"
+    slow.mkdir()
+    (slow / "SKILL.md").write_text("---\nname: unfinished\ndescription: unfinished\n---\n")
+    backend = WriteGuardBackend(skill_home, writable_dirs=["state"])
+    backend._fs._ls_timeout_seconds = 2
+    middleware = SeedFilteredSkillsMiddleware(
+        backend=backend, sources=[str(source)], home=skill_home, policy=None,
+    )
+    clock = SimpleNamespace(now=100.0)
+    real_scandir = os.scandir
+    real_check = read_policy.protected_read_result_reason
+    checked = []
+
+    @contextmanager
+    def scandir(path):
+        with real_scandir(path) as entries:
+            if Path(path) == source:
+                yield iter(sorted(entries, key=lambda entry: (entry.name == "unfinished", entry.name)))
+            else:
+                yield entries
+
+    def check(path, **kwargs):
+        checked.append(path)
+        if path == slow:
+            clock.now = 102.0
+        return real_check(path, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+
+    if use_async:
+        update = await middleware.abefore_agent({}, None, None)
+    else:
+        update = middleware.before_agent({}, None, None)
+
+    assert {source / "demo", source / "stale.tmp", slow} <= set(checked)
+    assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == [
+        ("demo", "BUILTIN"),
+    ]
+    assert f"Skill catalog at {source} is incomplete" in caplog.text
 
 
 @pytest.mark.parametrize("structured", [False, True])
