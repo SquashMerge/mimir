@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import subprocess
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +26,25 @@ log = logging.getLogger(__name__)
 # Default for the Self-state line — operator-tunable later if 3 paths
 # proves too noisy or too sparse.
 DEFAULT_TOP_N = 3
+
+_TIMEOUT_WARNING_INTERVAL_SECONDS = 300
+_next_timeout_warning_at = float("-inf")
+_timeout_warning_lock = Lock()
+
+
+def _warn_status_timeout(exc: subprocess.TimeoutExpired) -> None:
+    global _next_timeout_warning_at
+    # Concurrent timeouts share the cooldown without waiting on one another.
+    if not _timeout_warning_lock.acquire(blocking=False):
+        return
+    try:
+        now = monotonic()
+        if now < _next_timeout_warning_at:
+            return
+        _next_timeout_warning_at = now + _TIMEOUT_WARNING_INTERVAL_SECONDS
+    finally:
+        _timeout_warning_lock.release()
+    log.warning("git_status_summary: %s", exc)
 
 
 def _porcelain_path(line: str) -> str:
@@ -55,13 +76,11 @@ def git_status_summary(
       ``"…+N"`` suffix appended if more were truncated. The truncation
       sentinel is a STRING entry in the list; the count remains the
       true count, not the rendered length.
-    - Synchronous because it's called from the prompt-render path,
-      which is itself synchronous in mimir today; ``subprocess.run``
-      blocks the caller for ~5-10ms.
+    - Runs synchronously with a timeout for the synchronous prompt-render path.
 
     Returns ``(0, [])`` on any failure (missing .git, git not on PATH,
-    timeout). Failures are debug-logged but never surfaced — this is a
-    UI hint, not a load-bearing health probe.
+    timeout). Timeouts produce a rate-limited warning; other failures
+    are debug-logged. None of these failures surface in the prompt.
     """
     git_dir = home / ".git"
     if not git_dir.exists():
@@ -75,16 +94,21 @@ def git_status_summary(
         # its individual files. Without it, ``memory/`` with 12 new
         # files reads as a single ``?? memory/`` entry — which would
         # under-report the actual count for the Self-state line.
+        # Skip the optional index refresh write, which can leave an
+        # index.lock behind if the timeout kills Git during the scan.
         result = subprocess.run(
             [
-                "git", "-C", str(home),
+                "git", "--no-optional-locks", "-C", str(home),
                 "status", "--porcelain", "--untracked-files=all",
             ],
             capture_output=True,
             text=True,
             timeout=5,
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+    except subprocess.TimeoutExpired as exc:
+        _warn_status_timeout(exc)
+        return (0, [])
+    except OSError as exc:
         log.debug("git_status_summary failed: %s", exc)
         return (0, [])
 
