@@ -135,9 +135,11 @@ def test_safe_shell_operands_execute(command, tmp_path):
     assert "exit=0" in shell_exec.invoke({"command": command, "cwd": str(tmp_path)})
 
 
-def test_shell_exec_allows_long_literal_with_configured_secret(tmp_path, monkeypatch):
+@pytest.mark.parametrize("secret_exists", [False, True])
+def test_shell_exec_allows_long_literal_with_configured_secret(tmp_path, monkeypatch, secret_exists):
     secret = tmp_path / "operator.json"
-    secret.write_text("operator fixture", encoding="utf-8")
+    if secret_exists:
+        secret.write_text("operator fixture", encoding="utf-8")
     monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
     literal = "x" * 300
 

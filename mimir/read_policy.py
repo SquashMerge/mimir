@@ -259,11 +259,23 @@ def _operator_secret_paths() -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def _secret_entry_is_missing(path: Path) -> bool:
+    # Path.exists() can suppress lookup errors other than ENOENT. Only known
+    # absence is a reason to compare parent directories instead of live inodes.
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _same_secret_target(path: Path, secret: Path) -> bool:
-    while path != secret:
+    while True:
         try:
             return path.samefile(secret)
         except FileNotFoundError:
+            if path == secret:
+                return True
             # A live alias would have resolved above. For two absent names,
             # reserve plausible case/normalization aliases in the same parent
             # without creating anything in an operator's secret directory.
@@ -271,12 +283,11 @@ def _same_secret_target(path: Path, secret: Path) -> bool:
                 not path.name
                 or unicodedata.normalize("NFC", path.name.casefold())
                 != unicodedata.normalize("NFC", secret.name.casefold())
-                or path.exists()
-                or secret.exists()
+                or not _secret_entry_is_missing(path)
+                or not _secret_entry_is_missing(secret)
             ):
                 return False
             path, secret = path.parent, secret.parent
-    return True
 
 
 def is_operator_secret_read_path(path: Path) -> bool:
@@ -378,7 +389,9 @@ def _is_generally_protected_read_path(path: Path) -> bool:
             and (resolved == turn_scratch or resolved.is_relative_to(turn_scratch))
         ):
             try:
-                return _relative_to_same_target(resolved, memory.resolve()) is None
+                # Recognize another spelling of memory/, without making a
+                # distinct HOME directory generally readable through a symlink.
+                return _relative_to_same_target(resolved, memory, lexical_route=True) is None
             except (OSError, RuntimeError):
                 return True
     return False
@@ -562,7 +575,7 @@ def protected_read_denial_reason(path: Path) -> str | None:
 
 
 def is_current_service_protected_read_path(path: Path) -> bool:
-    """Apply the stricter trigger-service protected names during tool execution."""
+    """Apply stricter protected names within service roots and all turns' memory."""
     from ._context import get_current_turn
 
     turn = get_current_turn()
@@ -591,7 +604,9 @@ def is_current_service_protected_read_path(path: Path) -> bool:
         except (OSError, RuntimeError, ValueError):
             continue
     try:
-        resolved = path.resolve(strict=True)
+        # A missing leaf can still be reached through a symlink to a protected
+        # directory. Keep the same policy decision before and after creation.
+        resolved = path.resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         return False
     for root in roots:
