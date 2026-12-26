@@ -1356,8 +1356,7 @@ _CHANNEL_LIST_KINDS = frozenset({"public", "private", "dm", "guild-meta"})
 
 @tool
 async def list_channels(platform: Optional[str] = None, include_names: bool = False) -> str:
-    """List the channels you know about — use this to find where to send,
-    especially to DM a person by canonical identity. Read-only; results are internal.
+    """List known channels and per-person DM routing IDs. Read-only; results are internal.
 
     The default listing is trusted routing metadata, but it can restrict later
     sends and published writes in this turn. In a clean, verified interactive
@@ -1387,7 +1386,7 @@ async def list_channels(platform: Optional[str] = None, include_names: bool = Fa
         (e.g. ``discord-`` / ``dm-slack-``). A ``channel_id`` must carry one of
         these or ``send_message`` raises UnknownChannelError.
 
-    To DM a person, send to their ``dms[].channel_id`` (a prefix-qualified id
+    For an allowed DM, send to the person's ``dms[].channel_id`` (a prefix-qualified id
     like ``dm-slack-D…``) — never their user id.
     """
     resolver = _STATE["identity_resolver"]
