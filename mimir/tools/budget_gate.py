@@ -65,7 +65,7 @@ from langgraph.types import Command
 import yaml
 
 from ..env import env_bool
-from ..event_logger import emit_event_background as _emit_event_sync
+from ..event_logger import emit_event_background
 from ..github_checks import github_trust_unanswered
 from ..models import AuthContext, InformationFlowLabels, InformationFlowState
 from ..plugins.core import policy_membership, scoped_policy_call, selected_policy_registry
@@ -96,8 +96,10 @@ from ..access_control import (
     ingested_fetch_urls,
     normalize_sink_destination,
     parse_service_shell_argv_with_diagnostics,
+    pr_trust_worker_loop,
     record_external_ingested_urls,
     resolve_repository_review_state,
+    run_pr_trust_check,
     slack_admin_author_releases,
     slack_external_sink,
     ServicePrincipal,
@@ -133,7 +135,7 @@ from .prohibited_action_guard import check_prohibited_bash, is_bash_tool
 
 log = logging.getLogger(__name__)
 
-_budget_nudge_lock = Lock()
+_tool_budget_lock = Lock()
 
 _pr_acquisition_lock: ContextVar[tuple[Path, int] | None] = ContextVar(
     "pr_checkout_host_acquisition_lock", default=None,
@@ -241,6 +243,34 @@ def _plugin_tool(tool_name: str, policy: Any) -> Any:
     selected = policy if policy is not None else selected_policy_registry()
     registered = selected.tools.get(tool_name)
     return registered if registered is not None and registered.owner != "core" else None
+
+
+def _may_check_pr_trust(request: ToolCallRequest, policy: Any) -> bool:
+    registered = _plugin_tool(_tool_name_from_request(request), policy)
+    if registered is not None and registered.resource_scope == "repo_pr":
+        return True
+    # Generic file and shell operations can also resolve a live review lease.
+    for context in (
+        _auth_context_from_request(request),
+        getattr(_get_current_turn_context(), "auth_context", None),
+    ):
+        if getattr(getattr(context, "repo_pr_action_scope", None), "pinned_review", False):
+            return True
+        states = [getattr(context, "repo_review_state", None)]
+        for name in ("repo_pr_scope_registry", "server_discovered_pr_states"):
+            states.extend(getattr(getattr(context, name, None), "review_states", ()))
+        if any(getattr(getattr(state, "action_scope", None), "pinned_review", False)
+               for state in states):
+            return True
+    return False
+
+
+def _emit_event_sync(kind: str, **fields: Any) -> None:
+    loop = pr_trust_worker_loop()
+    if loop is None:
+        emit_event_background(kind, **fields)
+    else:
+        loop.call_soon_threadsafe(lambda: emit_event_background(kind, **fields))
 
 
 def _descriptor_for_policy(tool_name: str, policy: Any = None) -> Any:
@@ -523,9 +553,22 @@ def _check_and_increment_or_deny(
     if state is None:
         return None
     ctx, budget = state
-    count = getattr(ctx, "tool_call_count", 0) or 0
-    if count >= budget:
-        _mark_budget_denied(ctx, tool_name, count)
+    # PR authorization can prepare calls in parallel workers. Spending a slot
+    # and marking the threshold must still be atomic for this turn.
+    with _tool_budget_lock:
+        count = getattr(ctx, "tool_call_count", 0) or 0
+        denied = count >= budget
+        warn = False
+        if denied:
+            _mark_budget_denied(ctx, tool_name, count)
+        else:
+            count += 1
+            ctx.tool_call_count = count
+            soft = _soft_budget_threshold(budget)
+            warn = count >= soft and not getattr(ctx, "_tool_call_soft_warning_emitted", False)
+            if warn:
+                ctx._tool_call_soft_warning_emitted = True
+    if denied:
         _emit_event_sync(
             "tool_call_budget_denied",
             tool=tool_name,
@@ -548,17 +591,11 @@ def _check_and_increment_or_deny(
             ),
         )
         return _budget_denied_message(tool_name, count, budget)
-    new_count = count + 1
-    ctx.tool_call_count = new_count
-    soft = _soft_budget_threshold(budget)
-    if new_count >= soft and not getattr(
-        ctx, "_tool_call_soft_warning_emitted", False,
-    ):
-        ctx._tool_call_soft_warning_emitted = True
+    if warn:
         _emit_event_sync(
             "tool_call_budget_soft_warning",
             tool=tool_name,
-            count=new_count,
+            count=count,
             budget=budget,
             soft_threshold=soft,
             turn_id=getattr(ctx, "turn_id", None),
@@ -2415,6 +2452,21 @@ def _merge_result_labels(
     """Monotonically taint the exact turn and rebind harness egress."""
     if auth_context is None or added is None:
         return
+    loop = pr_trust_worker_loop()
+    if loop is None:
+        _merge_result_labels_in_turn(auth_context, added, source_tool=source_tool)
+        return
+
+    # IFC's shared carrier is thread-safe, but the turn and emitter mirror its
+    # labels. Keep those writes on the loop so a worker cannot mirror old labels
+    # over a concurrent merge. Wait here, before the next result observation.
+    async def merge() -> None:
+        _merge_result_labels_in_turn(auth_context, added, source_tool=source_tool)
+
+    asyncio.run_coroutine_threadsafe(merge(), loop).result()
+
+
+def _merge_result_labels_in_turn(auth_context: AuthContext, added: Any, *, source_tool: str | None) -> None:
     was_tainted = _live_untrusted_active_ingest(auth_context, auth_context.ifc_labels)
     if isinstance(auth_context.ifc_state, InformationFlowState):
         merged, _receipt = auth_context.ifc_state.merge_with_receipt(
@@ -4210,7 +4262,6 @@ def _finish_tool_exception(
     exc: Exception,
 ) -> ToolMessage | None:
     is_tool_refusal = isinstance(exc, ToolException)
-    _finish_result_captures(capture, keep_policy_refusal=is_tool_refusal)
     if isinstance(exc, ToolPolicyRefusal):
         _record_tool_outcome(
             call.tool_name,
@@ -4665,14 +4716,9 @@ async def _hold_scoped_pr_dispatch_async(call: _PreparedToolCall, stack: ExitSta
             raise
         stack.enter_context(bind_pr_checkout_acquisition(root, fd))
         return
-    acquisition = asyncio.create_task(
-        asyncio.to_thread(_hold_scoped_pr_dispatch, call, stack)
-    )
-    try:
-        await asyncio.shield(acquisition)
-    except asyncio.CancelledError:
-        await acquisition
-        raise
+    # The worker can enter the hold on this stack; it must finish before
+    # cancellation lets the caller close it.
+    await run_pr_trust_check(_hold_scoped_pr_dispatch, call, stack)
 
 
 def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage | None:
@@ -4714,7 +4760,7 @@ class BudgetGateMiddleware(AgentMiddleware):
         # A batch may cross both thresholds, so deliver all due nudges together.
         # Parallel subagents share this turn's flags.
         messages = []
-        with _budget_nudge_lock:
+        with _tool_budget_lock:
             if not getattr(ctx, "_tool_call_warn_75_injected", False):
                 ctx._tool_call_warn_75_injected = True
                 messages.append(HumanMessage(content=(
@@ -4838,6 +4884,7 @@ class BudgetGateMiddleware(AgentMiddleware):
             capture_ended = True
             return _finish_tool_result(call, capture, result, exception_class=exception_class)
         except ToolException as exc:
+            _finish_result_captures(capture, keep_policy_refusal=True)
             refusal = _finish_tool_exception(call, capture, exc)
             if refusal is None:
                 raise RuntimeError(
@@ -4845,6 +4892,7 @@ class BudgetGateMiddleware(AgentMiddleware):
                 ) from exc
             return refusal
         except Exception as exc:
+            _finish_result_captures(capture, keep_policy_refusal=False)
             _finish_tool_exception(call, capture, exc)
             raise
         finally:
@@ -4858,10 +4906,18 @@ class BudgetGateMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        review = _prepare_tool_call_review(request)
+        async def policy_check(check: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+            if _may_check_pr_trust(request, self._policy):
+                return await run_pr_trust_check(check, *args, **kwargs)
+            return check(*args, **kwargs)
+
+        if _tool_name_from_request(request) in {"write_file", "edit_file", "replace_file"}:
+            review = await policy_check(_prepare_tool_call_review, request)
+        else:
+            review = _prepare_tool_call_review(request)
         if isinstance(review, ToolMessage):
             return review
-        review_denial = await asyncio.to_thread(
+        review_denial = await run_pr_trust_check(
             _resolve_standing_review,
             review.tool_name,
             review.auth_context,
@@ -4869,7 +4925,8 @@ class BudgetGateMiddleware(AgentMiddleware):
             **({"policy": self._policy} if self._policy is not None else {}),
         )
         jev_candidates: list[str] = []
-        call = _prepare_tool_call_execution(
+        call = await policy_check(
+            _prepare_tool_call_execution,
             review,
             review_denial,
             include_jev=False,
@@ -4941,10 +4998,10 @@ class BudgetGateMiddleware(AgentMiddleware):
             if result is None:
                 result = _soft_live_execution_refusal(call)
             if result is None:
-                result = _scoped_pr_dispatch_refusal(call)
+                result = await policy_check(_scoped_pr_dispatch_refusal, call)
             if result is None:
                 if _scoped_pr_checkout_call(call):
-                    checkout_token = _consume_scoped_pr_checkout(call)
+                    checkout_token = await run_pr_trust_check(_consume_scoped_pr_checkout, call)
                     if checkout_token is None:
                         return _tool_call_refusal(call, "scoped PR checkout grant already used", arguments=None)
                 await _hold_scoped_pr_dispatch_async(call, lease_stack)
@@ -4962,26 +5019,34 @@ class BudgetGateMiddleware(AgentMiddleware):
                         _capture_retained_result(call, capture, retained_scope, result)
                         _end_tool_execution(capture)
                         capture_ended = True
-                        return _finish_tool_result(call, capture, result, exception_class=exception_class)
+                        return await policy_check(
+                            _finish_tool_result, call, capture, result, exception_class=exception_class,
+                        )
                 if retained_scope is not None:
                     _capture_retained_result(call, capture, retained_scope, result)
-                lease_refusal = _scoped_pr_lease_observation_refusal(call, result)
+                lease_refusal = await policy_check(_scoped_pr_lease_observation_refusal, call, result)
                 if lease_refusal is not None:
                     return lease_refusal
-                if checkout_token is not None and not _observe_scoped_pr_checkout(call, result, checkout_token):
+                if checkout_token is not None and not await run_pr_trust_check(
+                    _observe_scoped_pr_checkout, call, result, checkout_token,
+                ):
                     return _tool_call_refusal(call, "scoped PR checkout lease was not observed", arguments=None)
             _end_tool_execution(capture)
             capture_ended = True
-            return _finish_tool_result(call, capture, result, exception_class=exception_class)
+            return await policy_check(
+                _finish_tool_result, call, capture, result, exception_class=exception_class,
+            )
         except ToolException as exc:
-            refusal = _finish_tool_exception(call, capture, exc)
+            _finish_result_captures(capture, keep_policy_refusal=True)
+            refusal = await policy_check(_finish_tool_exception, call, capture, exc)
             if refusal is None:
                 raise RuntimeError(
                     "ToolException did not produce a refusal result"
                 ) from exc
             return refusal
         except Exception as exc:
-            _finish_tool_exception(call, capture, exc)
+            _finish_result_captures(capture, keep_policy_refusal=False)
+            await policy_check(_finish_tool_exception, call, capture, exc)
             raise
         finally:
             if not capture_ended:

@@ -5656,11 +5656,18 @@ def pr_trust_verdict(
     context: AuthContext, scope: RepoPRActionScope, client: Any, *, wait: bool | None = None,
 ) -> bool | None:
     """Return the PR's trust verdict, or None when it could not be established."""
+    from mimir.access_control import raise_if_pr_check_cancelled
+
+    raise_if_pr_check_cancelled()
     with github_check(context, scope.canonical_repo, scope.pr_number, wait=wait) as check:
         verdict = _read_pr_trust(context, scope, client)
         if verdict is False:  # Such as a handoff that expired meanwhile.
             check.marks.pop(check.key, None)
-        return verdict
+    # A pinned refusal must still reach the lease guard to invalidate its turn
+    # state. A successful verdict must not authorize work after cancellation.
+    if verdict is True or not scope.pinned_review:
+        raise_if_pr_check_cancelled()
+    return verdict
 
 
 def _read_pr_trust(
@@ -6966,11 +6973,11 @@ def _bind_injected_runtime(forge_tool: StructuredTool) -> StructuredTool:
 
     @wraps(sync_function)
     async def off_loop(*args: Any, **kwargs: Any) -> Any:
-        # Explicitly offload both the forge transport and author attestation.
-        # to_thread propagates the exact call's protected-provenance capture.
+        from mimir.access_control import run_pr_trust_check
+
         # Reads of content may wait for GitHub, but only the trust checks inside mark the PR.
         asking = github_check(None, kwargs.get("repository"), kwargs.get("pull_request"), wait=True)
-        return await asyncio.to_thread(asking(sync_function), *args, **kwargs)
+        return await run_pr_trust_check(asking(sync_function), *args, **kwargs)
 
     forge_tool.coroutine = off_loop
     forge_tool.args_schema = create_schema_from_function(

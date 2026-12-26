@@ -5278,7 +5278,7 @@ from typing import Any, Iterator, Protocol, TypeAlias
 import uuid
 from urllib.parse import urlsplit
 
-from mimir.access_control import ToolFlowDirection, authorize_repo_pr_tool
+from mimir.access_control import ToolFlowDirection, authorize_repo_pr_tool, run_pr_trust_check
 from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
 from .policy import RetainedFactoryScope, RepoPRAction, RepoPRActionScope, RepoReviewState
 
@@ -7999,6 +7999,16 @@ CheckoutFactory = Callable[..., ContainedCheckout]
 _CheckoutIOResult = TypeVar("_CheckoutIOResult")
 
 
+async def _check_review_checkout(
+    scope: RepoPRActionScope | RetainedFactoryScope, check: Callable[..., _CheckoutIOResult],
+    /, *args: Any, **kwargs: Any,
+) -> _CheckoutIOResult:
+    """Only a pinned lease's liveness check makes live GitHub requests."""
+    if getattr(scope, "pinned_review", False):
+        return await run_pr_trust_check(check, *args, **kwargs)
+    return check(*args, **kwargs)
+
+
 async def _checkout_io(
     operation: Callable[[], _CheckoutIOResult],
     *,
@@ -9216,13 +9226,13 @@ class RepoProjectTests:
             raise ProjectTestRefusal("heavy_lock_invalid", str(exc), execution_started=False) from None
         git_tools: RepoGitTools | None = None
         try:
-            git_tools = (
-                RepoGitTools(
+            if retained:
+                git_tools = RepoGitTools(
                     retained_scope=scope, runner=retained_factory_git_runner,
                 )
-                if retained else RepoGitTools(self._state)
-            )
-            root = git_tools.validated_checkout_root()
+            else:
+                git_tools = await _check_review_checkout(scope, RepoGitTools, self._state)
+            root = await _check_review_checkout(scope, git_tools.validated_checkout_root)
         except GitRefusal as exc:
             raise ProjectTestRefusal(
                 exc.code,
@@ -9439,9 +9449,13 @@ class RepoProjectTests:
                     "inactive_checkout", "the checkout has no current HEAD",
                     execution_started=True, fixed_message=True,
                 )
-            self._state.record_full_test(prepared.scope.scope_id, head)
+            await _check_review_checkout(
+                prepared.scope, self._state.record_full_test, prepared.scope.scope_id, head,
+            )
         if record_evidence and result.remerge_test_evidence:
-            self._state.record_remerge_test(prepared.scope.scope_id, prepared.tested_head)
+            await _check_review_checkout(
+                prepared.scope, self._state.record_remerge_test, prepared.scope.scope_id, prepared.tested_head,
+            )
         return result
 
     async def close_prepared(
@@ -9941,6 +9955,7 @@ import logging
 import base64
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict
+from functools import wraps
 import os
 import re
 import stat
@@ -9959,6 +9974,13 @@ from .policy import RepoReviewState, RetainedFactoryScope
 
 
 log = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _hold_pr_checkout_lease_async(lease: PRCheckoutLease) -> AsyncIterator[PRCheckoutLease]:
+    with ExitStack() as stack:
+        await run_pr_trust_check(stack.enter_context, hold_pr_checkout_lease(lease))
+        yield lease
 
 
 _GIT_BINDING_REFUSAL_CODES = frozenset({
@@ -10978,14 +11000,14 @@ async def _repo_test_unlocked(
                 result = _retained_result(runtime, retained, result)
                 result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
                 return result
-        state = _state(runtime, repository, pull_request)
+        state = await run_pr_trust_check(_state, runtime, repository, pull_request)
         result = _project_test_payload(
             await RepoProjectTests(state).execute(selectors, suite=suite)
         )
         failure_summary = result.pop("failure_summary", None)
         if result["pytest_summary"] is None:
             result.pop("pytest_summary")
-        _publish_attested_lease_result(runtime, state)
+        await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
             # Compact summaries omit output and most per-leg diagnostics.
@@ -11037,7 +11059,7 @@ async def _repo_test_unlocked(
             isinstance(exc, ProjectTestRefusal) and exc.fixed_message
             and str(exc) in _FIXED_TEST_REFUSALS.get(exc.code, ())
         ):
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         raise _project_test_refusal(
             exc, selectors, pinned_review=state is not None and state.action_scope.pinned_review,
         ) from exc
@@ -11113,7 +11135,8 @@ def _reusable_repo_test_legs(
 
 async def _queue_repo_test(
     registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
-    selectors: tuple[str, ...], suite: str | None,
+    selectors: tuple[str, ...], suite: str | None, *,
+    publication_complete: asyncio.Future[bool] | None = None,
 ) -> dict[str, Any]:
     # Freeze under checkout authority, but release its root flock before any
     # heavy-lease wait: another turn's synchronous acquisition could deadlock
@@ -11141,28 +11164,30 @@ async def _queue_repo_test(
                     execution_started=False, fixed_message=True, detail="lease_expired",
                 )
             return await _queue_repo_test_locked(registry, runtime, state, selectors, suite)
-    stack = ExitStack()
-    try:
-        stack.enter_context(hold_pr_checkout_lease(state.checkout_lease))
-    except (OSError, RuntimeError, ValueError) as exc:
-        detail = ("checkout_missing" if isinstance(exc, FileNotFoundError)
-                  else "lease_expired")
-        await safe_log_event(
-            "repo_test_containment_refused", reason_code="snapshot_unavailable",
-            detail=detail, repository=state.action_scope.canonical_repo,
-            pull_request=state.action_scope.pr_number,
+    with ExitStack() as stack:
+        try:
+            await run_pr_trust_check(stack.enter_context, hold_pr_checkout_lease(state.checkout_lease))
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = ("checkout_missing" if isinstance(exc, FileNotFoundError)
+                      else "lease_expired")
+            await safe_log_event(
+                "repo_test_containment_refused", reason_code="snapshot_unavailable",
+                detail=detail, repository=state.action_scope.canonical_repo,
+                pull_request=state.action_scope.pr_number,
+            )
+            raise ProjectTestRefusal(
+                "test_snapshot_unavailable", "project test snapshot is unavailable",
+                execution_started=False, fixed_message=True, detail=detail,
+            ) from exc
+        return await _queue_repo_test_locked(
+            registry, runtime, state, selectors, suite, publication_complete=publication_complete,
         )
-        raise ProjectTestRefusal(
-            "test_snapshot_unavailable", "project test snapshot is unavailable",
-            execution_started=False, fixed_message=True, detail=detail,
-        ) from exc
-    with stack:
-        return await _queue_repo_test_locked(registry, runtime, state, selectors, suite)
 
 
 async def _queue_repo_test_locked(
     registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
-    selectors: tuple[str, ...], suite: str | None,
+    selectors: tuple[str, ...], suite: str | None, *,
+    publication_complete: asyncio.Future[bool] | None = None,
 ) -> dict[str, Any]:
     from mimir._context import get_current_turn, is_same_turn_auth_carrier
     from .forge import _client, _live_pr_head, _pinned_review_result_refusal
@@ -11182,7 +11207,7 @@ async def _queue_repo_test_locked(
                 raise RepoTestPendingRefusal(pending.job_id)
     checkout_lease = None if retained else state.checkout_lease
     git_tools = (RepoGitTools(retained_scope=scope, runner=retained_factory_git_runner)
-                 if retained else RepoGitTools(state))
+                 if retained else await _check_review_checkout(scope, RepoGitTools, state))
     # Interrupted-operation authority is bound to this turn's nonce. A fresh
     # completion turn cannot resume it, even after every conflict is staged.
     if not retained and git_tools._has_in_progress_merge_or_rebase():
@@ -11193,7 +11218,7 @@ async def _queue_repo_test_locked(
             "For an in-progress rebase, abort it before queuing repo_test.",
             execution_started=False,
         )
-    root = git_tools.validated_checkout_root()
+    root = await _check_review_checkout(scope, git_tools.validated_checkout_root)
     repository = scope.repository if retained else scope.canonical_repo
     pull_request = scope.issue_id if retained else scope.pr_number
     try:
@@ -11218,8 +11243,13 @@ async def _queue_repo_test_locked(
     from mimir.access_control import pr_checkout_lease_attestation
 
     labels = auth.ifc_state.current(auth.ifc_labels)
-    attestation = (None if retained or pinned_review else
-                   pr_checkout_lease_attestation(auth, scope, state.checkout_lease))
+    # Path resolution can check other pinned leases in the same turn, even
+    # when this job's checkout is writable.
+    attestation = None
+    if not retained and not pinned_review:
+        attestation = await run_pr_trust_check(
+            pr_checkout_lease_attestation, auth, scope, state.checkout_lease,
+        )
     principal = auth.canonical_principal
     if auth.is_service and principal:
         principal = f"service:{principal}"
@@ -11242,6 +11272,11 @@ async def _queue_repo_test_locked(
             if worker is not None:
                 updates["workers"] = [*job.record["workers"], worker]
             registry.save(job, **updates)
+
+        # The queue receipt is still being attested. A cancelled caller must
+        # not start this job, and cancelling the job must not cancel the check.
+        if publication_complete is not None and not await asyncio.shield(publication_complete):
+            raise asyncio.CancelledError
 
         # Use the frozen scoped carrier, not whatever channel is currently active.
         # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
@@ -11289,7 +11324,7 @@ async def _queue_repo_test_locked(
             if (metadata is None or (metadata.st_dev, metadata.st_ino) != snapshot_identity
                     or prepared.tested_head != head or head != observed_head):
                 return {"ok": False, "stale": True, "evidence": False, "message": "stale: snapshot unavailable"}
-            reason = await asyncio.to_thread(_pinned_review_result_refusal, auth, scope, _client(scope))
+            reason = await run_pr_trust_check(_pinned_review_result_refusal, auth, scope, _client(scope))
             if reason is not None:
                 return {"ok": False, "stale": True, "evidence": False,
                         "message": f"stale: {reason}"}
@@ -11380,7 +11415,7 @@ async def _queue_repo_test_locked(
                     "test_snapshot_unavailable", "project test snapshot is unavailable",
                     execution_started=False, fixed_message=True, detail="head_moved",
                 )
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         # Preparation yields to IO. Preserve atomic enqueue deduplication without
         # leaking the losing caller's disposable snapshot.
         key = [repository.casefold(), pull_request, head, suite_name, list(selected)]
@@ -11535,26 +11570,38 @@ async def repo_test(
         return await _repo_test_unlocked(
             repository, pull_request, selectors, runtime, suite, include_output,
         )
-    state = _state(runtime, repository, pull_request)
+    state = await run_pr_trust_check(_state, runtime, repository, pull_request)
     if asynchronous:
         registry = get_registry()
         if registry is None:
             raise ToolPolicyRefusal("project test rejected: background job registry unavailable")
+        # Pinned reviews already attest before enqueueing. Writable PRs
+        # attest the queue receipt after reservation but before the job runs.
+        publication_complete = (
+            None if state.action_scope.pinned_review else asyncio.get_running_loop().create_future()
+        )
         try:
-            queued = await _queue_repo_test(registry, runtime, state, selectors, suite)
-        except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
-            raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
-        # Pinned admission already attested before enqueueing; a later refusal
-        # cannot undo a job reservation. Legacy runs keep their result label.
-        if not state.action_scope.pinned_review:
-            _publish_attested_lease_result(runtime, state)
-        return queued
+            try:
+                queued = await _queue_repo_test(
+                    registry, runtime, state, selectors, suite, publication_complete=publication_complete,
+                )
+            except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
+                raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
+            if publication_complete is not None:
+                await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
+                publication_complete.set_result(True)
+            return queued
+        finally:
+            if publication_complete is not None and not publication_complete.done():
+                publication_complete.set_result(False)
     lease = getattr(state, "checkout_lease", None)
-    if not isinstance(lease, PRCheckoutLease) or not lease.is_active:
+    if not isinstance(lease, PRCheckoutLease) or not await _check_review_checkout(
+        state.action_scope, lambda: lease.is_active,
+    ):
         return await _repo_test_unlocked(
             repository, pull_request, selectors, runtime, suite, include_output,
         )
-    with hold_pr_checkout_lease(lease):
+    async with _hold_pr_checkout_lease_async(lease):
         return await _repo_test_unlocked(
             repository, pull_request, selectors, runtime, suite, include_output,
         )
@@ -11981,14 +12028,15 @@ async def _pr_checkout_job_admission(
 
     scope = state.action_scope
     protocol = selected_policy_registry().scoped_actions.get("cultivate")
-    if not _valid_scoped_pr_grant(
+    if not await _check_review_checkout(
+        scope, _valid_scoped_pr_grant,
         auth_context, "cultivate", action, protocol, scope, state, tool_name=tool_name,
     ):
         raise GitRefusal("scope_action_denied", f"{tool_name} requires this turn's matching lease grant")
     grants = auth_context.scoped_pr_grants
     grant = grants.get("cultivate", scope, action.value, checkout=False)
     lease = state.checkout_lease
-    with hold_pr_checkout_lease(lease):
+    async with _hold_pr_checkout_lease_async(lease):
         original_metadata = (lease.path / _METADATA).read_text(encoding="utf-8")
         original_expiry = lease.expires_at
         # Snapshot before either queue, and keep renewal/retirement inside the
@@ -12017,8 +12065,8 @@ async def _pr_checkout_job_admission(
                 # Even its controller metadata must remain byte-identical.
                 yield
                 return
-            # No await between tentative renewal and the full existing authority
-            # check. Roll it back if any other scope/lease guard no longer holds.
+            # Only writable scopes reach renewal. Keep it and the local grant
+            # check in one step, rolling back if any other guard no longer holds.
             _renew_pr_checkout_handoff(
                 lease, last_turn_id=lease.last_turn_id,
                 ttl=timedelta(hours=2, seconds=timeout_s),
@@ -12059,7 +12107,9 @@ async def _exec_in_lease(
     from mimir.plugins.core import selected_policy_registry
     from .policy import _valid_interrupted_operation
 
-    git = RepoGitTools(state, auth_context=auth_context, enforce=True)
+    git = await _check_review_checkout(
+        state.action_scope, RepoGitTools, state, auth_context=auth_context, enforce=True,
+    )
     review = _review_only_scope(state.action_scope)
     action = RepoPRAction.TEST if review else RepoPRAction.WRITE
     git._require("repo_exec", action)
@@ -12070,11 +12120,12 @@ async def _exec_in_lease(
         raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
     scope = state.action_scope
     protocol = selected_policy_registry().scoped_actions.get("cultivate")
-    if not _valid_scoped_pr_grant(
+    if not await _check_review_checkout(
+        scope, _valid_scoped_pr_grant,
         auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
     ):
         raise GitRefusal("scope_action_denied", "repo_exec requires this turn's matching lease grant")
-    root = git.validated_checkout_root()
+    root = await _check_review_checkout(scope, git.validated_checkout_root)
     if git._has_in_progress_merge_or_rebase() and not _valid_interrupted_operation(
         scope, state, "repo_exec", auth_context.scoped_pr_grants.nonce,
     ):
@@ -12139,13 +12190,14 @@ async def _exec_in_lease(
         ):
             # Admission can queue. Recheck authority and the pinned lease before
             # handing its FD to the privileged executor.
-            if not _valid_scoped_pr_grant(
+            if not await _check_review_checkout(
+                scope, _valid_scoped_pr_grant,
                 auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
             ):
                 raise GitRefusal("scope_action_denied", "repo_exec lease grant expired while queued")
             if auth_context.ifc_state.has_untrusted_active_ingest():
                 raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
-            git.validated_checkout_root()
+            await _check_review_checkout(scope, git.validated_checkout_root)
             execution_capability = capability
             if review:
                 disposable = await _checkout_io(
@@ -12157,7 +12209,8 @@ async def _exec_in_lease(
                 execution_capability = _PRReviewExecCheckout(disposable)
                 environment["GIT_CONFIG_VALUE_0"] = str(disposable.path)
                 # Snapshot IO yields; authority and taint may have changed meanwhile.
-                if not _valid_scoped_pr_grant(
+                if not await _check_review_checkout(
+                    scope, _valid_scoped_pr_grant,
                     auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
                 ) or auth_context.ifc_state.has_untrusted_active_ingest():
                     raise GitRefusal("scope_action_denied", "repo_exec authority changed during snapshot creation")
@@ -12175,12 +12228,12 @@ async def _exec_in_lease(
                 # Reclaim also runs before executor/protocol errors and cancellation
                 # escape. Repair its stat changes without masking the original error.
                 try:
-                    git.validated_checkout_root()
+                    await _check_review_checkout(scope, git.validated_checkout_root)
                     _refresh_lease_index(git, refusal_code="exec_index_refresh_failed")
                 except Exception as refresh_error:
                     raise execution_error from refresh_error
                 raise
-            git.validated_checkout_root()
+            await _check_review_checkout(scope, git.validated_checkout_root)
             # Keep refresh inside serialization, after executor ownership reclaim.
             if not review:
                 _refresh_lease_index(git, refusal_code="exec_index_refresh_failed")
@@ -12245,20 +12298,22 @@ async def repo_exec(
     try:
         if _retained_scope(runtime, repository, pull_request) is not None:
             raise _retained_refusal("repo_exec")
-        state = _state(runtime, repository, pull_request)
+        state = await run_pr_trust_check(_state, runtime, repository, pull_request)
         context = getattr(runtime, "context", None)
-        with hold_pr_checkout_lease(state.checkout_lease):
-            attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
+        async with _hold_pr_checkout_lease_async(state.checkout_lease):
+            attestation = await run_pr_trust_check(
+                pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
+            )
             if not attestation.ok:
                 raise LeaseAttestationRefusal(attestation.reason)
             result = await _exec_in_lease(
                 state, argv, timeout_s, auth_context=context, heavy=heavy, audit=audit,
             )
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
             return result
     except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
         if state is not None:
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         code = getattr(exc, "code", "exec_unavailable")
         raise ToolPolicyRefusal(f"repository exec rejected ({code}): {_redact_git_output(str(exc))}") from None
     finally:
@@ -12277,7 +12332,9 @@ async def repo_exec(
 async def _format_in_lease(
     state: RepoReviewState, *, auth_context: Any, runner: ContainedRunner | None = None,
 ) -> dict[str, Any]:
-    git = RepoGitTools(state, auth_context=auth_context, enforce=True)
+    git = await _check_review_checkout(
+        state.action_scope, RepoGitTools, state, auth_context=auth_context, enforce=True,
+    )
     git._require("repo_format", RepoPRAction.COMMIT)
     if getattr(getattr(auth_context, "ifc_state", None), "has_untrusted_active_ingest", lambda: False)():
         raise GitRefusal("scope_action_denied", "formatter execution blocked by untrusted active ingest")
@@ -12420,20 +12477,22 @@ async def repo_format(
     """
     if _retained_scope(runtime, repository, pull_request) is not None:
         raise _retained_refusal("repo_format")
-    state = _state(runtime, repository, pull_request)
+    state = await run_pr_trust_check(_state, runtime, repository, pull_request)
     context = getattr(runtime, "context", None)
     from mimir.access_control import pr_checkout_lease_attestation
 
-    attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
+    attestation = await run_pr_trust_check(
+        pr_checkout_lease_attestation, context, state.action_scope, state.checkout_lease,
+    )
     if not attestation.ok:
         raise LeaseAttestationRefusal(attestation.reason)
     try:
-        with hold_pr_checkout_lease(state.checkout_lease):
+        async with _hold_pr_checkout_lease_async(state.checkout_lease):
             result = await _format_in_lease(state, auth_context=context)
-            _publish_attested_lease_result(runtime, state)
+            await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
             return result
     except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
-        _publish_attested_lease_result(runtime, state)
+        await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
         code = getattr(exc, "code", "format_unavailable")
         raise ToolPolicyRefusal(f"repository format rejected ({code}): {_redact_git_output(str(exc))}") from None
 
@@ -12866,6 +12925,14 @@ def _bind_injected_runtime(repo_tool: StructuredTool) -> StructuredTool:
     if callable_ is None:
         raise RuntimeError(f"repository tool {repo_tool.name!r} has no callable")
     callable_.__annotations__["runtime"] = ToolRuntime[AuthContext]
+    if repo_tool.coroutine is None:
+        # Keep the sync API, and join its worker on async cancellation before
+        # the host releases a lock borrowed by this tool.
+        @wraps(callable_)
+        async def off_loop(*args: Any, **kwargs: Any) -> Any:
+            return await run_pr_trust_check(callable_, *args, **kwargs)
+
+        repo_tool.coroutine = off_loop
     repo_tool.args_schema = create_schema_from_function(
         repo_tool.name, callable_, filter_args=(), include_injected=True,
     )

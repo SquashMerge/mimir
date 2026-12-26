@@ -7273,7 +7273,7 @@ async def test_queued_repo_test_publishes_lease_attested_provenance(tmp_path, mo
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", object())
     queued = {"status": "queued", "job_id": "rt_0", "head_sha": scope.observed_head_sha}
 
-    async def queue(registry, runtime, target, selectors, suite):
+    async def queue(registry, runtime, target, selectors, suite, *, publication_complete):
         assert target is state
         return dict(queued)
 
