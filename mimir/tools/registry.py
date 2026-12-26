@@ -1359,15 +1359,16 @@ async def list_channels(platform: Optional[str] = None, include_names: bool = Fa
     """List the channels you know about — use this to find where to send,
     especially to DM a person by canonical identity. Read-only; results are internal.
 
-    The default listing is trusted routing metadata, but it can restrict later
-    sends and published writes in this turn. In a clean, verified interactive
-    Slack admin turn, authorized local forge operations (including checkout and
-    cleanup) and a bound ``pr_submit_review`` still work. Do not include channel
-    IDs or people from the listing in a published review. Other published
-    writes such as ``pr_comment``, ``pr_inline_review_comment``, and
-    ``repo_push`` remain restricted. Send only to destinations allowed by the
-    existing audience rules; sends to public channels or another person's DM
-    remain restricted after the default listing.
+    The default listing is trusted, internal routing metadata. In a clean,
+    verified interactive Slack admin turn, authorized local forge operations
+    (including checkout and cleanup) and a bound ``pr_submit_review`` still
+    work after the default listing. Other published writes such as
+    ``pr_comment``, ``pr_inline_review_comment``, and ``repo_push`` remain
+    restricted, as do sends to public channels or another person's DM.
+    Sends are subject to the existing audience rules. In a clean interactive
+    admin turn outside Slack, sends follow ordinary admin permissions, and
+    forge tools, including checkout, are refused after the default listing.
+    Keep listed channel IDs and people out of published reviews.
 
     Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes.
 

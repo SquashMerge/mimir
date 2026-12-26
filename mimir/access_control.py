@@ -8753,8 +8753,9 @@ class SinkGate:
                     and (
                         (source.is_complete and source.sensitivity == "public")
                         or slack_admin_author_releases(source, auth_context)
-                        # Local operations publish nothing; still check all
-                        # other sources and the repository scope as usual.
+                        # Local operations do not publish to the forge or chat,
+                        # but can use the network (e.g. repo_exec, package_compare).
+                        # Still check other sources and the repository scope.
                         or (
                             tool_name in _LOCAL_FORGE_TOOLS
                             and not has_untrusted_active_ingest
