@@ -401,7 +401,7 @@ def native_image_shell_proof():
 
 
 @pytest.fixture
-def shell_startup(native_image_shell_proof):
+def shell_startup(native_image_shell_proof, tmp_path):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -412,11 +412,12 @@ def shell_startup(native_image_shell_proof):
         base_url="http://127.0.0.1:4097", username="opencode", password="synthetic",
     )
     request = client._request = AsyncMock()
+    location = {"location[directory]": str(tmp_path)}
 
     async def wait():
-        await native_image_shell_proof["wait_for_startup"](client, SimpleNamespace(returncode=None))
+        await native_image_shell_proof["wait_for_startup"](client, SimpleNamespace(returncode=None), location)
 
-    return SimpleNamespace(wait=wait, request=request, clock=clock,
+    return SimpleNamespace(wait=wait, request=request, clock=clock, location=location,
                            info={"version": native_image_shell_proof["OPENCODE_VERSION"]})
 
 
@@ -442,7 +443,11 @@ async def test_native_image_shell_startup_retries_only_transient_errors(shell_st
             await shell_startup.wait()
         assert raised.value is error
         shell_startup.clock.sleep.assert_not_awaited()
-    assert shell_startup.request.await_args_list == [call("GET", path) for path in attempted]
+    expected_calls = {
+        "/api/info": call("GET", "/api/info"),
+        "/api/plugin": call("GET", "/api/plugin", params=shell_startup.location),
+    }
+    assert shell_startup.request.await_args_list == [expected_calls[path] for path in attempted]
 
 
 @pytest.mark.parametrize("probe_error", [True, False], ids=["last-error", "no-active-plugin"])
@@ -487,13 +492,13 @@ async def test_native_image_shell_startup_rejects_wrong_version(shell_startup):
     shell_startup.clock.sleep.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("output_timeout", "socket_timeout", "error"), [
-    pytest.param("625000", 600, None, id="propagated"),
-    pytest.param("", 600, "native-timeout=", id="missing-native-timeout"),
-    pytest.param("625000", 60, "expected 600s socket request", id="short-socket-timeout"),
+@pytest.mark.parametrize(("output", "socket_timeout", "error"), [
+    pytest.param("native-timeout=625000\n", 600, None, id="propagated"),
+    pytest.param("native-timeout=\n", 600, "native hook missed shell timeout", id="hook-missing"),
+    pytest.param("native-timeout=625000\n", 60, "did not request a 600-second wait: 60", id="cli-fallback"),
 ])
 async def test_native_image_shell_payload_requires_propagated_timeout(
-    native_image_shell_proof, output_timeout, socket_timeout, error,
+    native_image_shell_proof, tmp_path, output, socket_timeout, error,
 ):
     import asyncio
     from types import SimpleNamespace
@@ -504,20 +509,22 @@ async def test_native_image_shell_payload_requires_propagated_timeout(
                          "timeout": socket_timeout})
     request = AsyncMock(side_effect=[
         {"data": {"id": "sh_proof", "status": "exited", "exit": 0}},
-        {"data": {"output": f"native-timeout={output_timeout}\n"}},
+        {"data": {"output": output}},
     ])
     client = SimpleNamespace(_request=request)
+    location = {"location[directory]": str(tmp_path)}
     check_timeout = native_image_shell_proof["check_timeout"]
-    if error is None:
-        await check_timeout(client, observed)
-    else:
+    if error:
         with pytest.raises(AssertionError, match=error):
-            await check_timeout(client, observed)
-    start, output = request.await_args_list
+            await check_timeout(client, location, observed)
+    else:
+        await check_timeout(client, location, observed)
+    start, read_output = request.await_args_list
     assert start.args == ("POST", "/api/shell")
+    assert start.kwargs["params"] == location
     assert start.kwargs["payload"]["command"].startswith("worklink-job wait hook-proof")
     assert start.kwargs["payload"]["timeout"] == 625000
-    assert output == call("GET", "/api/shell/sh_proof/output")
+    assert read_output == call("GET", "/api/shell/sh_proof/output", params=location)
 
 
 def test_wheel_identity_checks_metadata_and_cultivate_pair(tmp_path: Path) -> None:
