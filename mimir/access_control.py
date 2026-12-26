@@ -12553,10 +12553,11 @@ def _lease_head_is_author_attested(
 
 @dataclass(frozen=True)
 class ProtectedResultProvenance:
-    """Non-model-visible provenance for exact sources or a content-free error."""
+    """Non-model-visible provenance for exact sources or a fixed tool result."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
+    pr_remediation_receipt: str | None = None
 
 
 @dataclass
@@ -12568,6 +12569,7 @@ class _ProtectedResultCapture:
     published: bool = False
     invalid: bool = False
     content_free_error: str | None = None
+    pr_remediation_receipt: str | None = None
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -12587,8 +12589,9 @@ def begin_protected_result_capture() -> Token[_ProtectedResultState]:
 
 def publish_protected_result(
     sources: tuple["SourceLabel", ...], *, content_free_error: str | None = None,
+    pr_remediation_receipt: str | None = None,
 ) -> None:
-    """Accumulate exact sources in this capture, including authoritative empty."""
+    """Accumulate exact sources and any fixed result attestation in this capture."""
     from .models import SourceLabel
 
     if not isinstance(sources, tuple) or not all(
@@ -12605,12 +12608,16 @@ def publish_protected_result(
             capture.published = True
             if content_free_error is not None:
                 capture.content_free_error = content_free_error
+            if pr_remediation_receipt is not None:
+                capture.pr_remediation_receipt = pr_remediation_receipt
             for source in sources:
                 if source not in capture.seen:
                     capture.seen.add(source)
                     capture.sources.append(source)
         return
-    _protected_result_provenance.set(ProtectedResultProvenance(sources, content_free_error))
+    _protected_result_provenance.set(
+        ProtectedResultProvenance(sources, content_free_error, pr_remediation_receipt),
+    )
 
 
 def invalidate_protected_result_capture() -> None:
@@ -12633,7 +12640,9 @@ def end_protected_result_capture(
         with captured.lock:
             captured.closed = True
             result = (
-                ProtectedResultProvenance(tuple(captured.sources), captured.content_free_error)
+                ProtectedResultProvenance(
+                    tuple(captured.sources), captured.content_free_error, captured.pr_remediation_receipt,
+                )
                 if captured.published and not captured.invalid
                 else None
             )
@@ -13769,22 +13778,32 @@ def classify_protected_result(
         if (
             tool_name == "worklink_run"
             and registered.owner == "cultivate"
-            and failed
             and provenance is not None
             and not provenance.sources
-            and provenance.content_free_error is not None
             and getattr(result, "artifact", None) is None
-            and (
-                isinstance(result, ToolMessage)
-                and result.status == "error"
-                and result.content == provenance.content_free_error
-                or isinstance(result, ToolException)
-                and str(result) == provenance.content_free_error
-            )
         ):
-            # Cultivate attests only fixed PR remediation refusals. Any
-            # unverified Worklink error follows the plugin default below.
-            return None
+            if (
+                failed
+                and provenance.content_free_error is not None
+                and (
+                    isinstance(result, ToolMessage)
+                    and result.status == "error"
+                    and result.content == provenance.content_free_error
+                    or isinstance(result, ToolException)
+                    and str(result) == provenance.content_free_error
+                )
+            ):
+                return None
+            if (
+                not failed
+                and (arguments or {}).get("pr_remediation") is not None
+                and isinstance(result, ToolMessage)
+                and provenance.pr_remediation_receipt is not None
+                and result.content == provenance.pr_remediation_receipt
+            ):
+                # This exact status line carries only the server-bound PR
+                # identity and disposition. It adds no source to the turn.
+                return None
         if _bound_repository_checkout_failure(
             tool_name, arguments or {}, authorization, registered,
             failed or policy_refusal is not None,
