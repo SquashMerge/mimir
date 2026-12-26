@@ -3032,6 +3032,13 @@
       "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
     }
   },
+  "2521-pr-drain-ledger-contention": {
+    "chainlink-orchestrator": {
+      "SKILL.md": "8aa4097a1c44429b9f320fcbd9e078e8d7feb3a1bc622131d71245968b23f1dd",
+      "pollers.json": "e28c41c21f7c0a5f38139404775e59cc5c4281a09937318f52b4a6c10b7dfe8a",
+      "scripts/poller.py": "a58f0b5549cca5ed86e68648f6ac5803fc0e85a5660011d6938f6f25f60e6dae"
+    }
+  },
   "pr-spec-review-checkout": {
     "github-poller": {
       "SKILL.md": "9b931cd85c8df2d5d4e3653647b49f8a99a9ff86cae8ccc54da1257ee984ecc1",
