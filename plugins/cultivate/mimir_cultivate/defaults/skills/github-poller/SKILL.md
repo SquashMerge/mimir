@@ -143,6 +143,10 @@ reviewed head; never reconstruct it from history or a cursor.
 An enqueued poller turn is not confirmation of an order. Report only the
 disposition returned by Worklink. A `consumed` receipt means Worklink has
 settled the feedback; it does not confirm another builder or green hosted CI.
+Repeat detection checks every feedback version, including comments beyond the
+builder brief's excerpt limit. An omitted comment offered on its own with text
+can still get a repair, and a branch reset to a prior repair's order head or
+publication input can make a repeat eligible again.
 An unsettled candidate can be delivered again after the server rechecks its
 original feedback and head. Without a candidate, continue read-only triage
 or ask for fresh feedback; do not guess a target.

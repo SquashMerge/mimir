@@ -289,6 +289,19 @@ def _positive(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
+def _valid_repair_receipt(receipt: Any) -> bool:
+    if not isinstance(receipt, dict) or receipt.keys() != {"input_head", "omitted_excerpts"}:
+        return False
+    head, omissions = receipt["input_head"], receipt["omitted_excerpts"]
+    return (
+        isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) is not None
+        and isinstance(omissions, (list, tuple))
+        and all(isinstance(item, (list, tuple)) and len(item) == 2
+                and isinstance(item[0], str) and item[0].strip() and _positive(item[1])
+                for item in omissions)
+    )
+
+
 def _validate_ledger(state: Any) -> None:
     if (not isinstance(state, dict) or state.keys() != _new_ledger().keys()
             or type(state["version"]) is not int or state["version"] != 1
@@ -409,8 +422,7 @@ def _validate_ledger(state: Any) -> None:
                 or (mode != "code_change" and row["order"])
                 or (mode == "code_change" and status == "refused_stale" and row["order"])
                 or ("repair_receipt" in row and (
-                    mode != "code_change" or status != "consumed" or not isinstance(row["repair_receipt"], dict)
-                    or row["repair_receipt"].keys() != {"input_head", "omitted_excerpts"}
+                    mode != "code_change" or status != "consumed" or not _valid_repair_receipt(row["repair_receipt"])
                 ))
                 or ("attachment" in row and (
                     mode != "attach_only" or not isinstance(row["attachment"], dict)
@@ -925,16 +937,20 @@ def commit_publication_release(
         del state["pending_leaves"][owner]
 
 
-def _review_versions(
+def _review_versions(feedback: Iterable[dict[str, Any]]) -> set[tuple[str, int, str]]:
+    return {(item["source_type"], item["provider_id"], item["version"]) for item in feedback}
+
+
+def _covered_review_versions(
     order: dict[str, Any], omitted_excerpts: Iterable[Iterable[str | int]] = (),
-) -> frozenset[tuple[str, int, str]]:
+) -> set[tuple[str, int, str]]:
     omitted = {tuple(item) for item in omitted_excerpts}
     included = {
         (item["source_type"], item["provider_id"]) for item in order.get("reviews", ()) if item["excerpt"].strip()
     } - omitted
     # A legacy row with neither an excerpt nor an explicit empty body cannot prove coverage.
-    return frozenset(
-        (item["source_type"], item["provider_id"], item["version"]) for item in order.get("feedback", ())
+    return _review_versions(
+        item for item in order.get("feedback", ())
         if item.get("has_text") is False or (item["source_type"], item["provider_id"]) in included
     )
 
@@ -942,28 +958,36 @@ def _review_versions(
 def _review_already_repaired(
     state: dict[str, Any], key: str, order: dict[str, Any], *, published_owner: dict[str, Any] | None = None,
 ) -> bool:
-    versions = _review_versions(order)
-    if not versions:
+    required_coverage = _covered_review_versions(order)
+    if not required_coverage:
         return False
     head = order.get("head_oid")
-    repaired: set[tuple[str, int, str]] = set()
     if published_owner is not None:
         # An attachment can predate this publication. Use the head we are
         # settling at, rather than mistaking the attachment's old head for a reset.
         head = (published_owner["ci"] or {}).get("head", head)
-        omitted_excerpts = (published_owner["cas"] or {}).get("omitted_excerpts", ())
-        repaired.update(_review_versions(published_owner["order"], omitted_excerpts))
-        if versions <= repaired:
-            return True
+
+    publications = []
     for delivery in state["deliveries"].values():
         receipt = delivery.get("repair_receipt")
         if delivery["status"] != "consumed" or delivery["key"] != key or receipt is None:
             continue
         past = delivery["order"]
         if head in (past.get("head_oid"), receipt["input_head"]):
-            continue  # The repair is no longer on the branch if it is back at its input.
-        repaired.update(_review_versions(past, receipt["omitted_excerpts"]))
-        if versions <= repaired:
+            # A reset to any recorded input invalidates historical coverage for this PR.
+            publications.clear()
+            break
+        publications.append((past, receipt["omitted_excerpts"]))
+    if published_owner is not None:
+        publications.append((published_owner["order"], (published_owner["cas"] or {}).get("omitted_excerpts", ())))
+
+    # The order records all versions, even those that did not fit in the brief.
+    # If an omitted item is offered again with an excerpt, it needs actual coverage.
+    unseen = _review_versions(order["feedback"])
+    for past, omitted in publications:
+        unseen.difference_update(_review_versions(past.get("feedback", ())))
+        required_coverage.difference_update(_covered_review_versions(past, omitted))
+        if not unseen and not required_coverage:
             return True
     return False
 
