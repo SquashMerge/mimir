@@ -1747,7 +1747,7 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
     def _read_denied_message(reason: str, target: Path | None = None) -> str:
         return _read_denied_message(reason, target)
 
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+    def _read_refusal(self, file_path: str) -> ReadResult | None:
         if self._is_outside_root(file_path):
             error = self._outside_root_msg(file_path, tool="read_file")
             _publish_content_free_error(error)
@@ -1776,6 +1776,12 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
                 record_read_policy_refusal(message)
                 _publish_content_free_error(message)
                 return ReadResult(error=message)
+        return None
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        refusal = self._read_refusal(file_path)
+        if refusal is not None:
+            return refusal
         try:
             result = super().read(file_path, offset, limit)
         except ValueError as e:
@@ -1786,35 +1792,13 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return result
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        if self._is_outside_root(file_path):
-            error = self._outside_root_msg(file_path, tool="read_file")
-            _publish_content_free_error(error)
-            return ReadResult(error=error)
-        from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
+        from .access_control import run_pr_trust_check
 
-        if non_admin_read_filter_enabled():
-            try:
-                resolved = self._resolve_read_path(file_path)
-                reason = protected_read_result_reason(resolved)
-                if reason is not None:
-                    from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
-                    emit_hard_read_denial(
-                        "read_file", file_path, reason, remapped_candidate=str(resolved),
-                    )
-                    message = self._read_denied_message(reason, resolved)
-                    record_read_policy_refusal(message)
-                    _publish_content_free_error(message)
-                    return ReadResult(error=message)
-            except (OSError, RuntimeError, ValueError):
-                from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
-                emit_hard_read_denial("read_file", file_path, "unresolved_read_target")
-                message = "Read denied: unresolved path"
-                record_read_policy_refusal(message)
-                _publish_content_free_error(message)
-                return ReadResult(error=message)
-        return await asyncio.to_thread(self.read, file_path, offset, limit)
+        # Both the async preflight and the read's own guard must still run.
+        refusal = await run_pr_trust_check(self._read_refusal, file_path)
+        if refusal is not None:
+            return refusal
+        return await run_pr_trust_check(self.read, file_path, offset, limit)
 
     def _publish_read_provenance(self, file_path: str) -> None:
         """Publish the path only after backend resolution and a successful read."""
@@ -1921,11 +1905,13 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return result
 
     async def als(self, path: str) -> LsResult:
+        from .access_control import run_pr_trust_check
+
         if self._is_outside_root(path):
             error = self._outside_root_msg(path, tool="ls")
             _publish_content_free_error(error)
             return LsResult(error=error)
-        return await asyncio.to_thread(self.ls, path)
+        return await run_pr_trust_check(self.ls, path)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         result = super().glob(pattern, path)
@@ -1938,9 +1924,11 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return result
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        result = await super().aglob(pattern, path)
+        from .access_control import run_pr_trust_check
+
+        result = await run_pr_trust_check(self.glob, pattern, path)
         if result.error is None:
-            self._publish_read_paths([
+            await run_pr_trust_check(self._publish_read_paths, [
                 str(match.get("path"))
                 for match in result.matches or ()
                 if match.get("path")
@@ -1978,7 +1966,9 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         *,
         max_count: int | None = None,
     ) -> GrepResult:
-        return await asyncio.to_thread(
+        from .access_control import run_pr_trust_check
+
+        return await run_pr_trust_check(
             self.grep, pattern, path, glob, before_context, after_context, max_count=max_count,
         )
 

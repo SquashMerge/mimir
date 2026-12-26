@@ -20,6 +20,7 @@ New in chainlink #866:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import ipaddress
@@ -41,7 +42,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from urllib.parse import urlsplit, urlunsplit
 
@@ -85,6 +86,73 @@ if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
 
 log = logging.getLogger(__name__)
+
+_PRCheckResult = TypeVar("_PRCheckResult")
+_pr_trust_worker: ContextVar[tuple[asyncio.AbstractEventLoop, threading.Event] | None] = ContextVar(
+    "pr_trust_worker", default=None,
+)
+
+
+def pr_trust_worker_loop() -> asyncio.AbstractEventLoop | None:
+    """The loop that owns telemetry for a check moved off it."""
+    worker = _pr_trust_worker.get()
+    return worker[0] if worker is not None else None
+
+
+def raise_if_pr_check_cancelled() -> None:
+    """Stop a synchronous tool before it can act on a cancelled trust check."""
+    worker = _pr_trust_worker.get()
+    if worker is not None and worker[1].is_set():
+        raise asyncio.CancelledError
+
+
+async def run_pr_trust_check(
+    check: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """Await one live check (or a synchronous tool that performs such checks).
+
+    Let the worker settle before continuing or unwinding a checkout lock.
+    Invalidation and any following checks in the worker see the same turn
+    state. Copy back the task-local author cause, even when a check refuses
+    by raising.
+    """
+    from .pollers import _github_author_trust_cause, github_author_trust_cause
+
+    loop = asyncio.get_running_loop()
+    cancelled = threading.Event()
+    cause = github_author_trust_cause()
+    provenance = _protected_result_provenance.get()
+
+    def run() -> _PRCheckResult:
+        nonlocal cause, provenance
+        token = _pr_trust_worker.set((loop, cancelled))
+        try:
+            raise_if_pr_check_cancelled()
+            return check(*args, **kwargs)
+        finally:
+            cause = github_author_trust_cause()
+            provenance = _protected_result_provenance.get()
+            _pr_trust_worker.reset(token)
+
+    worker = asyncio.create_task(asyncio.to_thread(run))
+    cancellation = None
+    try:
+        while True:
+            try:
+                result = await asyncio.shield(worker)
+                break
+            except asyncio.CancelledError as exc:
+                if worker.cancelled():
+                    raise
+                cancellation = exc
+                cancelled.set()
+    finally:
+        _github_author_trust_cause.set(cause)
+        if cancellation is not None:
+            raise cancellation
+        _protected_result_provenance.set(provenance)
+    return result
+
 
 _MAX_REQUESTED_TARGET_LENGTH = 1024
 
@@ -10746,8 +10814,6 @@ class ToolRegistry:
         if not self._shadow_logging_enabled or not auth.would_block:
             return
         try:
-            import asyncio
-
             from .event_logger import log_event
             fields = auth.as_log_fields()
             service = auth.service_principal
@@ -10854,11 +10920,16 @@ class ToolRegistry:
                 ),
                 "service_principal": service.canonical if service else None,
             })
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(
-                log_event("shadow_tool_decision", **fields)
-            )
-            task.add_done_callback(_consume_task_exception)
+
+            def emit() -> None:
+                task = asyncio.get_running_loop().create_task(log_event("shadow_tool_decision", **fields))
+                task.add_done_callback(_consume_task_exception)
+
+            loop = pr_trust_worker_loop()
+            if loop is None:
+                emit()
+            else:
+                loop.call_soon_threadsafe(emit)
         except RuntimeError:
             log.debug("shadow decision logging skipped: no running event loop")
 

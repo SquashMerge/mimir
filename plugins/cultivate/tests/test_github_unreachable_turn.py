@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 import sys
+import threading
+import time
 from contextlib import nullcontext, suppress
 from dataclasses import replace
 from io import BytesIO
@@ -32,7 +34,7 @@ sys.path.insert(0, str(_POLLER_TESTS))
 from test_github_poller_own_feedback import (  # noqa: E402
     _FOLLOWS_HEAD, _READ_GITHUB, _READ_MERGE_QUEUE, BOT, PR_URL, REPO, _assert_delivery_ends_as_stale, _ci_job,
     _own_pr_item, _pending_repairs, _push, _repair_hints,
-    _review_tool, fork_review, poller,  # noqa: F401
+    _review_tool, _review_turn, fork_review, poller,  # noqa: F401
     review_only_changes,  # noqa: F401
 )
 
@@ -419,6 +421,217 @@ async def test_repeated_checkout_names_github_and_not_the_lease_it_revoked(turn)
         with pytest.raises(repository.LeaseAttestationRefusal) as refused:
             repository.repo_checkout.func(REPO, 372, runtime=SimpleNamespace(context=context))
         assert refused.value.reason == "github_unreachable"
+
+
+@pytest.fixture
+async def checked_out_review(turn, monkeypatch, tmp_path):
+    """Issue a pinned review; the real identity and collaborator clients use the offline transport."""
+    from mimir.access_control import ScopedPRGrants, _SCOPED_PR_ISSUER
+    from mimir_cultivate.policy import RepoPRScopeRegistry, RepoReviewState, _REVIEW_ACTIONS
+    from tests.test_repo_tools import _configure_test_suites
+
+    turn.pr["head"]["repo"]["full_name"] = REPO
+    item = review_request(turn)
+    item["head_remote"] = "origin"
+    _, auth = await turn.fire(item)
+    scope = replace(auth.repo_pr_action_scope, pinned_review=True, allowed_operations=_REVIEW_ACTIONS,
+                    checkout_ref="refs/pull/372/head")
+    state = RepoReviewState(scope)
+    auth = replace(
+        auth, repo_review_state=state, repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+        repo_pr_action_scope=scope, scoped_pr_grants=ScopedPRGrants(
+            auth.canonical_principal, (scope,), protocols=turn.policy.scoped_actions, _issuer=_SCOPED_PR_ISSUER,
+        ),
+    )
+    checkout, _ = await _review_tool(turn, auth, "repo_checkout", TARGET)
+    assert checkout.status == "success", checkout.content
+
+    # Stub only the host execution services; leave tool authorization, lease
+    # guards, snapshot admission, and result publication in the real path.
+    _configure_test_suites(turn.home, state)
+    copy = tmp_path / "disposable"
+    copy.mkdir()
+    stat = copy.stat()
+    snapshot = SimpleNamespace(path=copy, issue_id=372, attempt=1, device=stat.st_dev, inode=stat.st_ino)
+
+    def create_snapshot(*_args, **_kwargs):
+        return SimpleNamespace(path=copy, capability=snapshot, close=lambda: None)
+
+    launched = []
+
+    async def execute(argv, *_args, **_kwargs):
+        launched.append(argv)
+        return repository.CollectedExecutionResult(0, b"command ran\n", b"", False, False, 0, 0)
+
+    monkeypatch.setattr(repository, "create_repo_test_checkout", create_snapshot)
+    monkeypatch.setattr(repository, "execute_contained", execute)
+    yield auth, state.checkout_lease, launched
+    with policy_scope(turn.policy):
+        repository.cleanup_deferred_pr_checkouts(auth)
+
+
+REVIEW_EXEC = {**TARGET, "argv": ("/usr/bin/true",)}
+
+
+@pytest.mark.parametrize("tool", ["repo_exec", "read_file"])
+async def test_live_review_trust_keeps_loop_responsive(turn, checked_out_review, monkeypatch, tool):
+    from mimir.readonly_backend import WriteGuardBackend
+
+    auth, lease, launched = checked_out_review
+    calls = []
+    request = turn.http
+
+    def slow_request(endpoint, *args, **kwargs):
+        calls.append((endpoint, threading.get_ident()))
+        time.sleep(1)
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", slow_request)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    gaps = []
+    started = asyncio.Event()
+
+    async def tick():
+        previous = loop.time()
+        started.set()
+        while True:
+            await asyncio.sleep(0.02)
+            now = loop.time()
+            gaps.append(now - previous)
+            previous = now
+
+    ticker = asyncio.create_task(tick())
+    await started.wait()
+    try:
+        if tool == "repo_exec":
+            result, executed = await _review_tool(turn, auth, tool, REVIEW_EXEC)
+            assert result.status == "success" and executed, result.content
+            assert "command ran" in result.content and launched == [REVIEW_EXEC["argv"]]
+        else:
+            backend = WriteGuardBackend(lease.lease_root, [])
+            with policy_scope(turn.policy), _review_turn(auth):
+                read = await backend.aread(str(lease.path / "file.txt"))
+            assert read.error is None
+            assert read.file_data is not None and "pull request" in read.file_data["content"]
+        # Let the ticker observe even a stall immediately before the return.
+        await asyncio.sleep(0.03)
+    finally:
+        ticker.cancel()
+        with suppress(asyncio.CancelledError):
+            await ticker
+
+    assert max(gaps) < 0.5
+    assert any(path == PULL for path, _ in calls)
+    assert any("/collaborators/" in path for path, _ in calls)
+    assert all(thread != loop_thread for _, thread in calls)
+
+
+async def test_live_review_trust_withdrawn_before_checkout_hold(turn, checked_out_review, monkeypatch):
+    auth, lease, launched = checked_out_review
+    hold = budget_gate._hold_scoped_pr_dispatch_async
+
+    async def withdraw_then_hold(call, stack):
+        assert call.authorization.allowed
+        turn.collaborators.remove("outside-author")
+        await hold(call, stack)
+
+    monkeypatch.setattr(budget_gate, "_hold_scoped_pr_dispatch_async", withdraw_then_hold)
+    result, executed = await _review_tool(turn, auth, "repo_exec", REVIEW_EXEC)
+    assert result.status == "error" and not executed, result.content
+    assert "scoped PR checkout lease is no longer live" in result.content
+    assert not launched
+    assert lease.revoked and auth.repo_review_state.checkout_lease is None
+
+
+@pytest.mark.parametrize("phase", ["authorization", "hold"])
+async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_review, monkeypatch, phase):
+    auth, lease, launched = checked_out_review
+    if phase == "authorization":
+        turn.unavailable.add("outside-author")
+    else:
+        hold = repository.assert_live_pr_checkout_lease
+
+        def unavailable_at_hold(lease):
+            turn.unavailable.add("outside-author")
+            hold(lease)
+
+        monkeypatch.setattr(repository, "assert_live_pr_checkout_lease", unavailable_at_hold)
+
+    token = pollers._github_author_trust_cause.set("membership_timeout")
+    try:
+        result, executed = await _review_tool(turn, auth, "repo_exec", REVIEW_EXEC)
+        assert result.status == "error" and "GitHub could not be reached" in result.content
+        cause = "collaborator_unexpected_status"  # The collaborator endpoint returned HTTP 503.
+        assert pollers.github_author_trust_cause() == cause
+        assert auth.ifc_state.pr_checkout_author_trust_cause[lease.scope_id] == cause
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+    assert bool(executed) is (phase == "hold")
+    assert not launched
+    assert lease.revoked and auth.repo_review_state.checkout_lease is None
+
+
+@pytest.mark.parametrize("phase", ["dispatch hold", "repo_exec hold", "revision read"])
+async def test_live_review_trust_cancellation_releases_checkout(turn, checked_out_review, monkeypatch, phase):
+    auth, lease, launched = checked_out_review
+    checking = threading.Event()
+    resume = threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    owner, check = {
+        "dispatch hold": (budget_gate, "_assert_observed_pr_checkout_lease"),
+        "repo_exec hold": (repository, "assert_live_pr_checkout_lease"),
+        "revision read": (repository.RepoGitTools, "validated_checkout_root"),
+    }[phase]
+    assert_live = getattr(owner, check)
+
+    def check_under_lock(*args):
+        checking.set()
+        return assert_live(*args)
+
+    monkeypatch.setattr(owner, check, check_under_lock)
+    read_blobs = []
+    read_blob = repository._historical_blob
+
+    def observe_read(git, revision, path):
+        read_blobs.append(path)
+        return read_blob(git, revision, path)
+
+    monkeypatch.setattr(repository, "_historical_blob", observe_read)
+    request = turn.http
+
+    def pause_check(endpoint, *args, **kwargs):
+        if endpoint == PULL and checking.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(timeout=10), "cancelled check was not released by the test"
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", pause_check)
+    if phase == "revision read":
+        tool, args = "repo_file_at_revision", {**TARGET, "path": "file.txt", "revision": lease.head_sha}
+    else:
+        tool, args = "repo_exec", REVIEW_EXEC
+    call = asyncio.create_task(_review_tool(turn, auth, tool, args))
+    fd = os.open(lease.lease_root, os.O_RDONLY)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        call.cancel()
+        await asyncio.sleep(0)
+        call.cancel()  # Repeated turn cancellation must still settle the worker.
+        await asyncio.sleep(0)
+        assert not call.done()
+    finally:
+        resume.set()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    assert not launched and not read_blobs
 
 
 @pytest.mark.asyncio
