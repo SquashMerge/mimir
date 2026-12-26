@@ -1569,11 +1569,10 @@ def _is_static_service_protected_write_path(
     allow_git_metadata: bool = False,
 ) -> bool:
     """Keep live scheduler/system writes away from operator-controlled data."""
-    if under_memory_root and (
-        path == Path("core") or path.is_relative_to(Path("core"))
-    ):
+    parts = tuple(part.lower() for part in path.parts)
+    if under_memory_root and parts[:1] == ("core",):
         return True
-    for part in (part.lower() for part in path.parts):
+    for part in parts:
         stem = Path(part).stem
         is_git_metadata = part == ".git" or part.rstrip(".") == ".git"
         if (
@@ -4862,6 +4861,8 @@ def _service_shell_read_operand_refusal(
     review_state: Any = None,
 ) -> str | None:
     """Apply the typed-read boundary, returning a bounded refusal reason."""
+    from .read_policy import _memory_read_path_denied
+
     operands = _shell_read_path_operands(argv)
     if operands is None:
         return None
@@ -4902,6 +4903,10 @@ def _service_shell_read_operand_refusal(
             candidate = base / candidate
         try:
             resolved = candidate.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            if _memory_read_path_denied(candidate, auth_context):
+                return "a filesystem operand is outside the read roots or withheld"
+            return "a filesystem operand could not be resolved"
         except (OSError, RuntimeError):
             return "a filesystem operand could not be resolved"
         tool_name = "ls" if resolved.is_dir() else "read_file" if reads_content else "ls"
@@ -5666,6 +5671,7 @@ def _trigger_service_read_target_is_allowed(
     """Authorize a service read against frozen roots and verified ownership."""
     from .read_policy import (
         _has_protected_read_name,
+        _relative_to_same_target,
         file_contains_secret,
         is_memory_read_path,
         is_memory_read_path_allowed,
@@ -5690,7 +5696,7 @@ def _trigger_service_read_target_is_allowed(
     if home:
         home_root = Path(home).resolve()
         memory_candidate = candidate
-        if not candidate.is_absolute() or not (
+        if not shell_roots and not (
             candidate == home_root or candidate.is_relative_to(home_root)
         ):
             memory_candidate = home_root / raw.lstrip("/")
@@ -5717,9 +5723,17 @@ def _trigger_service_read_target_is_allowed(
                 memory_candidate, auth_context,
             ):
                 return False
-            if _is_trigger_service_protected_read_path(
-                resolved_memory_candidate.relative_to(home_root / "memory")
-            ) or is_operator_secret_read_path(resolved_memory_candidate):
+            try:
+                relative = _relative_to_same_target(
+                    resolved_memory_candidate, (home_root / "memory").resolve(),
+                )
+            except (OSError, RuntimeError):
+                return False
+            if (
+                relative is None
+                or _is_trigger_service_protected_read_path(relative)
+                or is_operator_secret_read_path(resolved_memory_candidate)
+            ):
                 return False
             return missing or not (
                 tool_name in {"read_file", "aread"}
@@ -5807,8 +5821,8 @@ def _trigger_service_read_target_is_allowed(
         return False
     resolved_is_artifact = artifact_root is not None and root == artifact_root
     if resolved_is_artifact:
-        return True
-    # _has_protected_read_name includes exact operator-configured secret
+        return not is_operator_secret_read_path(resolved)
+    # _has_protected_read_name includes operator-configured secret
     # paths, even when absent; do not duplicate that policy check here.
     if (
         _is_service_protected_read_path(service, root, relative)
