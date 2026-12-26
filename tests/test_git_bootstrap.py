@@ -1417,6 +1417,28 @@ def test_credential_helper_idempotent_across_bootstraps(tmp_path: Path) -> None:
     )
 
 
+def test_bootstrap_status_calls_disable_optional_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    run = git_bootstrap._run
+    status_commands = []
+
+    def capture_status(cmd, **kwargs):
+        if "status" in cmd:
+            status_commands.append(cmd)
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(git_bootstrap, "_run", capture_status)
+    assert git_bootstrap.bootstrap_git_repo(home).bootstrap_commit
+    _git("checkout", "-q", "-b", "other-branch", cwd=home)
+    git_bootstrap.bootstrap_git_repo(home)
+
+    assert len(status_commands) == 2
+    for cmd in status_commands:
+        assert "--no-optional-locks" in cmd[:cmd.index("status")]
+
+
 def test_bootstrap_repairs_clean_live_home_feature_branch(
     tmp_path: Path, captured_events: tuple[list, Any],
 ) -> None:
