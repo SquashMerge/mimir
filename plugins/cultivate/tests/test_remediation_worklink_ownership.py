@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -2592,18 +2594,99 @@ def test_pr_triage_owner_admits_the_publisher_only_for_mergeability(monkeypatch,
     assert forge._triage_owner(head, "mimir-bot", kind) == (owner if owner == "bot_author" else None)
 
 
-def test_pr_remediation_publish_drain_is_kicked_only_for_live_owners(tmp_path, monkeypatch):
-    from mimir_cultivate.worklink import pr_publish
+@pytest.fixture
+def pr_drain_scan(tmp_path, monkeypatch, capsys):
+    script = (
+        Path(forge.__file__).parent / "defaults/skills/chainlink-orchestrator/scripts/poller.py"
+    )
+    spec = importlib.util.spec_from_file_location("pr_drain_poller_under_test", script)
+    assert spec is not None and spec.loader is not None
+    poller = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, poller)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delenv("POLLER_TIMEOUT_SECONDS", raising=False)
+    spec.loader.exec_module(poller)
 
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    assert not pr_publish.drain_needed(tmp_path)
+    monkeypatch.setenv("WORKLINK_REPO", str(tmp_path))
+    monkeypatch.setenv("WORKLINK_RUN_BIN", "mimir")
+    monkeypatch.setattr(poller.ChainlinkClaims, "reconcile_orphan_locks", lambda *_, **__: [])
+    monkeypatch.setattr(poller, "_active_lock_issue_ids", lambda _: set())
+    monkeypatch.setattr(poller, "_worklink_dispatch_plan", lambda *_, **__: ([], 0, 0, 0, set(), []))
+    spawned = []
+    monkeypatch.setattr(poller, "_start_detached_child", lambda argv, **_: spawned.append(argv))
+
+    def scan():
+        assert poller.main() == 0
+        signals = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert any(event["signal"] == "worklink_ready_scan" for event in signals)
+        return spawned, [event for event in signals if event["signal"].startswith("worklink_pr_drain_")]
+
+    return scan
+
+
+@pytest.fixture
+def busy_pr_ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     assert _submit(tmp_path) == "queued"
-    assert pr_publish.drain_needed(tmp_path)
-    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
-    row = ownership.try_arm_pr(tmp_path, "owner/repo", 7, claims=claims, cap=1, controller_identity={"pid": 1})
-    ownership.update_pr_owner(tmp_path, "owner/repo", 7, owner_id="real", generation=row["launch_generation"],
-                              phase="terminal")
-    assert not pr_publish.drain_needed(tmp_path)
+    with (ownership.pr_control_directory(tmp_path) / "pr-control.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+@pytest.mark.timeout(5, method="signal")
+def test_pr_drain_scan_kicks_with_busy_ledger(tmp_path, busy_pr_ledger, pr_drain_scan):
+    spawned, signals = pr_drain_scan()
+    assert spawned == [["mimir", "worklink", "pr-drain", "--home", str(tmp_path), "--repo", str(tmp_path)]]
+    assert [event["signal"] for event in signals] == ["worklink_pr_drain_kicked"]
+
+
+@pytest.mark.timeout(5, method="signal")
+def test_pr_drain_check_returns_while_ledger_lock_is_held(tmp_path, busy_pr_ledger):
+    from mimir_cultivate.worklink import pr_publish
+
+    # The fixture only releases the lock after the test returns. A blocking
+    # read or an unbounded retry would have to be interrupted by the timeout.
+    pr_publish.drain_needed(tmp_path)
+
+
+@pytest.mark.parametrize("ledger", ["missing", "leaf-owner", "terminal", "queued"])
+def test_pr_drain_scan_kicks_only_for_live_pr_owners(tmp_path, pr_drain_scan, ledger):
+    if ledger == "leaf-owner":
+        ownership.begin_leaf_publication(tmp_path, "owner/repo", "worklink/7", 38, 1, head_repo="owner/repo")
+        ownership.bind_leaf_publication(tmp_path, 38, 1, "https://github.com/owner/repo/pull/7")
+    elif ledger in {"terminal", "queued"}:
+        assert _submit(tmp_path) == "queued"
+        if ledger == "terminal":
+            claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+            row = ownership.try_arm_pr(
+                tmp_path, "owner/repo", 7, claims=claims, cap=1, controller_identity={"pid": 1},
+            )
+            ownership.update_pr_owner(
+                tmp_path, "owner/repo", 7, owner_id="real", generation=row["launch_generation"], phase="terminal",
+            )
+    spawned, signals = pr_drain_scan()
+    if ledger == "queued":
+        assert len(spawned) == 1
+        assert [event["signal"] for event in signals] == ["worklink_pr_drain_kicked"]
+    else:
+        assert spawned == signals == []
+
+
+@pytest.mark.parametrize("error_type", ["PRControlError", "OSError"])
+def test_pr_drain_scan_reports_unreadable_ledger(tmp_path, pr_drain_scan, error_type):
+    assert _submit(tmp_path) == "queued"
+    ledger = ownership.pr_control_directory(tmp_path) / ownership.LEDGER
+    if error_type == "PRControlError":
+        ledger.write_text("{")
+    else:
+        ledger.unlink()
+        ledger.symlink_to(tmp_path / "outside-ledger.json")
+    spawned, signals = pr_drain_scan()
+    assert spawned == []
+    assert [(event["signal"], event["error_type"]) for event in signals] == [
+        ("worklink_pr_drain_failed", error_type),
+    ]
 
 
 def test_pr_remediation_publish_order_round_trips_exactly(publish_case):
