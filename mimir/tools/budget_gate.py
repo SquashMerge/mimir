@@ -48,7 +48,7 @@ import shlex
 import stat
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -59,7 +59,6 @@ from types import UnionType
 from typing import Annotated, Any, Awaitable, Callable, Iterator, Union, get_args, get_origin
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
-from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.errors import GraphBubbleUp, NodeCancelledError, NodeTimeoutError
@@ -109,6 +108,7 @@ from ..access_control import (
     _OWN_PR_REVIEW_REFUSAL,
     _declared_command_execution_argv,
     _git_arguments_without_restrictive_global_options,
+    _GITHUB_REPO_PATTERN,
     _issue_operator_shell_binding,
     _live_untrusted_active_ingest,
     _operator_can_invoke_admin_shell,
@@ -4730,8 +4730,8 @@ _pr_cleanup_batch_lock = Lock()
 _pr_number_adapter = TypeAdapter(int)
 _PR_DELIVERY_TOOLS = {"pr_submit_review", "pr_inline_review_comment", "pr_comment"}
 _PR_CALL_INTERRUPTED = "another call was interrupted"
-# Outer middleware can finish a sibling without notifying us. Give ordinary
-# concurrent calls time to finish, but never hold a tool worker indefinitely.
+# An outer wrapper may short-circuit a sibling, or a bounded executor may
+# queue it behind cleanup. Only entry into this wrapper has a short deadline.
 _PR_CLEANUP_WAIT_SECONDS = 5.0
 _PRPeerCompletion = concurrent.futures.Future[str | None]
 
@@ -4744,12 +4744,16 @@ def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: An
     registered = _plugin_tool(name, policy)
     if registered is not None and registered.owner == "cultivate" and registered.resource_scope == "repo_pr":
         repo = arguments.get("repository")
-        if not isinstance(repo, str):
+        if not isinstance(repo, str) or _GITHUB_REPO_PATTERN.fullmatch(repo) is None:
+            return None
+        number = arguments.get("pull_request")
+        if isinstance(number, bool):
             return None
         try:
-            return repo.lower(), _pr_number_adapter.validate_python(arguments.get("pull_request"))
+            pr = _pr_number_adapter.validate_python(number)
         except ValidationError:
             return None
+        return (repo.lower(), pr) if pr > 0 else None
     if name in {"shell_exec", "bash_async"}:
         # For bash_async (including shell_exec in async mode), this orders job
         # start only. Wait for the background job to finish before calling cleanup.
@@ -4816,43 +4820,28 @@ def _pr_cleanup_dependencies(
     cleanup = [call for call in message.tool_calls if call["name"] == "repo_cleanup"]
     if not cleanup:
         return {}
-    peers: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    peers = []
     for call in message.tool_calls:
         if call["name"] != "repo_cleanup":
-            if (target := _checkout_target(call, auth, policy)) is not None:
-                peers.setdefault(target, []).append((call.get("id") or "", call["name"]))
-    return {
-        call.get("id") or "": peers[target]
-        for call in cleanup
-        if (target := _checkout_target(call, auth, policy)) in peers
-    }
-
-
-def _queue_dependent_cleanups_last(response: Any, auth: Any, policy: Any) -> Any:
-    """Avoid occupying a bounded executor's slots before its dependencies start."""
-    model_response = response.model_response if isinstance(response, ExtendedModelResponse) else response
-    if not isinstance(model_response, ModelResponse) or not isinstance(auth, AuthContext):
-        return response
-    for index, message in enumerate(model_response.result):
-        if not isinstance(message, AIMessage):
-            continue
-        dependencies = _pr_cleanup_dependencies(message, auth, policy)
-        if dependencies:
-            messages = list(model_response.result)
-            messages[index] = message.model_copy(update={"tool_calls": sorted(
-                message.tool_calls,
-                key=lambda call: call["name"] == "repo_cleanup" and (call.get("id") or "") in dependencies,
-            )})
-            model_response = replace(model_response, result=messages)
-            return (replace(response, model_response=model_response)
-                    if isinstance(response, ExtendedModelResponse) else model_response)
-    return response
+            peers.append((call.get("id") or "", call["name"], _checkout_target(call, auth, policy)))
+    dependencies = {}
+    for call in cleanup:
+        target = _checkout_target(call, auth, policy)
+        if target is not None:
+            # A post with an unreadable target could be for this checkout.
+            related = [
+                (peer_id, name) for peer_id, name, peer_target in peers
+                if peer_target == target or (peer_target is None and name in _PR_DELIVERY_TOOLS)
+            ]
+            if related:
+                dependencies[call.get("id") or ""] = related
+    return dependencies
 
 
 @dataclass
 class _PRCleanupBatch:
     dependencies: dict[str, list[tuple[str, str]]]
-    finished: dict[str, _PRPeerCompletion]
+    completions: dict[str, _PRPeerCompletion]
     ambiguous_ids: set[str]
 
 
@@ -4898,6 +4887,7 @@ def _pr_cleanup_barrier(
         return None, []
 
     tool_call_id = _tool_call_id(request)
+    is_cleanup = _tool_call_name(request) == "repo_cleanup"
     execution = getattr(request.runtime, "execution_info", None)
     key = (getattr(execution, "checkpoint_id", None), message.id or id(message))
     # This cache lives on the turn, never on the shared middleware or graph state.
@@ -4911,10 +4901,10 @@ def _pr_cleanup_barrier(
             ids = Counter(call.get("id") or "" for call in message.tool_calls)
             ambiguous_ids.update(call_id for call_id, count in ids.items() if count > 1)
             available = {tool.name for tool in getattr(request.runtime, "tools", ()) or ()}
-            finished = {}
+            completions = {}
             for peers in dependencies.values():
                 for peer_id, peer_name in peers:
-                    if peer_id in ambiguous_ids or peer_id in finished:
+                    if peer_id in ambiguous_ids or peer_id in completions:
                         continue
                     completion: _PRPeerCompletion = concurrent.futures.Future()
                     if peer_id in answered:
@@ -4926,11 +4916,18 @@ def _pr_cleanup_barrier(
                     elif available and peer_name not in available:
                         # We cannot observe a result for this call here.
                         completion.set_result("a related tool is unavailable")
-                    finished[peer_id] = completion
-            batch = batches[key] = _PRCleanupBatch(dependencies, finished, ambiguous_ids)
+                    completions[peer_id] = completion
+            batch = batches[key] = _PRCleanupBatch(dependencies, completions, ambiguous_ids)
 
-    if _tool_call_name(request) != "repo_cleanup":
-        return batch.finished.get(tool_call_id), []
+        if not is_cleanup:
+            completion = batch.completions.get(tool_call_id)
+            # Only the first wrapper to enter owns a pending completion.
+            # Leave terminal answers (including unavailable tools) intact.
+            if completion is not None and not (completion.running() or completion.done()):
+                completion.set_running_or_notify_cancel()
+                return completion, []
+            return None, []
+
     peers = batch.dependencies.get(tool_call_id, ())
     # An ID collision can give cleanup its own future or allow one peer to
     # stand in for another. Neither is evidence that the checkout is idle.
@@ -4938,22 +4935,20 @@ def _pr_cleanup_barrier(
         peer_id in batch.ambiguous_ids for peer_id, _ in peers
     ):
         return None, None
-    return None, [batch.finished[peer_id] for peer_id, _ in peers]
+    return None, [batch.completions[peer_id] for peer_id, _ in peers]
 
 
 def _cleanup_after_incomplete_work(request: ToolCallRequest, reason: str) -> ToolMessage:
     return _tool_refusal_message(request, ToolException(
-        f"repo_cleanup deferred: {reason}. Cleanup did not release the checkout. "
+        f"repo_cleanup refused: {reason}. Cleanup did not release the checkout. "
         "Before retrying a review or comment, verify whether the post already exists on the PR. "
         "Resolve the other calls before retrying cleanup separately."
     ))
 
 
-def _finish_pr_batch_peer(completion: _PRPeerCompletion | None, reason: str | None) -> None:
-    if completion is not None:
-        with _pr_cleanup_batch_lock:
-            if not completion.done():
-                completion.set_result(reason)
+def _pr_peers_missing_entry(peers: Iterable[_PRPeerCompletion]) -> bool:
+    # A running peer may become terminal while we check, but never pending again.
+    return any(not (peer.running() or peer.done()) for peer in peers)
 
 
 class BudgetGateMiddleware(AgentMiddleware):
@@ -5019,9 +5014,7 @@ class BudgetGateMiddleware(AgentMiddleware):
         request = _request_with_ingest_trust_notice(request)
         request = self._available_after_budget(request)
         get_tool_registry().register_runtime_tools(getattr(request, "tools", ()))
-        return _queue_dependent_cleanups_last(
-            handler(request), getattr(getattr(request, "runtime", None), "context", None), self._policy,
-        )
+        return handler(request)
 
     async def awrap_model_call(
         self,
@@ -5032,9 +5025,7 @@ class BudgetGateMiddleware(AgentMiddleware):
         request = _request_with_ingest_trust_notice(request)
         request = self._available_after_budget(request)
         get_tool_registry().register_runtime_tools(getattr(request, "tools", ()))
-        return _queue_dependent_cleanups_last(
-            await handler(request), getattr(getattr(request, "runtime", None), "context", None), self._policy,
-        )
+        return await handler(request)
 
     @scoped_policy_call(lambda bound: bound.arguments["self"]._policy)
     def wrap_tool_call(
@@ -5046,12 +5037,14 @@ class BudgetGateMiddleware(AgentMiddleware):
         if wait_for is None:
             return _cleanup_after_incomplete_work(request, "tool-call IDs were missing or duplicated")
         if wait_for:
-            done, pending = concurrent.futures.wait(wait_for, timeout=_PR_CLEANUP_WAIT_SECONDS)
-            if pending:
+            _, pending = concurrent.futures.wait(wait_for, timeout=_PR_CLEANUP_WAIT_SECONDS)
+            if _pr_peers_missing_entry(pending):
                 return _cleanup_after_incomplete_work(request, "another call's outcome is unknown")
-            for peer in done:
-                if reason := peer.result():
-                    return _cleanup_after_incomplete_work(request, reason)
+            if pending:
+                concurrent.futures.wait(pending)
+        for peer in wait_for:
+            if reason := peer.result():
+                return _cleanup_after_incomplete_work(request, reason)
         reason = _PR_CALL_INTERRUPTED
         try:
             result = self._run_tool_call(request, handler)
@@ -5059,7 +5052,8 @@ class BudgetGateMiddleware(AgentMiddleware):
                       if completion is not None else None)
             return result
         finally:
-            _finish_pr_batch_peer(completion, reason)
+            if completion is not None:
+                completion.set_result(reason)
 
     def _run_tool_call(
         self,
@@ -5157,8 +5151,10 @@ class BudgetGateMiddleware(AgentMiddleware):
             _, pending = await asyncio.wait(
                 [asyncio.wrap_future(peer) for peer in unfinished], timeout=_PR_CLEANUP_WAIT_SECONDS,
             )
-            if pending:
+            if pending and _pr_peers_missing_entry(unfinished):
                 return _cleanup_after_incomplete_work(request, "another call's outcome is unknown")
+            if pending:
+                await asyncio.wait(pending)
         for peer in wait_for:
             if reason := peer.result():
                 return _cleanup_after_incomplete_work(request, reason)
@@ -5169,7 +5165,8 @@ class BudgetGateMiddleware(AgentMiddleware):
                       if completion is not None else None)
             return result
         finally:
-            _finish_pr_batch_peer(completion, reason)
+            if completion is not None:
+                completion.set_result(reason)
 
     async def _run_tool_call_async(
         self,
