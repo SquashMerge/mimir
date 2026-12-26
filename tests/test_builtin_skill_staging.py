@@ -194,7 +194,7 @@ async def test_skill_loader_keeps_complete_catalog(skill_home, monkeypatch, use_
             assert slots.acquire(blocking=False)
         # Model eight occupied workers without waiting on a real-clock timeout.
         acquire = Mock(side_effect=lambda *, timeout: slots.acquire(blocking=False))
-        monkeypatch.setattr(readonly_backend, "_TRAVERSAL_WORKERS", SimpleNamespace(acquire=acquire))
+        monkeypatch.setattr(readonly_backend, "_traversal_worker_slots", lambda root: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check)

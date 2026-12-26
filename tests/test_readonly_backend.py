@@ -509,22 +509,22 @@ def test_python_grep_stops_context_reads_at_shared_deadline(tmp_path, monkeypatc
     backend = _RootAwareFilesystemBackend(
         root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
-    original_read = backend.read
+    original_read = backend._read_discovered_grep_context
     context_reads = []
 
     class LateContext(str):
         def __str__(self):
             pytest.fail("grep consumed context returned after the deadline")
 
-    def read_context(path, **kwargs):
+    def read_context(path, *args):
         context_reads.append(path)
-        result = original_read(path, **kwargs)
+        result = original_read(path, *args)
         assert result.file_data is not None
         result.file_data["content"] = LateContext(result.file_data["content"])
         traversal_clock.now = traversal_clock.deadline
         return result
 
-    monkeypatch.setattr(backend, "read", read_context)
+    monkeypatch.setattr(backend, "_read_discovered_grep_context", read_context)
     tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
 
     message = tool.func(
@@ -532,7 +532,7 @@ def test_python_grep_stops_context_reads_at_shared_deadline(tmp_path, monkeypatc
         runtime=SimpleNamespace(tool_call_id="grep-context-deadline"),
     )
 
-    assert context_reads == ["/a.txt"]
+    assert context_reads == [tmp_path / "a.txt"]
     assert "results are incomplete" in message.content
     assert "/a.txt" in message.content and "/b.txt" in message.content
     assert "context line" not in message.content
@@ -653,7 +653,8 @@ def test_python_grep_rechecks_that_opened_file_is_regular(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("other_match", [False, True], ids=["only-match", "other-route-matches"])
-def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, monkeypatch, other_match):
+@pytest.mark.parametrize("swapped", [False, True], ids=["removed", "swapped"])
+def test_python_grep_reports_incomplete_when_match_source_changes(tmp_path, monkeypatch, other_match, swapped):
     home = tmp_path / "home"
     home.mkdir()
     lost = home / "lost.txt"
@@ -663,6 +664,9 @@ def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, m
     safe = route / "safe.txt"
     if other_match:
         safe.write_text("needle in verified file\n")
+    replacement = home / "replacement.bak"
+    if swapped:
+        replacement.write_text("different file\n")
     backend = FileToolRouter(
         default=WriteGuardBackend(home, ["state"]),
         routes=build_file_tool_routes([(str(route), "ro")]),
@@ -674,6 +678,8 @@ def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, m
         if path == lost:
             assert reason is None
             lost.unlink()
+            if swapped:
+                lost.symlink_to(replacement)
         return reason
 
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
@@ -689,7 +695,10 @@ def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, m
     finally:
         provenance = end_protected_result_capture(token)
 
-    assert not lost.exists()
+    if swapped:
+        assert lost.readlink() == replacement
+    else:
+        assert not lost.exists()
     assert message.status == "success"
     assert "Grep could not verify a match source; results are incomplete." in message.content
     assert "No matches found" not in message.content
@@ -697,6 +706,67 @@ def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, m
     assert "needle in disappearing file" not in message.content
     assert ("needle in verified file" in message.content) is other_match
     assert [source.resource_id for source in provenance.sources] == ([str(safe)] if other_match else [])
+
+
+@pytest.mark.parametrize("limit", ["files", "requested-matches", "backend-matches"])
+def test_python_grep_retains_source_loss_reason_at_later_limit(tmp_path, monkeypatch, limit):
+    lost, safe, later = (tmp_path / name for name in ("a.txt", "b.txt", "c.txt"))
+    lost.write_text("needle in disappearing file\n")
+    safe.write_text("needle first\nneedle second\n")
+    later.write_text("needle past the limit\n")
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True,
+        max_scan_files=2 if limit == "files" else 100,
+        max_grep_matches=1 if limit == "backend-matches" else 100,
+    )
+    real_sources = backend._read_path_sources
+
+    def sources(paths, **kwargs):
+        if paths == [lost]:
+            lost.unlink()
+        return real_sources(paths, **kwargs)
+
+    monkeypatch.setattr(backend, "_read_path_sources", sources)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    state = readonly_backend._PythonGrepState()
+    token = readonly_backend._python_grep_state.set(state)
+    try:
+        result = backend.grep("needle", "/", max_count=1 if limit == "requested-matches" else None)
+    finally:
+        readonly_backend._python_grep_state.reset(token)
+
+    assert not lost.exists()
+    assert result.truncated is True
+    assert result.error is None
+    assert [match["text"] for match in result.matches] == (
+        ["needle first", "needle second"] if limit == "files" else ["needle first"]
+    )
+    assert state.incomplete_notice == "Grep could not verify a match source; results are incomplete."
+
+
+def test_python_grep_reports_incomplete_when_file_disappears_before_context(tmp_path, monkeypatch):
+    target = tmp_path / "note.txt"
+    target.write_text("needle\ncontext line\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    original_read = backend._read_discovered_grep_context
+
+    def unlink_then_read(path, *args):
+        assert path == target
+        target.unlink()
+        return original_read(path, *args)
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(backend, "_read_discovered_grep_context", unlink_then_read)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    message = tool.func(
+        pattern="needle", path="/", output_mode="content", after_context=1,
+        runtime=SimpleNamespace(tool_call_id="lost-context"),
+    )
+
+    assert not target.exists()
+    assert message.status == "success"
+    assert message.content == "Grep could not verify a match source; results are incomplete."
 
 
 def test_python_grep_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch, traversal_clock):
@@ -753,6 +823,50 @@ def test_sync_traversal_propagates_github_author_trust_cause(tmp_path, monkeypat
         assert pollers.github_author_trust_cause() == cause
     finally:
         pollers._github_author_trust_cause.reset(token)
+
+
+def test_worker_error_after_deadline_is_a_timeout_without_its_trust_cause(
+    tmp_path, monkeypatch, traversal_clock,
+):
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
+    target = tmp_path / "note.txt"
+    target.write_text("needle\n")
+    worker_futures = []
+
+    def check(path, **kwargs):
+        assert path == target
+        traversal_clock.now = traversal_clock.deadline
+        pollers._github_author_trust_cause.set("collaborator_transport")
+        raise RuntimeError("late trust check failed")
+
+    def wait_for_completed_worker(futures, *, timeout):
+        # Deliver the worker's exception to the caller, rather than simulating
+        # the caller giving up before the worker exits.
+        worker_futures.extend(futures)
+        done = wait(futures, timeout=5)
+        assert not done.not_done
+        return done
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    monkeypatch.setattr(readonly_backend, "wait", wait_for_completed_worker)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    token = pollers._github_author_trust_cause.set("membership_transport")
+    try:
+        message = tool.func(pattern="needle", path="/", runtime=SimpleNamespace(tool_call_id="late-error"))
+        assert pollers.github_author_trust_cause() == "membership_transport"
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+
+    (future,) = worker_futures
+    error = future.exception()
+    assert isinstance(error, readonly_backend._TraversalDeadlineExceeded)
+    assert isinstance(error.__context__, RuntimeError)
+    assert message.status == "success"
+    assert message.content == "Grep timed out; results are incomplete. Narrow the path or pattern."
 
 
 @pytest.mark.parametrize("operation", ["grep", "ls"])
@@ -913,7 +1027,7 @@ def test_traversal_waits_for_a_worker_only_within_budget(
         return slots.acquire(blocking=False)
 
     workers = SimpleNamespace(acquire=Mock(side_effect=acquire), release=Mock())
-    monkeypatch.setattr(readonly_backend, "_TRAVERSAL_WORKERS", workers)
+    monkeypatch.setattr(readonly_backend, "_traversal_worker_slots", lambda root: workers)
     tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == operation)
     kwargs = {"pattern": "needle"} if operation == "grep" else {}
 
@@ -927,9 +1041,72 @@ def test_traversal_waits_for_a_worker_only_within_budget(
     workers.release.assert_not_called()
 
 
+def test_saturated_traversal_root_does_not_block_ls_or_grep_on_another_root(
+    tmp_path, monkeypatch, traversal_clock,
+):
+    blocked = tmp_path / "blocked"
+    healthy = tmp_path / "healthy"
+    blocked.mkdir()
+    healthy.mkdir()
+    (healthy / "note.txt").write_text("needle in healthy root\n")
+    stalled_backend = _RootAwareFilesystemBackend(
+        root_dir=blocked, virtual_mode=True, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
+    router = FileToolRouter(
+        default=stalled_backend,
+        routes={"/healthy/": _RootAwareFilesystemBackend(root_dir=healthy, virtual_mode=True)},
+    )
+    real_scandir = os.scandir
+    scanning = threading.Semaphore(0)
+    release = threading.Event()
+    worker_futures = []
+    capacity = readonly_backend._MAX_TRAVERSAL_WORKERS_PER_ROOT
+
+    def scandir(path):
+        if Path(path) == blocked:
+            scanning.release()
+            assert release.wait(timeout=15)
+        return real_scandir(path)
+
+    def wait_with_stalled_root(futures, *, timeout):
+        if len(worker_futures) < capacity:
+            worker_futures.extend(futures)
+            assert scanning.acquire(timeout=5)
+            traversal_clock.now += timeout
+            return wait(futures, timeout=0)
+        done = wait(futures, timeout=5)
+        assert not done.not_done
+        return done
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(readonly_backend, "wait", wait_with_stalled_root)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    try:
+        for _ in range(capacity):
+            assert "ls timed out" in router.ls("/").error
+        assert len(worker_futures) == capacity
+        assert all(not future.done() for future in worker_futures)
+        same_root = _RootAwareFilesystemBackend(root_dir=blocked, virtual_mode=True, ls_timeout_seconds=0.01)
+        assert "file workers are busy" in same_root.ls("/").error
+
+        listing = router.ls("/healthy")
+        assert listing.error is None
+        assert [entry["path"] for entry in listing.entries] == ["/healthy/note.txt"]
+        result = router.grep("needle", "/healthy")
+        assert result.error is None
+        assert result.truncated is False
+        assert result.matches == [
+            {"path": "/healthy/note.txt", "line": 1, "text": "needle in healthy root"},
+        ]
+        assert all(not future.done() for future in worker_futures)
+    finally:
+        release.set()
+        assert not wait(worker_futures, timeout=5).not_done
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("failure", ["timeout", "symlink-loop"])
+@pytest.mark.parametrize("failure", ["timeout", "symlink-loop", "looping-child"])
 async def test_ls_without_verified_entries_returns_content_free_error(
     tmp_path, monkeypatch, traversal_clock, use_async, failure,
 ):
@@ -938,15 +1115,16 @@ async def test_ls_without_verified_entries_returns_content_free_error(
         ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
     path = "/"
-    if failure == "symlink-loop":
+    if failure in ("symlink-loop", "looping-child"):
         (tmp_path / "loop").symlink_to("loop")
-        path = "/loop"
+        if failure == "symlink-loop":
+            path = "/loop"
     else:
         (tmp_path / "unverified.txt").touch()
         real_info = backend._ls_entry_info
 
-        def slow_info(entry):
-            info = real_info(entry)
+        def slow_info(*args):
+            info = real_info(*args)
             traversal_clock.now = traversal_clock.deadline
             return info
 
@@ -964,6 +1142,9 @@ async def test_ls_without_verified_entries_returns_content_free_error(
     assert "No files found" not in message.content
     if failure == "timeout":
         assert "unverified.txt" not in message.content
+        assert "listing is incomplete" in message.content
+    elif failure == "looping-child":
+        assert "loop" not in message.content
         assert "listing is incomplete" in message.content
     else:
         assert message.content == "Error: Read denied: unresolved path"
@@ -998,6 +1179,136 @@ async def test_looping_symlink_returns_read_error(tmp_path, monkeypatch, use_asy
     assert result.error is not None
     assert result.error.startswith(f"Error reading file '{path}':")
     assert result.file_data is None
+
+
+@pytest.mark.parametrize("method", ["read", "aread", "edit", "aedit"])
+@pytest.mark.parametrize("simulate_runtime_error", [False, True], ids=["native", "runtime-error"])
+async def test_absolute_home_symlink_loop_is_refused(tmp_path, monkeypatch, method, simulate_runtime_error):
+    state = tmp_path / "state"
+    state.mkdir()
+    loop = state / "loop.txt"
+    loop.symlink_to(loop.name)
+    real_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == loop:
+            # Exercise Python 3.11/3.12's error even on newer interpreters.
+            raise RuntimeError("symlink loop")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    if simulate_runtime_error:
+        monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    backend = WriteGuardBackend(tmp_path, ["state"], guard_outside_root=True)
+    args = ("old", "new") if "edit" in method else ()
+    result = getattr(backend, method)(str(loop), *args)
+    if method.startswith("a"):
+        result = await result
+
+    if "read" in method:
+        assert result.error == "Read denied: unresolved path"
+        assert result.file_data is None
+    else:
+        assert result.error
+        assert result.path is None
+    assert loop.readlink() == Path(loop.name)
+
+
+@pytest.mark.parametrize("target_exists", [False, True], ids=["missing", "existing"])
+@pytest.mark.parametrize("absolute", [False, True], ids=["virtual", "absolute"])
+def test_non_admin_ls_denies_outside_home_links_as_content_free(
+    tmp_path, monkeypatch, target_exists, absolute,
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    target = tmp_path / "outside"
+    if target_exists:
+        target.mkdir()
+    alias = home / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = AuthContext(
+        principal="u", canonical_principal="u", roles=("user",),
+        event_ingress=None, trigger="user_message", channel_id="c",
+        interactivity=None, enforcement_enabled=True,
+    )
+    backend = WriteGuardBackend(home, ["state"], guard_outside_root=True)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "ls")
+    path = str(alias) if absolute else "/alias"
+
+    turn = set_current_turn(SimpleNamespace(turn_id="outside-home", auth_context=auth))
+    try:
+        assert backend.read(path).error == "Read denied: unresolved path"
+        capture = begin_protected_result_capture()
+        try:
+            message = tool.func(path=path, runtime=SimpleNamespace(tool_call_id="outside-home"))
+        finally:
+            provenance = end_protected_result_capture(capture)
+    finally:
+        reset_current_turn(turn)
+
+    assert message.status == "error"
+    assert message.content == "Error: Read denied: unresolved path"
+    assert provenance.content_free_error == "Read denied: unresolved path"
+    assert provenance.sources == ()
+    assert classify_protected_result(
+        "ls", {"path": path}, auth,
+        ToolAuthorization(
+            tool_name="ls", decision=OperationDecision.RESOURCE_SCOPED,
+            allowed=True, flow_direction=ToolFlowDirection.SOURCE,
+        ),
+        result=message, provenance=provenance, failed=True,
+    ) is None
+
+
+@pytest.mark.parametrize("loop_name", ["loop", "credentials.json"], ids=["ordinary", "protected-name"])
+def test_ls_keeps_verified_sibling_of_loop_without_disclosing_its_name(tmp_path, monkeypatch, loop_name):
+    (tmp_path / loop_name).symlink_to(loop_name)
+    safe = tmp_path / "safe.txt"
+    safe.touch()
+    (tmp_path / "private.txt").write_text("ghp_" + "a" * 30)
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    inspect_entry = Mock(wraps=backend._ls_entry_info)
+    monkeypatch.setattr(backend, "_ls_entry_info", inspect_entry)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "ls")
+
+    message = tool.func(path="/", runtime=SimpleNamespace(tool_call_id="looping-child"))
+
+    assert message.status == "success"
+    assert "/safe.txt" in message.content
+    assert "listing is incomplete" in message.content
+    assert loop_name not in message.content
+    assert "private.txt" not in message.content
+    inspect_entry.assert_called_once_with(safe, safe)
+
+
+def test_ls_checks_the_lexical_lease_path_of_a_symlink(tmp_path, monkeypatch):
+    lease = tmp_path / "lease"
+    lease.mkdir()
+    note = lease / "note.txt"
+    note.touch()
+    alias = tmp_path / "alias.txt"
+    alias.symlink_to(note)
+    scope_check = Mock(side_effect=lambda path: path.is_relative_to(lease))
+    monkeypatch.setattr(read_policy, "is_current_service_scoped_read_path", scope_check)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", lambda path: None)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    authority = SimpleNamespace(authority_profile="github")
+    token = set_current_turn(SimpleNamespace(
+        turn_id="lexical-lease", auth_context=SimpleNamespace(service_authority=authority),
+    ))
+    try:
+        result = backend.ls("/")
+    finally:
+        reset_current_turn(token)
+
+    scope_check.assert_called_once_with(alias)
+    assert "listing is incomplete" in result.error
+    assert [entry["path"] for entry in result.entries] == ["/lease/"]
 
 
 @pytest.mark.parametrize("failure", ["unknown-source", "swapped-directory"])
@@ -1181,7 +1492,7 @@ def test_ripgrep_read_filter_keeps_python_policy_checks(tmp_path, monkeypatch):
 
 
 def test_ripgrep_stream_stops_collecting_at_max_count(tmp_path, monkeypatch, traversal_clock):
-    target = tmp_path / "many.txt"
+    target = tmp_path / "a..b.txt"
     target.write_text("needle\n" * 100)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
     monkeypatch.setattr("mimir.read_policy.non_admin_read_filter_enabled", lambda: False)
@@ -1208,9 +1519,14 @@ def test_ripgrep_stream_stops_collecting_at_max_count(tmp_path, monkeypatch, tra
     process = SimpleNamespace(stdout=output, kill=Mock(), wait=Mock())
     popen = Mock(return_value=process)
     monkeypatch.setattr("mimir.readonly_backend.subprocess.Popen", popen)
-    result = backend.grep("needle", path="/", max_count=3)
+    token = begin_protected_result_capture()
+    try:
+        result = backend.grep("needle", path="/", max_count=3)
+    finally:
+        provenance = end_protected_result_capture(token)
     assert len(result.matches) == 3
-    assert {match["path"] for match in result.matches} == {"/many.txt"}
+    assert {match["path"] for match in result.matches} == {"/a..b.txt"}
+    assert [source.resource_id for source in provenance.sources] == [str(target)]
     assert result.truncated is True
     assert popen.call_count == 1
     process.kill.assert_called_once()
@@ -1954,7 +2270,7 @@ class TestWriteGuardBackend:
         finally:
             provenance = end_protected_result_capture(token)
 
-        assert result.error is None
+        assert "listing is incomplete" in result.error
         assert [entry["path"] for entry in result.entries] == ["/state/notes/ordinary.md"]
         assert failed_resolutions == [target]
         assert self._provenance_paths(provenance) == (str(directory),)
@@ -4516,15 +4832,17 @@ class TestBuildFileToolRoutes:
         (tmp_path / "unresolved.txt").touch()
         monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
         backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
-        resolve = backend._resolve_read_path
+        resolve = backend._resolve_discovered_path
 
-        def resolve_read_path(path):
-            if path == "/unresolved.txt":
+        def resolve_discovered_path(path):
+            if path == tmp_path / "unresolved.txt":
                 raise ValueError("unresolved child")
             return resolve(path)
 
-        monkeypatch.setattr(backend, "_resolve_read_path", resolve_read_path)
-        assert [entry["path"] for entry in backend.ls("/").entries] == ["/safe.txt"]
+        monkeypatch.setattr(backend, "_resolve_discovered_path", resolve_discovered_path)
+        result = backend.ls("/")
+        assert "listing is incomplete" in result.error
+        assert [entry["path"] for entry in result.entries] == ["/safe.txt"]
 
     def test_denied_named_target_errors_for_ls_and_glob_without_disclosing_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -4689,6 +5007,73 @@ class TestBuildFileToolRoutes:
         assert grep_result.matches == [{"path": "/safe.txt", "line": 1, "text": "needle safe"}]
         assert ls_result.error is None
         assert [entry["path"] for entry in ls_result.entries] == ["/safe.txt"]
+
+    @pytest.mark.parametrize("role", ["admin", "user"])
+    def test_ls_and_grep_keep_discovered_names_with_dots_but_reject_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str,
+    ) -> None:
+        home = tmp_path / "home"
+        home.mkdir()
+        repo = tmp_path / "repo"
+        app = repo / "app"
+        dynamic_route = app / "[...slug]"
+        dynamic_route.mkdir(parents=True)
+        auth_dir = repo / "auth"
+        auth_dir.mkdir()
+        files = {
+            dynamic_route / "page.tsx": "route",
+            auth_dir / "a..b.txt": "unusual",
+            auth_dir / "plain.ts": "ordinary",
+        }
+        for path, text in files.items():
+            path.write_text(f"needle {text}\ncontext for {text}\n")
+        monkeypatch.setenv("MIMIR_HOME", str(home))
+        auth = AuthContext(
+            principal=role, canonical_principal=role, roles=(role,),
+            event_ingress=None, trigger="user_message", channel_id="c",
+            interactivity=None, enforcement_enabled=True,
+        )
+        backend = FileToolRouter(
+            default=WriteGuardBackend(home, ["state"]),
+            routes=build_file_tool_routes([(str(repo), "ro")]),
+        )
+        tools = {tool.name: tool for tool in MimirFilesystemMiddleware(backend=backend).tools}
+        runtime = SimpleNamespace(tool_call_id="discovered-names")
+
+        turn = set_current_turn(SimpleNamespace(turn_id="discovered-names", auth_context=auth))
+        try:
+            assert read_policy.non_admin_read_filter_enabled() == (role == "user")
+            capture = begin_protected_result_capture()
+            try:
+                grep = tools["grep"].func(
+                    path=str(repo), pattern="needle", output_mode="content", after_context=1, runtime=runtime,
+                )
+            finally:
+                provenance = end_protected_result_capture(capture)
+            app_grep = tools["grep"].func(path=str(app), pattern="needle", runtime=runtime)
+            app_ls = tools["ls"].func(path=str(app), runtime=runtime)
+            auth_ls = tools["ls"].func(path=str(auth_dir), runtime=runtime)
+            traversal = f"{app}/../auth"
+            denied_ls = tools["ls"].func(path=traversal, runtime=runtime)
+            denied_grep = tools["grep"].func(path=traversal, pattern="needle", runtime=runtime)
+        finally:
+            reset_current_turn(turn)
+
+        assert grep.status == "success"
+        assert "incomplete" not in grep.content
+        for path, text in files.items():
+            assert str(path) in grep.content
+            assert f"needle {text}" in grep.content
+            assert f"context for {text}" in grep.content
+        assert {source.resource_id for source in provenance.sources} == {str(path) for path in files}
+        assert app_grep.status == "success"
+        assert app_grep.content == str(dynamic_route / "page.tsx")
+        assert app_ls.status == auth_ls.status == "success"
+        assert app_ls.content == str([f"{dynamic_route}/"])
+        assert auth_ls.content == str([str(auth_dir / "a..b.txt"), str(auth_dir / "plain.ts")])
+        for message in (denied_ls, denied_grep):
+            assert message.status == "error"
+            assert "traversal" in message.content.lower()
 
     @pytest.mark.parametrize("home_location", ["route", "tmp"])
     def test_non_admin_home_collections_surface_only_admitted_subtrees(
