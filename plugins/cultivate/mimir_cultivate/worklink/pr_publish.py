@@ -66,7 +66,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
 
 from .pr_ownership import (
-    BUILDER_CLEANUP_UNVERIFIED, PRControlError, pr_control_directory, pr_ledger_transaction,
+    BUILDER_CLEANUP_UNVERIFIED, PRControlError, prove_repair_receipts, pr_control_directory, pr_ledger_transaction,
     read_pr_ledger, try_arm_pr, update_pr_owner,
 )
 
@@ -494,9 +494,30 @@ class _Generation:
             raise PRPublishDeferred("the generation exhausted its checkout sequences")
         return self.generation * _SEQUENCE_STRIDE + self.sequence
 
-    def update(self, phase: str, **updates: Any) -> bool:
+    def update(self, phase: str, *, yield_to_review_at: str | None = None, **updates: Any) -> bool:
+        proven_receipts = frozenset()
+        if yield_to_review_at is not None:
+            snapshot = read_pr_ledger(self.runtime.home)
+            deliveries = snapshot["deliveries"]
+            now = int(time.time())
+            attached_orders = (
+                deliveries[delivery_id]["order"] for delivery_id in snapshot["prs"][self.key]["attachments"]
+                if deliveries[delivery_id]["expires"] > now
+            )
+
+            def is_ancestor(older: str, newer: str) -> bool | None:
+                # The published candidate is already in the controller mirror.
+                try:
+                    return _is_ancestor(self.mirror, older, newer)
+                except (OSError, subprocess.SubprocessError):
+                    return None
+
+            proven_receipts = prove_repair_receipts(
+                snapshot, self.repo, self.number, yield_to_review_at, attached_orders, is_ancestor=is_ancestor,
+            )
         return update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
-                               generation=self.generation, phase=phase, **updates)
+                               generation=self.generation, phase=phase, yield_to_review_at=yield_to_review_at,
+                               proven_receipts=proven_receipts, **updates)
 
 
 def _live(gen: _Generation) -> dict[str, Any]:

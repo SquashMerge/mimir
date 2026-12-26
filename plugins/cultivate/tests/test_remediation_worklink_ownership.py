@@ -2508,6 +2508,21 @@ def review_case(publish_case, monkeypatch):
         "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-26T08:00:00Z", "commit_id": case.reviewed,
     }
     monkeypatch.setattr(pollers, "_github_author_is_trusted", lambda *_: True)
+    case.comparisons = []
+
+    def compare(endpoint, token):
+        prefix, suffix = f"repos/{_SLUG}/compare/", "?per_page=1&page=2"
+        assert endpoint.startswith(prefix) and endpoint.endswith(suffix) and token == "token"
+        older, newer = endpoint.removeprefix(prefix).removesuffix(suffix).split("...")
+        assert older != newer
+        with ownership.protected_pr_lock(case.home, blocking=False):
+            pass  # The comparison must not run under the ledger lock.
+        case.comparisons.append((older, newer))
+        merge_base = _sh(case.origin, "merge-base", older, newer)
+        status = {older: "ahead", newer: "behind"}.get(merge_base, "diverged")
+        return 200, {"status": status, "behind_by": int(status != "ahead"), "merge_base_commit": {"sha": merge_base}}
+
+    monkeypatch.setattr(forge, "_api_pr_read", compare)
 
     def make_order(delivery_id, *reviews, head=None, source_type="pr_review", comments=()):
         head = head or case.reviewed
@@ -2535,6 +2550,8 @@ def review_case(publish_case, monkeypatch):
 def _admit_review_order(case, incoming, **overrides):
     delivery = dict(order=asdict(incoming), expires=int(time.time()) + 3600)
     delivery.update(overrides)
+    if delivery["order"]:
+        delivery["proven_receipts"] = forge._pr_remediation_receipt_proofs(case.home, incoming, "token")
     return ownership.admit_or_attach(
         case.home, _SLUG, incoming.pr_number, head_repo=incoming.head_repo, head_ref=incoming.head_ref,
         delivery_id=incoming.order_id, **delivery,
@@ -2705,6 +2722,8 @@ async def test_attached_review_event_repeats_across_base_changes_share_one_repai
     assert {key: delivery["status"] for key, delivery in state["deliveries"].items()} == {
         "delivery-1": "consumed", derived.order_id: "consumed", renewed.order_id: "consumed",
     }
+    assert state["deliveries"]["delivery-1"]["repair_receipt"]["published_head"] == published
+    assert all("repair_receipt" not in state["deliveries"][order.order_id] for order in (derived, renewed))
     assert case.row()["phase"] == "terminal" and case.row()["ci"]["outcome"] == "green"
     assert len(case.builds) == len(case.pushes) == 1 and case.provider.head() == published
 
@@ -2770,7 +2789,7 @@ def test_handoff_skips_reminder_covered_by_both_published_owners(review_case):
                                   phase="parked_ci", ci={"head": head})
         return generation
 
-    generation = park("delivery-1", "b" * 40)
+    generation = park("delivery-1", case.order.base_oid)
     ownership.update_pr_owner(case.home, _SLUG, 31, owner_id="delivery-1", generation=generation, phase="terminal")
     second_order = case.make_order("second-review", second, head=second["commit_id"])
     assert _admit_review_order(case, second_order) == "queued"
@@ -2780,8 +2799,9 @@ def test_handoff_skips_reminder_covered_by_both_published_owners(review_case):
     fresh = case.make_order("new-request", {**first, "id": 103, "body": "Also update the defaults."}, head=published)
     assert _admit_review_order(case, reminder) == "attached"
     assert _admit_review_order(case, fresh) == "attached"
+    proofs = forge._pr_remediation_receipt_proofs(case.home, replace(reminder, order_id="proof"), "token")
     assert ownership.update_pr_owner(case.home, _SLUG, 31, owner_id=second_order.order_id, generation=generation,
-                                     phase="parked_ci", yield_to_review_at=published)
+                                     phase="parked_ci", yield_to_review_at=published, proven_receipts=proofs)
     assert ownership.pr_delivery_disposition(case.home, _SLUG, 31, reminder.order_id) == "consumed"
     assert (case.row()["owner_id"], case.row()["phase"]) == (fresh.order_id, "queued")
 
@@ -2823,7 +2843,7 @@ async def test_reset_past_successive_repairs_readmits_latest_review_from_same_au
     first_repaired = case.provider.head()
     first_delivery = ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]
     assert first_delivery["order"]["head_oid"] == case.reviewed
-    assert first_delivery["repair_receipt"]["input_head"] == first_push
+    assert first_delivery["repair_receipt"]["published_head"] == first_repaired
 
     latest = {**case.first_review, "id": 102, "body": "Set the starting value to four.", "commit_id": first_repaired}
     followup = case.make_order("same-author-follow-up", latest, head=first_repaired)
@@ -2853,12 +2873,228 @@ async def test_reset_past_successive_repairs_readmits_latest_review_from_same_au
     assert latest["body"] in brief and case.first_review["body"] not in brief
 
 
+async def _publish_and_settle_review(case):
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    return published
+
+
+def _second_review(case):
+    return {**case.first_review, "id": 102, "user": {"login": "second-reviewer"},
+            "body": "Explain it in the notes.", "commit_id": case.provider.head()}
+
+
+@pytest.mark.asyncio
+async def test_attached_combined_reminder_rebuilds_review_lost_before_other_repair(review_case):
+    case = review_case
+    first = case.first_review
+    await _publish_and_settle_review(case)
+    _sh(case.origin, "update-ref", _HEAD_REF, case.reviewed)
+    second = _second_review(case)
+
+    assert _admit_review_order(case, case.make_order("second", second)) == "queued"
+    reminder = case.make_order("combined", first, second)
+    assert _admit_review_order(case, reminder) == "attached"
+    case.builder.hook = _repair_notes
+    assert await case.drain() == "parked_ci"
+
+    case.builder.hook = None
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 3 and case.row()["owner_id"] == reminder.order_id
+    assert first["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["attached", "late"])
+async def test_repair_after_reset_does_not_restore_other_review_receipt(review_case, delivery):
+    case = review_case
+    first = case.first_review
+    first_publication = await _publish_and_settle_review(case)
+    second = _second_review(case)
+    assert _admit_review_order(case, case.make_order("second", second, head=first_publication)) == "queued"
+    case.builder.hook = _repair_notes
+    await _publish_and_settle_review(case)
+    _sh(case.origin, "update-ref", _HEAD_REF, case.reviewed)
+    assert _admit_review_order(case, case.make_order("first-again", first)) == "queued"
+
+    def redo_first(work, _prepared):
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "Repair the first review again")
+        return True
+
+    case.builder.hook = redo_first
+    assert await case.drain() == "parked_ci"
+    head = case.provider.head()
+    assert head != first_publication
+    reminder = case.make_order("second-again", second, head=head)
+    if delivery == "attached":
+        assert _admit_review_order(case, reminder) == "attached"
+    case.builder.hook = _repair_notes
+    if delivery == "late":
+        assert await case.drain() is None
+        assert _admit_review_order(case, reminder) == "queued"
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 4 and case.row()["owner_id"] == reminder.order_id
+    assert second["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_reset_before_repair_without_feedback_invalidates_later_review_receipt(review_case):
+    case = review_case
+    case.seed_first_order(case.make_order("delivery-1"))
+    ci_publication = await _publish_and_settle_review(case)
+    assert "repair_receipt" not in ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]
+    second = _second_review(case)
+    assert _admit_review_order(case, case.make_order("second", second, head=ci_publication)) == "queued"
+    case.builder.hook = _repair_notes
+    await _publish_and_settle_review(case)
+
+    _sh(case.origin, "update-ref", _HEAD_REF, case.reviewed)
+    reminder = case.make_order("second-again", second)
+    assert _admit_review_order(case, reminder) == "queued"
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 3 and case.row()["owner_id"] == reminder.order_id
+    assert second["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_new_commit_after_reset_does_not_cover_lost_review(review_case):
+    case = review_case
+    await _publish_and_settle_review(case)
+    _sh(case.origin, "update-ref", _HEAD_REF, case.reviewed)
+    divergent_head = _collaborator_push(case)
+
+    reminder = case.make_order("repeat", case.first_review, head=divergent_head)
+    assert _admit_review_order(case, reminder) == "queued"
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 2 and case.builds[-1].spec.base_ref == divergent_head
+    assert case.first_review["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intervening_change", ["collaborator_commit", "manual_base_merge"])
+async def test_reset_before_intervening_change_keeps_only_earlier_repair(review_case, intervening_change):
+    case = review_case
+    await _publish_and_settle_review(case)
+    reset_to = _collaborator_push(case, "Notes at the checkpoint.\n")
+    if intervening_change == "collaborator_commit":
+        _collaborator_push(case, "Later notes.\n")
+    else:
+        base = _advance_base(case)
+        _sh(case.source, "checkout", "-q", reset_to)
+        _sh(case.source, "merge", "--no-edit", base)
+        _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+
+    second = _second_review(case)
+    assert _admit_review_order(case, case.make_order("second", second, head=case.provider.head())) == "queued"
+    case.builder.hook = _repair_notes
+    await _publish_and_settle_review(case)
+    _sh(case.origin, "update-ref", _HEAD_REF, reset_to)
+
+    assert _admit_review_order(case, case.make_order("first-repeat", case.first_review, head=reset_to)) == "consumed"
+    reminder = case.make_order("second-again", second, head=reset_to)
+    assert _admit_review_order(case, reminder) == "queued"
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 3 and case.row()["owner_id"] == reminder.order_id
+    assert second["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_three_uninterrupted_repairs_consume_repeats_without_a_builder(review_case):
+    case = review_case
+    first = case.first_review
+    first_head = await _publish_and_settle_review(case)
+    second = _second_review(case)
+    assert _admit_review_order(case, case.make_order("second", second, head=first_head)) == "queued"
+    case.builder.hook = _repair_notes
+    second_head = await _publish_and_settle_review(case)
+    third = {**second, "id": 103, "body": "Add another note.", "commit_id": second_head}
+    assert _admit_review_order(case, case.make_order("third", third, head=second_head)) == "queued"
+
+    def repair_third(work, _prepared):
+        (work / "notes.txt").write_text("A third repair.\n")
+        _sh(work, "commit", "-qam", "Address third review")
+        return True
+
+    case.builder.hook = repair_third
+    third_head = await _publish_and_settle_review(case)
+    assert case.comparisons == []  # New feedback did not need comparisons.
+    assert _admit_review_order(case, case.make_order("first-repeat", first, head=third_head)) == "consumed"
+    assert case.comparisons == [(first_head, third_head)]
+    case.comparisons.clear()
+    combined = case.make_order("combined", first, second, third, head=third_head)
+    assert _admit_review_order(case, combined) == "consumed"
+    assert set(case.comparisons) == {(first_head, third_head), (second_head, third_head)}
+    assert await case.drain() is None
+    assert len(case.builds) == len(case.pushes) == 3
+    case.comparisons.clear()
+    assert _admit_review_order(case, replace(combined, order_id="another-pr", pr_number=32)) == "queued"
+    assert case.comparisons == []
+
+
+@pytest.mark.asyncio
+async def test_receipt_added_during_history_read_cannot_reuse_proof(review_case, monkeypatch):
+    case = review_case
+    published = await _publish_and_settle_review(case)
+    head = _collaborator_push(case)
+    second = _second_review(case)
+    second_order = case.make_order("second", second, head=head)
+    read = forge._api_pr_read
+
+    def compare(endpoint, token):
+        with ownership.protected_pr_lock(case.home, blocking=False) as files:
+            with ownership.locked_pr_ledger(files) as state:
+                state["deliveries"]["second"] = {
+                    **state["deliveries"]["delivery-1"], "order": asdict(second_order),
+                }
+        return read(endpoint, token)
+
+    monkeypatch.setattr(forge, "_api_pr_read", compare)
+    reminder = case.make_order("combined", case.first_review, second, head=head)
+    assert _admit_review_order(case, reminder) == "queued"
+    assert case.comparisons == [(published, head)]
+    assert case.row()["owner_id"] == reminder.order_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_proof", ["unavailable_history", "legacy_receipt"])
+async def test_unproven_receipt_leaves_feedback_eligible(review_case, monkeypatch, missing_proof):
+    case = review_case
+    published = await _publish_and_settle_review(case)
+    head = _collaborator_push(case) if missing_proof == "unavailable_history" else published
+    if missing_proof == "unavailable_history":
+        def unavailable_compare(endpoint, token):
+            assert endpoint == f"repos/{_SLUG}/compare/{published}...{head}?per_page=1&page=2"
+            assert token == "token"
+            return None
+
+        monkeypatch.setattr(forge, "_api_pr_read", unavailable_compare)
+    else:
+        with ownership.pr_ledger_transaction(case.home) as state:
+            receipt = state["deliveries"]["delivery-1"]["repair_receipt"]
+            del receipt["published_head"]
+            receipt["input_head"] = case.reviewed
+
+    reminder = case.make_order("repeat", case.first_review, head=head)
+    assert _admit_review_order(case, reminder) == "queued"
+    case.builder.hook = _repair_notes
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == 2 and case.row()["owner_id"] == reminder.order_id
+    assert case.first_review["body"] in case.builds[-1].spec.session_request.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("malformed", [
     {"omitted_excerpts": []},
-    {"input_head": "not-a-full-sha", "omitted_excerpts": []},
-    {"input_head": "a" * 40, "omitted_excerpts": "pr_review"},
-    {"input_head": "a" * 40, "omitted_excerpts": [["pr_review", []]]},
+    {"published_head": "not-a-full-sha", "omitted_excerpts": []},
+    {"published_head": "a" * 40, "omitted_excerpts": "pr_review"},
+    {"published_head": "a" * 40, "omitted_excerpts": [["pr_review", []]]},
+    {"published_head": "a" * 40, "omitted_excerpts": [], "extra": True},
+    {"published_head": "a" * 40, "omitted_excerpts": {}},
+    {"published_head": "a" * 40, "omitted_excerpts": [["pr_review", 101, "extra"]]},
+    {"published_head": "a" * 40, "omitted_excerpts": [[" ", 101]]},
 ])
 async def test_malformed_repair_receipt_refuses_admission(review_case, malformed):
     case = review_case

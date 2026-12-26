@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationFeedback, PRRemediationOrder,
         PRRemediationReview,
     )
+    from .worklink.pr_ownership import RepairReceiptProofs
 
 
 class ForgeError(RuntimeError):
@@ -5052,13 +5053,27 @@ def remediation_ci_job(
     return min(matches) if matches else None
 
 
+def _pr_remediation_receipt_proofs(home: Path, order: PRRemediationOrder, token: str) -> RepairReceiptProofs:
+    from .worklink.pr_ownership import prove_repair_receipts, read_pr_ledger
+
+    if not order.feedback:
+        return frozenset()
+    snapshot = read_pr_ledger(home)
+    if order.order_id in snapshot["deliveries"]:
+        return frozenset()
+    return prove_repair_receipts(
+        snapshot, order.repo_slug, order.pr_number, order.head_oid, (asdict(order),),
+        is_ancestor=lambda older, newer: _remediation_base_descends(order.repo_slug, older, newer, token),
+    )
+
+
 def prepare_pr_remediation_delivery(
     context: AuthContext, state: RepoReviewState, *, requested_changes: str | None,
     code_change: bool, actionable: bool, reason: str | None,
     revalidate_ci: Callable[[PRRemediationCILimit, RemediationCIEvidence], None],
     revalidate_unrelated_ci: Callable[[RemediationCIEvidence], None],
-) -> tuple[PRRemediationOrder | None, str]:
-    """Prepare the disposition with the base OID from the closing forge observation."""
+) -> tuple[PRRemediationOrder | None, str, RepairReceiptProofs]:
+    """Prepare the disposition, closing base OID, and proof of earlier repairs."""
     from .repository import RepositoryInventory
     from .worklink.compute import (
         PR_BASE_UPDATES, PRRemediationHandoff, PRRemediationOrder, resolve_pr_remediation_suites,
@@ -5092,7 +5107,7 @@ def prepare_pr_remediation_delivery(
                 context, state, client, reason=reason, before_close=lambda: revalidate_unrelated_ci(current_ci()),
             )
         _require_started_remediation_offer(binding)
-        return None, base_oid
+        return None, base_oid, frozenset()
     if not requested_changes:
         raise ForgeError("PR remediation requires current change feedback and verified ownership")
     limit = _remediation_proof(
@@ -5148,8 +5163,11 @@ def prepare_pr_remediation_delivery(
     )
     if limit is None and latest_base_oid != base_oid:
         order = replace(order, base_oid=latest_base_oid)
+    # Do this after the required forge reads. An unavailable comparison must
+    # leave the order eligible without blocking those checks.
+    proven_receipts = _pr_remediation_receipt_proofs(Path(binding.home), order, token)
     _require_started_remediation_offer(binding)
-    return order, latest_base_oid
+    return order, latest_base_oid, proven_receipts
 
 
 def _require_started_remediation_offer(binding: GithubPRReviewBinding) -> None:
