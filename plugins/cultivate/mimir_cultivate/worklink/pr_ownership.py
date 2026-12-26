@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -408,6 +408,10 @@ def _validate_ledger(state: Any) -> None:
                 or (status not in {"no_job", "refused_stale", "unsettled"} and key not in state["prs"])
                 or (mode != "code_change" and row["order"])
                 or (mode == "code_change" and status == "refused_stale" and row["order"])
+                or ("repair_receipt" in row and (
+                    mode != "code_change" or status != "consumed" or not isinstance(row["repair_receipt"], dict)
+                    or row["repair_receipt"].keys() != {"input_head", "omitted_excerpts"}
+                ))
                 or ("attachment" in row and (
                     mode != "attach_only" or not isinstance(row["attachment"], dict)
                 ))
@@ -921,25 +925,64 @@ def commit_publication_release(
         del state["pending_leaves"][owner]
 
 
-def _review_versions(order: dict[str, Any]) -> frozenset[tuple[str, int, str]]:
-    # Older orders have excerpts but no proof of the provider version.
+def _review_versions(
+    order: dict[str, Any], omitted_excerpts: Iterable[Iterable[str | int]] = (),
+) -> frozenset[tuple[str, int, str]]:
+    omitted = {tuple(item) for item in omitted_excerpts}
+    included = {
+        (item["source_type"], item["provider_id"]) for item in order.get("reviews", ()) if item["excerpt"].strip()
+    } - omitted
+    # A legacy row with neither an excerpt nor an explicit empty body cannot prove coverage.
     return frozenset(
         (item["source_type"], item["provider_id"], item["version"]) for item in order.get("feedback", ())
+        if item.get("has_text") is False or (item["source_type"], item["provider_id"]) in included
     )
 
 
-def _review_already_repaired(state: dict[str, Any], key: str, order: dict[str, Any]) -> bool:
+def _review_already_repaired(
+    state: dict[str, Any], key: str, order: dict[str, Any], *, published_owner: dict[str, Any] | None = None,
+) -> bool:
     versions = _review_versions(order)
-    return bool(versions) and any(
-        delivery["status"] == "consumed" and delivery["key"] == key
-        and versions <= _review_versions(delivery["order"])
-        for delivery in state["deliveries"].values()
-    )
+    if not versions:
+        return False
+    head = order.get("head_oid")
+    repaired: set[tuple[str, int, str]] = set()
+    if published_owner is not None:
+        # An attachment can predate this publication. Use the head we are
+        # settling at, rather than mistaking the attachment's old head for a reset.
+        head = (published_owner["ci"] or {}).get("head", head)
+        omitted_excerpts = (published_owner["cas"] or {}).get("omitted_excerpts", ())
+        repaired.update(_review_versions(published_owner["order"], omitted_excerpts))
+        if versions <= repaired:
+            return True
+    for delivery in state["deliveries"].values():
+        receipt = delivery.get("repair_receipt")
+        if delivery["status"] != "consumed" or delivery["key"] != key or receipt is None:
+            continue
+        past = delivery["order"]
+        if head in (past.get("head_oid"), receipt["input_head"]):
+            continue  # The repair is no longer on the branch if it is back at its input.
+        repaired.update(_review_versions(past, receipt["omitted_excerpts"]))
+        if versions <= repaired:
+            return True
+    return False
+
+
+def _consume_published_owner(state: dict[str, Any], row: dict[str, Any]) -> None:
+    delivery = state["deliveries"][row["owner_id"]]
+    delivery["status"] = "consumed"
+    if row["order"].get("feedback"):
+        # A duplicate gets a consumed disposition, but never a publication
+        # receipt of its own. Otherwise it could mask a later reset.
+        cas = row["cas"] or {}
+        delivery["repair_receipt"] = {
+            "input_head": cas.get("expected", row["order"]["head_oid"]),
+            "omitted_excerpts": cas.get("omitted_excerpts", ()),
+        }
 
 
 def _attached_review_at_head(state: dict[str, Any], row: dict[str, Any], head: str, now: int) -> str | None:
     """Pick the oldest new change request bound to this published commit."""
-    covered = _review_versions(row["order"])
     for delivery_id in row["attachments"]:
         delivery = state["deliveries"][delivery_id]
         # The ledger allows an order only for an admitted code change.
@@ -947,7 +990,7 @@ def _attached_review_at_head(state: dict[str, Any], row: dict[str, Any], head: s
         if delivery["expires"] <= now or order.get("head_oid") != head:
             continue
         if (any(item.get("changes_requested_at") == head for item in order.get("feedback", ()))
-                and not _review_versions(order) <= covered):
+                and not _review_already_repaired(state, delivery["key"], order, published_owner=row)):
             return delivery_id
     return None
 
@@ -956,7 +999,6 @@ def _advance_owner(
     state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
     published: bool = False, preferred: str | None = None,
 ) -> None:
-    repaired = _review_versions(row["order"]) if published else frozenset()
     remaining = []
     for delivery_id in row["attachments"]:
         delivery = state["deliveries"][delivery_id]
@@ -966,7 +1008,9 @@ def _advance_owner(
             delivery["status"] = "expired"
         elif delivery.get("mode") == "attach_only":
             delivery["status"] = "owner_finished"
-        elif repaired and (versions := _review_versions(delivery["order"])) and versions <= repaired:
+        elif _review_already_repaired(
+            state, delivery["key"], delivery["order"], published_owner=row if published else None,
+        ):
             delivery["status"] = "consumed"
         else:
             remaining.append(delivery_id)
@@ -1114,7 +1158,7 @@ def update_pr_owner(
                 raise PRControlError("review handoff must match the parked publication")
             preferred = _attached_review_at_head(state, row, yield_to_review_at, now)
             if preferred is not None:
-                state["deliveries"][owner_id]["status"] = "consumed"
+                _consume_published_owner(state, row)
                 _advance_owner(state, row, covered=(), now=now, published=True, preferred=preferred)
                 return True
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
@@ -1126,7 +1170,10 @@ def update_pr_owner(
         if phase == "queued":
             row["ready_sequence"] = _next_sequence(state)
         if phase == "terminal":
-            state["deliveries"][owner_id]["status"] = disposition
+            if disposition == "consumed":
+                _consume_published_owner(state, row)
+            else:
+                state["deliveries"][owner_id]["status"] = disposition
             _advance_owner(state, row, covered=covered, now=now, published=disposition == "consumed")
         elif covered:
             for delivery_id in tuple(row["attachments"]):

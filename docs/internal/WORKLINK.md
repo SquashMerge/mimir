@@ -1209,7 +1209,20 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 - posts one idempotent comment;
 - parks for hosted CI on that exact SHA, which is trusted only with the recorded attestation.
 
-Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
+While CI is parked, a new verified `code_change` order for a changes-requested
+review on that published SHA can take over before the checks finish. One ledger
+transaction marks the published repair `consumed` and queues the review as the new
+owner. The handoff spends no CI retry. Otherwise, red CI readmits a new generation,
+up to three; anything unproven waits for the park deadline.
+
+A `consumed` receipt can also settle a repeat without starting a builder.
+Worklink checks the review and comment versions against the combined coverage of
+eligible published repairs on this PR. Text counts if the builder brief included
+an excerpt; bodyless entries can also count, and the brief reports how many texts
+were omitted. An omitted comment delivered on its own can still get a repair.
+Moving an inline comment's commit or line does not make it new, but editing its
+body does. A repair does not cover a delivery when the branch is back at that
+repair's input commit.
 
 **Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
 - An offer lost before its turn starts is offered again without a charge, up to three losses. An offer that the channel queue or the poller's turn budget refuses was never queued, so it is offered again and counts nowhere.

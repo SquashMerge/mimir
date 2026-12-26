@@ -107,6 +107,7 @@ class PRRemediationFeedback:
     provider_id: int
     version: str
     changes_requested_at: str | None = None
+    has_text: bool | None = None  # Older orders did not distinguish empty and omitted bodies.
 
     def __post_init__(self) -> None:
         _pr_text(self.source_type, 64)
@@ -114,6 +115,8 @@ class PRRemediationFeedback:
         _pr_digest(self.version)
         if self.changes_requested_at is not None:
             _pr_oid(self.changes_requested_at)
+        if self.has_text is not None and type(self.has_text) is not bool:
+            raise ValueError("invalid feedback body flag")
 
 
 @dataclass(frozen=True)
@@ -587,6 +590,7 @@ class PreparedPRRemediation:
     spec: WorkSpec
     suites: tuple[PRRemediationSuite, ...]
     projection: PREvidenceProjection | None = field(default=None, repr=False)
+    omitted_excerpts: tuple[tuple[str, int], ...] = ()
 
 
 def prepare_pr_remediation_leaf(
@@ -675,6 +679,10 @@ def prepare_pr_remediation_leaf(
     wire_limit = _pr_admission_wire_limit()
     records = [*evidence["reviews"], *ci]
     excerpts = [record["excerpt"] for record in records]
+    review_excerpts = {(item.source_type, item.provider_id) for item in order.reviews if item.excerpt.strip()}
+    feedback_with_text = review_excerpts | {
+        (item.source_type, item.provider_id) for item in order.feedback if item.has_text is True
+    }
     paths = order.ci_limit.requested_edit_paths if order.ci_limit else ()
     for edit_limit, manifest in _pr_edit_limit_forms(paths):
         for excerpt_limit in (4096, 2048, 1024, 512, 256, 128, 0):
@@ -684,6 +692,15 @@ def prepare_pr_remediation_leaf(
                     record["excerpt_truncated"] = True
                 else:
                     record.pop("excerpt_truncated", None)
+            included_excerpts = {
+                (record["source_type"], record["provider_id"])
+                for record in evidence["reviews"] if record["excerpt"].strip()
+            }
+            omitted_texts = len(feedback_with_text - included_excerpts)
+            if omitted_texts:
+                evidence["omitted_review_texts"] = omitted_texts
+            else:
+                evidence.pop("omitted_review_texts", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
                 order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
                 base_tip=base_tip, focused=focused,
@@ -704,6 +721,7 @@ def prepare_pr_remediation_leaf(
     projection = _project_pr_remediation_evidence(checkout, files)
     return PreparedPRRemediation(
         work_order, replace(spec, pr_remediation_projection=projection), suites, projection,
+        omitted_excerpts=tuple(sorted(review_excerpts - included_excerpts)),
     )
 
 

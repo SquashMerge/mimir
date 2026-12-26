@@ -465,6 +465,7 @@ class _Generation:
     # Earlier sends of this owner that may still land (superseded when the
     # base moved before a resend). Each is recognized as ours if it lands.
     priors: list[dict[str, Any]] = field(default_factory=list)
+    omitted_excerpts: set[tuple[str, int]] | None = None
 
     @property
     def repo(self) -> str:
@@ -815,6 +816,12 @@ async def _build(
     # marker-like text it adds.
     for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
+    # A conflict builder starts from the earlier candidate, so either brief
+    # can supply an excerpt. Preserve that coverage if the send must resume.
+    if gen.omitted_excerpts is None:
+        gen.omitted_excerpts = set(prepared.omitted_excerpts)
+    else:
+        gen.omitted_excerpts.intersection_update(prepared.omitted_excerpts)
     return candidate
 
 
@@ -1051,6 +1058,7 @@ def _publish(
                 "kind": "push", "expected": expected, "candidate": candidate, "gate": gate,
                 "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None,
                 "gated_base": base,  # A resend revalidates against it at its own write boundary.
+                "omitted_excerpts": sorted(gen.omitted_excerpts or ()),
             })
             _last_check(gen, cas, lambda: _final_base_check(gen, base))
             try:
@@ -1412,6 +1420,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             # The candidate is already built; the race below merges the moved
             # base into it and re-gates it (#2414).
             candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
+            gen.omitted_excerpts = {tuple(item) for item in resume.get("omitted_excerpts", ())}
         else:
             if base is not None:
                 _require_base(gen)  # Spend no builder on an order whose base already moved.

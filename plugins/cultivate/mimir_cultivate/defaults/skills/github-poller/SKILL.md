@@ -118,6 +118,9 @@ reviewed head; never reconstruct it from history or a cursor.
   `requested_changes` (up to 8 KiB). Describe the change, not shell commands
   or test-suite selections. CI-only changes also require a current failing
   job and a related `repo_diff(mode="base", failing_test=...)` decision.
+  A new changes-requested review on the exact published head can take over
+  from a parked repair as soon as Worklink admits and observes it, without
+  waiting for hosted CI or spending a retry. Use `code_change` for that repair.
   Free-form job logs and bare annotation locations are for triage, not
   path authorization. The changed test, imports, or inputs must match one
   complete test failure on the verified job, or a verified, current
@@ -138,9 +141,11 @@ reviewed head; never reconstruct it from history or a cursor.
   clarification without settling if the evidence is incomplete.
 
 An enqueued poller turn is not confirmation of an order. Report only the
-disposition returned by Worklink; an unsettled candidate can be delivered again
-after the server rechecks its original feedback and head. Without a candidate,
-continue read-only triage or ask for fresh feedback; do not guess a target.
+disposition returned by Worklink. A `consumed` receipt means Worklink has
+settled the feedback; it does not confirm another builder or green hosted CI.
+An unsettled candidate can be delivered again after the server rechecks its
+original feedback and head. Without a candidate, continue read-only triage
+or ask for fresh feedback; do not guess a target.
 
 Use the repository named in the PR URL or triggering event; for configured
 watches, use the matching entry in `GITHUB_REPOS`. Replace `<owner>/<repo>`

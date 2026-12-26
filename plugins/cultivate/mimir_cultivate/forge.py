@@ -2569,6 +2569,13 @@ def remediation_feedback_version(raw: dict) -> str:
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
+def _remediation_settlement_version(kind: str, raw: dict) -> str:
+    if kind == "pr_review_comment":
+        # GitHub can relocate an inline comment without editing its text.
+        raw = {**raw, "commit_id": None, "line": None}
+    return remediation_feedback_version(raw)
+
+
 def remediation_check_version(rows: list[dict]) -> str:
     failures = sorted({
         (row["id"], row["conclusion"], row.get("completed_at") or "", row.get("details_url") or "")
@@ -4900,17 +4907,23 @@ def _remediation_reviews(
     excerpts = []
     feedback = []
     for kind, raw in sources:
-        # Keep identity even when there's no summary text, or the brief has
-        # already reached its excerpt limit. Neither means the review is absent.
+        body = raw.get("body")
+        has_text = None
+        if isinstance(body, str):
+            has_text = bool(body.strip())
+        elif "body" in raw and body is None:
+            has_text = False
+        if has_text and len(excerpts) < 8:
+            text, truncated = _bounded_remediation_excerpt(body)
+            if text.strip():
+                excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
+        # Keep blocking-review evidence even when there is no excerpt.
         change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
         feedback.append(PRRemediationFeedback(
-            kind, raw["id"], remediation_feedback_version(raw),
+            kind, raw["id"], _remediation_settlement_version(kind, raw),
             changes_requested_at=raw.get("commit_id") if change_request else None,
+            has_text=has_text,
         ))
-        body = raw.get("body")
-        if len(excerpts) < 8 and isinstance(body, str) and body.strip():
-            text, truncated = _bounded_remediation_excerpt(body)
-            excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
     return tuple(excerpts), tuple(feedback)
 
 
