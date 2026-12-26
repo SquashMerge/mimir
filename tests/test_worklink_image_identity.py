@@ -392,8 +392,12 @@ async def test_native_image_factory_registration_payload(version, uid, shell_plu
             await namespace["main"]()
 
 
-@pytest.mark.parametrize("propagated", [True, False])
-async def test_native_image_shell_payload_requires_propagated_timeout(propagated):
+@pytest.mark.parametrize(("output", "wait_timeout", "error"), [
+    pytest.param("native-timeout=625000\n", 600, None, id="propagated"),
+    pytest.param("native-timeout=\n", 600, "native hook missed shell timeout", id="hook-missing"),
+    pytest.param("native-timeout=625000\n", 60, "did not request a 600-second wait", id="cli-fallback"),
+])
+async def test_native_image_shell_payload_requires_propagated_timeout(tmp_path, output, wait_timeout, error):
     pytest.importorskip("mimir_cultivate", reason="daemon transport belongs to Cultivate")
     import asyncio
     from types import SimpleNamespace
@@ -403,22 +407,24 @@ async def test_native_image_shell_payload_requires_propagated_timeout(propagated
     exec(runpy.run_path(str(PROOF))["JOB_WAIT_SHELL_PROOF"], namespace)
     observed = asyncio.get_running_loop().create_future()
     observed.set_result({"auth": "shell-proof", "op": "wait", "id": "hook-proof",
-                         "timeout": 600 if propagated else 60})
+                         "timeout": wait_timeout})
     request = AsyncMock(side_effect=[
         {"data": {"id": "sh_proof", "status": "exited", "exit": 0}},
-        {"data": {"output": "native-timeout=625000\n" if propagated else "native-timeout=\n"}},
+        {"data": {"output": output}},
     ])
     client = SimpleNamespace(_request=request)
-    if propagated:
-        await namespace["check_timeout"](client, observed)
+    location = {"location[directory]": str(tmp_path)}
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            await namespace["check_timeout"](client, location, observed)
     else:
-        with pytest.raises(AssertionError, match="native-timeout="):
-            await namespace["check_timeout"](client, observed)
-    start, output = request.await_args_list
+        await namespace["check_timeout"](client, location, observed)
+    start, read_output = request.await_args_list
     assert start.args == ("POST", "/api/shell")
+    assert start.kwargs["params"] == location
     assert start.kwargs["payload"]["command"].startswith("worklink-job wait hook-proof")
     assert start.kwargs["payload"]["timeout"] == 625000
-    assert output == call("GET", "/api/shell/sh_proof/output")
+    assert read_output == call("GET", "/api/shell/sh_proof/output", params=location)
 
 
 def test_wheel_identity_checks_metadata_and_cultivate_pair(tmp_path: Path) -> None:

@@ -285,6 +285,7 @@ async def main():
             await writer.wait_closed()
 
     with tempfile.TemporaryDirectory(prefix='worklink-shell-proof-') as directory:
+        location = {'location[directory]': directory}
         env = daemon_environment(resolve_daemon_credentials({}), api_password=password)
         for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'):
             path = Path(directory) / key.lower()
@@ -308,12 +309,12 @@ async def main():
                                     raise
                             else:
                                 assert info['version'] == OPENCODE_VERSION
-                                plugins = (await client._request('GET', '/api/plugin'))['data']
+                                plugins = (await client._request('GET', '/api/plugin', params=location))['data']
                                 if any(p['id'] == 'worklink.job-wait-shell' and p['state']['status'] == 'active'
                                        for p in plugins):
                                     break
                             await asyncio.sleep(0.2)
-                    await check_timeout(client, observed)
+                    await check_timeout(client, location, observed)
             finally:
                 if child.returncode is None:
                     child.terminate()
@@ -324,21 +325,27 @@ async def main():
                         await child.wait()
     print('real-image OpenCode shell hook passed: native 625000ms became a 600s job wait')
 
-async def check_timeout(client, observed):
+async def check_timeout(client, location, observed):
     timeout = 625000
     command = ('worklink-job wait hook-proof && '
                'printf "native-timeout=%s\\n" "$WORKLINK_JOB_SHELL_TIMEOUT_MS"')
-    shell = (await client._request('POST', '/api/shell', payload={'command': command, 'timeout': timeout}))['data']
+    shell = (await client._request('POST', '/api/shell', params=location,
+                                   payload={'command': command, 'timeout': timeout}))['data']
     path = '/api/shell/' + shell['id']
     async with asyncio.timeout(15):
         while shell['status'] == 'running':
             await asyncio.sleep(0.1)
-            shell = (await client._request('GET', path))['data']
-        output = (await client._request('GET', path + '/output'))['data']['output']
+            shell = (await client._request('GET', path, params=location))['data']
+        output = (await client._request('GET', path + '/output', params=location))['data']['output']
         assert shell['status'] == 'exited' and shell['exit'] == 0, (shell['status'], output)
-        assert output.splitlines()[-1:] == [f'native-timeout={timeout}'], output
+        assert output.splitlines()[-1:] == [f'native-timeout={timeout}'], (
+            f'native hook missed shell timeout: {output}'
+        )
         assert observed.done(), 'installed worklink-job did not reach its socket'
-        assert observed.result() == {'auth': 'shell-proof', 'op': 'wait', 'id': 'hook-proof', 'timeout': 600}
+        request = observed.result()
+        assert request == {'auth': 'shell-proof', 'op': 'wait', 'id': 'hook-proof', 'timeout': 600}, (
+            f'installed worklink-job did not request a 600-second wait: {request}'
+        )
 
 if __name__ == '__main__':
     asyncio.run(main())

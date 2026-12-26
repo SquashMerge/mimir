@@ -28,8 +28,11 @@ for the registration, API and 2.4.4–2.5.1 release review.
 
 The generated config also loads the installed `worklink.job-wait-shell` plugin
 from a local `file:` URL. Its native shell hook passes OpenCode's resolved
-foreground timeout to `worklink-job wait`, so queued waits fit inside the shell
-tool's budget.
+foreground timeout to `worklink-job wait`. When the shell budget permits a long
+queued wait, it can last up to ten minutes and wakes when the job starts or is
+refused. Waits for already-running jobs, or in shells without a positive native
+timeout, are capped at 60 seconds. The image identity check verifies plugin
+registration and exercises timeout forwarding through OpenCode's real shell.
 
 The generated config declares no MCP servers and disables project config
 discovery. There is no managed remote MCP connection for OpenCode to pool, so

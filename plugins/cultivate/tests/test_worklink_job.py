@@ -407,7 +407,8 @@ def live_wait_chain(tmp_path, monkeypatch):
         reference = {"auth": "own", "socket": f"@wait-listener-{suffix}",
                      "host_socket": f"@wait-host-{suffix}"}
         ready = {hop: asyncio.Event() for hop in ("listener", "host")}
-        handlers = {}
+        accepted = {hop: asyncio.Queue() for hop in ready}
+        handlers = {hop: [] for hop in ready}
         stop = {}
         reply_deadlines = {}
         closed = set()
@@ -419,7 +420,22 @@ def live_wait_chain(tmp_path, monkeypatch):
                 host = accept.__self__
 
             async def observe(reader, writer):
-                handlers[hop] = asyncio.current_task()
+                connection = SimpleNamespace(task=asyncio.current_task(), eof=asyncio.Event(), watching=False)
+                read = reader.read
+                feed_eof = reader.feed_eof
+
+                def watch_disconnect(*args):
+                    connection.watching = True
+                    return read(*args)
+
+                def peer_closed():
+                    feed_eof()
+                    connection.eof.set()
+
+                reader.read = watch_disconnect
+                reader.feed_eof = peer_closed
+                handlers[hop].append(connection.task)
+                accepted[hop].put_nowait(connection)
                 await accept(reader, writer)
 
             server = await asyncio.start_unix_server(observe, address, **kwargs)
@@ -428,7 +444,7 @@ def live_wait_chain(tmp_path, monkeypatch):
                 # Enforce the ordering even on 3.11, where wait_closed can
                 # return early despite a live accepted connection.
                 assert not server.is_serving(), f"{hop} still accepts connections"
-                assert hop not in handlers or handlers[hop].done(), f"{hop} still has a live handler"
+                assert all(task.done() for task in handlers[hop]), f"{hop} still has a live handler"
                 if hop == "host":
                     assert all(job.done.is_set() for job in host.jobs.values())
                 await server.wait_closed()
@@ -439,8 +455,10 @@ def live_wait_chain(tmp_path, monkeypatch):
 
         def observed_asyncio(hop, reply_hop):
             async def wait_for(awaitable, timeout):
-                # The two code paths also bound incoming request reads at 5s.
-                if getattr(awaitable, "cr_code", None) is asyncio.StreamReader.readline.__code__ and timeout != 5:
+                if getattr(awaitable, "cr_code", None) is asyncio.StreamReader.readline.__code__:
+                    if timeout == 5:
+                        # Keep idle request reads parked until shutdown cancels them.
+                        return await awaitable
                     reply_deadlines[reply_hop] = timeout
                 return await asyncio.wait_for(awaitable, timeout)
 
@@ -473,19 +491,25 @@ def live_wait_chain(tmp_path, monkeypatch):
             job.task = asyncio.create_task(asyncio.Event().wait())
             host.jobs[job.identifier] = job
             entered = asyncio.Event()
+            queue_wait_finished = asyncio.Event()
             wait_in_queue = job.left_queue.wait
 
             async def observe_queue_wait():
                 entered.set()
-                await wait_in_queue()
+                try:
+                    await wait_in_queue()
+                finally:
+                    queue_wait_finished.set()
 
             monkeypatch.setattr(job.left_queue, "wait", observe_queue_wait)
             waiting = asyncio.create_task(jobs.rpc(reference, "wait", id=job.identifier, timeout=600))
             await asyncio.wait_for(entered.wait(), 8)
             assert not waiting.done() and job.state == "queued"
+            connections = {hop: queue.get_nowait() for hop, queue in accepted.items()}
             yield SimpleNamespace(waiting=waiting, job=job, host=host,
-                                  handlers=handlers, reply_deadlines=reply_deadlines,
-                                  stop=stop, servers=servers, closed=closed, finished=finished)
+                                  connections=connections, queue_wait_finished=queue_wait_finished,
+                                  reply_deadlines=reply_deadlines, stop=stop, servers=servers,
+                                  closed=closed, finished=finished, accepted=accepted, reference=reference)
         finally:
             if waiting is not None:
                 waiting.cancel()
@@ -1227,36 +1251,51 @@ async def test_disconnected_caller_retires_both_wait_handlers(live_wait_chain, m
             await chain.waiting
 
         async def retired(hop):
-            # Shield the handler: the test's hang guard must not retire it.
-            try:
-                await asyncio.wait_for(asyncio.shield(chain.handlers[hop]), 5)
-            except TimeoutError:
-                pytest.fail(f"{hop} wait handler did not retire after disconnect")
+            connection = chain.connections[hop]
+            await asyncio.wait_for(connection.eof.wait(), 8)
+            # Check the watch was armed once real EOF arrives. The plain-await
+            # controls fail here without waiting for a wall-clock deadline.
+            assert connection.watching, f"{hop} did not watch for disconnect"
+            await asyncio.wait_for(asyncio.shield(connection.task), 8)
 
-        if unguarded_hop == "listener":
-            with pytest.raises(pytest.fail.Exception, match="listener wait handler did not retire"):
-                await retired("listener")
-        else:
-            await retired("listener")
-            expected = (pytest.raises(pytest.fail.Exception, match="host wait handler did not retire")
-                        if unguarded_hop == "host" else nullcontext())
+        for hop in ("listener", "host"):
+            expected = (pytest.raises(AssertionError, match=f"{hop} did not watch for disconnect")
+                        if hop == unguarded_hop else nullcontext())
             with expected:
-                await retired("host")
+                await retired(hop)
+                if hop == "host":
+                    assert chain.queue_wait_finished.is_set(), "the host leaked the detached queue wait"
+            if hop == unguarded_hop:
+                assert not chain.connections[hop].task.done()
+                assert not chain.queue_wait_finished.is_set()
+                break
         assert chain.host.jobs[chain.job.identifier] is chain.job
-        assert chain.job.state == "queued" and not chain.job.task.done()
+        assert chain.job.state == "queued" and not chain.job.left_queue.is_set()
+        assert not chain.job.task.done()
 
 
 @pytest.mark.parametrize("hop", ["host", "listener"])
 async def test_shutdown_retires_live_wait_before_wait_closed(live_wait_chain, hop):
     async with live_wait_chain() as chain:
-        chain.stop[hop]()
-        await asyncio.wait_for(asyncio.shield(chain.servers[hop]), 8)
-        assert hop in chain.closed and chain.handlers[hop].done()
-        if hop == "host":
-            assert chain.job.done.is_set() and chain.job.exit_code == 130
-            assert json.loads(chain.finished.read_text()) == {"closed": True}
-        else:
-            assert chain.job.state == "queued" and not chain.job.task.done()
+        # Closing the jobs can wake the long wait on its own. An additional
+        # idle connection still needs explicit handler retirement on each hop.
+        socket_key = "host_socket" if hop == "host" else "socket"
+        reader, writer = await asyncio.open_unix_connection(jobs.address(chain.reference[socket_key]))
+        try:
+            idle = await asyncio.wait_for(chain.accepted[hop].get(), 8)
+            assert not chain.connections[hop].task.done()
+            chain.stop[hop]()
+            await asyncio.wait_for(asyncio.shield(chain.servers[hop]), 8)
+            assert hop in chain.closed and chain.connections[hop].task.done() and idle.task.done()
+            assert await asyncio.wait_for(reader.read(), 8) == b""
+            if hop == "host":
+                assert chain.job.done.is_set() and chain.job.exit_code == 130
+                assert json.loads(chain.finished.read_text()) == {"closed": True}
+            else:
+                assert chain.job.state == "queued" and not chain.job.task.done()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 @pytest.mark.parametrize("remove_cap", [
