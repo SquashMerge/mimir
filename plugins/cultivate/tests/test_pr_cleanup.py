@@ -14,12 +14,14 @@ from mimir import access_control
 from mimir.models import AuthContext
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
-from mimir.tools.budget_gate import BudgetGateMiddleware, _pr_cleanup_dependencies, rearm_released_pr_checkout
+from mimir.tools import budget_gate
+from mimir.tools.budget_gate import BudgetGateMiddleware, _pr_cleanup_dependencies
 from mimir_cultivate import forge, repository
 from mimir_cultivate.policy import (
     RepoPRAction, RepoPRScopeRegistry, RepoReviewState, _REVIEW_ACTIONS, _live_scoped_pr_lease,
+    rearm_released_pr_checkout,
 )
-from tests.test_budget_gate_and_alias import _untainted_ifc_auth
+from tests.test_budget_gate_and_alias import _make_request, _untainted_ifc_auth
 from tests.test_pr_checkout_lease import _git, _repo_and_scope
 from tests.timing import HANG_GUARD_SECONDS
 
@@ -252,6 +254,34 @@ async def test_cleanup_releases_and_allows_same_turn_checkout_for_review(review_
     assert json.loads(results["recheckout"].content)["head_sha"] == head
     assert results["pr_submit_review-7"].status == "success"
     assert review_turn.posts == [(7, head)]
+
+
+@pytest.mark.asyncio
+async def test_review_waiting_for_permission_gets_checkout_retry_hint(review_turn, monkeypatch):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    gate = BudgetGateMiddleware(review_turn.policy)
+    review = _review()
+    request = replace(
+        _make_request(review["name"], review["id"], review_turn.auth, review["args"]),
+        tool=review_turn.policy.tools[review["name"]].factory(),
+    )
+    original = budget_gate._request_permission_async
+
+    async def release_while_waiting(request, *args):
+        if request.tool_call["name"] == "pr_submit_review":
+            results = await _invoke(_graph(review_turn, [_call("repo_cleanup")]), review_turn)
+            assert json.loads(results["repo_cleanup-7"].content)["removed"] is True
+        return await original(request, *args)
+
+    async def unexpected_review(_request):
+        pytest.fail("review executed without a checkout")
+
+    monkeypatch.setattr(budget_gate, "_request_permission_async", release_while_waiting)
+    refused = await gate.awrap_tool_call(request, unexpected_review)
+    assert refused.status == "error"
+    assert "checkout for this PR was released" in refused.content
+    assert "repo_checkout(repository, pull_request)" in refused.content and "repeat" in refused.content
+    assert review_turn.posts == []
 
 
 @pytest.mark.asyncio

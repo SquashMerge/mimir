@@ -2801,10 +2801,7 @@ def _authorize_tool_call(
         auth.reason or "admin_required",
         ctx=ctx,
         enforcement_enabled=enforce,
-        detail=(
-            _released_pr_checkout_guidance(tool_name, ctx, arguments, auth, policy=policy)
-            or auth.refusal_detail
-        ),
+        detail=_released_pr_checkout_guidance(auth) or auth.refusal_detail,
         target=target_channel or (arguments or {}).get("file_path") or (arguments or {}).get("path"),
     )
 
@@ -3646,21 +3643,32 @@ def _tool_call_refusal(
     )
 
 
-def _scoped_pr_refusal_text(
-    authorization: Any, call: _ToolCallReview | _PreparedToolCall | None = None, *,
-    grant_refusal: str | None = None, policy: Any = None,
-) -> str:
-    """Use only policy-generated guidance, never an adapter exception body."""
-    detail = getattr(authorization, "refusal_detail", None)
-    if call is not None:
-        retry = _released_pr_checkout_guidance(
-            call.tool_name, call.auth_context, call.arguments, authorization,
-            grant_refusal=grant_refusal, policy=policy,
+_CHECKOUT_FIRST = "Call repo_checkout(repository, pull_request) for this repository and PR first."
+
+
+def _released_pr_checkout_guidance(authorization: Any) -> str | None:
+    # Policy gives checkout-first guidance only if the turn can check out this
+    # PR. A failed lease check distinguishes a released checkout from a PR
+    # the turn has not checked out yet (no follow-on grant).
+    if (
+        getattr(authorization, "reason", None) == "repo_pr_grant_denied"
+        and getattr(authorization, "grant_refusal_reason", None) == "lease_invalid"
+        and getattr(authorization, "refusal_detail", None) == _CHECKOUT_FIRST
+    ):
+        return (
+            "The checkout for this PR was released. Call repo_checkout(repository, pull_request) "
+            "for the same PR, then repeat this call."
         )
-        if retry is not None:
-            return retry
+    return None
+
+
+def _scoped_pr_refusal_text(authorization: Any) -> str:
+    """Use only policy-generated guidance, never an adapter exception body."""
+    if retry := _released_pr_checkout_guidance(authorization):
+        return retry
+    detail = getattr(authorization, "refusal_detail", None)
     if (getattr(authorization, "reason", None) == "repo_pr_grant_denied"
-            and detail == "Call repo_checkout(repository, pull_request) for this repository and PR first."):
+            and detail == _CHECKOUT_FIRST):
         return detail
     if (getattr(authorization, "reason", None) in {"repo_pr_grant_denied", "repo_pr_scope_denied"}
             and isinstance(detail, str)
@@ -3797,7 +3805,7 @@ def _prepare_tool_call_execution(
             auth_context=auth_context,
         )
         return _tool_call_refusal(
-            call, _scoped_pr_refusal_text(authorization, call, policy=policy), arguments=None,
+            call, _scoped_pr_refusal_text(authorization), arguments=None,
             record_outcome=True,
         )
     if arguments is None:
@@ -4364,12 +4372,12 @@ def _scoped_pr_dispatch_refusal(call: _PreparedToolCall) -> ToolMessage | None:
             call, "retained factory scope refused before execution", arguments=None,
             record_outcome=True,
         )
-    from ..access_control import _valid_scoped_pr_grant
+    from ..access_control import _valid_scoped_pr_grant, authorize_repo_pr_tool
 
     protocol = (call.policy.scoped_actions.get(registered.owner)
                 if call.policy is not None else None)
     scope = getattr(call.authorization, "repo_pr_action_scope", None)
-    state = _scoped_pr_call_state(call.auth_context, call.arguments)
+    state = _scoped_pr_call_state(call)
     diagnostics: list[str] = []
     if (state is None or state.action_scope is not scope
             or not _valid_scoped_pr_grant(
@@ -4380,10 +4388,21 @@ def _scoped_pr_dispatch_refusal(call: _PreparedToolCall) -> ToolMessage | None:
             tool=call.tool_name, boundary="scoped_pr_grant",
             reason="repo_pr_grant_denied", auth_context=call.auth_context,
         )
+        retry = None
+        if diagnostics == ["lease_invalid"] and state.checkout_lease is None:
+            # Cleanup may have released the lease while permission was pending.
+            # Ask the same PR policy for checkout guidance on the changed state.
+            decision = authorize_repo_pr_tool(
+                call.tool_name, scope, service_principal=call.authorization.service_principal,
+                enforce=call.authorization.enforcement_enabled,
+                flow_direction=call.authorization.flow_direction,
+                required_actions=(registered.typed_action.value,), registered_plugin=True,
+                auth_context=call.auth_context, owner=registered.owner,
+                action=registered.typed_action, protocol=protocol, review_state=state,
+            )
+            retry = _released_pr_checkout_guidance(decision)
         return _tool_call_refusal(
-            call, _scoped_pr_refusal_text(
-                call.authorization, call, grant_refusal=next(iter(diagnostics), None), policy=call.policy,
-            ), arguments=None,
+            call, retry or _scoped_pr_refusal_text(call.authorization), arguments=None,
             record_outcome=True,
         )
     return None
@@ -4467,75 +4486,15 @@ def _capture_retained_result(call: _PreparedToolCall, capture: _ToolExecutionCap
 _FRAMEWORK_CHECKOUT_RESUME = object()
 
 
-def _scoped_pr_call_state(auth: AuthContext | None, arguments: Mapping[str, Any] | None) -> Any:
-    if arguments is None:
-        return None
-    discovered = getattr(auth, "server_discovered_pr_states", None)
-    registry = getattr(auth, "repo_pr_scope_registry", None)
-    repository = arguments.get("repository")
-    pull_request = arguments.get("pull_request")
+def _scoped_pr_call_state(call: _PreparedToolCall) -> Any:
+    discovered = getattr(call.auth_context, "server_discovered_pr_states", None)
+    registry = getattr(call.auth_context, "repo_pr_scope_registry", None)
+    repository = call.arguments.get("repository")
+    pull_request = call.arguments.get("pull_request")
     state = discovered.resolve(repository, pull_request) if discovered is not None else None
     if state is None and registry is not None:
         state = registry.resolve(repository, pull_request)
     return state
-
-
-def rearm_released_pr_checkout(auth_context: AuthContext | None, state: Any, lease: Any) -> None:
-    """Re-arm the turn's checkout grant only after explicit cleanup releases its lease."""
-    from ..access_control import ScopedPRGrants
-
-    grants = getattr(auth_context, "scoped_pr_grants", None)
-    if not isinstance(grants, ScopedPRGrants):
-        return
-    scope = state.action_scope
-    owner = scope.owner
-    protocol = grants._protocols.get(owner)
-    if protocol is None:
-        return
-    action = protocol.checkout_action.value
-    key = (owner, scope.scope_id)
-    expected = grants._grant(owner, scope, action, lease)
-    with grants._lock:
-        if (state.checkout_lease is not None or key in grants._prelease or key in grants._pending
-                or time.monotonic() >= expected.expires_at
-                or grants._follow.get(key, {}).get(action) != expected):
-            return
-        # Keep the old follow-on grants bound to the released lease: they still
-        # fail closed, and a freshly observed checkout replaces them together.
-        grants._prelease[key] = replace(expected, lease_identity=None)
-
-
-def _released_pr_checkout_guidance(
-    tool_name: str, auth: AuthContext | None, arguments: Mapping[str, Any] | None,
-    authorization: Any, *, policy: Any, grant_refusal: str | None = None,
-) -> str | None:
-    from ..access_control import _valid_scoped_pr_grant
-
-    if (getattr(authorization, "reason", None) not in {None, "repo_pr_grant_denied"} or
-            (grant_refusal or getattr(authorization, "grant_refusal_reason", None)) != "lease_invalid"):
-        return None
-    scope = authorization.repo_pr_action_scope
-    selected = policy if policy is not None else selected_policy_registry()
-    registered = _plugin_tool(tool_name, selected)
-    if (registered is None or registered.owner != "cultivate"
-            or registered.resource_scope != "repo_pr" or scope is None):
-        return None
-    state = _scoped_pr_call_state(auth, arguments)
-    protocol = selected.scoped_actions.get(registered.owner)
-    if (
-        protocol is not None and state is not None
-        and state.action_scope is scope and state.checkout_lease is None
-        and registered.typed_action.value in scope.allowed_operations
-        and _valid_scoped_pr_grant(
-            auth, registered.owner, protocol.checkout_action, protocol,
-            scope, state, tool_name=protocol.checkout_tool,
-        )
-    ):
-        return (
-            "The checkout for this PR was released. Call repo_checkout(repository, pull_request) "
-            "for the same PR, then repeat this call."
-        )
-    return None
 
 
 def _framework_checkout_resume(call: _PreparedToolCall) -> bool:
@@ -4545,7 +4504,7 @@ def _framework_checkout_resume(call: _PreparedToolCall) -> bool:
     registered = _plugin_tool(call.tool_name, call.policy)
     if scope is None or registered is None:
         return False
-    state = _scoped_pr_call_state(call.auth_context, call.arguments)
+    state = _scoped_pr_call_state(call)
     return (
         state is not None and state.action_scope is scope
         and framework_checkout_resumable(

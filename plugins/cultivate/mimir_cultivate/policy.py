@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 import hashlib
@@ -27,9 +27,10 @@ from mimir.plugins.registry import TrustedScopeConstructors
 
 if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
+    from mimir.models import AuthContext
     from mimir.plugins.registry import PolicyRegistrar
     from mimir.pollers import GithubPRHandoff, GithubPRReviewBinding
-    from .repository import _RepoTestRetry
+    from .repository import PRCheckoutLease, _RepoTestRetry
     from .worklink.compute import PRRemediationCILimit
 
 
@@ -733,6 +734,31 @@ def register_action_protocol(
             store=ServerDiscoveredPRScopeStore, retained=RetainedFactoryScope,
         ),
     )
+
+
+def rearm_released_pr_checkout(
+    auth_context: AuthContext | None, state: RepoReviewState, lease: PRCheckoutLease,
+) -> None:
+    """Restore checkout authority after explicit cleanup of this turn's lease."""
+    from mimir.access_control import ScopedPRGrants
+
+    grants = getattr(auth_context, "scoped_pr_grants", None)
+    if not isinstance(grants, ScopedPRGrants):
+        return
+    scope = state.action_scope
+    action = RepoPRAction.CHECKOUT.value
+    key = (scope.owner, scope.scope_id)
+    expected = grants._grant(scope.owner, scope, action, lease)
+    with grants._lock:
+        if (
+            state.checkout_lease is not None
+            or key in grants._pending
+            or grants._follow.get(key, {}).get(action) != expected
+        ):
+            return
+        # Leave follow-on grants bound to the old lease so they still fail
+        # closed. Observing the fresh checkout replaces all of them together.
+        grants._prelease[key] = replace(expected, lease_identity=None)
 
 
 def _scoped_rebase_binding(scope: object, lease: object) -> tuple[object, ...]:
