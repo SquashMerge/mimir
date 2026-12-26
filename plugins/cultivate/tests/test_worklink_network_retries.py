@@ -52,7 +52,8 @@ def test_order_prompt_retries_transient_network_failures_before_blocking(tmp_pat
         "worklink-job start --tier medium -- <command...>",
         "`worklink-job wait <id>` with the foreground shell timeout",
         "up to ten minutes while queued",
-        "do not cancel a queued job to save time",
+        "do not cancel a queued job to save time. "
+        "Use `worklink-job cancel <id>` if a running job hangs or is no longer needed.",
         "adds witnessed heavy-lease queue time to the builder window",
         "Heavy jobs already hold the lease",
         "MIMIR_HEAVY_LOCK_HELD",

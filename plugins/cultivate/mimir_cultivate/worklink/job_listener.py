@@ -133,6 +133,8 @@ async def serve(reference: dict) -> None:
         handlers.add(task)
         upstream = None
         try:
+            if stop.is_set():
+                return
             try:
                 request = await asyncio.wait_for(reader.readline(), 5)
                 # Transparent forwarding: this process has NO session auth token.
@@ -174,15 +176,18 @@ async def serve(reference: dict) -> None:
 
     server = await asyncio.start_unix_server(
         accept, "\0" + reference["socket"].removeprefix("@"), limit=65536)
-    print("ready", flush=True)
-    async with server:
+    try:
+        print("ready", flush=True)
         await stop.wait()
+    finally:
         server.close()
-        await server.wait_closed()
+        stop.set()
         pending = list(handlers)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        # Python 3.12+ waits for connected clients too.
+        await server.wait_closed()
 
 
 if __name__ == "__main__":

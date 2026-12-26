@@ -329,24 +329,32 @@ def test_positive_image_proofs_keep_session_fixture_boundaries_and_evidence():
     assert 'proposal["sha256"]' in namespace["SPAWN_PROOF"] or 'proposal.get("sha256")' in namespace["SPAWN_PROOF"]
     script = PROOF.read_text()
     assert script.index("'-c', FACTORY_PLUGIN_PROOF, user='mimir'") < script.index("input_text=DAEMON_FIXTURE")
+    assert script.index("'-c', JOB_WAIT_SHELL_PROOF, user='worklink'") < script.index("input_text=DAEMON_FIXTURE")
     assert script.index("'-c', MISSING_LOGIN_PROOF, user='mimir'") < script.index("input_text=DAEMON_FIXTURE")
     assert "chmod 0755 /usr/local/bin/opencode" not in script
 
 
-@pytest.mark.parametrize(("version", "uid", "accept"), [
-    pytest.param("2.5.1", 1001, True, id="accept_opencode_2_5_1"),
-    pytest.param("2.4.3", 1001, False, id="reject_old_opencode_2_4_3"),
-    pytest.param("2.3.0", 1001, False, id="reject_opencode_2_3_0"),
-    pytest.param("2.2.7", 1001, False, id="reject_opencode_2_2_7"),
-    pytest.param("2.5.1", 0, False, id="reject_root_uid"),
+@pytest.mark.parametrize(("version", "uid", "shell_plugin", "accept"), [
+    pytest.param("2.5.1", 1001, True, True, id="accept_opencode_2_5_1"),
+    pytest.param("2.4.3", 1001, True, False, id="reject_old_opencode_2_4_3"),
+    pytest.param("2.3.0", 1001, True, False, id="reject_opencode_2_3_0"),
+    pytest.param("2.2.7", 1001, True, False, id="reject_opencode_2_2_7"),
+    pytest.param("2.5.1", 0, True, False, id="reject_root_uid"),
+    pytest.param("2.5.1", 1001, False, False, id="reject_capture_without_file_plugin"),
 ])
-async def test_native_image_factory_registration_payload(version, uid, accept, capsys):
+async def test_native_image_factory_registration_payload(version, uid, shell_plugin, accept, capsys):
     pytest.importorskip("mimir_cultivate", reason="daemon transport belongs to Cultivate")
     import json
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     root = Path(__file__).parent / "fixtures/worklink/opencode_2_3_0"
     captured = json.loads((root / "factory-result.json").read_text())
+    plugins = captured["plugins"]
+    if shell_plugin:
+        # The historical capture omits file plugins; supply that row only for
+        # this unit test. The image proof reads the production daemon's list.
+        plugins.append({"id": "worklink.job-wait-shell", "state": {"status": "active"}})
     namespace = {"__name__": "image_factory_registration"}
     exec(runpy.run_path(str(PROOF))["FACTORY_PLUGIN_PROOF"], namespace)
 
@@ -365,7 +373,7 @@ async def test_native_image_factory_registration_payload(version, uid, accept, c
 
         async def _request(self, method, path):
             assert method == "GET"
-            data = {"/api/plugin": captured["plugins"], "/api/agent": captured["agents"],
+            data = {"/api/plugin": plugins, "/api/agent": captured["agents"],
                     "/api/skill": [{"id": s} for s in captured["skills"]],
                     "/api/command": [{"name": c} for c in captured["commands"]]}
             return {"data": data[path]}
@@ -374,13 +382,43 @@ async def test_native_image_factory_registration_payload(version, uid, accept, c
         assert uid == 1001 and controller is True
         return {"url": "http://127.0.0.1:1234", "username": "opencode", "password": "synthetic"}
 
-    namespace.update(OpenCodeDaemonClient=Client, load_api=load_api, os=SimpleNamespace(geteuid=lambda: uid))
+    namespace.update(OpenCodeDaemonClient=Client, load_api=load_api, os=SimpleNamespace(geteuid=lambda: uid),
+                     asyncio=SimpleNamespace(sleep=AsyncMock()))
     if accept:
         await namespace["main"]()
         assert "factory registration passed" in capsys.readouterr().out
     else:
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match="worklink.job-wait-shell" if not shell_plugin else None):
             await namespace["main"]()
+
+
+@pytest.mark.parametrize("propagated", [True, False])
+async def test_native_image_shell_payload_requires_propagated_timeout(propagated):
+    pytest.importorskip("mimir_cultivate", reason="daemon transport belongs to Cultivate")
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, call
+
+    namespace = {"__name__": "image_shell_proof"}
+    exec(runpy.run_path(str(PROOF))["JOB_WAIT_SHELL_PROOF"], namespace)
+    observed = asyncio.get_running_loop().create_future()
+    observed.set_result({"auth": "shell-proof", "op": "wait", "id": "hook-proof",
+                         "timeout": 600 if propagated else 60})
+    request = AsyncMock(side_effect=[
+        {"data": {"id": "sh_proof", "status": "exited", "exit": 0}},
+        {"data": {"output": "native-timeout=625000\n" if propagated else "native-timeout=\n"}},
+    ])
+    client = SimpleNamespace(_request=request)
+    if propagated:
+        await namespace["check_timeout"](client, observed)
+    else:
+        with pytest.raises(AssertionError, match="native-timeout="):
+            await namespace["check_timeout"](client, observed)
+    start, output = request.await_args_list
+    assert start.args == ("POST", "/api/shell")
+    assert start.kwargs["payload"]["command"].startswith("worklink-job wait hook-proof")
+    assert start.kwargs["payload"]["timeout"] == 625000
+    assert output == call("GET", "/api/shell/sh_proof/output")
 
 
 def test_wheel_identity_checks_metadata_and_cultivate_pair(tmp_path: Path) -> None:

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 import inspect
 import json
 import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -392,6 +394,107 @@ def long_waits_entered(tmp_path, monkeypatch):
         await until(lambda: observed.exists() and observed.read_text().splitlines().count(identifier) >= count)
 
     return wait_for_calls
+
+
+@pytest.fixture
+def live_wait_chain(tmp_path, monkeypatch):
+    """Run both production socket handlers on one loop, with an owned queued job."""
+    @asynccontextmanager
+    async def start():
+        import ctypes
+
+        suffix = os.urandom(8).hex()
+        reference = {"auth": "own", "socket": f"@wait-listener-{suffix}",
+                     "host_socket": f"@wait-host-{suffix}"}
+        ready = {hop: asyncio.Event() for hop in ("listener", "host")}
+        handlers = {}
+        stop = {}
+        reply_deadlines = {}
+        closed = set()
+        host = None
+
+        async def start_server(hop, accept, address, **kwargs):
+            nonlocal host
+            if hop == "host":
+                host = accept.__self__
+
+            async def observe(reader, writer):
+                handlers[hop] = asyncio.current_task()
+                await accept(reader, writer)
+
+            server = await asyncio.start_unix_server(observe, address, **kwargs)
+
+            async def wait_closed():
+                # Enforce the ordering even on 3.11, where wait_closed can
+                # return early despite a live accepted connection.
+                assert not server.is_serving(), f"{hop} still accepts connections"
+                assert hop not in handlers or handlers[hop].done(), f"{hop} still has a live handler"
+                if hop == "host":
+                    assert all(job.done.is_set() for job in host.jobs.values())
+                await server.wait_closed()
+                closed.add(hop)
+
+            ready[hop].set()
+            return SimpleNamespace(close=server.close, wait_closed=wait_closed)
+
+        def observed_asyncio(hop, reply_hop):
+            async def wait_for(awaitable, timeout):
+                # The two code paths also bound incoming request reads at 5s.
+                if getattr(awaitable, "cr_code", None) is asyncio.StreamReader.readline.__code__ and timeout != 5:
+                    reply_deadlines[reply_hop] = timeout
+                return await asyncio.wait_for(awaitable, timeout)
+
+            def add_signal_handler(sig, callback):
+                if sig == signal.SIGTERM:
+                    stop[hop] = callback
+
+            return SimpleNamespace(**{
+                **vars(asyncio),
+                "start_unix_server": lambda *a, **kw: start_server(hop, *a, **kw),
+                "wait_for": wait_for,
+                "get_running_loop": lambda: SimpleNamespace(add_signal_handler=add_signal_handler),
+            })
+
+        monkeypatch.setattr(jobs, "asyncio", observed_asyncio("host", "caller"))
+        monkeypatch.setattr(job_listener, "asyncio", observed_asyncio("listener", "listener"))
+        finished = tmp_path / "closed.json"
+        config = dict(policy=[], checkout=str(tmp_path), logs=str(tmp_path), environment={}, local_key="test",
+                      reference={"auth": "own", "socket": reference["host_socket"], "finished": str(finished)},
+                      deadline_ms=int((time.time() + 3600) * 1000))
+        servers = {"host": asyncio.create_task(jobs.serve(config)),
+                   "listener": asyncio.create_task(job_listener.serve(reference))}
+        waiting = None
+        try:
+            # The test owns the two servers but has no subprocesses to reparent.
+            with monkeypatch.context() as startup:
+                startup.setattr(ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=lambda *a: 0))
+                await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready.values())), 8)
+            job = jobs.Job("queued-job", [], tmp_path, "medium")
+            job.task = asyncio.create_task(asyncio.Event().wait())
+            host.jobs[job.identifier] = job
+            entered = asyncio.Event()
+            wait_in_queue = job.left_queue.wait
+
+            async def observe_queue_wait():
+                entered.set()
+                await wait_in_queue()
+
+            monkeypatch.setattr(job.left_queue, "wait", observe_queue_wait)
+            waiting = asyncio.create_task(jobs.rpc(reference, "wait", id=job.identifier, timeout=600))
+            await asyncio.wait_for(entered.wait(), 8)
+            assert not waiting.done() and job.state == "queued"
+            yield SimpleNamespace(waiting=waiting, job=job, host=host,
+                                  handlers=handlers, reply_deadlines=reply_deadlines,
+                                  stop=stop, servers=servers, closed=closed, finished=finished)
+        finally:
+            if waiting is not None:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+            for request_stop in stop.values():
+                request_stop()
+            await asyncio.wait_for(asyncio.gather(*servers.values()), 8)
+
+    return start
 
 
 async def start_job(reference, tmp_path, code="print('complete')", **extra):
@@ -1045,7 +1148,9 @@ async def test_worklink_job_60_second_cap_mutation_killed(tmp_path, monkeypatch)
         await test_worklink_job_30_minutes_queued_needs_at_most_three_waits(tmp_path, monkeypatch)
 
 
-@pytest.mark.parametrize("shell_timeout_ms, expected", [(None, 60), ("120000", 60), ("40000", 15)])
+@pytest.mark.parametrize("shell_timeout_ms, expected", [
+    (None, 60), ("0", 60), ("-1", 60), ("120000", 60), ("40000", 15),
+])
 def test_worklink_job_cli_honors_short_backend_limit(monkeypatch, shell_timeout_ms, expected):
     if shell_timeout_ms is None:
         monkeypatch.delenv(jobs.SHELL_TIMEOUT_ENV, raising=False)
@@ -1067,6 +1172,118 @@ def test_worklink_job_ignoring_backend_limit_mutation_killed(monkeypatch):
         "return MAX_WAIT_S"))
     with pytest.raises(AssertionError, match="ignored the backend"):
         test_worklink_job_cli_honors_short_backend_limit(monkeypatch, "120000", 60)
+
+
+@pytest.mark.parametrize("shell_timeout_ms", ["0", "-1"])
+def test_worklink_job_nonpositive_shell_timeout_mutation_killed(monkeypatch, shell_timeout_ms):
+    monkeypatch.setattr(jobs, "shell_wait_limit", mutant(
+        jobs.shell_wait_limit, "if timeout <= 0:", "if False:",
+    ))
+    with pytest.raises(AssertionError, match="ignored the backend"):
+        test_worklink_job_cli_honors_short_backend_limit(monkeypatch, shell_timeout_ms, 60)
+
+
+@pytest.mark.parametrize("capped_hop", [
+    pytest.param(None, id="production"),
+    pytest.param("caller", id="caller-65s"),
+    pytest.param("listener", id="listener-65s"),
+])
+async def test_long_wait_reply_deadlines_exceed_requested_wait(live_wait_chain, monkeypatch, capped_hop):
+    if capped_hop is not None:
+        # Each module has its own binding; restoring the old cap here affects only this hop.
+        module = jobs if capped_hop == "caller" else job_listener
+        monkeypatch.setattr(module, "reply_timeout", lambda request: 65)
+
+    async with live_wait_chain() as chain:
+        chain.job.state = "running"
+        chain.job.left_queue.set()
+        assert (await asyncio.wait_for(chain.waiting, 8))["state"] == "running"
+        for hop in ("caller", "listener"):
+            expected = (pytest.raises(AssertionError, match=f"{hop} reply deadline")
+                        if hop == capped_hop else nullcontext())
+            with expected:
+                assert chain.reply_deadlines.get(hop, 0) > 600, (
+                    f"{hop} reply deadline did not cover the requested wait"
+                )
+
+
+@pytest.mark.parametrize("unguarded_hop", [
+    pytest.param(None, id="production"),
+    pytest.param("listener", id="listener-plain-await"),
+    pytest.param("host", id="host-plain-await"),
+])
+async def test_disconnected_caller_retires_both_wait_handlers(live_wait_chain, monkeypatch, unguarded_hop):
+    async def plain_await(reader, reply):
+        return await reply
+
+    if unguarded_hop is not None:
+        module = jobs if unguarded_hop == "host" else job_listener
+        monkeypatch.setattr(module, "reply_while_connected", plain_await)
+
+    async with live_wait_chain() as chain:
+        # _rpc closes its real Unix socket when the caller abandons the reply.
+        chain.waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await chain.waiting
+
+        async def retired(hop):
+            # Shield the handler: the test's hang guard must not retire it.
+            try:
+                await asyncio.wait_for(asyncio.shield(chain.handlers[hop]), 5)
+            except TimeoutError:
+                pytest.fail(f"{hop} wait handler did not retire after disconnect")
+
+        if unguarded_hop == "listener":
+            with pytest.raises(pytest.fail.Exception, match="listener wait handler did not retire"):
+                await retired("listener")
+        else:
+            await retired("listener")
+            expected = (pytest.raises(pytest.fail.Exception, match="host wait handler did not retire")
+                        if unguarded_hop == "host" else nullcontext())
+            with expected:
+                await retired("host")
+        assert chain.host.jobs[chain.job.identifier] is chain.job
+        assert chain.job.state == "queued" and not chain.job.task.done()
+
+
+@pytest.mark.parametrize("hop", ["host", "listener"])
+async def test_shutdown_retires_live_wait_before_wait_closed(live_wait_chain, hop):
+    async with live_wait_chain() as chain:
+        chain.stop[hop]()
+        await asyncio.wait_for(asyncio.shield(chain.servers[hop]), 8)
+        assert hop in chain.closed and chain.handlers[hop].done()
+        if hop == "host":
+            assert chain.job.done.is_set() and chain.job.exit_code == 130
+            assert json.loads(chain.finished.read_text()) == {"closed": True}
+        else:
+            assert chain.job.state == "queued" and not chain.job.task.done()
+
+
+@pytest.mark.parametrize("remove_cap", [
+    pytest.param(False, id="production"), pytest.param(True, id="no-running-cap"),
+])
+async def test_running_job_wait_is_capped_at_one_minute(tmp_path, monkeypatch, remove_cap):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    job = jobs.Job("known", [], tmp_path, "medium", state="running")
+    job.left_queue.set()
+    service.jobs[job.identifier] = job
+    actual = []
+
+    def expire(seconds):
+        actual.append(seconds)
+        return asyncio.timeout(0)
+
+    monkeypatch.setattr(jobs, "asyncio", SimpleNamespace(timeout=expire))
+    if remove_cap:
+        monkeypatch.setattr(jobs.JobService, "dispatch", mutant(
+            jobs.JobService.dispatch, "timeout = min(timeout, SHORT_WAIT_S)", "pass",
+        ))
+    result = await service.dispatch({"auth": "own", "op": "wait", "id": job.identifier, "timeout": 600})
+    assert result["state"] == "running" and not job.done.is_set()
+    expected = (pytest.raises(AssertionError, match="running job wait must be capped at 60 seconds")
+                if remove_cap else nullcontext())
+    with expected:
+        assert actual == [60], "running job wait must be capped at 60 seconds"
 
 
 @pytest.mark.parametrize("admitted", [True, False])
@@ -1162,6 +1379,33 @@ async def test_worklink_job_queue_credit_auth_and_mutation(monkeypatch):
         LeaseRelay._accept, 'or not hmac.compare_digest(request["auth"], self.token)', "or False"))
     with pytest.raises(AssertionError, match="foreign session read lease credit"):
         await assert_refused()
+
+
+async def test_credit_status_without_relay():
+    assert await lease_wait.credit_status({}) == {
+        "lease_extension_status": "unavailable", "lease_extension_s": 0,
+        "queue_notice": "No controller lease credit is available for this session.",
+    }
+
+
+@pytest.mark.parametrize("reply", [b"not JSON\n", b"[10,11,60]\n"])
+async def test_credit_status_refuses_malformed_relay_reply(monkeypatch, reply):
+    reader = asyncio.StreamReader()
+    reader.feed_data(reply)
+    reader.feed_eof()
+    writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+    connect = AsyncMock(return_value=(reader, writer))
+    monkeypatch.setattr(lease_wait.asyncio, "open_unix_connection", connect)
+
+    result = await lease_wait.credit_status({lease_wait.SOCKET_ENV: "relay", lease_wait.AUTH_ENV: "own"})
+    assert result == {
+        "lease_extension_status": "unavailable",
+        "queue_notice": "The controller refused or could not report lease credit; "
+                        "do not assume this queue time extends the builder window.",
+    }
+    connect.assert_awaited_once_with("relay", limit=1024)
+    writer.write.assert_called_once_with(b'{"auth": "own", "op": "credit"}\n')
+    writer.wait_closed.assert_awaited_once()
 
 
 async def test_worklink_job_wait_never_exceeds_server_bound(tmp_path, monkeypatch):

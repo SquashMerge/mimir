@@ -749,6 +749,8 @@ class JobService:
         task = asyncio.current_task()
         self.handlers.add(task)
         try:
+            if self.stop.is_set():
+                return
             try:
                 request = json.loads(await asyncio.wait_for(reader.readline(), 5))
                 if isinstance(request, dict) and request.get("op") == "wait":
@@ -1081,12 +1083,15 @@ async def serve(config: dict, *, on_ready: Callable[[], None] | None = None) -> 
         pass
     finally:
         server.close()
-        await server.wait_closed()
+        service.stop.set()
         await service.close_jobs()
         await listener.retire()
-        for task in list(service.handlers):
+        pending = list(service.handlers)
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*service.handlers, return_exceptions=True)
+        await asyncio.gather(*pending, return_exceptions=True)
+        # Python 3.12+ waits for connected clients too.
+        await server.wait_closed()
         from .daemon_service import atomic_json
         atomic_json(Path(config["reference"]["finished"]), {"closed": True},
                     uid=os.geteuid(), gid=os.getegid(), mode=0o600)

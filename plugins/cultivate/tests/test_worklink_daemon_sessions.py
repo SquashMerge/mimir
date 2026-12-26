@@ -726,7 +726,9 @@ def test_pr_remediation_prompt_treats_own_test_failures_as_the_fix(merge_oid):
             < prompt.index("WORKLINK_COMPLETE:"))
     assert "do not stage the evidence directory, publish, push or open a PR" in prompt
     for rule in ("`worklink-job wait <id>` with the foreground shell timeout", "up to ten minutes while queued",
-                 "do not cancel a queued job to save time", "adds witnessed heavy-lease queue time to the builder window"):
+                 "do not cancel a queued job to save time. "
+                 "Use `worklink-job cancel <id>` if a running job hangs or is no longer needed.",
+                 "adds witnessed heavy-lease queue time to the builder window"):
         assert rule in prompt
 
 
