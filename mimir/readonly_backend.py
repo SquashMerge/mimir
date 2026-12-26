@@ -1099,6 +1099,7 @@ def _real_path_outside_root(key: str, cwd: Path) -> Path | None:
         literal = Path(key)
         if not literal.is_absolute():
             return None
+        # A broken or looping symlink still claims its name in the virtual home.
         if not literal.exists() and os.path.lexists(root / literal.parts[1]):
             return None
         real = literal.resolve()

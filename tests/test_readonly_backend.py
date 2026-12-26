@@ -995,8 +995,8 @@ async def test_looping_symlink_returns_read_error(tmp_path, monkeypatch, use_asy
 
     result = await backend.aread(path) if use_async else backend.read(path)
 
-    assert result.error
-    assert "outside_file_tool_roots" not in result.error
+    assert result.error is not None
+    assert result.error.startswith(f"Error reading file '{path}':")
     assert result.file_data is None
 
 
