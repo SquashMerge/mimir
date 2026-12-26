@@ -298,21 +298,7 @@ async def main():
             try:
                 async with OpenCodeDaemonClient(base_url=f'http://127.0.0.1:{port}', username='opencode',
                                                password=password, timeout=5) as client:
-                    async with asyncio.timeout(45):
-                        while True:
-                            assert child.returncode is None, 'native shell proof daemon exited during startup'
-                            try:
-                                info = await client.info()
-                            except DaemonClientError as exc:
-                                if exc.transport_type is None:
-                                    raise
-                            else:
-                                assert info['version'] == OPENCODE_VERSION
-                                plugins = (await client._request('GET', '/api/plugin'))['data']
-                                if any(p['id'] == 'worklink.job-wait-shell' and p['state']['status'] == 'active'
-                                       for p in plugins):
-                                    break
-                            await asyncio.sleep(0.2)
+                    await wait_for_startup(client, child)
                     await check_timeout(client, observed)
             finally:
                 if child.returncode is None:
@@ -323,6 +309,34 @@ async def main():
                         child.kill()
                         await child.wait()
     print('real-image OpenCode shell hook passed: native 625000ms became a 600s job wait')
+
+async def wait_for_startup(client, child):
+    last_error = None
+    try:
+        async with asyncio.timeout(45):
+            while True:
+                assert child.returncode is None, 'native shell proof daemon exited during startup'
+                probe = '/api/info'
+                try:
+                    info = await client.info()
+                    assert info['version'] == OPENCODE_VERSION, info['version']
+                    probe = '/api/plugin'
+                    plugins = (await client._request('GET', probe))['data']
+                except DaemonClientError as exc:
+                    if exc.status != 503 and exc.transport_type is None:
+                        raise
+                    last_error = f'{probe}: {exc}'
+                else:
+                    if any(p['id'] == 'worklink.job-wait-shell' and p['state']['status'] == 'active'
+                           for p in plugins):
+                        return
+                await asyncio.sleep(0.2)
+    except TimeoutError as exc:
+        message = (f'native shell proof daemon did not report OpenCode {OPENCODE_VERSION} '
+                   'with an active worklink.job-wait-shell plugin within 45s')
+        if last_error is not None:
+            message += f'; last startup error: {last_error}'
+        raise TimeoutError(message) from exc
 
 async def check_timeout(client, observed):
     timeout = 625000
@@ -338,7 +352,9 @@ async def check_timeout(client, observed):
         assert shell['status'] == 'exited' and shell['exit'] == 0, (shell['status'], output)
         assert output.splitlines()[-1:] == [f'native-timeout={timeout}'], output
         assert observed.done(), 'installed worklink-job did not reach its socket'
-        assert observed.result() == {'auth': 'shell-proof', 'op': 'wait', 'id': 'hook-proof', 'timeout': 600}
+        assert observed.result() == {'auth': 'shell-proof', 'op': 'wait', 'id': 'hook-proof', 'timeout': 600}, (
+            'installed worklink-job did not send the expected 600s socket request'
+        )
 
 if __name__ == '__main__':
     asyncio.run(main())

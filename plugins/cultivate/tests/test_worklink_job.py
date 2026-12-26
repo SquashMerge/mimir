@@ -1259,6 +1259,73 @@ async def test_shutdown_retires_live_wait_before_wait_closed(live_wait_chain, ho
             assert chain.job.state == "queued" and not chain.job.task.done()
 
 
+async def test_listener_shutdown_retires_connection_accepted_as_stop_is_set(monkeypatch):
+    suffix = os.urandom(8).hex()
+    reference = {"socket": f"@late-listener-{suffix}", "host_socket": f"@late-host-{suffix}"}
+    ready = asyncio.Event()
+    shutting_down = asyncio.Event()
+    accepted = asyncio.get_running_loop().create_future()
+    request_stop = None
+
+    def add_signal_handler(sig, callback):
+        nonlocal request_stop
+        assert sig == signal.SIGTERM
+        request_stop = callback
+
+    async def start_server(accept, address, **kwargs):
+        async def late_accept(reader, writer):
+            accepted.set_result(asyncio.current_task())
+            # Enter the real handler after serve's snapshot of handlers to cancel.
+            await shutting_down.wait()
+            await accept(reader, writer)
+
+        server = await asyncio.start_unix_server(late_accept, address, **kwargs)
+
+        async def wait_closed():
+            shutting_down.set()
+            await server.wait_closed()
+
+        ready.set()
+        return SimpleNamespace(close=server.close, wait_closed=wait_closed)
+
+    monkeypatch.setattr(job_listener, "asyncio", SimpleNamespace(**{
+        **vars(asyncio), "start_unix_server": start_server,
+        "get_running_loop": lambda: SimpleNamespace(add_signal_handler=add_signal_handler),
+    }))
+
+    with socket.socket(socket.AF_UNIX) as host:
+        # The upstream socket accepts connections at the kernel level but never replies.
+        host.bind(jobs.address(reference["host_socket"]))
+        host.listen()
+        serving = asyncio.create_task(job_listener.serve(reference))
+        writer = None
+        try:
+            async with asyncio.timeout(5):
+                await ready.wait()
+                _, writer = await asyncio.open_unix_connection(jobs.address(reference["socket"]))
+                writer.write(b'{"auth":"own","op":"wait","id":"queued-job","timeout":600}\n')
+                await writer.drain()
+                handler = await asyncio.shield(accepted)
+            request_stop()
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.shield(serving)
+                    # On 3.11, wait_closed can return with the client still connected.
+                    await asyncio.shield(handler)
+            except TimeoutError:
+                pytest.fail("listener did not promptly retire a connection accepted during shutdown")
+        finally:
+            async with asyncio.timeout(5):
+                if writer is not None:
+                    writer.close()
+                    await writer.wait_closed()
+                if request_stop is not None:
+                    request_stop()
+                await serving
+                if accepted.done():
+                    await accepted.result()
+
+
 @pytest.mark.parametrize("remove_cap", [
     pytest.param(False, id="production"), pytest.param(True, id="no-running-cap"),
 ])

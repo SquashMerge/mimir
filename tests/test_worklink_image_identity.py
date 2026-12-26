@@ -392,28 +392,127 @@ async def test_native_image_factory_registration_payload(version, uid, shell_plu
             await namespace["main"]()
 
 
-@pytest.mark.parametrize("propagated", [True, False])
-async def test_native_image_shell_payload_requires_propagated_timeout(propagated):
+@pytest.fixture
+def native_image_shell_proof():
     pytest.importorskip("mimir_cultivate", reason="daemon transport belongs to Cultivate")
+    namespace = {"__name__": "image_shell_proof"}
+    exec(runpy.run_path(str(PROOF))["JOB_WAIT_SHELL_PROOF"], namespace)
+    return namespace
+
+
+@pytest.fixture
+def shell_startup(native_image_shell_proof):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    clock = SimpleNamespace(sleep=AsyncMock(), timeout=Mock(side_effect=asyncio.timeout))
+    native_image_shell_proof["asyncio"] = clock
+    client = native_image_shell_proof["OpenCodeDaemonClient"](
+        base_url="http://127.0.0.1:4097", username="opencode", password="synthetic",
+    )
+    request = client._request = AsyncMock()
+
+    async def wait():
+        await native_image_shell_proof["wait_for_startup"](client, SimpleNamespace(returncode=None))
+
+    return SimpleNamespace(wait=wait, request=request, clock=clock,
+                           info={"version": native_image_shell_proof["OPENCODE_VERSION"]})
+
+
+@pytest.mark.parametrize("probe", ["/api/info", "/api/plugin"])
+@pytest.mark.parametrize("status", [pytest.param(None, id="transport"), 503, 401, 500])
+async def test_native_image_shell_startup_retries_only_transient_errors(shell_startup, probe, status):
+    from unittest.mock import call
+    from mimir_cultivate.worklink.daemon_client import DaemonClientError
+
+    error = (DaemonClientError("transport failure", transport_type="ServerDisconnectedError")
+             if status is None else DaemonClientError("HTTP failure", status=status))
+    paths = ["/api/info", "/api/plugin"]
+    services = [shell_startup.info, {"data": [{"id": "worklink.job-wait-shell", "state": {"status": "active"}}]}]
+    failed_probe = paths.index(probe)
+    shell_startup.request.side_effect = [*services[:failed_probe], error, *services]
+    attempted = paths[:failed_probe + 1]
+    if status in (None, 503):
+        await shell_startup.wait()
+        attempted.extend(paths)
+        shell_startup.clock.sleep.assert_awaited_once_with(0.2)
+    else:
+        with pytest.raises(DaemonClientError) as raised:
+            await shell_startup.wait()
+        assert raised.value is error
+        shell_startup.clock.sleep.assert_not_awaited()
+    assert shell_startup.request.await_args_list == [call("GET", path) for path in attempted]
+
+
+@pytest.mark.parametrize("probe_error", [True, False], ids=["last-error", "no-active-plugin"])
+async def test_native_image_shell_startup_deadline_reports_why_not_ready(shell_startup, probe_error):
+    import asyncio
+    from mimir_cultivate.worklink.daemon_client import DaemonClientError
+
+    if probe_error:
+        responses = [
+            DaemonClientError("transport failure", transport_type="ClientConnectorError"),
+            shell_startup.info,
+            DaemonClientError("HTTP failure", status=503),
+        ]
+        diagnostic = r"within 45s; last startup error: /api/plugin: .*HTTP 503"
+    else:
+        responses = [shell_startup.info, {"data": [
+            {"id": "worklink.job-wait-shell", "state": {"status": "inactive"}},
+            {"id": "wrong-plugin", "state": {"status": "active"}},
+        ]}]
+        diagnostic = r"active worklink\.job-wait-shell plugin within 45s"
+    shell_startup.request.side_effect = responses
+    deadline = asyncio.timeout(None)
+    shell_startup.clock.timeout.side_effect = None
+    shell_startup.clock.timeout.return_value = deadline
+
+    async def expire_after_last_probe(_):
+        if shell_startup.request.await_count == len(responses):
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.Future()
+
+    shell_startup.clock.sleep.side_effect = expire_after_last_probe
+    with pytest.raises(TimeoutError, match=diagnostic):
+        await shell_startup.wait()
+    shell_startup.clock.timeout.assert_called_once_with(45)
+
+
+async def test_native_image_shell_startup_rejects_wrong_version(shell_startup):
+    shell_startup.request.return_value = {"version": "0.0.0"}
+    with pytest.raises(AssertionError, match=r"0\.0\.0"):
+        await shell_startup.wait()
+    shell_startup.request.assert_awaited_once_with("GET", "/api/info")
+    shell_startup.clock.sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("output_timeout", "socket_timeout", "error"), [
+    pytest.param("625000", 600, None, id="propagated"),
+    pytest.param("", 600, "native-timeout=", id="missing-native-timeout"),
+    pytest.param("625000", 60, "expected 600s socket request", id="short-socket-timeout"),
+])
+async def test_native_image_shell_payload_requires_propagated_timeout(
+    native_image_shell_proof, output_timeout, socket_timeout, error,
+):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, call
 
-    namespace = {"__name__": "image_shell_proof"}
-    exec(runpy.run_path(str(PROOF))["JOB_WAIT_SHELL_PROOF"], namespace)
     observed = asyncio.get_running_loop().create_future()
     observed.set_result({"auth": "shell-proof", "op": "wait", "id": "hook-proof",
-                         "timeout": 600 if propagated else 60})
+                         "timeout": socket_timeout})
     request = AsyncMock(side_effect=[
         {"data": {"id": "sh_proof", "status": "exited", "exit": 0}},
-        {"data": {"output": "native-timeout=625000\n" if propagated else "native-timeout=\n"}},
+        {"data": {"output": f"native-timeout={output_timeout}\n"}},
     ])
     client = SimpleNamespace(_request=request)
-    if propagated:
-        await namespace["check_timeout"](client, observed)
+    check_timeout = native_image_shell_proof["check_timeout"]
+    if error is None:
+        await check_timeout(client, observed)
     else:
-        with pytest.raises(AssertionError, match="native-timeout="):
-            await namespace["check_timeout"](client, observed)
+        with pytest.raises(AssertionError, match=error):
+            await check_timeout(client, observed)
     start, output = request.await_args_list
     assert start.args == ("POST", "/api/shell")
     assert start.kwargs["payload"]["command"].startswith("worklink-job wait hook-proof")
