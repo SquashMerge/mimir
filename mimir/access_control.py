@@ -5694,24 +5694,28 @@ def _trigger_service_read_target_is_allowed(
     )
     home = os.environ.get("MIMIR_HOME", "").strip()
     if home:
-        home_root = Path(home).resolve()
-        memory_candidate = candidate
-        if not shell_roots and not (
-            candidate == home_root or candidate.is_relative_to(home_root)
-        ):
-            memory_candidate = home_root / raw.lstrip("/")
+        try:
+            home_root = Path(home).resolve()
+            home_candidate = candidate
+            # Only the typed backend has a virtual path namespace under HOME.
+            if not shell_roots and _relative_to_same_target(
+                candidate, home_root, lexical_route=True,
+            ) is None:
+                home_candidate = home_root / raw.lstrip("/")
+        except (OSError, RuntimeError):
+            return False
         missing = False
         try:
-            resolved_memory_candidate = memory_candidate.resolve(strict=True)
+            resolved_memory_candidate = home_candidate.resolve(strict=True)
         except (FileNotFoundError, NotADirectoryError):
             # The checks below judge a missing target like an existing one, so the
             # backend can answer "not found". That holds only if the tool will open
             # this path: the file tools may route it to an external root, and to a
             # shell /memory is not the home's memory.
             used = candidate if shell_roots else _routed_file_tool_target(raw)
-            missing = used == memory_candidate
+            missing = used == home_candidate
             resolved_memory_candidate = (
-                Path(os.path.realpath(memory_candidate)) if missing else None
+                Path(os.path.realpath(home_candidate)) if missing else None
             )
         except (OSError, RuntimeError):
             resolved_memory_candidate = None
@@ -5719,9 +5723,7 @@ def _trigger_service_read_target_is_allowed(
             resolved_memory_candidate is not None
             and is_memory_read_path(resolved_memory_candidate)
         ):
-            if not is_memory_read_path_allowed(
-                memory_candidate, auth_context,
-            ):
+            if not is_memory_read_path_allowed(home_candidate, auth_context):
                 return False
             try:
                 relative = _relative_to_same_target(
@@ -5742,13 +5744,14 @@ def _trigger_service_read_target_is_allowed(
                     or file_contains_secret(resolved_memory_candidate)
                 )
             )
-    if home:
-        home_candidate = Path(home) / raw.lstrip("/")
-        if any(
-            home_candidate == root or home_candidate.is_relative_to(root)
-            for root in roots
-        ):
-            candidate = home_candidate
+        try:
+            if home_candidate != candidate and any(
+                _relative_to_same_target(home_candidate, root, lexical_route=True) is not None
+                for root in roots
+            ):
+                candidate = home_candidate
+        except (OSError, RuntimeError):
+            return False
     if not candidate.is_absolute():
         return False
     from .repo_test_jobs import service_repo_test_log_access
@@ -5762,9 +5765,11 @@ def _trigger_service_read_target_is_allowed(
     try:
         lexical_root, lexical_relative = max(
             (
-                (root, candidate.relative_to(root))
+                (root, relative)
                 for root in roots
-                if candidate == root or candidate.is_relative_to(root)
+                if (
+                    relative := _relative_to_same_target(candidate, root, lexical_route=True)
+                ) is not None
             ),
             key=lambda item: len(item[0].parts),
         )
@@ -5796,7 +5801,7 @@ def _trigger_service_read_target_is_allowed(
                     if ancestor == ancestor.parent:
                         return False
                     ancestor = ancestor.parent
-            if not resolved_ancestor.is_relative_to(resolved_root):
+            if _relative_to_same_target(resolved_ancestor, resolved_root) is None:
                 return False
             resolved = candidate.resolve(strict=False)
             # The common checks below enforce resolved-root containment and
@@ -5804,19 +5809,21 @@ def _trigger_service_read_target_is_allowed(
             if is_memory_read_path(resolved):
                 return False
             missing_target = True
-        if service.authority_profile == "github":
-            resolved.relative_to(lexical_root.resolve(strict=True))
+        if service.authority_profile == "github" and _relative_to_same_target(
+            resolved, lexical_root.resolve(strict=True),
+        ) is None:
+            return False
         # Infrastructure roots are created lazily on first use. A missing
         # sibling root must not invalidate an otherwise valid existing scope.
         resolved_roots = tuple(root.resolve(strict=False) for root in roots)
-        root = max(
+        root, relative = max(
             (
-                root for root in resolved_roots
-                if resolved == root or resolved.is_relative_to(root)
+                (root, relative)
+                for root in resolved_roots
+                if (relative := _relative_to_same_target(resolved, root)) is not None
             ),
-            key=lambda item: len(item.parts),
+            key=lambda item: len(item[0].parts),
         )
-        relative = resolved.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return False
     resolved_is_artifact = artifact_root is not None and root == artifact_root
@@ -5830,7 +5837,6 @@ def _trigger_service_read_target_is_allowed(
     ):
         return False
     if home:
-        home_root = Path(home).resolve()
         shared_skill_roots = {
             home_root / "skills",
             home_root / ".mimir_builtin_skills",
@@ -5840,7 +5846,13 @@ def _trigger_service_read_target_is_allowed(
         is_owned_skill_path = owned_root is not None and (
             resolved == owned_root or resolved.is_relative_to(owned_root)
         )
-        if root in shared_skill_roots and not is_owned_skill_path:
+        try:
+            shared_root = any(
+                _relative_to_same_target(root, shared) == Path(".") for shared in shared_skill_roots
+            )
+        except (OSError, RuntimeError):
+            return False
+        if shared_root and not is_owned_skill_path:
             if tool_name in {"read_file", "aread"} and resolved.name != "SKILL.md":
                 return False
             if tool_name not in {"read_file", "aread"} and not resolved.is_dir():

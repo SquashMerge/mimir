@@ -1989,14 +1989,38 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         symlink cannot make lease integrity records model-writable. This also
         protects .git pointer files and routes rooted inside a Git directory.
         """
+        from .memory_proposals import same_model_target
+
+        def contains_git_metadata(path: Path) -> bool:
+            for component in (path, *path.parents):
+                if not component.name:
+                    continue
+                if component.name == ".git":
+                    return True
+                git_entry = component.with_name(".git")
+                case_variant = component.name.casefold() == ".git"
+                try:
+                    matches = (
+                        same_model_target(component, git_entry)
+                        if case_variant else component.samefile(git_entry)
+                    )
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    continue
+                except OSError:
+                    # An unverified case alias must not allow a metadata write.
+                    matches = case_variant
+                if matches:
+                    return True
+            return False
+
         root = str(self.cwd).rstrip("/")
         key = file_path
         if key == root or key.startswith(root + "/"):
             key = key[len(root):]
         lexical = self.cwd / key.lstrip("/")
-        denied = ".git" in lexical.parts
+        denied = contains_git_metadata(lexical)
         try:
-            denied = denied or ".git" in lexical.resolve(strict=False).parts
+            denied = denied or contains_git_metadata(lexical.resolve(strict=False))
         except (OSError, RuntimeError, ValueError):
             # Existing path-confinement guards own unresolved/outside paths.
             # Do not mislabel their refusals as Git metadata violations.
@@ -2483,11 +2507,14 @@ class WriteGuardBackend(_ReadForwardingBackend):
 
     def _is_scheduler_write(self, file_path: str) -> bool:
         configured_home = os.environ.get("MIMIR_HOME", "").strip()
-        if not configured_home or self._root != Path(configured_home).resolve():
+        if not configured_home:
             return False
-        candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
         try:
-            return candidate.resolve(strict=False) == (self._root / "scheduler.yaml").resolve(strict=False)
+            if not self._same_write_target(self._root, Path(configured_home).resolve()):
+                return False
+            candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+            scheduler = self._root / "scheduler.yaml"
+            return self._same_write_target(candidate.resolve(), scheduler.resolve())
         except (OSError, RuntimeError):
             return True
 
