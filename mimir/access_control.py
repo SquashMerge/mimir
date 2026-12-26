@@ -8505,7 +8505,7 @@ class SinkGate:
             )
             clean_verified_admin = verified_admin and not has_untrusted_active_ingest
             # An authorized, bound PR review can follow a routing lookup.
-            # Internal channel metadata still cannot flow to chat or other sinks.
+            # Other sinks keep their normal audience and provenance checks.
             allow_review_routing = (
                 clean_verified_admin
                 and tool_name == "pr_submit_review"
