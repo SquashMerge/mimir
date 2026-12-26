@@ -4892,8 +4892,10 @@ def _pr_cleanup_barrier(
 ) -> tuple[concurrent.futures.Future[bool] | None, list[concurrent.futures.Future[bool]]]:
     """Return this checkout user's completion and any results cleanup must await."""
     auth = _auth_context_from_request(request)
-    state = request.state
-    if auth is None or not isinstance(state, Mapping):
+    if auth is None:
+        return None, []
+    state = getattr(request, "state", None)
+    if not isinstance(state, Mapping):
         return None, []
     answered = {}
     for message in reversed(state.get("messages") or ()):
