@@ -4888,6 +4888,8 @@ def test_operator_bounded_shell_result_remains_untrusted_informational() -> None
     "grep -Rn 'foo' . | head", "grep -ri foo *", "rg foo src",
     "grep -n -r foo .", "grep --color -r foo .", "grep --recursive foo .",
     "grep -rn foo $MIMIR_HOME/*", "grep -rn foo $MIMIR_HOME/state",
+    "cat LOGS/record.txt", "cat MESSAGES/7.txt", "cat Turns.jsonl",
+    "RG needle .", "/usr/bin/Grep --recursive needle .", 'GREP -rn "needle .',
 ])
 @pytest.mark.parametrize("enforce", [False, True])
 def test_shell_name_match_taints_and_vetoes_following_write(

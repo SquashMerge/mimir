@@ -943,6 +943,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             is_current_service_protected_read_path,
             is_current_service_scoped_read_path,
             non_admin_read_filter_enabled,
+            service_reserved_log_access,
         )
 
         resolved = self._resolve_path(key)
@@ -962,10 +963,11 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         # Composite routes strip the shared lease parent, not the caller's
         # lease. Preserve that scope and protected path components before
         # following symlinks.
-        if (
-            getattr(authority, "authority_profile", None) == "github"
-            and not is_current_service_scoped_read_path(lexical)
-        ):
+        if getattr(authority, "authority_profile", None) == "github":
+            scope_denied = not is_current_service_scoped_read_path(lexical)
+        else:
+            scope_denied = service_reserved_log_access(lexical, auth) is False
+        if scope_denied:
             raise ValueError("Read denied: service_scoped_read_boundary")
         if is_current_service_protected_read_path(lexical):
             raise ValueError("Read denied: protected_name_match")

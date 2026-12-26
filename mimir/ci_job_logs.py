@@ -203,16 +203,17 @@ def ci_job_log_lease(path: Path, auth: Any) -> Any:
 
 def service_ci_job_log_access(path: Path, auth: Any) -> bool | None:
     """Reserve the whole directory, granting only an exact receipt-bound file."""
+    from .read_policy import is_reserved_service_read_path
+
     home = os.environ.get("MIMIR_HOME")
     if not home:
         return None
-    root = Path(home).resolve() / LOG_ROOT
     try:
-        candidates = (path, path.resolve(strict=False))
+        root = Path(home).resolve() / LOG_ROOT
+        if not is_reserved_service_read_path(path, root):
+            return None
     except (OSError, RuntimeError):
         return False
-    if not any(candidate.is_relative_to(root) for candidate in candidates):
-        return None
     service = getattr(auth, "service_authority", None)
     if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
         return False

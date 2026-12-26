@@ -97,23 +97,23 @@ def repo_test_output_lease(path: Path, auth: Any) -> Any:
 
 def service_repo_test_log_access(path: Path, auth: Any) -> bool | None:
     """Exact log exception; backend transcripts never become remediation input."""
-    service = getattr(auth, "service_authority", None)
-    if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
-        return None
+    from .read_policy import is_reserved_service_read_path
+
     home = os.environ.get("MIMIR_HOME")
     if not home:
         return None
-    root = Path(home).resolve()
     try:
-        candidates = (path, path.resolve(strict=False))
+        root = Path(home).resolve()
+        if is_reserved_service_read_path(path, root / "state/worklink/transcripts"):
+            return False
+        if not is_reserved_service_read_path(path, root / LIVE_OUTPUT_ROOT):
+            return None
     except (OSError, RuntimeError):
         return False
-    for candidate in candidates:
-        if candidate.is_relative_to(root / "state/worklink/transcripts"):
-            return False
-    if any(candidate.is_relative_to(root / LIVE_OUTPUT_ROOT) for candidate in candidates):
-        return repo_test_output_lease(path, auth) is not None
-    return None
+    service = getattr(auth, "service_authority", None)
+    if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
+        return False
+    return repo_test_output_lease(path, auth) is not None
 
 
 def _remove_live_outputs(home: Path, select: Callable[[re.Match[str], os.stat_result], bool]) -> None:

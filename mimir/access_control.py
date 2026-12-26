@@ -1570,7 +1570,7 @@ def _is_static_service_protected_write_path(
     allow_git_metadata: bool = False,
 ) -> bool:
     """Keep live scheduler/system writes away from operator-controlled data."""
-    parts = tuple(part.lower() for part in path.parts)
+    parts = tuple(part.casefold() for part in path.parts)
     if under_memory_root and parts[:1] == ("core",):
         return True
     for part in parts:
@@ -5624,7 +5624,7 @@ _TRIGGER_SERVICE_PROTECTED_READ_NAMES = frozenset({
 
 
 def _is_trigger_service_protected_read_path(path: Path) -> bool:
-    return any(part.lower() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES for part in path.parts)
+    return any(part.casefold() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES for part in path.parts)
 
 
 def _is_service_protected_read_path(
@@ -5634,10 +5634,9 @@ def _is_service_protected_read_path(
     target = root / relative
     if is_protected_model_path(target):
         return True
-    protected = {
-        part.lower() for part in target.parts
-        if part.lower() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES
-    }
+    protected = _TRIGGER_SERVICE_PROTECTED_READ_NAMES.intersection(
+        part.casefold() for part in target.parts
+    )
     return bool(protected) and not (
         service is not None
         and getattr(service, "canonical", None) == "system"
@@ -5676,6 +5675,7 @@ def _trigger_service_read_target_is_allowed(
         is_memory_read_path,
         is_memory_read_path_allowed,
         is_operator_secret_read_path,
+        service_reserved_log_access,
     )
 
     args = arguments if isinstance(arguments, dict) else {}
@@ -5723,7 +5723,11 @@ def _trigger_service_read_target_is_allowed(
             resolved_memory_candidate is not None
             and is_memory_read_path(resolved_memory_candidate)
         ):
-            if not is_memory_read_path_allowed(home_candidate, auth_context):
+            # A link in a reserved log directory cannot borrow the memory grant.
+            if (
+                service_reserved_log_access(home_candidate, auth_context) is not None
+                or not is_memory_read_path_allowed(home_candidate, auth_context)
+            ):
                 return False
             try:
                 memory_root = home_root / "memory"
@@ -5757,12 +5761,7 @@ def _trigger_service_read_target_is_allowed(
             return False
     if not candidate.is_absolute():
         return False
-    from .repo_test_jobs import service_repo_test_log_access
-    from .ci_job_logs import service_ci_job_log_access
-
-    log_access = service_ci_job_log_access(candidate, auth_context)
-    if log_access is None:
-        log_access = service_repo_test_log_access(candidate, auth_context)
+    log_access = service_reserved_log_access(candidate, auth_context)
     if log_access is not None:
         return log_access and not shell_roots and tool_name in {"read_file", "aread", "grep", "agrep"}
     try:
@@ -9288,7 +9287,7 @@ class WriteResourceAdapter:
 
     @classmethod
     def _is_protected_path(cls, path: Path) -> bool:
-        parts = tuple(part.lower() for part in path.parts)
+        parts = tuple(part.casefold() for part in path.parts)
         if any(parts[i:i + 2] == ("state", "social-outbox") for i in range(len(parts) - 1)):
             return True
         for part in parts:
@@ -13345,7 +13344,8 @@ def _forge_pr_result_labels_itself(registered: Any) -> bool:
 _SHELL_CONTENT_NAME = re.compile(
     r"(?<![\w.-])(?:turns\.jsonl|events\.jsonl|chat_history\.jsonl|triage-dropped\.jsonl|worklink-ready-queue|conversation_history)(?![\w.-])"
     r"|(?<![\w.-])(?:logs|messages)(?=/|\\)"
-    r"|/(?:logs|messages)(?=['\"\s/\\]|$)"
+    r"|/(?:logs|messages)(?=['\"\s/\\]|$)",
+    re.IGNORECASE,
 )
 
 
@@ -13403,7 +13403,7 @@ def _shell_search_operands(words: list[str]) -> list[str]:
 def _shell_recursive_segment(words: list[str]) -> bool:
     if not words:
         return False
-    name = Path(words[0]).name
+    name = Path(words[0]).name.casefold()
     if name in {"rg", "ag"}:
         return True
     if name not in {"grep", "egrep", "fgrep"}:
@@ -13460,7 +13460,7 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
         tokens = list(lexer)
     except ValueError:
         # Malformed quoting must not downgrade a possible HOME search.
-        return bool(re.search(r"\b(?:rg|ag|grep|egrep|fgrep)\b", command))
+        return bool(re.search(r"\b(?:rg|ag|grep|egrep|fgrep)\b", command, re.IGNORECASE))
     segments: list[list[str]] = [[]]
     redirect = False
     for token in tokens:
@@ -13483,9 +13483,19 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
                      for word in _shell_search_operands(words[1:])] or [cwd]
             if all(_shell_search_self_authored(path, home) for path in paths):
                 continue
-            if ((cwd.is_relative_to(home) and not _shell_search_self_authored(cwd, home))
-                    or home.is_relative_to(cwd)
-                    or any(path.is_relative_to(home) or home.is_relative_to(path) for path in paths)):
+            try:
+                if (
+                    (_relative_to_same_target(cwd, home) is not None
+                     and not _shell_search_self_authored(cwd, home))
+                    or _relative_to_same_target(home, cwd) is not None
+                    or any(
+                        _relative_to_same_target(path, home) is not None
+                        or _relative_to_same_target(home, path) is not None
+                        for path in paths
+                    )
+                ):
+                    return True
+            except OSError:
                 return True
     return False
 

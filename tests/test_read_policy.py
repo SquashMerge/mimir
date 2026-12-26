@@ -326,6 +326,133 @@ def test_github_turn_is_told_that_a_readable_memory_path_is_missing(
     assert _read_answers(call, path) == _not_found(path)
 
 
+@pytest.mark.parametrize("directory", ["repo-test-logs", "ci-job-logs", "worklink/transcripts"])
+@pytest.mark.parametrize("upper_state", [False, True], ids=["state", "STATE"])
+@pytest.mark.parametrize("upper_directory", [False, True], ids=["exact-root", "aliased-root"])
+@pytest.mark.parametrize("turn", [_github_poller, _heartbeat])
+def test_service_reserved_logs_are_withheld_through_case_aliases(
+    tmp_path, monkeypatch, middleware_event_logger, directory, upper_state, upper_directory, turn,
+):
+    from mimir.access_control import _service_shell_read_operand_refusal, create_auth_context
+
+    home = tmp_path.resolve() / "home"
+    state = home / ("STATE" if upper_state else "state")
+    reserved = state / (directory.upper() if upper_directory else directory)
+    reserved.mkdir(parents=True)
+    _simulate_case_aliases(monkeypatch, state, reserved, resolve_aliases=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    private = reserved / "private.log"
+    private.write_text("needle: withheld diagnostic\n", encoding="utf-8")
+    public = state / "public.log"
+    public.write_text("needle: ordinary state\n", encoding="utf-8")
+    into_reserved = state / "inbound.log"
+    into_reserved.symlink_to(private)
+    memory = home / "memory" / "public.md"
+    memory.parent.mkdir()
+    memory.write_text("needle: ordinary memory\n", encoding="utf-8")
+    out_of_reserved = reserved / "outbound.log"
+    out_of_reserved.symlink_to(memory)
+
+    event = turn(home)
+    auth = create_auth_context(event, enforce=True)
+    call = _file_tools(home, event, enforce=True)
+    shadow_call = _file_tools(home, event, enforce=False)
+
+    def cat_refusal(path):
+        return _service_shell_read_operand_refusal(
+            event.service_authority, ["cat", str(path)], auth_context=auth, read_cwd=home,
+        )
+
+    contents = call("grep", path=f"/{state.name}", pattern="needle")
+    assert f"/{state.name}/public.log" in contents
+    for path in (private, into_reserved, out_of_reserved):
+        virtual = "/" + path.relative_to(home).as_posix()
+        read = call("read_file", file_path=virtual)
+        grep = call("grep", path=virtual, pattern="needle")
+        assert "denied" in read or "refused" in read, read
+        assert grep == "No matches found" or "denied" in grep or "refused" in grep, grep
+        assert "needle:" not in shadow_call("read_file", file_path=virtual)
+        shadow_grep = shadow_call("grep", path=virtual, pattern="needle")
+        assert shadow_grep == "No matches found" or any(
+            word in shadow_grep for word in ("denied", "refused")
+        ), shadow_grep
+        assert path.name not in contents
+        assert cat_refusal(path) == "a filesystem operand is outside the read roots or withheld"
+    assert "ordinary state" in call("read_file", file_path=f"/{state.name}/public.log")
+    assert "ordinary memory" in call("read_file", file_path="/memory/public.md")
+    assert cat_refusal(public) is None
+
+
+def test_reserved_read_roots_fall_back_to_spelling_only_for_unavailable_names(tmp_path, monkeypatch):
+    from mimir.read_policy import is_reserved_service_read_path
+
+    state = tmp_path / "STATE"
+    state.mkdir()
+    _simulate_case_aliases(monkeypatch, state, resolve_aliases=True)
+    reserved = tmp_path / "state" / "repo-test-logs"
+    alias = state / "REPO-TEST-LOGS"
+    assert is_reserved_service_read_path(alias / "missing.log", reserved)
+    assert not is_reserved_service_read_path(state / "repo-test-other" / "missing.log", reserved)
+
+    # Distinct live directory entries do not become aliases by spelling alone.
+    actual_reserved = state / reserved.name
+    actual_reserved.mkdir()
+    if not alias.exists():
+        alias.mkdir()
+        assert not is_reserved_service_read_path(alias / "existing.log", reserved)
+
+
+@pytest.mark.parametrize("boundary", ["backend", "authorization", "virtual-candidate"])
+def test_service_read_scope_does_not_grant_a_different_symlink_route(
+    tmp_path, monkeypatch, boundary,
+):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import _trigger_service_read_target_is_allowed, create_auth_context
+    from mimir.read_policy import is_current_service_scoped_read_path
+
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    literal = home.parent / "checkout"
+    if boundary == "virtual-candidate":
+        # Treating a different symlink as a lexical grant here would select the
+        # virtual lookalike instead of the literal path in its configured root.
+        alternate = home / literal.relative_to("/")
+        root = alternate.with_name("configured")
+        literal.mkdir()
+        (literal / "note.md").write_text("ordinary literal note", encoding="utf-8")
+    else:
+        alternate = literal
+        root = home.parent / "configured"
+    root.mkdir(parents=True)
+    alternate.symlink_to(root, target_is_directory=True)
+    (root / "note.md").write_text("ordinary configured note", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    event = _github_poller(home)
+    auth = create_auth_context(event, enforce=True)
+    roots = (root, literal) if boundary == "virtual-candidate" else (root,)
+    monkeypatch.setattr(
+        "mimir.access_control.service_filesystem_read_roots", lambda *args, **kwargs: roots,
+    )
+
+    def allowed(path):
+        if boundary == "backend":
+            return is_current_service_scoped_read_path(path)
+        return _trigger_service_read_target_is_allowed(
+            event.service_authority, "read_file", {"file_path": str(path)}, auth_context=auth,
+        )
+
+    token = set_current_turn(SimpleNamespace(turn_id="lexical-route", auth_context=auth))
+    try:
+        assert allowed(root / "note.md")
+        assert not allowed(alternate / "note.md")
+        if boundary == "virtual-candidate":
+            assert allowed(literal / "note.md")
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.mark.parametrize(("turn", "path", "enforce"), [
     *(
         (turn, path, enforce)
@@ -585,11 +712,31 @@ def test_home_alias_does_not_inherit_source_checkout_trust(tmp_path, monkeypatch
     target = home / "state" / "Pollers" / "event.md"
     target.parent.mkdir(parents=True)
     target.write_text("external poller content\n", encoding="utf-8")
+    reference = home / "memory" / "reference.md"
+    reference.parent.mkdir()
+    reference.write_text("ordinary reference notes\n", encoding="utf-8")
     _simulate_case_aliases(monkeypatch, home, resolve_aliases=True)
     monkeypatch.setenv("MIMIR_HOME", str(home.with_name("home")))
     monkeypatch.setenv("MIMIR_SOURCE_REPO", str(home.parent))
 
     assert _filesystem_read_trust_anchor(str(target)) is FilesystemReadTrust.HOME_CARVE_OUT
+    assert _filesystem_read_trust_anchor(str(reference)) is FilesystemReadTrust.HOME_UNANCHORED
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    assert _filesystem_read_trust_anchor(str(reference)) is FilesystemReadTrust.WRITE_SIDE_GATING
+
+
+def test_shell_content_cwd_is_recognized_through_a_home_alias(tmp_path, monkeypatch):
+    from mimir.access_control import _shell_reads_home_content
+
+    home = tmp_path.resolve() / "Home"
+    cwd = home / "state" / "Pollers"
+    cwd.mkdir(parents=True)
+    _simulate_case_aliases(monkeypatch, home, resolve_aliases=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home.with_name("home")))
+
+    assert _shell_reads_home_content({"command": "cat record.txt", "cwd": str(cwd)})
+    assert _shell_reads_home_content({"command": "rg needle .", "cwd": str(home / "state")})
+    assert not _shell_reads_home_content({"command": "cat record.txt", "cwd": str(home)})
 
 
 @pytest.mark.parametrize("scope", ["static", "trigger"])
@@ -995,6 +1142,50 @@ def test_pairing_security_state_is_protected_by_name(tmp_path, name):
     assert protected_read_denial_reason(target) == "protected_name_match"
 
 
+def test_unicode_case_aliases_are_protected_on_reads_and_writes(
+    tmp_path, monkeypatch, middleware_event_logger,
+):
+    from mimir.access_control import (
+        WriteResourceAdapter,
+        _target_within_static_service_write_roots,
+        _trigger_service_read_target_is_allowed,
+        create_auth_context,
+    )
+
+    home = tmp_path.resolve()
+    state = home / "state"
+    state.mkdir()
+    secret_file = state / "ſecrets.json"
+    secret_file.write_text("synthetic basename contents", encoding="utf-8")
+    secret_dir = home / "memory" / "ſecrets"
+    secret_dir.mkdir(parents=True)
+    note = secret_dir / "note.md"
+    note.write_text("synthetic directory contents", encoding="utf-8")
+    external = state / "ſecrets" / "report.md"
+    external.parent.mkdir()
+    external.write_text("synthetic service-root contents", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    assert protected_read_denial_reason(secret_file) == "protected_name_match"
+    assert _has_protected_read_name(home / "memory" / "identitieſ" / "note.md")
+    event = _heartbeat(home)
+    auth = create_auth_context(event, enforce=True)
+    call = _file_tools(home, event, enforce=True)
+    for file in (secret_file, note, external):
+        args = {"file_path": "/" + file.relative_to(home).as_posix()}
+        assert not _trigger_service_read_target_is_allowed(
+            event.service_authority, "read_file", args, auth_context=auth,
+        )
+        answer = call("read_file", **args)
+        assert file.read_text() not in answer
+        assert "denied" in answer or "refused" in answer, answer
+    ordinary, protected = str(state / "ordinary.yaml"), str(state / "identitieſ.yaml")
+    assert _target_within_static_service_write_roots(ordinary, "")
+    assert WriteResourceAdapter._human_target_is_allowed(ordinary)
+    assert not _target_within_static_service_write_roots(protected, "")
+    assert not WriteResourceAdapter._human_target_is_allowed(protected)
+
+
 @pytest.mark.parametrize("roles", [(), ("admin",)])
 def test_live_social_outbox_denial_reason_is_protected_name_match(
     tmp_path, monkeypatch, roles,
@@ -1196,6 +1387,74 @@ def test_missing_secret_check_does_not_probe_readonly_directory(tmp_path, monkey
     assert probes == []
 
 
+def test_missing_configured_secret_is_protected_by_normalized_spelling(tmp_path, monkeypatch):
+    secret = tmp_path / "caf\u00e9.json"
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+
+    assert is_operator_secret_read_path(tmp_path / "CAFE\u0301.json")
+    assert not is_operator_secret_read_path(tmp_path / "cafe.json")
+
+
+@pytest.mark.parametrize("lookup", ["resolve", "stat"])
+@pytest.mark.parametrize("error", [errno.EIO, errno.EBADF])
+def test_unexpected_configured_secret_lookup_failures_keep_the_read_closed(
+    tmp_path, monkeypatch, lookup, error,
+):
+    secret = tmp_path / "operator.json"
+    secret.write_text("operator fixture", encoding="utf-8")
+    operand = tmp_path / "unverified.json"
+    ordinary = tmp_path / "ordinary.json"
+    ordinary.write_text("ordinary fixture", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+    original = getattr(Path, lookup)
+
+    def broken_lookup(path, *args, **kwargs):
+        if path == operand:
+            raise OSError(error, "unverified fixture identity")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, lookup, broken_lookup)
+    assert is_operator_secret_read_path(operand)
+    assert not is_operator_secret_read_path(ordinary)
+
+
+@pytest.mark.parametrize("descriptor", ["closed-stat", "closed-resolve", "open-secret"])
+def test_shell_descriptor_refuses_only_an_open_configured_secret(
+    tmp_path, monkeypatch, descriptor,
+):
+    from mimir.tools._shell_env import refuse_protected_shell_operands
+    from mimir.tools.refusals import ToolPolicyRefusal
+
+    secret = tmp_path / "operator.json"
+    secret.write_text("operator fixture", encoding="utf-8")
+    operand = Path("/dev/fd/3")
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+    resolve, stat = Path.resolve, Path.stat
+
+    def resolve_descriptor(path, *, strict=False):
+        if path != operand:
+            return resolve(path, strict=strict)
+        if descriptor == "closed-resolve":
+            raise OSError(errno.EBADF, "fixture descriptor is closed")
+        return path
+
+    def stat_descriptor(path, *args, **kwargs):
+        if path != operand:
+            return stat(path, *args, **kwargs)
+        if descriptor != "open-secret":
+            raise OSError(errno.EBADF, "fixture descriptor is closed")
+        return stat(secret, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_descriptor)
+    monkeypatch.setattr(Path, "stat", stat_descriptor)
+    command = f"cat {operand}"
+    if descriptor == "open-secret":
+        with pytest.raises(ToolPolicyRefusal, match="protected_name_match"):
+            refuse_protected_shell_operands(command, tmp_path, "shell_exec")
+    else:
+        refuse_protected_shell_operands(command, tmp_path, "shell_exec")
+
+
 def test_existing_case_distinct_entry_is_not_the_missing_configured_secret(tmp_path, monkeypatch):
     secret = tmp_path / "operator.json"
     ordinary = secret.with_name("OPERATOR.json")
@@ -1325,6 +1584,26 @@ def test_backend_git_metadata_vetoes_each_path_independently(protection, tmp_pat
     backend = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True)
     assert backend.write(requested, "withheld").error == "Write denied: git_metadata_readonly"
     assert not target.exists()
+
+
+def test_backend_git_metadata_vetoes_case_alias_with_lookup_error(tmp_path, monkeypatch):
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    root = tmp_path.resolve()
+    variant = root / ".GIT"
+    variant.mkdir()
+    samefile = Path.samefile
+
+    def broken_lookup(path, other):
+        if path == variant and other == root / ".git":
+            raise OSError(errno.EIO, "unverified Git directory identity")
+        return samefile(path, other)
+
+    monkeypatch.setattr(Path, "samefile", broken_lookup)
+    backend = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True)
+    assert backend.write("/.GIT/config", "withheld").error == "Write denied: git_metadata_readonly"
+    assert not (variant / "config").exists()
+    assert backend.write("/ordinary.md", "allowed").error is None
 
 
 @pytest.mark.parametrize("virtual", [False, True])

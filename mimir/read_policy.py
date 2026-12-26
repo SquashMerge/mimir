@@ -259,11 +259,18 @@ def _operator_secret_paths() -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def _is_dev_fd_operand(path: Path) -> bool:
+    return path.parent == Path("/dev/fd") and path.name.isascii() and path.name.isdecimal()
+
+
 def _resolve_for_protected_name_check(path: Path) -> Path:
     """Resolve available components for a name check without requiring a live target."""
     try:
         return path.resolve()
     except OSError as exc:
+        if exc.errno == errno.EBADF and _is_dev_fd_operand(path):
+            # Some systems report a closed descriptor here rather than ENOENT.
+            return path
         if not isinstance(exc, PermissionError) and exc.errno != errno.ELOOP:
             raise
     except RuntimeError:
@@ -317,6 +324,15 @@ def is_operator_secret_read_path(path: Path) -> bool:
         return False
     try:
         resolved = _resolve_for_protected_name_check(path)
+        if _is_dev_fd_operand(resolved):
+            try:
+                resolved.stat()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    return False
+                raise
         return any(_same_secret_target(resolved, secret) for secret in secrets)
     except NotADirectoryError:
         # A path below a regular file cannot name the configured file.
@@ -423,8 +439,8 @@ def _has_protected_read_name(path: Path) -> bool:
         resolved = _resolve_for_protected_name_check(path)
     except (OSError, RuntimeError):
         return False
-    name = resolved.name.lower()
-    suffix = resolved.suffix.lower()
+    name = resolved.name.casefold()
+    suffix = resolved.suffix.casefold()
     return (
         # Template markers exempt only the basename, never its enclosing path.
         suffix not in _TEMPLATE_SUFFIXES
@@ -433,7 +449,7 @@ def _has_protected_read_name(path: Path) -> bool:
             or name.startswith(".env.")
             or suffix in _PROTECTED_SUFFIXES
         )
-        or any(part.lower() in _PROTECTED_DIR_NAMES for part in resolved.parts)
+        or any(part.casefold() in _PROTECTED_DIR_NAMES for part in resolved.parts)
         or is_operator_secret_read_path(resolved)
     )
 
@@ -463,6 +479,37 @@ def _relative_to_same_target(
     except (FileNotFoundError, NotADirectoryError):
         return None
     return path.relative_to(prefix)
+
+
+def _matches_reserved_root(path: Path, root: Path) -> bool:
+    if not path.is_absolute() or len(path.parts) < len(root.parts):
+        return False
+    prefix = Path(*path.parts[:len(root.parts)])
+    while prefix != root:
+        try:
+            return prefix.samefile(root)
+        except (FileNotFoundError, NotADirectoryError):
+            # A reservation must also cover an alias of a not-yet-created root.
+            # Compare missing components without creating a probe on disk.
+            if (
+                not prefix.name
+                or unicodedata.normalize("NFC", prefix.name.casefold())
+                != unicodedata.normalize("NFC", root.name.casefold())
+            ):
+                return False
+            prefix, root = prefix.parent, root.parent
+    return True
+
+
+def is_reserved_service_read_path(path: Path, root: Path) -> bool:
+    """Check a reserved directory on both the requested and resolved routes."""
+    if _matches_reserved_root(path, root):
+        return True
+    resolved = path.resolve(strict=False)
+    if resolved != path and _matches_reserved_root(resolved, root):
+        return True
+    resolved_root = root.resolve(strict=False)
+    return resolved_root != root and _matches_reserved_root(resolved, resolved_root)
 
 
 def is_memory_read_path(path: Path) -> bool:
@@ -552,12 +599,17 @@ def _memory_read_path_denied(path: Path, auth_context: Any) -> bool:
 
 def protected_read_denial_reason(path: Path) -> str | None:
     """Name the path-policy rule that withholds ``path``, if any."""
-    service_scoped = is_current_service_scoped_read_path(path)
     from ._context import get_current_turn
 
     auth_context = getattr(get_current_turn(), "auth_context", None)
     if is_protected_model_path(path):
         return "protected_name_match"
+    log_access = service_reserved_log_access(path, auth_context)
+    if log_access is False:
+        return "service_scoped_read_boundary"
+    service_scoped = (
+        _is_service_scoped_read_path(path, auth_context) if log_access is None else log_access
+    )
     authority = getattr(auth_context, "service_authority", None)
     # The backend route spans the lease directory, not just this turn's lease.
     # Recheck the live grant so sibling or revoked checkouts cannot be read
@@ -644,23 +696,35 @@ def is_current_service_protected_read_path(path: Path) -> bool:
     return False
 
 
-def is_current_service_scoped_read_path(path: Path) -> bool:
-    """Return whether the resolved path is inside a frozen service read root."""
-    from ._context import get_current_turn
-
-    turn = get_current_turn()
-    auth_context = getattr(turn, "auth_context", None)
-    authority = getattr(auth_context, "service_authority", None)
-    from .access_control import service_filesystem_read_roots
-
+def service_reserved_log_access(path: Path, auth_context: Any) -> bool | None:
+    """Apply log reservations before considering the general service read grant."""
+    if not getattr(auth_context, "is_service", False):
+        return None
     from .repo_test_jobs import service_repo_test_log_access
     from .ci_job_logs import service_ci_job_log_access
 
-    log_access = service_ci_job_log_access(path, auth_context)
-    if log_access is None:
-        log_access = service_repo_test_log_access(path, auth_context)
+    ci_access = service_ci_job_log_access(path, auth_context)
+    if ci_access is False:
+        return False
+    repo_access = service_repo_test_log_access(path, auth_context)
+    return ci_access if repo_access is None else repo_access
+
+
+def is_current_service_scoped_read_path(path: Path) -> bool:
+    """Return whether the current turn has a service read grant for the path."""
+    from ._context import get_current_turn
+
+    auth_context = getattr(get_current_turn(), "auth_context", None)
+    log_access = service_reserved_log_access(path, auth_context)
     if log_access is not None:
         return log_access
+    return _is_service_scoped_read_path(path, auth_context)
+
+
+def _is_service_scoped_read_path(path: Path, auth_context: Any) -> bool:
+    from .access_control import service_filesystem_read_roots
+
+    authority = getattr(auth_context, "service_authority", None)
     if getattr(authority, "authority_profile", None) == "github":
         roots = service_filesystem_read_roots(authority, auth_context=auth_context)
         home = _resolved_mimir_home()
@@ -700,9 +764,6 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
             return False
     if is_memory_read_path_allowed(path, auth_context):
         return True
-    authority = getattr(auth_context, "service_authority", None)
-    from .access_control import service_filesystem_read_roots
-
     for raw_root in service_filesystem_read_roots(authority, auth_context=auth_context):
         try:
             root = Path(raw_root).resolve(strict=True)
