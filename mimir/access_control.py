@@ -5726,14 +5726,17 @@ def _trigger_service_read_target_is_allowed(
             if not is_memory_read_path_allowed(home_candidate, auth_context):
                 return False
             try:
+                memory_root = home_root / "memory"
+                lexical = _relative_to_same_target(home_candidate, memory_root)
                 relative = _relative_to_same_target(
-                    resolved_memory_candidate, (home_root / "memory").resolve(),
+                    resolved_memory_candidate, memory_root.resolve(),
                 )
             except (OSError, RuntimeError):
                 return False
             if (
                 relative is None
                 or _is_trigger_service_protected_read_path(relative)
+                or (lexical is not None and _is_trigger_service_protected_read_path(lexical))
                 or is_operator_secret_read_path(resolved_memory_candidate)
             ):
                 return False

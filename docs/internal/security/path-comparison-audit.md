@@ -11,22 +11,22 @@ narrow exception.
 
 | Location | Comparison |
 | --- | --- |
-| `mimir/read_policy.py`: `_is_generally_protected_read_path`, `is_mimir_home_root`, `resolve_non_admin_read_target` | Apply the HOME boundary to alternate spellings, including distinguishing the home collection node from its descendants. Select the most specific lexical root using its identity and recheck containment against its resolved root. |
-| `mimir/read_policy.py`: `is_current_service_protected_read_path`, `is_current_service_scoped_read_path` | Match protected names against both the lexical and resolved roots by identity. Check the scoped read root and its resolved containment separately. A symlink can bring a target under a restriction without becoming a lexical grant. Typed collection and indexed results use the protected-name rule as well as the channel boundary. |
-| `mimir/read_policy.py`: `_channel_memory_read_allowed`, `is_operator_secret_read_path` | Compare live channel and configured-secret entries by identity. Channel ownership cannot transfer through a symlink. If both channel folders are missing, the ownership check can create and remove a private probe in the nearest existing parent, normally `memory/channels`. For missing or uninspectable secret entries, compare case-folded, NFC-normalized components up to a matching parent; preserve resolvable symlink prefixes. This read-only fallback does not mark an unrelated path as secret or equate a missing spelling with a live file on a case-sensitive disk. |
-| `mimir/access_control.py`: `_trigger_service_read_target_is_allowed`, `_is_static_service_protected_write_path` | Recognize the literal HOME spelling by identity before considering a virtual memory path. Use identity for scoped root selection, containment and the shared-skill-root restriction. The static service write name veto checks `memory/core` case-insensitively. |
+| `mimir/read_policy.py`: `_is_generally_protected_read_path`, `is_mimir_home_root`, `resolve_non_admin_read_target` | Apply the HOME boundary to alternate spellings, including distinguishing the home collection node from its descendants. Use identity for the memory carve-out; a separate directory does not become a spelling of `memory/` through a symlink. Select the most specific lexical root using identity and recheck containment against its resolved root. |
+| `mimir/read_policy.py`: `is_current_service_protected_read_path`, `is_current_service_scoped_read_path` | Compare both the lexical prefix and the resolved prefix to the corresponding protected-name roots by identity, including under `memory/` for ordinary turns. A missing leaf through a link to a protected directory remains withheld. Check the scoped read root and its resolved containment separately; a symlink can bring a target under a restriction without becoming a lexical grant. Typed collection and indexed results use the protected-name rule as well as the channel boundary. |
+| `mimir/read_policy.py`: `_channel_memory_read_allowed`, `is_operator_secret_read_path` | Compare live channel and configured-secret entries by identity. Channel ownership cannot transfer through a symlink. If both channel folders are missing, the ownership check can create and remove a private probe in the nearest existing parent, normally `memory/channels`. The read-only secret fallback compares case-folded, NFC-normalized components up to a matching parent when names are missing or lookup hits a permission error or symlink loop. It preserves resolvable symlink prefixes, distinguishes a missing spelling from a live file on a case-sensitive disk, and treats impossible filenames as non-matches. |
+| `mimir/access_control.py`: `_trigger_service_read_target_is_allowed`, `_is_static_service_protected_write_path` | Recognize the literal HOME spelling by identity before considering a virtual memory path. Check protected memory names on both the requested path and its destination. Use identity for scoped root selection, containment and the shared-skill-root restriction. The static service write name veto checks `memory/core` case-insensitively. |
 | `mimir/access_control.py`: `_home_reference_integrity`, `_filesystem_read_trust_anchor`, `publish_framework_files`, `_shell_reads_home_content` | Match HOME identity for read and shell provenance exclusions, and fold the excluded subtree components. Poller state and job logs cannot acquire reference trust, fetch-cache bodies remain untrusted, framework publication refuses untrusted reference subtrees, and shell results from content-store working directories remain active ingest. The positive reference-root and scaffold destination checks still require their designated spelling. |
-| `mimir/readonly_backend.py`: `WriteGuardBackend._is_scheduler_write`, `_RootAwareFilesystemBackend._git_metadata_write_denied` | Compare the scheduler target and HOME gate by identity. Inspect Git metadata components in both the request and resolved destination, including pointer files and case aliases. The scheduler and Git vetoes are independent of writable-root membership. |
+| `mimir/readonly_backend.py`: `_resolve_read_path`, `WriteGuardBackend._is_scheduler_write`, `_RootAwareFilesystemBackend._git_metadata_write_denied` | Typed reads and collections enforce protected names on request paths as well as resolved paths. Compare the scheduler target and HOME gate by identity, including a literal absolute HOME alias, without changing the write router. Inspect Git metadata components in both the request and resolved destination, including pointer files and case aliases. The scheduler and Git vetoes are independent of writable-root membership. |
 
-## Exact comparisons that only grant a narrower exception
+## Safe exact comparisons
 
 - `read_policy.py`: the non-memory HOME carve-outs and framework artifact
   exemption still require their designated path spellings. A missed match does
-  not exempt another path. Lease-root validation and root de-duplication keep
-  the configured routing spellings.
+  not exempt another path. The exact lease-root validation only admits an
+  operator-configured route after the file-tool root validator accepts it.
 - `access_control.py`: the upgrade exception for the proposal root, the
   framework artifact exception, and the owned-skill and `SKILL.md` grants are
-  positive matches. The missing-memory exception also requires exact agreement
+  positive matches. The missing-memory exception requires exact agreement
   with the path the router would open. A mismatch does not activate an exception.
 - `readonly_backend.py`: `_is_write_allowed` still requires exact writable-root
   membership, `_is_prompts_path` only selects a denial message, and offload
@@ -61,7 +61,12 @@ narrow exception.
   removes that mount from shell scope unless it was separately declared. These
   comparisons operate on operator/server root configuration; model-supplied
   operands do not change either side or promote a file-tool mount to a shell
-  root.
+   root.
+- **Read route de-duplication.** `configured_non_admin_read_roots` keeps validated
+  operator spellings for lexical root selection. Identity matching recognizes
+  alternative spellings of those roots without treating an unconfigured link as
+  a lexical route. `resolve_non_admin_read_target` still selects the most
+  specific matching root and independently checks its resolved containment.
 - **Service write roots.** `_target_within_static_service_write_roots` requires
   a lexical root and a resolved in-root destination, and applies protected-name
   and HOME/scratch restrictions to both. HOME identity applies the exclusion
