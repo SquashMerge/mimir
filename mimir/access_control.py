@@ -12591,7 +12591,7 @@ def publish_protected_result(
     sources: tuple["SourceLabel", ...], *, content_free_error: str | None = None,
     pr_remediation_receipt: str | None = None,
 ) -> None:
-    """Accumulate exact sources in this capture, including authoritative empty."""
+    """Accumulate exact sources and any fixed result attestation in this capture."""
     from .models import SourceLabel
 
     if not isinstance(sources, tuple) or not all(
