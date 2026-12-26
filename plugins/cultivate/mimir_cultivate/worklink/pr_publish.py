@@ -1609,11 +1609,12 @@ async def run_drain(runtime: PRPublishRuntime, *, claims: Any, cap: int,
 
 
 def drain_needed(home: Path) -> bool:
-    """Whether the ready queue should kick a drain: any non-terminal PR owner."""
+    """Kick for non-terminal PR owners, or when the lock prevents checking."""
     try:
         state = read_pr_ledger(home, blocking=False)
-    except (OSError, PRControlError, ValueError):
-        return False
+    except BlockingIOError:
+        # Let the detached drain wait for the lock and check for work itself.
+        return True
     return any(row["owner_kind"] == "pr" and row["phase"] != "terminal" for row in state["prs"].values())
 
 
