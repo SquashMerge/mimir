@@ -121,6 +121,33 @@ def test_merged_clean_once_and_before_sync(setup):
     assert hashlib.sha256(POST.encode()).hexdigest() in records[1]["ledger"]
 
 
+def test_merged_outbox_with_changed_mtime_dispatches_without_index_refresh(
+    setup, tmp_path, monkeypatch,
+):
+    home, _, root, calls, module = setup
+    path = root / "outbox-one.yaml"
+    commit_file(home, path)
+    git(home, "config", "diff.autoRefreshIndex", "true")
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns - 10_000_000_000))
+
+    index = home / ".git" / "index"
+    before = index.read_bytes()
+    trace = tmp_path / "git-trace.jsonl"
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    assert module.main() == 0
+    assert [record["text"] for record in dispatches(calls)] == [POST]
+    # Git can write to index.lock and release it before exiting. Trace the
+    # write so the old diff probe fails even when no lock is left on disk.
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    writes = [event for event in events if event.get("label") == "do_write_index"]
+    assert writes == []
+    assert index.read_bytes() == before
+    assert not index.with_suffix(".lock").exists()
+
+
 @pytest.mark.parametrize("platform", ["bsky", "x"])
 @pytest.mark.parametrize("form", ["platform", "list", "mapping", "follow", "ignore"])
 def test_snapshot_basename_matches_action_platform(setup, monkeypatch, platform, form):
@@ -326,7 +353,7 @@ def test_approver_merged_stray_is_excluded_before_dispatch_candidates(setup, mon
 
 @pytest.mark.parametrize("case", ["untracked", "dirty", "staged"])
 def test_unmerged_files_never_dispatch(setup, case, capsys):
-    home, _, root, calls, module = setup
+    home, state, root, calls, module = setup
     path = root / "outbox-one.yaml"
     if case in {"dirty", "staged"}:
         commit_file(home, path)
@@ -336,9 +363,25 @@ def test_unmerged_files_never_dispatch(setup, case, capsys):
             path.write_text(POST)
     else:
         path.write_text(POST)
-    module.main()
+    assert module.main() == 0
     assert dispatches(calls) == []
-    assert "unmerged or dirty" in capsys.readouterr().err
+    assert (state / "dispatched-ledger.jsonl").read_text() == ""
+    output = capsys.readouterr()
+    assert "unmerged or dirty" in output.err
+    assert [json.loads(line) for line in output.out.splitlines()] == [{
+        "poller": module.POLLER_NAME,
+        "signal": "social_outbox_dispatch_withheld",
+        "reason": "untracked_or_content_changed",
+        "path": path.relative_to(home).as_posix(),
+    }]
+
+
+def test_failing_status_withholds(setup):
+    home, _, root, calls, module = setup
+    commit_file(home, root / "outbox-one.yaml")
+    git(home, "config", "status.showUntrackedFiles", "bogus")
+    assert module.main() == 0
+    assert dispatches(calls) == []
 
 
 def freeze_dispatch_clock(monkeypatch, now: datetime) -> None:
