@@ -9,6 +9,7 @@ working against the full home tree.
 
 from __future__ import annotations
 
+import errno
 import inspect
 import io
 import json
@@ -33,7 +34,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 
-from mimir import _deepagents_summarization, access_control, read_policy, readonly_backend
+from mimir import _deepagents_summarization, access_control, pollers, read_policy, readonly_backend
 from mimir._context import reset_current_turn, set_current_turn
 from mimir.access_control import (
     OperationDecision,
@@ -328,9 +329,12 @@ def test_python_grep_stops_collecting_at_max_count(tmp_path, monkeypatch):
     assert result.truncated is True
 
 
+_FAKE_TRAVERSAL_BUDGET = 60
+
+
 @pytest.fixture
 def traversal_clock(monkeypatch):
-    clock = SimpleNamespace(now=100.0)
+    clock = SimpleNamespace(now=100.0, deadline=100.0 + _FAKE_TRAVERSAL_BUDGET)
     monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: clock.now))
     return clock
 
@@ -354,7 +358,9 @@ async def test_python_grep_walk_timeout_reports_incomplete_tool_results(
     other_route_scan = Mock(wraps=route._resolve_read_path)
     monkeypatch.setattr(route, "_resolve_read_path", other_route_scan)
     backend = FileToolRouter(
-        default=_RootAwareFilesystemBackend(root_dir=home, virtual_mode=True, grep_timeout_seconds=2),
+        default=_RootAwareFilesystemBackend(
+            root_dir=home, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+        ),
         routes={"/route/": route},
     )
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
@@ -365,7 +371,7 @@ async def test_python_grep_walk_timeout_reports_incomplete_tool_results(
         def slow_scan(entries):
             for entry in entries:
                 slow_entries.append(entry.name)
-                traversal_clock.now = 102.0
+                traversal_clock.now = traversal_clock.deadline
                 yield entry
 
         if Path(directory) != slow:
@@ -446,14 +452,14 @@ def test_python_grep_checks_deadline_after_directory_error(tmp_path, monkeypatch
     def scandir(directory):
         if Path(directory) != tmp_path:
             return real_scandir(directory)
-        traversal_clock.now = 102.0
+        traversal_clock.now = traversal_clock.deadline
         raise PermissionError("slow directory failed to open")
 
     monkeypatch.setattr(os, "scandir", scandir)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
 
     with pytest.raises(readonly_backend._TraversalDeadlineExceeded):
-        list(backend._walk_files(tmp_path, tool="grep", deadline=102.0))
+        list(backend._walk_files(tmp_path, tool="grep", deadline=traversal_clock.deadline))
 
 
 @pytest.mark.asyncio
@@ -468,15 +474,19 @@ async def test_python_grep_shares_one_deadline_across_routed_roots(
     (home / "first.txt").write_text("needle in home\n")
     (route_root / "late.txt").write_text("needle in route\n")
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
-    default = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True, grep_timeout_seconds=2)
-    route = _RootAwareFilesystemBackend(root_dir=route_root, virtual_mode=True, grep_timeout_seconds=2)
+    default = _RootAwareFilesystemBackend(
+        root_dir=home, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
+    route = _RootAwareFilesystemBackend(
+        root_dir=route_root, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
     original_read = _RootAwareFilesystemBackend._read_grep_file
     started = []
 
     def read(backend, path, deadline):
         started.append(path.name)
         # Each read fits a fresh budget; together they take exactly one budget.
-        traversal_clock.now += 1
+        traversal_clock.now += _FAKE_TRAVERSAL_BUDGET / 2
         return original_read(backend, path, deadline)
 
     monkeypatch.setattr(_RootAwareFilesystemBackend, "_read_grep_file", read)
@@ -496,7 +506,9 @@ def test_python_grep_stops_context_reads_at_shared_deadline(tmp_path, monkeypatc
     for name in ("a.txt", "b.txt"):
         (tmp_path / name).write_text("needle\ncontext line\n")
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
-    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=2)
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
     original_read = backend.read
     context_reads = []
 
@@ -509,7 +521,7 @@ def test_python_grep_stops_context_reads_at_shared_deadline(tmp_path, monkeypatc
         result = original_read(path, **kwargs)
         assert result.file_data is not None
         result.file_data["content"] = LateContext(result.file_data["content"])
-        traversal_clock.now = 102.0
+        traversal_clock.now = traversal_clock.deadline
         return result
 
     monkeypatch.setattr(backend, "read", read_context)
@@ -562,11 +574,11 @@ def test_python_grep_checks_deadline_between_bounded_file_reads(
         def read1(self, size=-1):
             read_sizes.append(size)
             chunk = super().read1(size)
-            traversal_clock.now = 102.0
+            traversal_clock.now = traversal_clock.deadline
             return chunk
 
-    def fdopen(fd, mode):
-        handle = real_fdopen(fd, mode)
+    def fdopen(fd, mode, **kwargs):
+        handle = real_fdopen(fd, mode, **kwargs)
         return SlowReader(handle) if os.fstat(fd).st_ino == slow_inode else handle
 
     monkeypatch.setattr(os, "fdopen", fdopen)
@@ -575,7 +587,9 @@ def test_python_grep_checks_deadline_between_bounded_file_reads(
         monkeypatch.setattr(readonly_backend.subprocess, "Popen", Mock(side_effect=FileNotFoundError))
     check_read = Mock(wraps=read_policy.protected_read_result_reason)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check_read)
-    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=2)
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
 
     result = backend.grep("needle", "/")
 
@@ -638,6 +652,109 @@ def test_python_grep_rechecks_that_opened_file_is_regular(tmp_path, monkeypatch,
     assert backend.grep("needle", "/swapped.txt").matches == []
 
 
+@pytest.mark.parametrize("other_match", [False, True], ids=["only-match", "other-route-matches"])
+def test_python_grep_reports_incomplete_when_match_source_disappears(tmp_path, monkeypatch, other_match):
+    home = tmp_path / "home"
+    home.mkdir()
+    lost = home / "lost.txt"
+    lost.write_text("needle in disappearing file\n")
+    route = tmp_path / "route"
+    route.mkdir()
+    safe = route / "safe.txt"
+    if other_match:
+        safe.write_text("needle in verified file\n")
+    backend = FileToolRouter(
+        default=WriteGuardBackend(home, ["state"]),
+        routes=build_file_tool_routes([(str(route), "ro")]),
+    )
+    real_check = read_policy.protected_read_result_reason
+
+    def check_then_unlink(path, **kwargs):
+        reason = real_check(path, **kwargs)
+        if path == lost:
+            assert reason is None
+            lost.unlink()
+        return reason
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check_then_unlink)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    token = begin_protected_result_capture()
+    try:
+        message = tool.func(
+            pattern="needle", path="/", output_mode="content",
+            runtime=SimpleNamespace(tool_call_id="lost-match"),
+        )
+    finally:
+        provenance = end_protected_result_capture(token)
+
+    assert not lost.exists()
+    assert message.status == "success"
+    assert "Grep could not verify a match source; results are incomplete." in message.content
+    assert "No matches found" not in message.content
+    assert "lost.txt" not in message.content
+    assert "needle in disappearing file" not in message.content
+    assert ("needle in verified file" in message.content) is other_match
+    assert [source.resource_id for source in provenance.sources] == ([str(safe)] if other_match else [])
+
+
+def test_python_grep_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch, traversal_clock):
+    target = tmp_path / "note.txt"
+    target.write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    opened = []
+
+    def fail_fdopen(fd, mode, **kwargs):
+        opened.append(fd)
+        raise OSError("could not wrap descriptor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", fail_fdopen)
+        with pytest.raises(OSError, match="could not wrap descriptor"):
+            backend._read_grep_file(target, traversal_clock.deadline)
+
+    (fd,) = opened
+    try:
+        os.fstat(fd)
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("grep left the raw descriptor open after fdopen failed")
+
+
+@pytest.mark.parametrize("operation", ["ls", "grep"])
+def test_sync_traversal_propagates_github_author_trust_cause(tmp_path, monkeypatch, operation):
+    directory = tmp_path / "notes"
+    directory.mkdir()
+    (directory / "note.txt").write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    cause = "collaborator_transport"
+
+    def check(path, **kwargs):
+        pollers._github_author_trust_cause.set(cause)
+        if operation == "grep":
+            raise RuntimeError("trust check raised")
+        return "protected_read_result"
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+
+    token = pollers._github_author_trust_cause.set("membership_transport")
+    try:
+        if operation == "grep":
+            with pytest.raises(RuntimeError, match="trust check raised"):
+                backend.grep("needle", "/notes/note.txt")
+        else:
+            result = backend.ls("/notes")
+            assert result.error is not None
+            assert not result.entries
+        assert pollers.github_author_trust_cause() == cause
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+
+
 @pytest.mark.parametrize("operation", ["grep", "ls"])
 def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
     tmp_path, monkeypatch, traversal_clock, operation,
@@ -659,13 +776,14 @@ def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
         if path == slow:
             checking.set()
             assert release.wait(timeout=10)
+            pollers._github_author_trust_cause.set("collaborator_transport")
         return real_check(path, **kwargs)
 
     def wait_at_deadline(futures, *, timeout):
         worker_futures.extend(futures)
-        assert timeout == 2
+        assert timeout == _FAKE_TRAVERSAL_BUDGET
         assert checking.wait(timeout=5)
-        traversal_clock.now = 102.0
+        traversal_clock.now = traversal_clock.deadline
         return wait(futures, timeout=0)
 
     real_scandir = os.scandir
@@ -680,9 +798,11 @@ def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check_read)
     monkeypatch.setattr(readonly_backend, "wait", wait_at_deadline)
     backend = _RootAwareFilesystemBackend(
-        root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=2, ls_timeout_seconds=2,
+        root_dir=tmp_path, virtual_mode=True,
+        grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
 
+    cause_token = pollers._github_author_trust_cause.set("membership_transport")
     try:
         captured = begin_protected_result_capture()
         try:
@@ -709,11 +829,16 @@ def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
         assert checking.is_set()
         assert not worker_futures[0].done()
     finally:
-        release.set()
-        if worker_futures:
-            assert not wait(worker_futures, timeout=5).not_done
+        try:
+            release.set()
+            if worker_futures:
+                assert not wait(worker_futures, timeout=5).not_done
+            observed_cause = pollers.github_author_trust_cause()
+        finally:
+            pollers._github_author_trust_cause.reset(cause_token)
     assert isinstance(worker_futures[0].exception(), readonly_backend._TraversalDeadlineExceeded)
     assert checked[-2:] == [first, slow]
+    assert observed_cause == "membership_transport"
 
 
 @pytest.mark.asyncio
@@ -735,7 +860,7 @@ async def test_routed_ls_timeout_keeps_verified_paths_in_tool_output(
             for entry in entries:
                 visited.append(entry.name)
                 yield entry
-                traversal_clock.now = 102.0
+                traversal_clock.now = traversal_clock.deadline
 
         with real_scandir(path) as entries:
             if Path(path) == route:
@@ -746,7 +871,9 @@ async def test_routed_ls_timeout_keeps_verified_paths_in_tool_output(
     monkeypatch.setattr(os, "scandir", scandir)
     backend = FileToolRouter(
         default=_RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        routes={"/mount/": _RootAwareFilesystemBackend(root_dir=route, virtual_mode=True, ls_timeout_seconds=2)},
+        routes={"/mount/": _RootAwareFilesystemBackend(
+            root_dir=route, virtual_mode=True, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+        )},
     )
     permissions = [FilesystemPermission(operations=["read"], paths=["/mount/one.txt"], mode="deny")]
     middleware = MimirFilesystemMiddleware(backend=backend, permissions=permissions if deny_verified else [])
@@ -759,7 +886,7 @@ async def test_routed_ls_timeout_keeps_verified_paths_in_tool_output(
         message = tool.invoke(kwargs)
 
     assert message.status == "success"
-    assert "ls timed out after 2s; listing is incomplete" in message.content
+    assert f"ls timed out after {_FAKE_TRAVERSAL_BUDGET}s; listing is incomplete" in message.content
     assert "reading a known file directly" in message.content
     assert visited == ["one.txt", "three.txt"]
     assert ("['/mount/one.txt']" in message.content) is not deny_verified
@@ -772,14 +899,15 @@ def test_traversal_waits_for_a_worker_only_within_budget(
     tmp_path, monkeypatch, traversal_clock, operation,
 ):
     backend = _RootAwareFilesystemBackend(
-        root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=2, grep_timeout_seconds=2,
+        root_dir=tmp_path, virtual_mode=True,
+        ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     slots = threading.BoundedSemaphore(1)
     assert slots.acquire(blocking=False)
 
     def acquire(*, timeout):
-        assert timeout == 2
+        assert timeout == _FAKE_TRAVERSAL_BUDGET
         traversal_clock.now += timeout
         # Simulate the wait on an occupied slot without sleeping in the test.
         return slots.acquire(blocking=False)
@@ -795,7 +923,7 @@ def test_traversal_waits_for_a_worker_only_within_budget(
     assert "incomplete" in message.content
     assert "timed out" not in message.content
     assert "No matches found" not in message.content and "No files found" not in message.content
-    workers.acquire.assert_called_once_with(timeout=2)
+    workers.acquire.assert_called_once_with(timeout=_FAKE_TRAVERSAL_BUDGET)
     workers.release.assert_not_called()
 
 
@@ -806,7 +934,8 @@ async def test_ls_without_verified_entries_returns_content_free_error(
     tmp_path, monkeypatch, traversal_clock, use_async, failure,
 ):
     backend = _RootAwareFilesystemBackend(
-        root_dir=tmp_path, virtual_mode=True, guard_outside_root=True, ls_timeout_seconds=2,
+        root_dir=tmp_path, virtual_mode=True, guard_outside_root=True,
+        ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
     path = "/"
     if failure == "symlink-loop":
@@ -818,7 +947,7 @@ async def test_ls_without_verified_entries_returns_content_free_error(
 
         def slow_info(entry):
             info = real_info(entry)
-            traversal_clock.now = 102.0
+            traversal_clock.now = traversal_clock.deadline
             return info
 
         monkeypatch.setattr(backend, "_ls_entry_info", slow_info)
@@ -851,6 +980,87 @@ async def test_ls_without_verified_entries_returns_content_free_error(
     ) is None
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("path", ["/loop", "/state/loop"])
+@pytest.mark.parametrize("guard_home_root", [False, True], ids=["readonly-route", "home"])
+async def test_looping_symlink_returns_read_error(tmp_path, monkeypatch, use_async, path, guard_home_root):
+    loop = tmp_path / path.lstrip("/")
+    loop.parent.mkdir(exist_ok=True)
+    loop.symlink_to(loop.name)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: False)
+    if guard_home_root:
+        backend = WriteGuardBackend(tmp_path, ["state"], guard_outside_root=True)
+    else:
+        backend = ReadOnlyFilesystemBackend(tmp_path)
+
+    result = await backend.aread(path) if use_async else backend.read(path)
+
+    assert result.error
+    assert "outside_file_tool_roots" not in result.error
+    assert result.file_data is None
+
+
+@pytest.mark.parametrize("failure", ["unknown-source", "swapped-directory"])
+def test_ls_refuses_directory_without_verified_source(tmp_path, monkeypatch, failure):
+    directory = tmp_path / "requested"
+    directory.mkdir()
+    (directory / "original.txt").touch()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "replacement.txt").touch()
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    real_sources = backend._read_path_sources
+    check = Mock(wraps=read_policy.protected_read_result_reason)
+    checked = []
+
+    def read_sources(paths, **kwargs):
+        if paths == [directory]:
+            checked.append(directory)
+            if failure == "unknown-source":
+                return None
+            # The checked directory is replaced just before its source is verified.
+            directory.rename(tmp_path / "original")
+            directory.symlink_to(replacement, target_is_directory=True)
+        return real_sources(paths, **kwargs)
+
+    monkeypatch.setattr(backend, "_read_path_sources", read_sources)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    token = begin_protected_result_capture()
+    try:
+        result = backend.ls("/requested")
+    finally:
+        provenance = end_protected_result_capture(token)
+
+    assert checked == [directory]
+    check.assert_called_once_with(directory)
+    assert result.error == "Read denied: unresolved path"
+    assert not result.entries
+    assert provenance.sources == ()
+    assert provenance.content_free_error == result.error
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_ls_forwards_policy_refusal_to_caller(tmp_path, monkeypatch, use_async):
+    from mimir.tools.refusals import ToolPolicyRefusal
+
+    (tmp_path / "restricted").mkdir()
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", lambda path: "protected_read_result")
+
+    token = read_policy.begin_read_policy_refusal_capture()
+    try:
+        result = await backend.als("/restricted") if use_async else backend.ls("/restricted")
+    finally:
+        refusal = read_policy.end_read_policy_refusal_capture(token)
+
+    assert result.error is not None
+    assert not result.entries
+    assert isinstance(refusal, ToolPolicyRefusal)
+    assert str(refusal) == result.error
+
+
 def test_ls_provenance_checks_deadline_before_reading_offload_labels(
     tmp_path, monkeypatch, traversal_clock,
 ):
@@ -859,13 +1069,15 @@ def test_ls_provenance_checks_deadline_before_reading_offload_labels(
 
     def slow_source(*args, **kwargs):
         source = real_source(*args, **kwargs)
-        traversal_clock.now = 102.0
+        traversal_clock.now = traversal_clock.deadline
         return source
 
     monkeypatch.setattr(access_control, "protected_result_source", slow_source)
     labels = Mock(side_effect=AssertionError("ls started another provenance read after the deadline"))
     monkeypatch.setattr(_deepagents_summarization, "read_offload_labels", labels)
-    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=2)
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
 
     token = begin_protected_result_capture()
     try:
@@ -910,7 +1122,7 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
     def wait_at_deadline(futures, *, timeout):
         worker_futures.extend(futures)
         assert collecting.wait(timeout=5)
-        traversal_clock.now = 102.0
+        traversal_clock.now = traversal_clock.deadline
         return wait(futures, timeout=0)
 
     monkeypatch.setattr(os, "scandir", sorted_scandir)
@@ -918,7 +1130,8 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
     monkeypatch.setattr(_deepagents_summarization, "read_offload_labels", read_labels)
     monkeypatch.setattr(readonly_backend, "wait", wait_at_deadline)
     backend = _RootAwareFilesystemBackend(
-        root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=2, grep_timeout_seconds=2,
+        root_dir=tmp_path, virtual_mode=True,
+        ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
     )
     tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == operation)
     kwargs = {"pattern": "needle", "output_mode": "content"} if operation == "grep" else {}

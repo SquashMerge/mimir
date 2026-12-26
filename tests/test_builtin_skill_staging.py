@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
-import os
-from contextlib import contextmanager
+import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.backends.protocol import LsResult
 
-from mimir import read_policy, readonly_backend
-from mimir.readonly_backend import WriteGuardBackend
+from mimir import access_control, read_policy, readonly_backend
+from mimir.readonly_backend import FileToolRouter, WriteGuardBackend
 from mimir.skill_defs import installed_skill_names, is_builtin_skill_staging
 from mimir.skill_visibility import SeedFilteredSkillsMiddleware, _StagingFilteredSkillBackend
 
@@ -156,36 +156,43 @@ async def test_builtin_staging_never_parsed_by_deepagents(skill_home, caplog, vi
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, monkeypatch, caplog, use_async):
+@pytest.mark.parametrize("obstacle", ["slow-entries", "slow-root", "busy-pool"])
+async def test_skill_loader_keeps_complete_catalog(skill_home, monkeypatch, use_async, obstacle):
     source = skill_home / ".mimir_builtin_skills"
-    slow = source / "unfinished"
-    slow.mkdir()
-    (slow / "SKILL.md").write_text("---\nname: unfinished\ndescription: unfinished\n---\n")
-    backend = WriteGuardBackend(skill_home, writable_dirs=["state"])
-    backend._fs._ls_timeout_seconds = 2
+    names = [f"extra-{index}" for index in range(4)]
+    for name in [*names, "withheld"]:
+        directory = source / name
+        directory.mkdir()
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n")
+    home_backend = WriteGuardBackend(skill_home, writable_dirs=["state"])
+    home_backend._fs._ls_timeout_seconds = 60
+    backend = FileToolRouter(default=home_backend, routes={})
     middleware = SeedFilteredSkillsMiddleware(
         backend=backend, sources=[str(source)], home=skill_home, policy=None,
     )
     clock = SimpleNamespace(now=100.0)
-    real_scandir = os.scandir
     real_check = read_policy.protected_read_result_reason
     checked = []
-
-    @contextmanager
-    def scandir(path):
-        with real_scandir(path) as entries:
-            if Path(path) == source:
-                yield iter(sorted(entries, key=lambda entry: (entry.name == "unfinished", entry.name)))
-            else:
-                yield entries
+    provenance_source = Mock(wraps=access_control.protected_result_source)
+    monkeypatch.setattr(access_control, "protected_result_source", provenance_source)
 
     def check(path, **kwargs):
         checked.append(path)
-        if path == slow:
-            clock.now = 102.0
+        if obstacle == "slow-root" and path == source:
+            clock.now += 60
+        if obstacle == "slow-entries" and path.parent == source:
+            clock.now += 18
+        if path == source / "withheld":
+            return "protected_read_result"
         return real_check(path, **kwargs)
 
-    monkeypatch.setattr(os, "scandir", scandir)
+    if obstacle == "busy-pool":
+        slots = threading.BoundedSemaphore(8)
+        for _ in range(8):
+            assert slots.acquire(blocking=False)
+        # Model eight occupied workers without waiting on a real-clock timeout.
+        acquire = Mock(side_effect=lambda *, timeout: slots.acquire(blocking=False))
+        monkeypatch.setattr(readonly_backend, "_TRAVERSAL_WORKERS", SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
@@ -195,11 +202,20 @@ async def test_skill_loader_uses_verified_entries_from_slow_catalog(skill_home, 
     else:
         update = middleware.before_agent({}, None, None)
 
-    assert {source / "demo", source / "stale.tmp", slow} <= set(checked)
+    assert {source, *(source / name for name in ["demo", "stale.tmp", "withheld", *names])} <= set(checked)
     assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == [
-        ("demo", "BUILTIN"),
+        ("demo", "BUILTIN"), *((name, name) for name in names),
     ]
-    assert f"Skill catalog at {source} is incomplete" in caplog.text
+    assert update["skills_load_errors"] == []
+    assert str(source) in [call.kwargs["resource_id"] for call in provenance_source.call_args_list]
+    if obstacle == "busy-pool":
+        acquire.assert_not_called()
+
+    clock.now = 100.0
+    listing = await backend.als(str(source)) if use_async else backend.ls(str(source))
+    assert "listing is incomplete" in listing.error
+    if obstacle == "busy-pool":
+        acquire.assert_called_once_with(timeout=60)
 
 
 @pytest.mark.parametrize("structured", [False, True])
