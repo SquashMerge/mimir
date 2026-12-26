@@ -1072,7 +1072,10 @@ def test_non_directory_ancestor_cannot_name_configured_secret(
 
 
 @pytest.mark.parametrize("blocked", ["operand", "secret"])
-def test_unreadable_lookup_only_protects_the_configured_secret(tmp_path, monkeypatch, blocked):
+@pytest.mark.parametrize("resolve_raises", [False, True], ids=["stat-error", "resolve-error"])
+def test_unreadable_lookup_only_protects_the_configured_secret(
+    tmp_path, monkeypatch, blocked, resolve_raises,
+):
     from mimir.tools._shell_env import refuse_protected_shell_operands
     from mimir.tools.refusals import ToolPolicyRefusal
 
@@ -1090,6 +1093,7 @@ def test_unreadable_lookup_only_protects_the_configured_secret(tmp_path, monkeyp
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
     stat = Path.stat
+    resolve = Path.resolve
 
     def stat_with_permissions(path, *args, **kwargs):
         # Simulate an unsearchable parent even when the test runner is root.
@@ -1098,6 +1102,13 @@ def test_unreadable_lookup_only_protects_the_configured_secret(tmp_path, monkeyp
         return stat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", stat_with_permissions)
+    if resolve_raises:
+        def resolve_with_permissions(path, *, strict=False):
+            if blocked_dir in path.parents or (blocked == "secret" and path == alias):
+                raise PermissionError(errno.EACCES, "fixture directory is not searchable")
+            return resolve(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve_with_permissions)
 
     refuse_protected_shell_operands(f"echo {operand.relative_to(home)}", home, "shell_exec")
     refuse_protected_shell_operands(f"echo {'x' * 4096}", home, "shell_exec")
@@ -1105,6 +1116,7 @@ def test_unreadable_lookup_only_protects_the_configured_secret(tmp_path, monkeyp
     assert is_operator_secret_read_path(secret)
     if blocked == "secret":
         assert is_operator_secret_read_path(secret.with_name("OPERATOR.json"))
+        assert not is_operator_secret_read_path(secret.with_name("unrelated.json"))
     with pytest.raises(ToolPolicyRefusal, match="protected_name_match"):
         refuse_protected_shell_operands(f"echo {alias.name}", home, "shell_exec")
 
@@ -1153,12 +1165,14 @@ def test_missing_case_variant_does_not_match_an_existing_secret(tmp_path, monkey
     state.mkdir()
     secret = state / "Tok.json"
     secret.write_text("operator fixture\n", encoding="utf-8")
-    missing = state / "TOK.json"
-    if missing.exists():
+    variant = state / "TOK.json"
+    if variant.exists():
         pytest.skip("test requires case-sensitive names")
     monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
 
-    assert not is_operator_secret_read_path(missing)
+    assert not is_operator_secret_read_path(variant)
+    variant.write_text("case-distinct ordinary fixture\n", encoding="utf-8")
+    assert not is_operator_secret_read_path(variant)
     assert is_operator_secret_read_path(secret)
     hardlink = state / "hardlink.json"
     hardlink.hardlink_to(secret)

@@ -37,20 +37,21 @@ narrow exception.
 
 - **Scratch and attachments in `authorize_tool`.** These comparisons decide
   whether a non-admin service's generic capability can get as far as the typed
-  backend.
-  `_RootAwareFilesystemBackend.read`/`aread` apply `protected_read_result_reason`
-  to the file the backend resolved; listing and search apply it to the requested
-  directory and returned entries. That policy identifies HOME by filesystem
-  identity and denies scratch outside the current turn and attachments outside
-  the fetch cache unless the turn has an explicit, verified read scope for the
-  destination. A miss in the precheck does not supply that scope.
+  backend. `_RootAwareFilesystemBackend.read`/`aread` check the resolved file
+  through `protected_read_result_reason`; `_BoundedFilesystemBackend` applies
+  the same protected-read policy to collection roots and entries. The policy
+  recognizes HOME by filesystem identity. It withholds HOME scratch outside the
+  current turn's scratch root and attachments outside the fetch cache unless
+  `is_current_service_scoped_read_path` verifies a separate grant covering the
+  destination. A miss in the precheck does not supply that grant.
 - **Scheduler in `authorize_tool`.** The exact check supplies an early refusal
   for ordinary spellings. For paths routed to HOME, `WriteGuardBackend` runs its
   identity-based scheduler veto before writable-root membership on writes,
   edits, replacements and uploads. The veto sees the backend's actual virtual
-  target, regardless of which spelling the precheck saw. File-tool routes
-  configured as external are validated against overlap with HOME by the root
-  parser; they are separate mounts, rather than alternative HOME spellings.
+  target and also checks an absolute HOME alias by identity. An alternate
+  spelling alone cannot select an external backend: that requires the exact
+  prefix of a separately registered operator/server mount, whose operations
+  are confined to its own root.
 
 ## Configured roots and executables
 
@@ -61,7 +62,7 @@ narrow exception.
   removes that mount from shell scope unless it was separately declared. These
   comparisons operate on operator/server root configuration; model-supplied
   operands do not change either side or promote a file-tool mount to a shell
-   root.
+  root.
 - **Read route de-duplication.** `configured_non_admin_read_roots` keeps validated
   operator spellings for lexical root selection. Identity matching recognizes
   alternative spellings of those roots without treating an unconfigured link as
@@ -87,13 +88,14 @@ narrow exception.
 ## Routing and traversal postconditions
 
 - **`_resolve_file_tool_target`.** This maps a tool key for authorization:
-  an exact external prefix selects a physical path; otherwise an absolute key
-  is interpreted by the HOME virtual-path convention. This preserves the
-  spelling used by `CompositeBackend`, which selects the longest matching
-  registered prefix at a component boundary and strips it before delegation.
-  Inode equivalence alone does not select a mount. The helper does not open the path.
-  Write authorization still checks the lexical and resolved scopes, and the
-  actual backend re-resolves and confines the operation to its selected root.
+  an exact external prefix preserves a physical candidate; otherwise an
+  absolute key is interpreted by the HOME virtual-path convention. At
+  execution, `CompositeBackend` selects the longest matching registered
+  prefix at a component boundary and strips it before delegation. Inode
+  equivalence alone does not select a mount. Authorization independently checks
+  lexical and resolved write scopes; the receiving backend validates the key
+  and confines the operation to its own root. An authorization-only root is
+  never registered as a route by this helper.
   For the missing-memory exception, `_routed_file_tool_target` also applies
   file-tool path validation and takes configured checkout routes into account;
   the exception requires exact agreement with the target the tool would open.
@@ -113,8 +115,8 @@ narrow exception.
   relative components from an open root directory without following
   symlinks; edits and uploads use the rooted resolver. Stripping a prefix
   does not make an outside destination writable.
-- **Traversal exclusions.** `_traversal_excludes` skips expensive trees for
-  `ls`, `glob` and `grep`. A case mismatch may visit more entries within the
-  walk's limits. It does not exempt them from the independent protected-path
-  and protected-content checks on non-admin results. The ripgrep shortcut is
-  disabled when that filtering is enabled.
+- **Traversal exclusions.** `_traversal_excludes` is a cost control in `ls`,
+  `_is_excluded` (the bounded Python walk), and the ripgrep exclusion globs.
+  A different spelling may visit more entries within the applicable bounds.
+  Non-admin results still go through the protected-path and protected-content
+  filters; the ripgrep shortcut is disabled when those filters are required.

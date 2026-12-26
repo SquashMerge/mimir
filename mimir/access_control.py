@@ -11975,7 +11975,11 @@ _SELF_AUTHORED_FILE_ROOTS = frozenset({
     "state",
 })
 _UNTRUSTED_REFERENCE_SUBTREES = frozenset({
-    ("state", "pollers"), ("state", "repo-test-logs"), ("state", "ci-job-logs"),
+    ("state", "pollers"),
+    ("state", "repo-test-logs"),
+    ("state", "ci-job-logs"),
+    # Download approval and cache metadata never attest returned bytes.
+    ("attachments", "fetch-cache"),
 })
 _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 
@@ -12904,11 +12908,7 @@ def _filesystem_read_trust_anchor(
     else:
         if home is not None and home_relative is not None:
             applicable.add(FilesystemReadTrust.HOME_UNANCHORED)
-            # Download approval and cache metadata never attest returned bytes.
-            if (
-                _is_untrusted_reference_subtree(home_relative)
-                or tuple(part.casefold() for part in home_relative.parts[:2]) == ("attachments", "fetch-cache")
-            ):
+            if _is_untrusted_reference_subtree(home_relative):
                 applicable.add(FilesystemReadTrust.HOME_CARVE_OUT)
             # Alias identity applies HOME restrictions without granting the
             # positive self-authored reference exemption.
