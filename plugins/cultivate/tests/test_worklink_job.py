@@ -258,14 +258,18 @@ def lease_env(tmp_path):
     }
 
 
-async def holder(environment):
-    process = await asyncio.create_subprocess_exec(
+async def start_holder(environment, code="import sys; sys.stdin.read()"):
+    return await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",
         # The holder occupies the whole machine; the helper's default tier is medium.
-        "import sys; sys.stdin.read()",
+        code,
         env={"MIMIR_HEAVY_TIER": "large", **environment, "MIMIR_HEAVY_REPORT_FD": "1"},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     )
+
+
+async def holder(environment):
+    process = await start_holder(environment)
     assert await asyncio.wait_for(process.stdout.readline(), 8) == b"queued\n"
     assert await asyncio.wait_for(process.stdout.readline(), 8) == b"acquired\n"
     return process
@@ -748,7 +752,7 @@ async def test_pr_remediation_focused_step_cli_only_adds_validated_selectors(ser
     argv = [sys.executable, "-c", "import os, sys; print(os.environ['MIMIR_PLUGINS'], *sys.argv[1:])"]
     restricted = [sys.executable, "-c", "print('restricted')"]
     routing = {"name": "python", "selector_prefixes": ["tests/"], "selector_suffixes": [".test.py"]}
-    step = {"argv": argv, "tier": "small", "environment": {"MIMIR_PLUGINS": "cultivate"},
+    step = {"argv": argv, "tier": "medium", "environment": {"MIMIR_PLUGINS": "cultivate"},
             "selector_routing": routing}
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_app.py").touch()
@@ -818,14 +822,21 @@ def repair_jobs(service, tmp_path, monkeypatch):
     (tmp_path / selector).touch()
 
     @asynccontextmanager
-    async def start(environment, *, code="print('focused step')"):
-        monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment", lambda: dict(environment))
+    async def start(environment, *, code="print('focused step')", test_tier="medium"):
+        small_settings = ("MIMIR_HEAVY_SMALL_SLOTS", "MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "MIMIR_HEAVY_SMALL_MAX_S")
+        for name in small_settings:
+            if name in environment:
+                monkeypatch.setenv(name, environment[name])
+            else:
+                monkeypatch.delenv(name, raising=False)
+        lease = {name: value for name, value in environment.items() if name not in small_settings}
+        monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment", lambda: dict(lease))
         policy = (f"{sys.executable} *",)
         setup = _ResolvedTestLeg(
             "setup", (sys.executable, "-c", "import os; print(os.environ['REPAIR_SETUP'])"),
             env=(("REPAIR_SETUP", "setup"),), is_setup=True, tier="large",
         )
-        test = _ResolvedTestLeg("test", (sys.executable, "-c", code))
+        test = _ResolvedTestLeg("test", (sys.executable, "-c", code), tier=test_tier)
         full = _ResolvedTestLeg("full", (sys.executable, "-c", "print('full step')"))
         suites = (
             PRRemediationSuite(
@@ -835,7 +846,7 @@ def repair_jobs(service, tmp_path, monkeypatch):
             PRRemediationSuite("full", (full,), (_pr_test_directives(shlex.join(full.command), full),)),
         )
         commands, configured = _pr_worker_test_commands(
-            suites, allowlist=policy, root=tmp_path, ordinary={"PATH": os.environ["PATH"]},
+            suites, allowlist=policy, root=tmp_path, ordinary={"PATH": os.environ["PATH"], **lease},
         )
         request = SessionRequest("leaf", {"providerID": "fixture", "id": "fixture"}, "",
                                  shell_allowlist=policy, configured_job_steps=configured)
@@ -844,11 +855,11 @@ def repair_jobs(service, tmp_path, monkeypatch):
 
         class Repair(BuilderLeaseCompute):
             async def _launch(self, spec):
-                worker_env = {**spec.env}
-                if "MIMIR_HEAVY_LOCK_FILE" in environment:
-                    worker_env["MIMIR_HEAVY_LOCK_FILE"] = environment["MIMIR_HEAVY_LOCK_FILE"]
+                self.worker_env = {**spec.env}
+                if "MIMIR_HEAVY_LOCK_FILE" in lease:
+                    self.worker_env["MIMIR_HEAVY_LOCK_FILE"] = lease["MIMIR_HEAVY_LOCK_FILE"]
                 self.sid, self.reference, _ = await service(
-                    environment=worker_env, configured_steps=spec.session_request.configured_job_steps,
+                    environment=self.worker_env, configured_steps=spec.session_request.configured_job_steps,
                 )
                 return LaunchHandle("repair", "session")
 
@@ -870,7 +881,13 @@ def repair_jobs(service, tmp_path, monkeypatch):
 
 
 async def test_repair_focused_step_bypasses_full_main_pool(repair_jobs, lease_env, tmp_path, scheduler_key):
-    code = "import os; print(os.environ['MIMIR_HEAVY_TIER'], os.getpriority(os.PRIO_PROCESS, 0))"
+    code = textwrap.dedent("""\
+        import json, os
+
+        keys = ("MIMIR_HEAVY_TIER", "CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "UV_CONCURRENT_BUILDS")
+        print(*(os.environ[key] for key in keys), os.getpriority(os.PRIO_PROCESS, 0))
+        print(json.dumps(list(os.environ.values())))
+    """)
     local_main = jobs.LocalJobSlot(scheduler_key, "large")
     try:
         assert local_main.poll()
@@ -879,7 +896,12 @@ async def test_repair_focused_step_bypasses_full_main_pool(repair_jobs, lease_en
                 job = await repair.focused()
                 result = await done(repair.reference, job["id"])
                 nice = min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10)
-                assert result["exit_code"] == 0 and result["log"] == f"small {nice}"
+                assert result["exit_code"] == 0, result
+                profile, payload_values = result["log"].splitlines()
+                assert profile == f"small 4 4 4 {nice}"
+                relay, _ = repair._lease_relays["session"]
+                assert relay.small_token not in json.dumps(repair.worker_env)
+                assert relay.small_token not in payload_values
                 assert result["tier"] == job["tier"] == commands["python"][1]["tier"] == "small"
                 assert commands["python"][0]["tier"] == "large" and commands["python"][0]["setup"]
 
@@ -908,34 +930,135 @@ async def test_repair_focused_step_waits_in_small_queue(repair_jobs, lease_env, 
             await until(lambda: any(tmp_path.glob("heavy.small.queue/*/owner")))
             result = await jobs.rpc(repair.reference, "wait", id=job["id"], timeout=0.05)
             assert result["state"] == "queued" and result["log"] == ""
-            assert not list(tmp_path.glob("heavy.queue/*/owner"))
+            if occupied_tier == "large":
+                assert not list(tmp_path.glob("heavy.small.lease*"))
             release.stdin.close()
             await release.wait()
             result = await done(repair.reference, job["id"])
             assert result["tier"] == "small" and result["exit_code"] == 0 and result["log"] == "focused step"
 
 
+async def test_repair_eligible_head_runs_before_later_large_jobs(repair_jobs, lease_env, tmp_path):
+    active = await holder(lease_env)
+    later = []
+    try:
+        async with repair_jobs(lease_env) as (repair, _):
+            job = await repair.focused()
+            # The repair retains its small FIFO ticket and also registers its
+            # order against large jobs, while the original large is still running.
+            await until(lambda: any(tmp_path.glob("heavy.queue/*/owner")))
+            assert any(tmp_path.glob("heavy.small.queue/*/owner"))
+            for _ in range(3):
+                process = await start_holder(lease_env)
+                later.append(process)
+                assert await asyncio.wait_for(process.stdout.readline(), 8) == b"queued\n"
+            assert (await jobs.rpc(repair.reference, "log", id=job["id"]))["state"] == "queued"
+            active.stdin.close()
+            assert await active.wait() == 0
+            # The later large payloads all hold until explicitly released; any
+            # one of them jumping the queued repair prevents it from completing.
+            result = await done(repair.reference, job["id"])
+            assert result["tier"] == "small" and result["exit_code"] == 0
+            for process in later:
+                assert await asyncio.wait_for(process.stdout.readline(), 8) == b"acquired\n"
+                process.stdin.close()
+                assert await process.wait() == 0
+    finally:
+        for process in (active, *later):
+            if process.returncode is None:
+                process.terminate()
+                await process.wait()
+
+
+@pytest.mark.parametrize("queue", ["local", "shared"])
+async def test_repair_wait_returns_when_focused_step_leaves_queue(
+    repair_jobs, lease_env, tmp_path, scheduler_key, queue,
+):
+    async with AsyncExitStack() as stack:
+        if queue == "local":
+            slots = []
+            for _ in range(2):
+                slot = jobs.LocalJobSlot(scheduler_key, "small")
+                stack.callback(slot.close)
+                assert slot.poll()
+                slots.append(slot)
+
+            async def release():
+                slots[0].close()
+        else:
+            large = await stack.enter_async_context(occupying_lease(lease_env, "large"))
+
+            async def release():
+                large.stdin.close()
+                await large.wait()
+
+        env = {**lease_env, "MIMIR_HEAVY_SMALL_MAX_S": "1"}
+        async with repair_jobs(env, code="import time; time.sleep(60)") as (repair, _):
+            job = await repair.focused()
+            if queue == "shared":
+                await until(lambda: any(tmp_path.glob("heavy.small.queue/*/owner")))
+            else:
+                async with asyncio.timeout(8):
+                    while not (await jobs.rpc(repair.reference, "log", id=job["id"]))["queue_position"]:
+                        await asyncio.sleep(0.01)
+            waiting = asyncio.create_task(jobs.rpc(repair.reference, "wait", id=job["id"], timeout=30))
+            try:
+                # Deliberately queue for longer than the run cap.
+                await asyncio.sleep(1.1)
+                assert not waiting.done()
+                assert not list(tmp_path.glob("heavy.small.lease*"))
+                await release()
+                result = await asyncio.wait_for(waiting, 8)
+                assert result["state"] == "running" and result["exit_code"] is None
+                assert (await done(repair.reference, job["id"]))["exit_code"] == 125
+            finally:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
+
 async def test_repair_focused_step_timeout_reaps_group_and_releases_slot(repair_jobs, lease_env, tmp_path):
-    code = textwrap.dedent("""\
+    group = tmp_path / "payload-group"
+    code = textwrap.dedent(f"""\
         import os, signal, time
+        from pathlib import Path
 
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if os.fork():
+            Path({str(group)!r}).write_text(str(os.getpgrp()))
             print(os.getpgrp(), flush=True)
         time.sleep(60)
     """)
+    large_code = textwrap.dedent(f"""\
+        import os
+        from pathlib import Path
+
+        try:
+            os.killpg(int(Path({str(group)!r}).read_text()), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise SystemExit("the small payload was still alive when the large payload started")
+    """)
     async with repair_jobs({**lease_env, "MIMIR_HEAVY_SMALL_MAX_S": "1"}, code=code) as (repair, _):
         job = await repair.focused()
-        await until(lambda: (tmp_path / "heavy.small.lease").exists())
-        result = await done(repair.reference, job["id"])
-        assert result["exit_code"] == 125, result
-        pgid, message = result["log"].splitlines()
-        assert "small-lane time limit reached (1 s)" in message
-        with pytest.raises(ProcessLookupError):
-            os.killpg(int(pgid), 0)
-        await until(lambda: not (tmp_path / "heavy.small.lease").exists())
-        async with occupying_lease({**lease_env, "MIMIR_HEAVY_SMALL_SLOTS": "1"}, "small"):
-            pass
+        await until(group.exists)
+        large = await start_holder(lease_env, large_code)
+        try:
+            assert await asyncio.wait_for(large.stdout.readline(), 8) == b"queued\n"
+            result = await done(repair.reference, job["id"])
+            assert result["exit_code"] == 125, result
+            pgid, message = result["log"].splitlines()
+            assert "small-lane time limit reached (1 s)" in message
+            assert "fewer selectors" in message and "controller owns the tier and cap" in message
+            with pytest.raises(ProcessLookupError):
+                os.killpg(int(pgid), 0)
+            assert await asyncio.wait_for(large.stdout.readline(), 8) == b"acquired\n"
+            assert await asyncio.wait_for(large.wait(), 8) == 0
+            assert not (tmp_path / "heavy.small.lease").exists()
+        finally:
+            if large.returncode is None:
+                large.terminate()
+                await large.wait()
 
 
 async def test_repair_cancel_queued_focused_step_removes_small_ticket(repair_jobs, lease_env, tmp_path):
@@ -943,25 +1066,36 @@ async def test_repair_cancel_queued_focused_step_removes_small_ticket(repair_job
         async with repair_jobs(lease_env) as (repair, _):
             job = await repair.focused()
             queue = tmp_path / "heavy.small.queue"
-            await until(lambda: any(queue.glob("*/owner")))
+            priority = tmp_path / "heavy.queue"
+            await until(lambda: any(priority.glob("*/owner")))
+            assert any(queue.glob("*/owner"))
             assert (await jobs.rpc(repair.reference, "wait", id=job["id"], timeout=0))["state"] == "queued"
             result = await jobs.rpc(repair.reference, "cancel", id=job["id"])
             assert result["state"] == "done" and result["exit_code"] == 130 and result["log"] == ""
-            await until(lambda: not any(queue.iterdir()))
+            await until(lambda: not any(queue.iterdir()) and not any(priority.iterdir()))
             assert len(list(tmp_path.glob("heavy.small.lease*/owner"))) == 2
 
 
 async def test_repair_focused_step_runs_without_shared_lease(repair_jobs, tmp_path):
-    async with repair_jobs({}) as (repair, commands):
+    # No shared lease: keep the suite's tier and the ordinary execution profile.
+    code = (
+        "import os, time; time.sleep(0.1); "
+        "print(os.getpriority(os.PRIO_PROCESS, 0), os.environ.get('CARGO_BUILD_JOBS'))"
+    )
+    async with repair_jobs({"MIMIR_HEAVY_SMALL_MAX_S": "0.01"}, code=code, test_tier="large") as (repair, commands):
         with pytest.raises(ValueError, match="refused"):
             await jobs.rpc(repair.reference, "start", argv=commands["full"][0]["argv"], tier="small", cwd=str(tmp_path))
-        setup = await jobs.rpc(repair.reference, "start-step", step=commands["python"][0]["step"], tier="small")
+        for extra in ({"tier": "small"}, {"duration": 86400}, {"state": "acquired"}):
+            with pytest.raises(ValueError, match="refused"):
+                await jobs.rpc(repair.reference, "start-step", step=commands["python"][0]["step"], **extra)
+        setup = await jobs.rpc(repair.reference, "start-step", step=commands["python"][0]["step"])
         result = await done(repair.reference, setup["id"])
         assert result["tier"] == "large" and result["exit_code"] == 0 and result["log"] == "setup"
 
         job = await repair.focused()
         result = await done(repair.reference, job["id"])
-        assert result["tier"] == "small" and result["exit_code"] == 0 and result["log"] == "focused step"
+        assert result["tier"] == "large" and result["exit_code"] == 0
+        assert result["log"] == f"{os.getpriority(os.PRIO_PROCESS, 0)} None"
 
 
 async def test_worklink_job_cli_has_no_service_or_policy_entrypoint(service, tmp_path):

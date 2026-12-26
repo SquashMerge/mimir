@@ -479,7 +479,7 @@ def _pr_worker_test_commands(
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
             validate_configured_job_environment(directives.environment, ordinary)
             routing = suite.selector_routing if not leg.is_setup else None
-            tier = "small" if routing is not None else leg.tier
+            tier = "small" if routing is not None and ordinary.get("MIMIR_HEAVY_LOCK_FILE") else leg.tier
             resolved, *args = leg.command
             for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]

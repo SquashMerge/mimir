@@ -164,6 +164,126 @@ async def test_ready_queue_dispatch_carries_lease_to_gate_and_builder(
             assert result[name] == lease
 
 
+async def test_ready_queue_pr_drain_forwards_small_settings_to_relay(tmp_path, monkeypatch):
+    """Real poller scrub, detached pr-drain and BuilderLeaseCompute.launch."""
+    from mimir.event_logger import init_logger
+    from mimir.plugins.manager import load_plugins
+    from mimir.pollers import discover_pollers, run_poller
+
+    root = Path(__file__).resolve().parents[3]
+    skill = root / "plugins/cultivate/mimir_cultivate/defaults/skills/chainlink-orchestrator"
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    observed = tmp_path / "observed.json"
+    settings = {
+        "MIMIR_HEAVY_SMALL_SLOTS": "1",
+        "MIMIR_HEAVY_SMALL_MIN_FREE_GIB": "25",
+        "MIMIR_HEAVY_SMALL_MAX_S": "120",
+    }
+    lock = str(tmp_path / "heavy.lock")
+    init_logger(home / "events.jsonl", session_id="pr-drain-small-lease")
+    monkeypatch.setattr(os, "environ", {
+        "PATH": os.environ.get("PATH", ""), "HOME": str(home),
+        "WORKLINK_REPO": str(repo), "MIMIR_PLUGINS": "cultivate",
+        "MIMIR_HEAVY_LOCK_FILE": lock,
+        "MIMIR_HEAVY_SMALL_SLOTS_EXTRA": "not-a-setting",
+        "MIMIR_HEAVY_SMALL_GRACE_S": "3",
+        **settings,
+    })
+    [cfg] = discover_pollers(
+        skill, state_root=home / "state" / "pollers",
+        policy=load_plugins(enable="cultivate").policy, plugin_candidates=(),
+    )
+    driver = tmp_path / "drain_probe.py"
+    driver.write_text(dedent(f"""
+        import argparse, importlib.util, json, os, shlex, subprocess, sys
+        from pathlib import Path
+
+        sys.path.insert(0, {str(root)!r})
+        from mimir_cultivate.worklink import pr_publish
+
+        def small_settings(env):
+            return {{k: v for k, v in env.items() if k.startswith("MIMIR_HEAVY_SMALL_")}}
+
+        if sys.argv[1:3] == ["worklink", "pr-drain"]:
+            from mimir_cultivate.commands import _pr_drain
+            from mimir_cultivate.worklink.compute import LaunchHandle, WorkSpec
+            from mimir_cultivate.worklink.lease_wait import BuilderLeaseCompute
+
+            class Builder(BuilderLeaseCompute):
+                async def _launch(self, spec):
+                    self.worker_env = spec.env
+                    return LaunchHandle("probe", "repair")
+
+                async def _cleanup(self, handle):
+                    pass
+
+            async def build(*args, **kwargs):
+                spec = WorkSpec(1, 1, "repo", "main", "repair", "prompt",
+                                None, "", "opencode", 30, builder_lease_credit=True)
+                builder = Builder()
+                handle = await builder.launch(spec)
+                try:
+                    relay, _ = builder._lease_relays[handle.identifier]
+                    result = {{
+                        "drain": small_settings(os.environ),
+                        "relay": small_settings(relay.environment),
+                        "lock": relay.environment["MIMIR_HEAVY_LOCK_FILE"],
+                        "worker": small_settings(builder.worker_env),
+                    }}
+                    Path({str(observed)!r}).write_text(json.dumps(result))
+                finally:
+                    await builder.cleanup(handle)
+                return "probe"
+
+            pr_publish.production_runtime = lambda *args: (None, None, 1, None)
+            pr_publish.run_drain = build
+            parser = argparse.ArgumentParser()
+            for flag in ("--home", "--repo"):
+                parser.add_argument(flag, type=Path, required=True)
+            sys.exit(_pr_drain(parser.parse_args(sys.argv[3:])))
+
+        loader = importlib.util.spec_from_file_location(
+            "queue_under_test", {str(skill / "scripts/poller.py")!r})
+        queue = importlib.util.module_from_spec(loader)
+        sys.modules[loader.name] = queue
+        loader.loader.exec_module(queue)
+        pr_publish.drain_needed = lambda home: True
+        os.environ["WORKLINK_RUN_BIN"] = shlex.join([sys.executable, __file__])
+        children = []
+        real_popen = subprocess.Popen
+
+        def tracked_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            children.append(process)
+            return process
+
+        queue.subprocess.Popen = tracked_popen
+        assert queue._kick_pr_drain(Path(os.environ["MIMIR_HOME"]), os.environ["WORKLINK_REPO"],
+                                    Path(os.environ["STATE_DIR"]))
+        [child] = children
+        try:
+            assert child.wait(timeout=15) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    """), encoding="utf-8")
+    cfg = replace(cfg, command=shlex.join([sys.executable, str(driver)]), hooks=None)
+
+    async def enqueue(_event):
+        pytest.fail("the drain probe must not enqueue agent turns")
+
+    await run_poller(cfg, enqueue=enqueue, home=home, timeout=30)
+    log = cfg.resolved_persist_dir() / "pr-drain.log"
+    assert observed.exists(), log.read_text() if log.exists() else "no pr-drain log"
+    assert json.loads(observed.read_text()) == {
+        "drain": settings, "relay": settings, "lock": lock, "worker": {},
+    }
+
+
 def test_unset_or_empty_means_no_lease(monkeypatch):
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
     assert heavy_lock_environment() == {}

@@ -621,6 +621,12 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             async def job_request(op, **data):
                 return await services[sid].dispatch({"op": op, "auth": env[jobs.AUTH_ENV], **data})
 
+            async def wait_for_job(job):
+                async with asyncio.timeout(10):
+                    while job["state"] != "done":
+                        job = await job_request("wait", id=job["id"], timeout=10)
+                return job
+
             with pytest.raises(ValueError, match="outside session shell allowlist"):
                 await job_request("start", argv=["printf", "unapproved"], cwd=str(lease.path), tier="medium")
             with pytest.raises(ValueError, match="outside session checkout"):
@@ -650,7 +656,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                     assert permits("shell", command) == "allow"
                     assert permits("shell", f"worklink-job start --tier {step['tier']} -- {command}") == "allow"
                     job = await job_request("start", argv=step["argv"], cwd=str(lease.path), tier=step["tier"])
-                finished = await job_request("wait", id=job["id"], timeout=10)
+                finished = await wait_for_job(job)
                 assert finished["exit_code"] == 0 and finished["log"] == "fixture result"
                 assert finished["tier"] == expected_tier
             assert lease_requests == [(expected_tier, "rust-lib")] * len(steps)
@@ -673,7 +679,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                         assert job_env["RUSTUP_AUTO_INSTALL"] == "0"
                 if not focused:
                     job = await job_request("start", argv=expected_argv[0], cwd=str(lease.path), tier=expected_tier)
-                    assert (await job_request("wait", id=job["id"], timeout=10))["exit_code"] == 0
+                    assert (await wait_for_job(job))["exit_code"] == 0
                     assert all(name not in job_launches[-1][2] for overrides in expected_overrides for name in overrides)
             signal = 'WORKLINK_COMPLETE: {"complete":true,"acceptance_criteria":["fixed"],"pending_work":[]}'
             state.messages.append({

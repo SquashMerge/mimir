@@ -13,8 +13,9 @@ The main pool (v2, 2026-11-21) has two slots.
   new small job queues in the main FIFO as medium instead, so it never runs beside
   the large job. It keeps the small execution profile (nice +10, tool limits, the
   Linux CPU quota where available) and loses only the small lane and its cap.
-  Worklink's controller-owned holders stay in the small FIFO during a large job;
-  the job service enforces the cap on the real payload once it starts.
+  Worklink's controller-owned holders stay in the small FIFO during a large job
+  and register the eligible head's priority against later large arrivals. The job
+  service enforces the payload cap, and the relay limits the holder's lifetime.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -114,7 +115,10 @@ def _check_signal() -> None:
 
 def _seconds(name: str, default: str, *, environ: Mapping[str, str] | None = None) -> float:
     environ = os.environ if environ is None else environ
-    value = float(environ.get(name, default))
+    try:
+        value = float(environ.get(name, default))
+    except ValueError:
+        raise ValueError(f"{name} must be finite and positive") from None
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return value
@@ -122,6 +126,28 @@ def _seconds(name: str, default: str, *, environ: Mapping[str, str] | None = Non
 
 def small_run_limit(environ: Mapping[str, str] | None = None) -> float:
     return _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900", environ=environ)
+
+
+def small_slots(environ: Mapping[str, str]) -> int:
+    name = "MIMIR_HEAVY_SMALL_SLOTS"
+    try:
+        slots = int(environ.get(name, "2"))
+    except ValueError:
+        slots = 0
+    if slots < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return slots
+
+
+def small_memory_minimum(environ: Mapping[str, str]) -> int:
+    name = "MIMIR_HEAVY_SMALL_MIN_FREE_GIB"
+    try:
+        minimum = int(environ.get(name, "0") or "0")
+    except ValueError:
+        minimum = -1
+    if minimum < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return minimum
 
 
 def validate_exclusive_class(value: str) -> str:
@@ -727,6 +753,8 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         earlier_tier = owner.get("tier")
         if earlier_tier == "large":
             return not at_head
+        if earlier_tier == "small":
+            return True  # A focused step's ticket only orders it against large jobs.
         if earlier_tier != "medium":
             return False
         earlier_class = _medium_class(owner)
@@ -836,7 +864,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         time.sleep(min(interval, 0.1))
 
 
-def _large_active(base: str, stale: float) -> bool:
+def _large_active(base: str, stale: float, probes: dict[Path, Lease] | None = None) -> bool:
     """True while a large job holds a main slot: running, or reserving the machine.
 
     Only a published owner record counts. A main slot still being initialized is not
@@ -850,8 +878,25 @@ def _large_active(base: str, stale: float) -> bool:
         names = os.listdir(folder)
     except FileNotFoundError:
         return False
-    return any(Lease(_main_slot_path(base, n), stale).published_tier() == "large"
-               for n in (_main_slot_number(base, name) for name in names) if n is not None)
+    active = False
+    previous = dict(probes) if probes is not None else {}
+    if probes is not None:
+        probes.clear()
+    for name in names:
+        number = _main_slot_number(base, name)
+        if number is None:
+            continue
+        path = _main_slot_path(base, number)
+        lease = previous.get(path) or Lease(path, stale)
+        if lease.published_tier() == "large":
+            if probes is None:
+                return True
+            # A later large cannot probe these slots while our ticket is ahead
+            # of it, so the focused waiter also observes stale holders.
+            probes[path] = lease
+            lease.probe_stale()
+            active = active or lease.path.exists()
+    return active
 
 
 def _small_leases(base: str, stale: float) -> list[Lease]:
@@ -868,9 +913,9 @@ def _small_leases(base: str, stale: float) -> list[Lease]:
 def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> None:
     """A large job holds both main slots; wait for running small jobs to finish.
 
-    New small jobs run as medium while a large job is active (see ``run``), so the
-    small lane only drains: by the small cap at worst. Stale holders are broken
-    exactly like main-pool leases, so a crashed small job cannot hold this up.
+    Standalone small jobs promote to medium and focused steps stay queued while
+    the large job holds the slots. Neither replenishes the running small jobs.
+    Stale holders are broken exactly like main-pool leases.
     """
     stale = max(stale, 3 * interval)
     next_beat = time.monotonic() + interval
@@ -1007,6 +1052,9 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     _report("queued")
     next_beat = time.monotonic() + interval
     memory_blocked = False
+    main_queue = Queue(main, stale) if wait_for_large else None
+    priority_ticket = None
+    large_probes: dict[Path, Lease] = {}
 
     def drop(path: Path) -> None:
         fd = hb.held.pop(path)
@@ -1020,10 +1068,7 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         if time.monotonic() >= next_beat:
             hb.beat()
             next_beat = time.monotonic() + interval
-        if _large_active(main, stale):
-            if wait_for_large:
-                time.sleep(min(interval, 0.1))
-                continue
+        if not wait_for_large and _large_active(main, stale):
             drop(ticket)
             return False
         at_head = queue.at_head(ticket)
@@ -1031,7 +1076,23 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         if blocked != memory_blocked:
             memory_blocked = blocked
             _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
-        if at_head and not blocked:
+        ready = at_head and not blocked
+        if main_queue is not None:
+            # Only the memory-eligible head of the small FIFO registers priority. It
+            # keeps its place against later large arrivals, even while an active
+            # large holds the machine. Do not block the main queue for low memory.
+            # Registering in small FIFO order also avoids inverted queue orders.
+            if ready and priority_ticket is None:
+                priority_ticket, fd = main_queue.enqueue()
+                hb.held[priority_ticket] = fd
+                _hold(fd, "small", "ticket", interval)
+            elif not ready and priority_ticket is not None:
+                drop(priority_ticket)
+                priority_ticket = None
+            ready = (priority_ticket is not None and main_queue.turn(
+                priority_ticket, lambda owner, _: owner.get("tier") == "medium",
+            ) is not None and not _large_active(main, stale, large_probes))
+        if ready:
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
                 if fd is None:
@@ -1047,6 +1108,8 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
                     drop(ticket)
                     return False
                 drop(ticket)
+                if priority_ticket is not None:
+                    drop(priority_ticket)
                 return True
         time.sleep(min(interval, 0.1))
 
@@ -1093,8 +1156,8 @@ def _medium_environment() -> dict[str, str]:
     return env
 
 
-def _small_environment(command: list[str]) -> dict[str, str]:
-    addopts = os.environ.get("PYTEST_ADDOPTS", "")
+def small_execution_environment(command: list[str], environ: Mapping[str, str]) -> dict[str, str]:
+    addopts = environ.get("PYTEST_ADDOPTS", "")
     inherited_xdist = _uses_xdist(shlex.split(addopts))
     for index, token in enumerate(command):
         if Path(token).name in ("pytest", "py.test"):
@@ -1106,7 +1169,7 @@ def _small_environment(command: list[str]) -> dict[str, str]:
         # must not inherit the parallel defaults.
         addopts = ""
     return {
-        **os.environ, "MIMIR_HEAVY_LOCK_HELD": "1",
+        **environ, "MIMIR_HEAVY_LOCK_HELD": "1",
         "CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4", "UV_CONCURRENT_BUILDS": "4",
         # The repository's pytest config defaults to -n auto. Clear config
         # addopts and disable xdist for pytest subprocesses as well.
@@ -1312,24 +1375,19 @@ def run(command: list[str], *, hold_small_lease: bool = False) -> int:
             else os.environ["MIMIR_HEAVY_LOCK_FILE"])
     memory_gate = None
     if small:
-        cap = small_run_limit()
-        grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
         # Two small slots by default (the shared host runs two). A participant with a
         # lower count only uses the lower slots, so a mismatch never over-admits.
-        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "2"))
-        if slots < 1:
-            raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
+        slots = small_slots(os.environ)
         if base:
-            name = "MIMIR_HEAVY_SMALL_MIN_FREE_GIB"
-            try:
-                minimum = int(os.environ.get(name, "0") or "0")
-            except ValueError:
-                minimum = -1
-            if minimum < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
+            minimum = small_memory_minimum(os.environ)
             if minimum:
                 memory_gate = SmallMemoryGate(base, minimum)
-        env = _small_environment(command)
+        if hold_small_lease:
+            env = dict(os.environ)
+        else:
+            cap = small_run_limit()
+            grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
+            env = small_execution_environment(command, os.environ)
     elif tier == "medium":
         env = _medium_environment()
     elif tier in TIERS:
@@ -1363,8 +1421,8 @@ def run(command: list[str], *, hold_small_lease: bool = False) -> int:
     acquired = started = None
     cap_killed = False
     promoted = False
-    # For a relay holder, the Worklink job service owns the payload's clock and
-    # cleanup. The dummy child must keep the lease until the service disconnects.
+    # A relay's dummy child holds admission only. Worklink owns the payload's
+    # clock and cleanup, and the relay bounds how long the holder can live.
     small_profile = small and not hold_small_lease
     cgroup = None
     try:
