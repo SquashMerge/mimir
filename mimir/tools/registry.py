@@ -1347,7 +1347,7 @@ _CHANNEL_LIST_PREFIXES = {
     "bench": ("bench",),
 }
 _CHANNEL_LIST_ID = re.compile(
-    r"slack-[CG][A-Z0-9]+|dm-slack-[DG][A-Z0-9]+|(?:dm-)?discord-[1-9][0-9]*"
+    r"slack-[CG][A-Z0-9]+|dm-slack-[CDG][A-Z0-9]+|(?:dm-)?discord-[1-9][0-9]*"
     r"|acp:(?:stdio|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"
     r"|bench(?:-[A-Za-z0-9_-]+)?"
 )
@@ -1358,6 +1358,18 @@ _CHANNEL_LIST_KINDS = frozenset({"public", "private", "dm", "guild-meta"})
 async def list_channels(platform: Optional[str] = None, include_names: bool = False) -> str:
     """List the channels you know about — use this to find where to send,
     especially to DM a person by canonical identity. Read-only; results are internal.
+
+    The default listing is trusted routing metadata, but it can restrict later
+    sends and published writes in this turn. In a clean, verified interactive
+    Slack admin turn, authorized local forge operations (including checkout and
+    cleanup) and a bound ``pr_submit_review`` still work. Do not include channel
+    IDs or people from the listing in a published review. Other published
+    writes such as ``pr_comment``, ``pr_inline_review_comment``, and
+    ``repo_push`` remain restricted. Send only to destinations allowed by the
+    existing audience rules; sends to public channels or another person's DM
+    remain restricted after the default listing.
+
+    Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes.
 
     Args:
         platform: Optional bridge filter — e.g. ``"slack"`` or ``"discord"``.

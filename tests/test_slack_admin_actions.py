@@ -284,8 +284,14 @@ async def test_admin_publishes_from_the_requesting_turn(forge_case, channel_type
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include_names", [False, True], ids=["default", "names"])
-async def test_slack_admin_review_after_channel_listing(forge_case, monkeypatch, include_names):
+@pytest.mark.parametrize(("include_names", "listing_first"), [
+    pytest.param(False, False, id="default"),
+    pytest.param(True, False, id="names"),
+    pytest.param(False, True, id="list-before-checkout"),
+])
+async def test_slack_admin_review_after_channel_listing(
+    forge_case, monkeypatch, include_names, listing_first,
+):
     case, forge = forge_case
     resolver = case.agent._identity_resolver
     identities = case.agent._config.home / "state" / "identities.yaml"
@@ -296,9 +302,10 @@ async def test_slack_admin_review_after_channel_listing(forge_case, monkeypatch,
     case.tools.append(registry.list_channels)
 
     listing_args = {"include_names": True} if include_names else {}
+    list_channels = _call("list_channels", **listing_args)
+    checkout = _call("repo_checkout", **TARGET)
     model = await _request(case, [
-        _call("repo_checkout", **TARGET),
-        _call("list_channels", **listing_args),
+        *([list_channels, checkout] if listing_first else [checkout, list_channels]),
         _call("pr_submit_review", **TARGET, verdict="comment", body=BODY),
         _call("repo_cleanup", **TARGET),
     ], text="Review owner/repo#17, please.")
@@ -324,6 +331,9 @@ async def test_slack_admin_review_after_channel_listing(forge_case, monkeypatch,
         )
     else:
         assert review.status == "success", review.content
+        cleanup = results["repo_cleanup"]
+        assert cleanup.status == "success", cleanup.content
+        assert json.loads(cleanup.content)["removed"] is True
         [review_write] = reviews
         assert review_write[1].canonical_repo == TARGET["repository"]
         assert review_write[1].pr_number == TARGET["pull_request"]

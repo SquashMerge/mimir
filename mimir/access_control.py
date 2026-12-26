@@ -7399,7 +7399,7 @@ def _slack_source_can_leave(
 
 
 def _trusted_channel_routing_source(source: Any, requester: str | None) -> bool:
-    """Recognize the restricted channel registry projection for PR reviews."""
+    """Recognize the restricted channel registry projection for forge actions."""
     return (
         source.domain == "channel_metadata"
         and source.domain_qualifier is None
@@ -8753,6 +8753,15 @@ class SinkGate:
                     and (
                         (source.is_complete and source.sensitivity == "public")
                         or slack_admin_author_releases(source, auth_context)
+                        # Local operations publish nothing; still check all
+                        # other sources and the repository scope as usual.
+                        or (
+                            tool_name in _LOCAL_FORGE_TOOLS
+                            and not has_untrusted_active_ingest
+                            and _trusted_channel_routing_source(
+                                source, auth_context.canonical_principal,
+                            )
+                        )
                     )
                 )
                 or (
