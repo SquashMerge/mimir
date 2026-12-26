@@ -18263,6 +18263,67 @@ def test_worklink_content_free_error_is_exact_and_fails_closed(case, monkeypatch
     assert auth.ifc_state.has_untrusted_active_ingest()
 
 
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("case", [
+    "exact", "already-tainted", "changed", "missing", "no-receipt", "sources", "artifact",
+    "issue", "worklink_resume", "other-owner", "failed", "not-tool-message",
+])
+def test_worklink_pr_remediation_receipt_is_exact_and_fails_closed(case, monkeypatch):
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from mimir.access_control import ProtectedResultProvenance, ToolAuthorization
+    from mimir.plugins.core import selected_policy_registry
+    from mimir.tools.budget_gate import _merge_result_labels
+
+    message = f"worklink_run PR owner/repo#372 at {'a' * 40}: queued"
+    tool_name = "worklink_resume" if case == "worklink_resume" else "worklink_run"
+    arguments = {"pr_remediation": {
+        "candidate_id": "a" * 32, "decision": "code_change", "requested_changes": "Fix file",
+    }}
+    if case == "issue":
+        arguments = {"issue_id": 372}
+    policy = selected_policy_registry()
+    if case == "other-owner":
+        monkeypatch.setitem(policy._tools, tool_name, replace(policy.tools[tool_name], owner="other"))
+    auth = _write_auth(admin=True)
+    authorization = ToolAuthorization(tool_name, OperationDecision.RESOURCE_SCOPED, allowed=True, policy=policy)
+    source = SourceLabel(
+        principal="alice", domain="worklink", resource_id="prior input", bridge_instance="worklink",
+        sensitivity="internal", authorized_principals=frozenset({"alice"}),
+        source_kind="protected_tool", integrity="untrusted", integrity_effect="active_ingest",
+    )
+    if case == "already-tainted":
+        auth.ifc_state.merge(InformationFlowLabels().with_source(source))
+    before = auth.ifc_state.labels
+    provenance = ProtectedResultProvenance(
+        (replace(source, integrity="trusted"),) if case == "sources" else (),
+        pr_remediation_receipt=None if case == "no-receipt" else message,
+    )
+    result = ToolMessage(
+        content=message + "!" if case == "changed" else message,
+        tool_call_id="worklink-result",
+        status="error" if case == "failed" else "success",
+        artifact={} if case == "artifact" else None,
+    )
+    labels = classify_protected_result(
+        tool_name, arguments, auth, authorization,
+        result=HumanMessage(content=message) if case == "not-tool-message" else result,
+        provenance=None if case == "missing" else provenance,
+        failed=case == "failed",
+    )
+    _merge_result_labels(auth, labels, source_tool=tool_name)
+
+    if case in {"exact", "already-tainted"}:
+        assert labels is None
+        assert auth.ifc_state.labels == before
+        assert auth.ifc_state.has_untrusted_active_ingest() is (case == "already-tainted")
+    else:
+        assert labels is not None
+        [untrusted] = labels.sources
+        assert untrusted.resource_id == f"<unresolved-resource:protected_tool:{tool_name}>"
+        assert auth.ifc_state.has_untrusted_active_ingest()
+
+
 @pytest.mark.parametrize("tool_name", ["worklink_run", "worklink_resume"])
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize("route", ["service", "operator"])
