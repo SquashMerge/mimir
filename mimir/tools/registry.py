@@ -1361,12 +1361,12 @@ async def list_channels(platform: Optional[str] = None, include_names: bool = Fa
     The default listing is trusted, internal routing metadata. In a clean,
     verified interactive Slack admin turn, authorized local forge operations
     (including checkout and cleanup) and a bound ``pr_submit_review`` still
-    work after the default listing. Other published writes such as
-    ``pr_comment``, ``pr_inline_review_comment``, and ``repo_push`` remain
-    restricted, as do sends to public channels or another person's DM.
-    Sends are subject to the existing audience rules. In a clean interactive
-    admin turn outside Slack, sends follow ordinary admin permissions, and
-    forge tools, including checkout, are refused after the default listing.
+    work after the default listing. In those Slack turns, sends to public
+    channels or another person's DM remain restricted, as do other published
+    forge writes such as ``pr_comment``, ``pr_inline_review_comment``, and
+    ``repo_push``. After the default listing in a clean interactive admin turn
+    outside Slack, sends follow ordinary admin permissions, and forge tools,
+    including checkout, are refused.
     Keep listed channel IDs and people out of published reviews.
 
     Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes.
