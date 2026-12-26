@@ -466,12 +466,14 @@ suite's normal tier.
 
 A focused step at the head of the small FIFO can start once memory and a small
 slot are available and no large job holds or reserves a main slot. An earlier
-large ticket alone does not block it. Every memory-eligible focused waiter
-takes a priority ticket in the main queue so later large jobs cannot keep
-overtaking it. This ticket uses no main slot and is ignored by mediums: it
-does not let them pass a large at the head of the main queue. A focused waiter
-keeps its small FIFO position but drops its priority ticket while memory is
-low or once it acquires a small slot.
+large ticket alone does not block it. A focused waiter takes a priority ticket
+in the main queue so later large jobs cannot keep overtaking it. It keeps its
+small FIFO position but gives up main-queue priority while it or an earlier
+small waiter is below its own memory threshold, and drops the main ticket once
+it acquires a small slot. Medium jobs ignore these tickets and still wait
+behind a large at the head of the main queue. Main slots can therefore sit
+idle while a first-in-line focused step waits for occupied small slots. This
+wait for running small jobs is bounded by the small-lane time cap.
 
 Upgrade all helpers sharing the lease together. Older queue-based helpers
 may treat focused priority tickets as main-queue entries, blocking an
@@ -483,9 +485,12 @@ Set `MIMIR_HEAVY_LOCK_FILE`, `MIMIR_HEAVY_SMALL_SLOTS`,
 `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` and `MIMIR_HEAVY_SMALL_MAX_S` in the agent's
 deployment environment to configure repairs. The small settings pass through
 the ready-queue poller and `pr-drain` to the controller relay. A leased focused
-payload gets `nice +10` and `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
+step queues directly with the shared scheduler, where its lease wait is
+credited to the builder deadline. Its payload gets `nice +10` and
+`CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
 `UV_CONCURRENT_BUILDS` capped at four. Focused pytest steps strip xdist options
-from the suite command and `PYTEST_ADDOPTS` while keeping unrelated options.
+from recognized pytest commands and `PYTEST_ADDOPTS` and clear ini addopts
+while keeping the xdist plugin available for fixtures and wrappers.
 Queue time is separate from the run cap. A capped step exits `125`; retry the
 configured step with fewer selectors and report a single selector that still
 exceeds the cap to the operator. The relay releases the shared small lease at
@@ -566,10 +571,10 @@ sample leaves the last successful snapshot in place until it expires.
 
 The head ticket's `<lock>.small.queue/<ticket>/wait_reason` file contains
 `host_memory` while the gate is holding it. Focused followers also report
-`host_memory` while low memory prevents them from keeping a main-queue priority
-ticket. Ordinary FIFO and slot waits have no such marker. A job delayed by the
-gate records `wait_reason: "host_memory"` in its final metrics entry, even if
-it later also waits on a slot.
+`host_memory` when free memory is below their own threshold. Ordinary FIFO and
+slot waits have no such marker. A job delayed by its memory gate records
+`wait_reason: "host_memory"` in its final metrics entry, even if it later also
+waits on a slot.
 
 #### Small-job execution and lease metrics
 

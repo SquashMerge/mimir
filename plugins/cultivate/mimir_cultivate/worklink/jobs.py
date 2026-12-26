@@ -538,15 +538,11 @@ class JobService:
                     raise RuntimeError("job process cleanup unverified")
                 try:
                     environment = dict(self.environment)
-                    if job.tier == "small":
-                        # Obtain local admission before the shared slot, whose
-                        # post-acquisition clock must not include a local wait.
-                        if not environment.get("WORKLINK_LEASE_SOCKET") or not job.small_lease_auth:
-                            stage = "controller lease relay"
-                            raise ValueError("focused small jobs require controller lease authority")
-                        stage = "local compile scheduler"
-                        slot = LocalJobSlot(self.local_key, job.tier)
-                        await slot.acquire(checkpoint)
+                    if job.tier == "small" and (
+                        not environment.get("WORKLINK_LEASE_SOCKET") or not job.small_lease_auth
+                    ):
+                        stage = "controller lease relay"
+                        raise ValueError("focused small jobs require controller lease authority")
                     if environment.get("WORKLINK_LEASE_SOCKET"):
                         stage = "controller lease relay"
                         reader, connection = await asyncio.open_unix_connection(
@@ -568,7 +564,9 @@ class JobService:
                             small_limit = small_run_limit({"MIMIR_HEAVY_SMALL_MAX_S": seconds})
                     elif environment.get("MIMIR_HEAVY_LOCK_FILE"):
                         raise ValueError("heavy jobs require the controller lease relay")
-                    if slot is None:
+                    if job.tier != "small":
+                        # Small steps use the shared scheduler across sessions
+                        # instead, so their queue time is credited.
                         stage = "local compile scheduler"
                         slot = LocalJobSlot(self.local_key, job.tier)
                         await slot.acquire(checkpoint)

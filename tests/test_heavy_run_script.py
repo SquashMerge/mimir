@@ -1511,7 +1511,9 @@ def test_all_focused_waiters_keep_priority_over_later_large_arrivals(tmp_path: P
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 
-def test_focused_waiters_give_up_main_priority_until_memory_recovers(tmp_path: Path, start) -> None:
+@pytest.mark.parametrize("follower_floor", ["25", "0"])
+def test_focused_waiters_give_up_main_priority_until_memory_recovers(
+        tmp_path: Path, start, follower_floor: str) -> None:
     module = _helper()
     snapshot = _slot(tmp_path, "hostmem")
     module._write_host_memory(snapshot, 25)
@@ -1519,16 +1521,17 @@ def test_focused_waiters_give_up_main_priority_until_memory_recovers(tmp_path: P
     _wait(active_in.exists)
     main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
     focused = []
-    for count in range(1, 3):
-        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="25"))
+    for count, floor in enumerate(["25", follower_floor], 1):
+        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB=floor))
         _wait(lambda: len(list(main_queue.glob("*/owner"))) == count)
     small_tickets = _tickets(small_queue)
     assert len(small_tickets) == 2
 
     module._write_host_memory(snapshot, 24)
     _wait(lambda: not _tickets(main_queue))
-    for ticket in small_tickets:
-        assert (ticket / "wait_reason").read_text().strip() == "host_memory"
+    assert (small_tickets[0] / "wait_reason").read_text().strip() == "host_memory"
+    if follower_floor == "25":
+        assert (small_tickets[1] / "wait_reason").read_text().strip() == "host_memory"
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
     active_go.touch()
     assert active.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
@@ -1548,6 +1551,60 @@ def test_focused_waiters_give_up_main_priority_until_memory_recovers(tmp_path: P
         _, stderr = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
         assert child.returncode == 0, stderr
     assert not _tickets(main_queue)
+
+
+def test_focused_waiter_yields_main_priority_to_an_earlier_small_memory_gate(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 20)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    small_in = tmp_path / "small-in"
+    small = start("touch", str(small_in), script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="30")
+    _wait(lambda: any(small_queue.glob("*/wait_reason")))
+    small_ticket, = _tickets(small_queue)
+    small_pid = json.loads((small_ticket / "owner").read_text())["pid"]
+
+    # Keep the real standalone ticket in place until recovery. Otherwise the
+    # standalone helper promotes to medium as soon as the first large takes a slot.
+    os.kill(small_pid, signal.SIGSTOP)
+    try:
+        focused = start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="0")
+        _wait(lambda: len(list(small_queue.glob("*/owner"))) == 2)
+        focused_ticket = _tickets(small_queue)[1]
+        heartbeat = focused_ticket / "heartbeat"
+        _wait(lambda: heartbeat.exists() and int(heartbeat.read_text()) >= 2)
+        assert not _tickets(main_queue)
+
+        large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+        _wait(lambda: large_in.exists() or any(main_queue.glob("*/owner")))
+        medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium")
+        _wait(large_in.exists)
+        _wait(lambda: any(_published_tier(ticket) == "medium" for ticket in _tickets(main_queue)))
+        assert not medium_in.exists() and not small_in.exists()
+        assert _tickets(small_queue) == [small_ticket, focused_ticket]
+
+        module._write_host_memory(snapshot, 30)
+        _wait(lambda: any(_published_tier(ticket) == "small" for ticket in _tickets(main_queue)))
+        later, later_in, later_go = _hold_job(start, tmp_path, "later-large", MIMIR_HEAVY_TIER="large")
+        _wait(lambda: any(_published_tier(ticket) == "large" for ticket in _tickets(main_queue)))
+    finally:
+        os.kill(small_pid, signal.SIGCONT)
+
+    _wait(lambda: not small_ticket.exists())
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid and not later_in.exists()
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert not later_in.exists()
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+    _wait(later_in.exists)
+    later_go.touch()
+    assert later.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert small.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0 and small_in.exists()
 
 
 def test_focused_step_recovers_a_stale_large_holder(tmp_path: Path, start) -> None:
@@ -2155,6 +2212,32 @@ def test_small_refuses_xdist_before_running(
     assert result.returncode != 0 and "small lane refuses pytest -n/xdist" in result.stderr
     assert result.stdout == ""
     assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("options,expected", [
+    (["-n", "6"], []),
+    (["-n6"], []),
+    (["-xn2"], ["-x"]),
+    (["-xn", "2"], ["-x"]),
+    (["--numprocesses=6"], []),
+    (["-p", "xdist.plugin"], []),
+    (["-pxdist.plugin"], []),
+    (["--loadscope-reorder", "--no-loadscope-reorder"], []),
+    (["-k", "--no-loadscope-reorder", "-m", "-xn2"], ["-k", "--no-loadscope-reorder", "-m", "-xn2"]),
+    (["--log-format", "-n 6"], ["--log-format", "-n 6"]),
+    (["-kn2", "-p", "other.plugin"], ["-kn2", "-p", "other.plugin"]),
+])
+def test_focused_pytest_xdist_option_normalization(options, expected) -> None:
+    module = _helper()
+    assert module.without_pytest_xdist([*options, "-q"]) == [*expected, "-q"]
+    addopts = module.serial_pytest_addopts(shlex.join(options))
+    assert shlex.split(addopts) == [*expected, "-o", "addopts="]
+
+
+def test_focused_pytest_normalization_keeps_the_end_of_options_marker() -> None:
+    module = _helper()
+    assert module.without_pytest_xdist(["-n6", "--", "-n6"]) == ["--", "-n6"]
+    assert shlex.split(module.serial_pytest_addopts("-n6 -- -n6")) == ["-o", "addopts=", "--", "-n6"]
 
 
 @pytest.mark.parametrize("requested,expected", [

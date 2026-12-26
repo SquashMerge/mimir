@@ -79,7 +79,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, Mapping
+from typing import Callable, Iterator, Mapping
 import uuid
 
 
@@ -537,7 +537,8 @@ def _command_summary(command: list[str]) -> str | None:
 
 
 def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
-          exclusive_class: str | None = None, main_slots: int | None = None) -> None:
+          exclusive_class: str | None = None, main_slots: int | None = None,
+          small_memory_min_gib: int | None = None) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
@@ -552,6 +553,8 @@ def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
         owner["exclusive_class"] = exclusive_class
     if main_slots is not None:
         owner["main_slots"] = main_slots
+    if small_memory_min_gib is not None:
+        owner["small_memory_min_gib"] = small_memory_min_gib
     _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
 
@@ -645,16 +648,20 @@ class Queue:
         """True when no live ticket is ahead of ours. Breaks stale ones."""
         return self.turn(mine) is not None
 
-    def turn(self, mine: Path, can_bypass: Callable[[dict, bool], bool] | None = None) -> list[str] | None:
-        """Return the ticket numbers passed, or None if an earlier ticket has priority."""
+    def _preceding(self, mine: Path) -> Iterator[Lease]:
         previous, self._ahead = self._ahead, {}
-        bypassed = []
         for name in self._waiting():
             if name >= mine.name:
                 break
             path = self.dir / name
             ahead = self._ahead[path] = previous.get(path) or Lease(path, self.stale)
             ahead.probe_stale()
+            yield ahead
+
+    def turn(self, mine: Path, can_bypass: Callable[[dict, bool], bool] | None = None) -> list[str] | None:
+        """Return the ticket numbers passed, or None if an earlier ticket has priority."""
+        bypassed = []
+        for ahead in self._preceding(mine):
             if can_bypass is None:
                 return None
             owner = ahead.owner() or {}
@@ -666,8 +673,20 @@ class Queue:
             # An initializing ticket can belong to any tier or class.
             if not can_bypass(owner, not bypassed):
                 return None
-            bypassed.append(name)
+            bypassed.append(ahead.path.name)
         return bypassed
+
+    def focused_small_turn(self, mine: Path, snapshot: Path) -> tuple[bool, bool]:
+        """Return whether we're first in the small FIFO and whether it is blocked by memory ahead."""
+        ahead = [owner for lease in self._preceding(mine) if (owner := lease.owner()) is not None]
+        # Use the earlier waiters' own floors, including ones that have yet to
+        # reach the head and check their memory gate.
+        floors = [floor for owner in ahead if type(floor := owner.get("small_memory_min_gib")) is int]
+        if floors:
+            free, _ = _read_host_memory(snapshot)
+            if free is not None and free < max(floors):
+                return False, True
+        return not ahead, False
 
 
 def _main_slot_number(base: str, name: str) -> int | None:
@@ -1059,11 +1078,13 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, "small", "ticket", interval)
+    _hold(tfd, "small", "ticket", interval,
+          small_memory_min_gib=memory_gate.minimum if memory_gate is not None else None)
     _report("queued")
     next_beat = time.monotonic() + interval
     memory_blocked = False
     main_queue = Queue(main, stale) if wait_for_large else None
+    snapshot = Path(main + ".hostmem")
     priority_ticket = None
     large_probes: dict[Path, Lease] = {}
 
@@ -1082,20 +1103,24 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         if not wait_for_large and _large_active(main, stale):
             drop(ticket)
             return False
-        at_head = queue.at_head(ticket)
+        if main_queue is None:
+            at_head, blocked_ahead = queue.at_head(ticket), False
+        else:
+            at_head, blocked_ahead = queue.focused_small_turn(ticket, snapshot)
         blocked = (at_head or wait_for_large) and memory_gate is not None and memory_gate.blocked()
         if blocked != memory_blocked:
             memory_blocked = blocked
             _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
         ready = at_head and not blocked
         if main_queue is not None:
-            # Every memory-eligible focused waiter keeps its place against later
-            # large arrivals. Only a large with a slot can hold up the small head.
-            if not blocked and priority_ticket is None:
+            # Don't block the main queue if the small FIFO can't reach us while
+            # memory is low. Rejoin it as soon as those memory gates clear.
+            eligible = not (blocked or blocked_ahead)
+            if eligible and priority_ticket is None:
                 priority_ticket, fd = main_queue.enqueue()
                 hb.held[priority_ticket] = fd
                 _hold(fd, "small", "ticket", interval)
-            elif blocked and priority_ticket is not None:
+            elif not eligible and priority_ticket is not None:
                 drop(priority_ticket)
                 priority_ticket = None
             ready = ready and not _large_active(main, stale, large_probes)
@@ -1122,16 +1147,17 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
 
 
 PYTEST_OPTIONS_WITH_VALUE = {
-    "-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
+    "-c", "-k", "-m", "-o", "-p", "-r", "-W", "--override-ini", "--rootdir", "--tb",
     "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
     "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture",
+    "--log-format", "--log-cli-format", "--log-file-format",
 }
 _XDIST_OPTIONS_WITH_VALUE = {
-    "-n", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir", "--rsyncignore",
+    "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir", "--rsyncignore",
     "--maxprocesses", "--max-worker-restart", "--maxschedchunk", "--testrunuid", "--ramp",
 }
 _XDIST_SWITCHES = {
-    "-d", "-f", "--loadscopes-reorder", "--no-loadscopes-reorder", "--looponfail",
+    "-d", "-f", "--loadscope-reorder", "--no-loadscope-reorder", "--looponfail",
 }
 
 
@@ -1145,25 +1171,35 @@ def pytest_command_index(argv: list[str]) -> int | None:
         return 0
     if runner == "uv" and argv[1:2] == ["run"]:
         return next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
-        return 2
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner):
+        module_flag = 2 if argv[1:2] == ["-I"] else 1
+        if argv[module_flag:module_flag + 2] == ["-m", "pytest"]:
+            return module_flag + 1
     return None
 
 
-def without_pytest_xdist(args: list[str]) -> list[str]:
-    """Remove xdist options and their operands from a pytest argument list."""
+def _split_pytest_options(args: list[str]) -> tuple[list[str], list[str]]:
+    """Strip xdist options before the end-of-options marker, keeping its tail intact."""
     kept = []
     options = iter(args)
     for arg in options:
         if arg == "--":
-            kept.extend([arg, *options])
-            break
+            return kept, [arg, *options]
         name, equals, _ = arg.partition("=")
         if name in _XDIST_OPTIONS_WITH_VALUE:
             if not equals:
                 next(options, None)
-        elif name in _XDIST_SWITCHES or arg.startswith("-n"):
+        elif name in _XDIST_SWITCHES:
             continue
+        elif combined := re.fullmatch(r"-([dfhlqsvx]*)n(.*)", arg):
+            # Only no-operand switches can precede -n in a cluster. For
+            # example, -kn2 is -k with an operand and must be kept as-is.
+            switches, workers = combined.groups()
+            switches = switches.replace("d", "").replace("f", "")
+            if switches:
+                kept.append(f"-{switches}")
+            if not workers:
+                next(options, None)
         elif arg == "-p":
             plugin = next(options, None)
             if plugin is None:
@@ -1176,11 +1212,21 @@ def without_pytest_xdist(args: list[str]) -> list[str]:
             kept.append(arg)
             if arg in PYTEST_OPTIONS_WITH_VALUE and (value := next(options, None)) is not None:
                 kept.append(value)
-    return kept
+    return kept, []
 
 
-def serial_pytest_addopts(addopts: str) -> str:
-    return shlex.join([*without_pytest_xdist(shlex.split(addopts)), "-o", "addopts=", "-p", "no:xdist"])
+def without_pytest_xdist(args: list[str]) -> list[str]:
+    """Remove xdist options and their operands from a pytest argument list."""
+    options, tail = _split_pytest_options(args)
+    return options + tail
+
+
+def serial_pytest_addopts(addopts: str, *, disable_xdist: bool = False) -> str:
+    options, tail = _split_pytest_options(shlex.split(addopts))
+    options.extend(("-o", "addopts="))
+    if disable_xdist:
+        options.extend(("-p", "no:xdist"))
+    return shlex.join(options + tail)
 
 
 def _medium_cargo_jobs() -> int:
@@ -1229,9 +1275,9 @@ def small_execution_environment(
             break
     env = {
         **environ, "MIMIR_HEAVY_LOCK_HELD": "1",
-        # The repository's pytest config defaults to -n auto. Clear config
-        # addopts and disable xdist for pytest subprocesses as well.
-        "PYTEST_ADDOPTS": serial_pytest_addopts(addopts),
+        # Clear config addopts (e.g. -n auto). Configured steps can still use
+        # xdist fixtures or invoke pytest through a wrapper with its own flags.
+        "PYTEST_ADDOPTS": serial_pytest_addopts(addopts, disable_xdist=not configured_step),
     }
     for name in ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "UV_CONCURRENT_BUILDS"):
         try:
