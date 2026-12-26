@@ -13,8 +13,9 @@ narrow exception.
 | --- | --- |
 | `mimir/read_policy.py`: `_is_generally_protected_read_path`, `is_mimir_home_root`, `resolve_non_admin_read_target` | Apply the HOME boundary to alternate spellings, including distinguishing the home collection node from its descendants. Select the most specific lexical root using its identity and recheck containment against its resolved root. |
 | `mimir/read_policy.py`: `is_current_service_protected_read_path`, `is_current_service_scoped_read_path` | Match protected names against both the lexical and resolved roots by identity. Check the scoped read root and its resolved containment separately. A symlink can bring a target under a restriction without becoming a lexical grant. Typed collection and indexed results use the protected-name rule as well as the channel boundary. |
-| `mimir/read_policy.py`: `_channel_memory_read_allowed`, `is_operator_secret_read_path` | Compare live channel and configured-secret entries by identity. Channel ownership cannot transfer through a symlink. If both channel folders are missing, the ownership check can create and remove a private probe in the nearest existing parent, normally `memory/channels`. The configured-secret comparison is read-only, including when both names are absent. |
+| `mimir/read_policy.py`: `_channel_memory_read_allowed`, `is_operator_secret_read_path` | Compare live channel and configured-secret entries by identity. Channel ownership cannot transfer through a symlink. If both channel folders are missing, the ownership check can create and remove a private probe in the nearest existing parent, normally `memory/channels`. For missing or uninspectable secret entries, compare case-folded, NFC-normalized components up to a matching parent; preserve resolvable symlink prefixes. This read-only fallback does not mark an unrelated path as secret or equate a missing spelling with a live file on a case-sensitive disk. |
 | `mimir/access_control.py`: `_trigger_service_read_target_is_allowed`, `_is_static_service_protected_write_path` | Recognize the literal HOME spelling by identity before considering a virtual memory path. Use identity for scoped root selection, containment and the shared-skill-root restriction. The static service write name veto checks `memory/core` case-insensitively. |
+| `mimir/access_control.py`: `_home_reference_integrity`, `_filesystem_read_trust_anchor`, `publish_framework_files`, `_shell_reads_home_content` | Match HOME identity for read and shell provenance exclusions, and fold the excluded subtree components. Poller state and job logs cannot acquire reference trust, fetch-cache bodies remain untrusted, framework publication refuses untrusted reference subtrees, and shell results from content-store working directories remain active ingest. The positive reference-root and scaffold destination checks still require their designated spelling. |
 | `mimir/readonly_backend.py`: `WriteGuardBackend._is_scheduler_write`, `_RootAwareFilesystemBackend._git_metadata_write_denied` | Compare the scheduler target and HOME gate by identity. Inspect Git metadata components in both the request and resolved destination, including pointer files and case aliases. The scheduler and Git vetoes are independent of writable-root membership. |
 
 ## Exact comparisons that only grant a narrower exception
@@ -32,23 +33,83 @@ narrow exception.
   provenance exemptions still require exact turn paths and result names.
   None of these comparisons is changed into a broader write grant.
 
-## Remaining exclusions and routing checks
+## Authorization prechecks and backend enforcement
 
-These are outside the fixed checks and are not established as safe for all
-filesystem aliases:
+- **Scratch and attachments in `authorize_tool`.** These comparisons decide
+  whether a non-admin service's generic capability can get as far as the typed
+  backend.
+  `_RootAwareFilesystemBackend.read`/`aread` apply `protected_read_result_reason`
+  to the file the backend resolved; listing and search apply it to the requested
+  directory and returned entries. That policy identifies HOME by filesystem
+  identity and denies scratch outside the current turn and attachments outside
+  the fetch cache unless the turn has an explicit, verified read scope for the
+  destination. A miss in the precheck does not supply that scope.
+- **Scheduler in `authorize_tool`.** The exact check supplies an early refusal
+  for ordinary spellings. For paths routed to HOME, `WriteGuardBackend` runs its
+  identity-based scheduler veto before writable-root membership on writes,
+  edits, replacements and uploads. The veto sees the backend's actual virtual
+  target, regardless of which spelling the precheck saw. File-tool routes
+  configured as external are validated against overlap with HOME by the root
+  parser; they are separate mounts, rather than alternative HOME spellings.
 
-- `access_control.py`: filtering generic scratch and retained-checkout roots in
-  `service_filesystem_read_roots` and `service_shell_filesystem_read_roots`;
-  the scratch and attachments exclusions from the generic service read
-  capability in `authorize_tool`; write-side HOME/root exclusions in
-  `_target_within_static_service_write_roots` and
-  `_target_within_trigger_service_write_roots`; the separate scheduler precheck
-  in `authorize_tool`; service-writable maintenance executable exclusions; and
-  lexical filesystem provenance carve-outs. The typed backend scheduler veto
-  does not make the separate authorization precheck identity-aware.
-- `access_control.py` and `readonly_backend.py`: `_resolve_file_tool_target`,
-  `_real_path_outside_root`, the backend's virtual prefix stripping, and
-  write-path canonicalization still use exact spellings. These comparisons
-  affect routing or containment and should not be treated as pure positive
-  grants. The exact traversal exclusions in `readonly_backend.py` also remain
-  distinct from the protected-read result filter.
+## Configured roots and executables
+
+- **`service_filesystem_read_roots` and `service_shell_filesystem_read_roots`.**
+  The scratch filter compares frozen service root declarations against the
+  server's scratch root before adding turn-owned scratch. The retained-checkout
+  filter compares the server-added mount against the frozen declarations and
+  removes that mount from shell scope unless it was separately declared. These
+  comparisons operate on operator/server root configuration; model-supplied
+  operands do not change either side or promote a file-tool mount to a shell
+  root.
+- **Service write roots.** `_target_within_static_service_write_roots` requires
+  a lexical root and a resolved in-root destination, and applies protected-name
+  and HOME/scratch restrictions to both. HOME identity applies the exclusion
+  even when a spelling could otherwise match a broader root such as `/tmp`.
+  `_target_within_trigger_service_write_roots`
+  requires the resolved target to remain in a frozen root that also matches
+  the lexical request. In both functions exact membership in an allowed root is
+  a requirement: a spelling mismatch that leaves no matching grant refuses the
+  write. The trigger's lexical scratch exclusion uses directory identity;
+  its turn-scratch and proposal exceptions still require the designated spelling.
+- **Maintenance executable exclusions.** `_maintenance_pin_is_service_writable`
+  compares resolved, code/operator-selected executables against the
+  service-writable roots from server configuration. The typed command does not
+  supply an alternate path to the pin. The multicall exception additionally
+  checks ownership and permissions on the executable and its ancestors and
+  executes the validated real target.
+
+## Routing and traversal postconditions
+
+- **`_resolve_file_tool_target`.** This maps a tool key for authorization:
+  an exact external prefix selects a physical path; otherwise an absolute key
+  is interpreted by the HOME virtual-path convention. This preserves the
+  spelling used by `CompositeBackend`, which selects the longest matching
+  registered prefix at a component boundary and strips it before delegation.
+  Inode equivalence alone does not select a mount. The helper does not open the path.
+  Write authorization still checks the lexical and resolved scopes, and the
+  actual backend re-resolves and confines the operation to its selected root.
+  For the missing-memory exception, `_routed_file_tool_target` also applies
+  file-tool path validation and takes configured checkout routes into account;
+  the exception requires exact agreement with the target the tool would open.
+- **`_real_path_outside_root`.** This is the default backend's early error
+  check for an out-of-root literal. Returning `None` means proceed with virtual
+  resolution; it never causes the literal host path to be opened. An existing
+  virtual path wins only if it resolves inside the backend root. The virtual
+  backend checks containment again before use and the non-admin read policy
+  checks the resolved resource. A comparison can give an early refusal for an
+  intended alias without granting access to an outside path.
+- **Virtual prefix stripping and write canonicalization.** `_resolve_path`
+  strips only the current backend's exact prefix; a nonmatching absolute
+  spelling is still a virtual key under that backend. The delegated virtual
+  resolver rejects traversal and resolved escapes. `WriteGuardBackend` uses
+  `_canonicalize_path` for both its resolved writable-root check and the path
+  forwarded for mutation. The underlying create and replace routines walk
+  relative components from an open root directory without following
+  symlinks; edits and uploads use the rooted resolver. Stripping a prefix
+  does not make an outside destination writable.
+- **Traversal exclusions.** `_traversal_excludes` skips expensive trees for
+  `ls`, `glob` and `grep`. A case mismatch may visit more entries within the
+  walk's limits. It does not exempt them from the independent protected-path
+  and protected-content checks on non-admin results. The ripgrep shortcut is
+  disabled when that filtering is enabled.

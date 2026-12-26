@@ -381,6 +381,17 @@ def test_recursive_cwd_under_home_is_not_implicitly_trusted(tmp_path, monkeypatc
     assert _shell_reads_home_content({"command": "grep -rn foo .", "cwd": str(tmp_path / relative)}, tool_name=tool)
 
 
+@pytest.mark.parametrize("relative", [
+    "LOGS", "Messages/private", "Conversation_History", "LARGE_TOOL_RESULTS",
+    "State/POLLERS/github", "Attachments/Fetch-Cache",
+])
+def test_nonrecursive_shell_read_from_case_variant_content_store(tmp_path, monkeypatch, relative):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    cwd = tmp_path / relative
+    cwd.mkdir(parents=True)
+    assert _shell_reads_home_content({"command": "cat record.txt", "cwd": str(cwd)})
+
+
 @pytest.mark.parametrize("root", ["memory", "docs", "skills", "prompts", ".mimir_builtin_skills"])
 @pytest.mark.parametrize("tool", ["shell_exec", "bash_async"])
 def test_recursive_search_all_operands_self_authored_stays_clean(tmp_path, monkeypatch, root, tool):

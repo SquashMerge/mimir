@@ -58,6 +58,7 @@ from .models import (
 from .poller_tracker import safe_adapter, safe_ref, safe_url
 from .read_policy import (
     READ_RESOURCE_OPERATIONS,
+    _relative_to_same_target,
     framework_large_tool_results_root,
     read_target_from_arguments,
     requested_read_target_from_arguments,
@@ -1631,8 +1632,8 @@ def _target_within_static_service_write_roots(
             for part in lexical_relative.parts
         )
         if (
-            (candidate == home_root or candidate.is_relative_to(home_root))
-            and lexical_root not in home_write_roots
+            lexical_root not in home_write_roots
+            and _relative_to_same_target(candidate, home_root) is not None
         ):
             return False
         if lexical_root == scratch_root and not allow_shared_scratch:
@@ -1667,8 +1668,8 @@ def _target_within_static_service_write_roots(
             key=lambda item: len(item[0].parts),
         )
         if (
-            (resolved == home_root or resolved.is_relative_to(home_root))
-            and root not in home_write_roots
+            root not in home_write_roots
+            and _relative_to_same_target(resolved, home_root) is not None
         ):
             return False
         if root == scratch_root and not allow_shared_scratch:
@@ -5345,7 +5346,7 @@ def _target_within_trigger_service_write_roots(
         if candidate is None:
             return False
         scratch_root = (home_root / "scratch").resolve()
-        if (candidate == scratch_root or candidate.is_relative_to(scratch_root)) and (
+        if _relative_to_same_target(candidate, scratch_root) is not None and (
             not any(candidate == root or candidate.is_relative_to(root)
                     for root in (turn_scratch, proposal_root) if root is not None)
         ):
@@ -5671,7 +5672,6 @@ def _trigger_service_read_target_is_allowed(
     """Authorize a service read against frozen roots and verified ownership."""
     from .read_policy import (
         _has_protected_read_name,
-        _relative_to_same_target,
         file_contains_secret,
         is_memory_read_path,
         is_memory_read_path_allowed,
@@ -12810,12 +12810,16 @@ def protected_result_source(
     )
 
 
+def _is_untrusted_reference_subtree(relative: Path) -> bool:
+    return tuple(part.casefold() for part in relative.parts[:2]) in _UNTRUSTED_REFERENCE_SUBTREES
+
+
 def _home_reference_integrity(home: Path, relative: Path) -> str:
     """Classify a resolved HOME-relative path using reference-root policy."""
     if (
         not relative.parts
         or relative.parts[0] not in _SELF_AUTHORED_FILE_ROOTS
-        or relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
+        or _is_untrusted_reference_subtree(relative)
     ):
         return "untrusted"
     # Reference roots rely on the protected write gate, not writer records.
@@ -12891,19 +12895,24 @@ def _filesystem_read_trust_anchor(
     try:
         home = Path(home_value).resolve(strict=True) if home_value else None
         resource = Path(resource_id).resolve(strict=True)
+        home_relative = _relative_to_same_target(resource, home) if home is not None else None
     except (OSError, RuntimeError):
         pass
     else:
-        if home is not None and resource.is_relative_to(home):
-            relative = resource.relative_to(home)
+        if home is not None and home_relative is not None:
             applicable.add(FilesystemReadTrust.HOME_UNANCHORED)
             # Download approval and cache metadata never attest returned bytes.
             if (
-                relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
-                or relative.parts[:2] == ("attachments", "fetch-cache")
+                _is_untrusted_reference_subtree(home_relative)
+                or tuple(part.casefold() for part in home_relative.parts[:2]) == ("attachments", "fetch-cache")
             ):
                 applicable.add(FilesystemReadTrust.HOME_CARVE_OUT)
-            if _home_reference_integrity(home, relative) == "trusted":
+            # Alias identity applies HOME restrictions without granting the
+            # positive self-authored reference exemption.
+            if (
+                resource.is_relative_to(home)
+                and _home_reference_integrity(home, home_relative) == "trusted"
+            ):
                 applicable.add(FilesystemReadTrust.WRITE_SIDE_GATING)
         if source_repo_value:
             try:
@@ -12945,7 +12954,7 @@ def publish_framework_files(
         if (
             len(relative.parts) < 2
             or relative.parts[0] not in _SELF_AUTHORED_FILE_ROOTS - {"skills"}
-            or relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
+            or _is_untrusted_reference_subtree(relative)
         ):
             raise ValueError(f"not a framework scaffold destination: {path}")
         expected[relative.as_posix()] = (resolved, content)
@@ -13429,10 +13438,14 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
         cwd = (_effective_shell_cwd() if turn is None or hasattr(turn, "session_id") else home) or home
     cwd = cwd.resolve()
     # Nonrecursive reads from a remembered content-store cwd remain protected.
-    if cwd.is_relative_to(home):
-        relative = cwd.relative_to(home)
+    try:
+        relative = _relative_to_same_target(cwd, home)
+    except OSError:
+        relative = None
+    if relative is not None:
+        parts = tuple(part.casefold() for part in relative.parts)
         if any(part in {"logs", "messages", "conversation_history", "large_tool_results"}
-               for part in relative.parts) or relative.parts[:2] in {
+               for part in parts) or parts[:2] in {
                    ("state", "pollers"), ("attachments", "fetch-cache"),
                }:
             return True

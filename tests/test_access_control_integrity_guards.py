@@ -66,7 +66,10 @@ async def test_file_search_publishes_strictly_resolved_sources(tmp_path, monkeyp
         assert (source.integrity, source.integrity_effect) == expected.integrity
 
 
-@pytest.mark.parametrize("relative", [".", "attachments/body", "unknown/file", "state/pollers/event"])
+@pytest.mark.parametrize("relative", [
+    ".", "attachments/body", "unknown/file", "state/pollers/event",
+    "state/Pollers/event", "state/CI-Job-Logs/job", "state/Repo-Test-Logs/job",
+])
 def test_home_helper_rejects_nonreference_paths(tmp_path: Path, relative: str) -> None:
     assert ac._home_reference_integrity(tmp_path, Path(relative)) == "untrusted"
 
@@ -80,7 +83,10 @@ def test_home_helper_trusts_skills_without_records(tmp_path: Path, relative: str
     ("skills/example/SKILL.md", ac.FilesystemReadTrust.WRITE_SIDE_GATING),
     ("state/notes.txt", ac.FilesystemReadTrust.WRITE_SIDE_GATING),
     ("attachments/fetch-cache/body", ac.FilesystemReadTrust.HOME_CARVE_OUT),
+    ("Attachments/Fetch-Cache/body", ac.FilesystemReadTrust.HOME_CARVE_OUT),
     ("state/pollers/event", ac.FilesystemReadTrust.HOME_CARVE_OUT),
+    ("state/POLLERS/event", ac.FilesystemReadTrust.HOME_CARVE_OUT),
+    ("State/notes.txt", ac.FilesystemReadTrust.HOME_UNANCHORED),
     ("other/body", ac.FilesystemReadTrust.HOME_UNANCHORED),
     (".", ac.FilesystemReadTrust.HOME_UNANCHORED),
 ])

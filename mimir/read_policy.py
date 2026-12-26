@@ -250,7 +250,7 @@ def _operator_secret_paths() -> tuple[Path, ...]:
             except (OSError, RuntimeError):
                 continue
             try:
-                path = path.resolve()
+                path = _resolve_for_protected_name_check(path)
             except (OSError, RuntimeError):
                 # Keep the configured name for a live identity check even if
                 # canonicalization could not verify it.
@@ -259,23 +259,42 @@ def _operator_secret_paths() -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def _resolve_for_protected_name_check(path: Path) -> Path:
+    """Resolve available components for a name check without requiring a live target."""
+    try:
+        return path.resolve()
+    except OSError as exc:
+        if not isinstance(exc, PermissionError) and exc.errno != errno.ELOOP:
+            raise
+    except RuntimeError:
+        # Before Python 3.13, Path.resolve reports symlink loops this way.
+        pass
+    # Keep any resolvable prefix (including symlinks to the unavailable name).
+    return Path(os.path.realpath(path, strict=False))
+
+
 def _same_secret_target(path: Path, secret: Path) -> bool:
     while path != secret:
         try:
-            return path.samefile(secret)
-        except FileNotFoundError:
-            # A live alias would have resolved above. For two absent names,
-            # reserve plausible case/normalization aliases in the same parent
-            # without creating anything in an operator's secret directory.
-            if (
-                not path.name
-                or unicodedata.normalize("NFC", path.name.casefold())
-                != unicodedata.normalize("NFC", secret.name.casefold())
-                or path.exists()
-                or secret.exists()
-            ):
-                return False
-            path, secret = path.parent, secret.parent
+            try:
+                return path.samefile(secret)
+            except FileNotFoundError:
+                if path.exists() or secret.exists():
+                    # One absent name cannot alias a known live entry.
+                    return False
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno != errno.ELOOP:
+                raise
+        # Missing or uninspectable names can still be case/normalization
+        # aliases. Walk only matching components, without probing the disk
+        # with writes in the operator's secret directory.
+        if (
+            not path.name
+            or unicodedata.normalize("NFC", path.name.casefold())
+            != unicodedata.normalize("NFC", secret.name.casefold())
+        ):
+            return False
+        path, secret = path.parent, secret.parent
     return True
 
 
@@ -285,7 +304,7 @@ def is_operator_secret_read_path(path: Path) -> bool:
     if not secrets or "\x00" in str(path):
         return False
     try:
-        resolved = path.resolve()
+        resolved = _resolve_for_protected_name_check(path)
         return any(_same_secret_target(resolved, secret) for secret in secrets)
     except NotADirectoryError:
         # A path below a regular file cannot name the configured file.
@@ -387,7 +406,7 @@ def _is_generally_protected_read_path(path: Path) -> bool:
 def _has_protected_read_name(path: Path) -> bool:
     """Return whether a path matches the protected-name portion of policy."""
     try:
-        resolved = path.resolve()
+        resolved = _resolve_for_protected_name_check(path)
     except (OSError, RuntimeError):
         return False
     name = resolved.name.lower()
