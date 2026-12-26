@@ -284,8 +284,7 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    With a configured lease, Worklink forwards `MIMIR_HEAVY_LOCK_FILE`,
    `MIMIR_HEAVY_LOCK_TIMEOUT`, `MIMIR_HEAVY_TIER`, `MIMIR_HEAVY_EXCLUSIVE_CLASS`,
    and `MIMIR_HEAVY_MAIN_SLOTS` from the agent environment to builders, the
-   builder relay, gates, and leased `repo_test` legs. The small-lane settings are
-   not forwarded.
+    builder relay, gates, and leased `repo_test` legs.
    - `medium` (the default tier) holds one main slot, for untimed heavy jobs.
      Runnable mediums can backfill past class-blocked jobs and past large jobs
      that are not at the head of the queue.
@@ -294,11 +293,11 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    - Tag memory-heavy builds of the same kind with one
      `MIMIR_HEAVY_EXCLUSIVE_CLASS` so they do not overlap (see
      [Medium-job exclusivity classes](configuration.md#medium-job-exclusivity-classes)).
-3. Wrap heavy repository commands in `sh scripts/heavy_run.sh …`. The lease sees
-   only commands run that way, and a repository other than mimir needs its own copy
-   of `scripts/heavy_run.sh` and `scripts/heavy_run.py`. Worklink adds two cases
-   itself: `repo_test` legs (except focused Rust runs) and any `pytest` run that
-   isn't focused. For a gate, Worklink holds a controller-managed lease (keeping
+3. Wrap standalone heavy repository commands in `sh scripts/heavy_run.sh …`.
+   A repository other than Mimir needs its own copy of `scripts/heavy_run.sh` and
+   `scripts/heavy_run.py`. Worklink also manages admission for session jobs,
+   `repo_test` legs (except focused Rust runs), and non-focused `pytest` runs.
+   For a gate, Worklink holds a controller-managed lease (keeping
    queue time separate from run time) only when the entire gate command is a
    standalone `heavy_run.sh` invocation or an `&&` chain of them. Any other shell
    syntax, such as a pipe, redirection, `;`, variable or glob, or one unwrapped
@@ -308,10 +307,32 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    all participants together when upgrading `heavy_run` behavior: backfill and
    exclusivity are guaranteed only among helpers that know them, and
    `MIMIR_HEAVY_MAIN_SLOTS` may exceed 2 only once every helper supports it.
-5. `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` applies only to host `small`-tier callers
-   (`scripts/heavy-small.sh`) and requires the macOS host publisher
-   `sh scripts/heavy-small.sh --publish-host-memory`; Worklink neither runs
-   small-tier leases nor forwards this variable.
+   Older helpers may count focused priority tickets in the main queue,
+   blocking a runnable medium or allowing one to overtake a head large.
+5. For focused PR repairs, set `MIMIR_HEAVY_SMALL_SLOTS` (default `2`),
+   `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` (default `0`, off), and
+   `MIMIR_HEAVY_SMALL_MAX_S` (default `900`) in the agent environment alongside
+   the shared lock. The ready-queue poller forwards these exact settings to
+   `pr-drain`, which passes them to the controller relay. A nonzero memory
+   threshold needs the macOS host publisher
+   `sh scripts/heavy-small.sh --publish-host-memory` on the same lock base.
+   A fresh below-threshold snapshot holds back standalone small jobs and leased
+   focused repairs without consuming their run cap.
+6. Only controller-configured PR repair test steps that require selectors can
+   use the relay's small tier. Their configured commands and wrappers must
+   accept the appended selectors and run only the selected tests. The small
+   credential is private to the job service; setup and selector-free steps use
+   the ordinary main tiers. A focused step waits in the small FIFO during an
+   active large job, with priority over later large arrivals while memory
+   permits. A queued large without any main slots does not block a focused
+   step. Jobs serialize within each repair session: a queued medium step can
+   hold up a focused step submitted after it in that session. A
+   `worklink-job wait` started while queued can return as soon as
+   the step is running; wait again for the final exit status. Standalone small
+   jobs can instead promote to medium. The repair cap starts when the payload
+   is launched; the relay also bounds the lease after admission, allowing time
+   for payload cleanup. Without a shared lease, the focused step uses its
+   configured tier. Focused pytest steps run serially in either case.
 
 ### Upgrading a coding deployment
 

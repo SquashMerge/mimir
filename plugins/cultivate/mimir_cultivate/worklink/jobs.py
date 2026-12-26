@@ -28,7 +28,10 @@ import sys
 import time
 from typing import NotRequired, TypedDict
 
-from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV
+from mimir.heavy_run.heavy_run import (
+    EXCLUSIVE_CLASS_ENV, SMALL_CAP_EXIT, SMALL_NICE, pytest_command_index, serial_pytest_addopts,
+    small_execution_environment, small_run_limit,
+)
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
 from .rust_environment import disable_rustup_auto_install
 from ..oom import oom_kill_delta, oom_report, read_oom_kill
@@ -76,15 +79,16 @@ def local_job_key(environment: dict[str, str] | None = None) -> str:
 
 
 class LocalJobSlot:
-    """Connection-owned admission to the shared local two-slot scheduler.
+    """Connection-owned admission to the shared local scheduler.
 
-    medium holds one slot; large holds both. The broker executes no commands,
-    accepts no capacity overrides and releases admission on disconnect. Its
-    abstract socket works across the private mimir/worklink home boundary.
+    Medium holds one main slot; large holds both. Small has a separate two-slot
+    lane. The broker executes no commands, accepts no capacity overrides and
+    releases admission on disconnect. Its abstract socket works across the
+    private mimir/worklink home boundary.
     """
 
     def __init__(self, key: str, tier: str = "medium") -> None:
-        if tier not in {"medium", "large"}:
+        if tier not in {"small", "medium", "large"}:
             raise ValueError("invalid local job tier")
         self.tier = tier
         self.position = 0
@@ -246,12 +250,14 @@ async def repository_job_admission(environment: dict[str, str]) -> AsyncIterator
 class LocalScheduler:
     def __init__(self) -> None:
         self.entries: dict[object, dict] = {}
+        self.small_entries: dict[object, dict] = {}
         self.activity = asyncio.Event()
 
     def status(self, owner: object) -> dict:
-        entry = self.entries[owner]
-        waiting = [key for key, item in self.entries.items() if not item["running"]]
-        occupied = sum(item["weight"] for item in self.entries.values() if item["running"])
+        entries = self.small_entries if owner in self.small_entries else self.entries
+        entry = entries[owner]
+        waiting = [key for key, item in entries.items() if not item["running"]]
+        occupied = sum(item["weight"] for item in entries.values() if item["running"])
         position = waiting.index(owner) + 1 if not entry["running"] else 0
         if position == 1 and occupied + entry["weight"] <= 2:
             entry["running"] = True
@@ -260,11 +266,14 @@ class LocalScheduler:
 
     async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.activity.set()
+        entries = self.entries
         try:
             tier = await asyncio.wait_for(reader.readline(), 3)
-            if tier not in {b"medium\n", b"large\n"}:
+            if tier not in {b"small\n", b"medium\n", b"large\n"}:
                 return
-            self.entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
+            if tier == b"small\n":
+                entries = self.small_entries
+            entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
             writer.write(b"ready\n")
             await writer.drain()
             while await reader.readline() == b"poll\n":
@@ -273,7 +282,7 @@ class LocalScheduler:
         except (OSError, ValueError, TimeoutError):
             pass
         finally:
-            self.entries.pop(writer, None)
+            entries.pop(writer, None)
             self.activity.set()
             writer.close()
             await writer.wait_closed()
@@ -294,7 +303,7 @@ async def _serve_local_scheduler(key: str) -> None:
             try:
                 await asyncio.wait_for(scheduler.activity.wait(), 5)
             except TimeoutError:
-                if not scheduler.entries:
+                if not (scheduler.entries or scheduler.small_entries):
                     return
 
 
@@ -338,6 +347,7 @@ class ConfiguredJobStep(TypedDict):
     tier: str
     environment: dict[str, str | None]
     selector_routing: NotRequired[JobSelectorRouting]
+    small_lease_auth: NotRequired[str]
 
 
 def _configured_step_argv(step: ConfiguredJobStep, selectors: object, root: Path) -> list[str]:
@@ -411,9 +421,17 @@ class Job:
     log: bytearray = field(default_factory=bytearray)
     task: asyncio.Task | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    left_queue: asyncio.Event = field(default_factory=asyncio.Event)
     queue_position: int = 0
     oom_killed: int = 0
     env_overrides: Mapping[str, str | None] = field(default_factory=dict, repr=False)
+    small_lease_auth: str | None = field(default=None, repr=False)
+    focused_pytest: bool = False
+
+    def finish(self) -> None:
+        self.state = "done"
+        self.done.set()
+        self.left_queue.set()
 
 
 class JobService:
@@ -473,7 +491,7 @@ class JobService:
             stream.write(job.log)
 
     def start(self, argv: object, cwd: object, tier: object, *,
-              env_overrides: Mapping[str, str | None] | None = None) -> Job:
+              configured_step: ConfiguredJobStep | None = None) -> Job:
         if (not isinstance(argv, list) or not argv or len(argv) > 1024
                 or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
                 or sum(len(arg.encode()) for arg in argv) > 32768):
@@ -482,16 +500,19 @@ class JobService:
         # payloads. Match only the original backend rules, not the helper rule.
         if not command_allowed(self.policy, argv):
             raise ValueError("command outside session shell allowlist")
-        if tier not in {"medium", "large"}:
+        focused = configured_step is not None and configured_step.get("selector_routing") is not None
+        if not isinstance(tier, str) or (tier not in {"medium", "large"} and not (tier == "small" and focused)):
             raise ValueError("invalid heavy tier")
         if not isinstance(cwd, str) or not Path(cwd).resolve().is_relative_to(self.checkout):
             raise ValueError("job directory outside session checkout")
         if self.stopping or self.cleanup_error or len(self.jobs) >= MAX_JOBS:
             raise ValueError("session jobs closed or full")
-        overrides = dict(env_overrides or {})
+        overrides = dict(configured_step["environment"]) if configured_step is not None else {}
         if overrides:
             validate_configured_job_environment(overrides, self.environment)
-        job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier, env_overrides=overrides)
+        job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier, env_overrides=overrides,
+                  small_lease_auth=configured_step.get("small_lease_auth") if focused else None,
+                  focused_pytest=focused and pytest_command_index(argv) is not None)
         self.jobs[job.identifier] = job
         job.task = asyncio.create_task(self.run(job))
         return job
@@ -501,8 +522,14 @@ class JobService:
         process = None
         pump = None
         slot = None
-        stage = "job admission"
         oom_before = None
+        run_timeout = None
+        small_limit = None
+        stage = "job admission"
+
+        def checkpoint(**updates):
+            job.queue_position = updates["queue_position"]
+
         try:
             async with self.execution:
                 # Previously admitted jobs may have been waiting when another
@@ -511,24 +538,40 @@ class JobService:
                     raise RuntimeError("job process cleanup unverified")
                 try:
                     environment = dict(self.environment)
+                    if job.tier == "small":
+                        # Obtain local admission before the shared slot, whose
+                        # post-acquisition clock must not include a local wait.
+                        if not environment.get("WORKLINK_LEASE_SOCKET") or not job.small_lease_auth:
+                            stage = "controller lease relay"
+                            raise ValueError("focused small jobs require controller lease authority")
+                        stage = "local compile scheduler"
+                        slot = LocalJobSlot(self.local_key, job.tier)
+                        await slot.acquire(checkpoint)
                     if environment.get("WORKLINK_LEASE_SOCKET"):
                         stage = "controller lease relay"
                         reader, connection = await asyncio.open_unix_connection(
                             environment["WORKLINK_LEASE_SOCKET"], limit=1024)
-                        request = {"auth": environment["WORKLINK_LEASE_AUTH"], "tier": job.tier}
+                        auth = job.small_lease_auth if job.tier == "small" else environment["WORKLINK_LEASE_AUTH"]
+                        request = {"auth": auth, "tier": job.tier}
                         if EXCLUSIVE_CLASS_ENV in environment:
                             request["exclusive_class"] = environment[EXCLUSIVE_CLASS_ENV]
                         connection.write((json.dumps(request) + "\n").encode())
                         await connection.drain()
-                        if await reader.readline() != b"acquired\n":
+                        expected = b"acquired " if job.tier == "small" else b"acquired\n"
+                        response = await reader.readline()
+                        if not response.startswith(expected):
                             raise ValueError("controller refused heavy lease")
+                        if job.tier == "small":
+                            seconds = response.removeprefix(expected).decode("ascii").strip()
+                            if not seconds:
+                                raise ValueError("controller omitted small lease time limit")
+                            small_limit = small_run_limit({"MIMIR_HEAVY_SMALL_MAX_S": seconds})
                     elif environment.get("MIMIR_HEAVY_LOCK_FILE"):
                         raise ValueError("heavy jobs require the controller lease relay")
-                    stage = "local compile scheduler"
-                    slot = LocalJobSlot(self.local_key, job.tier)
-                    def checkpoint(**updates):
-                        job.queue_position = updates["queue_position"]
-                    await slot.acquire(checkpoint)
+                    if slot is None:
+                        stage = "local compile scheduler"
+                        slot = LocalJobSlot(self.local_key, job.tier)
+                        await slot.acquire(checkpoint)
                     self.admission_error = None
                     stage = "command execution"
                     for name, value in job.env_overrides.items():
@@ -542,32 +585,41 @@ class JobService:
                     environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
                     environment["MIMIR_HEAVY_TIER"] = job.tier
                     oom_before = read_oom_kill()
-                    launch = asyncio.create_task(asyncio.create_subprocess_exec(
-                        *job.argv, cwd=job.cwd, env=environment,
-                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT, start_new_session=True,
-                    ))
-                    try:
-                        process = await asyncio.shield(launch)
-                    except asyncio.CancelledError:
-                        # Cancellation must not lose a just-spawned process.
-                        process = await launch
-                        raise
-                    job.state = "running"
+                    argv = job.argv
+                    if small_limit is not None:
+                        environment = small_execution_environment(argv, environment, configured_step=True)
+                        argv = ["/usr/bin/nice", "-n", str(SMALL_NICE), "--", *argv]
+                    elif job.focused_pytest:
+                        environment["PYTEST_ADDOPTS"] = serial_pytest_addopts(environment.get("PYTEST_ADDOPTS", ""))
+                    run_timeout = asyncio.timeout(small_limit)
+                    async with run_timeout:
+                        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+                            *argv, cwd=job.cwd, env=environment,
+                            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                        ))
+                        try:
+                            process = await asyncio.shield(launch)
+                        except asyncio.CancelledError:
+                            # Cancellation must not lose a just-spawned process.
+                            process = await launch
+                            raise
+                        job.state = "running"
+                        job.left_queue.set()
 
-                    async def output() -> None:
-                        while data := await process.stdout.read(65536):
-                            self.append(job, data)
+                        async def output() -> None:
+                            while data := await process.stdout.read(65536):
+                                self.append(job, data)
 
-                    pump = asyncio.create_task(output())
-                    # Process.wait() can wait for inherited pipes after the
-                    # leader exits. Notice that exit before cleaning adoptees.
-                    while process.returncode is None:
-                        # An adopted zombie keeps its process group visible.
-                        # Commands may wait for that group to disappear.
-                        await self.reap_adopted_children(process.pid)
-                        await asyncio.sleep(0.02)
-                    job.exit_code = process.returncode
+                        pump = asyncio.create_task(output())
+                        # Process.wait() can wait for inherited pipes after the
+                        # leader exits. Notice that exit before cleaning adoptees.
+                        while process.returncode is None:
+                            # An adopted zombie keeps its process group visible.
+                            # Commands may wait for that group to disappear.
+                            await self.reap_adopted_children(process.pid)
+                            await asyncio.sleep(0.02)
+                        job.exit_code = process.returncode
                 finally:
                     async def retire() -> None:
                         if process is None:
@@ -613,6 +665,15 @@ class JobService:
         except asyncio.CancelledError:
             job.exit_code = 130
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            if run_timeout is not None and run_timeout.expired() and not self.cleanup_error:
+                job.exit_code = SMALL_CAP_EXIT
+                self.append(job, (
+                    f"worklink-job: small-lane time limit reached ({small_limit:g} s); "
+                    "retry this configured step with fewer selectors (one test file or node ID where supported). "
+                    "If one selector still exceeds the limit, report it to the operator; "
+                    "the controller owns the tier and cap.\n"
+                ).encode())
+                return
             # This is a downstream admission/command failure, not a failed
             # connection from the CLI to this service. Never conflate the two.
             self.append(job, f"worklink-job: JobExecutionError: {stage}: {failure_cause(exc)}; "
@@ -626,12 +687,11 @@ class JobService:
             if pump is not None and not pump.done():
                 pump.cancel()
                 await asyncio.gather(pump, return_exceptions=True)
-            job.state = "done"
-            job.done.set()
+            job.finish()
 
     def result(self, job: Job, tail: int = 80) -> dict:
         text = bytes(job.log[-TAIL_BYTES:]).decode("utf-8", "replace")
-        return {"id": job.identifier, "state": job.state, "exit_code": job.exit_code,
+        return {"id": job.identifier, "state": job.state, "tier": job.tier, "exit_code": job.exit_code,
                 "log": "\n".join(text.splitlines()[-tail:]) if tail else "",
                 "queue_position": job.queue_position, **oom_report(job.oom_killed)}
 
@@ -646,14 +706,18 @@ class JobService:
             await self.recover()
             return {"recovered": True, "listener": self.infrastructure}
         if op == "start":
+            if request.keys() & {"duration", "state"}:
+                raise ValueError("job duration and state are service-owned")
             return self.result(self.start(request.get("argv"), request.get("cwd"), request.get("tier")))
         if op == "start-step":
             step = self.configured_steps.get(request.get("step"))
             if step is None:
                 raise ValueError("unknown configured job step")
+            if request.keys() & {"tier", "duration", "state"}:
+                raise ValueError("configured step tier, duration and state are service-owned")
             return self.result(self.start(
                 _configured_step_argv(step, request.get("selectors", []), self.checkout),
-                str(self.checkout), step["tier"], env_overrides=step["environment"],
+                str(self.checkout), step["tier"], configured_step=step,
             ))
         if op == "active":
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
@@ -670,8 +734,9 @@ class JobService:
             raise ValueError("unknown session job")
         if op == "wait":
             timeout = bounded_timeout(request.get("timeout", MAX_WAIT_S))
+            event = job.left_queue if job.state == "queued" else job.done
             try:
-                await asyncio.wait_for(job.done.wait(), timeout)
+                await asyncio.wait_for(event.wait(), timeout)
             except TimeoutError:
                 pass
         elif op == "cancel":
@@ -679,8 +744,8 @@ class JobService:
                 if not job.task.cancelling():
                     job.task.cancel()
                 await asyncio.gather(job.task, return_exceptions=True)
-                job.state, job.exit_code = "done", 130
-                job.done.set()
+                job.exit_code = 130
+                job.finish()
             if self.cleanup_error:
                 raise RuntimeError("job process cleanup unverified")
         elif op == "log":
@@ -722,8 +787,8 @@ class JobService:
         await asyncio.gather(*(job.task for job in self.jobs.values()), return_exceptions=True)
         for job in self.jobs.values():
             if not job.done.is_set():
-                job.state, job.exit_code = "done", 130
-                job.done.set()
+                job.exit_code = 130
+                job.finish()
         if self.cleanup_error:
             survivors = await terminate_descendants(self.command_descendants())
             if survivors:

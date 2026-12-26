@@ -25,6 +25,7 @@ import sys
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Protocol, Sequence
 
+from mimir.heavy_run.heavy_run import PYTEST_OPTIONS_WITH_VALUE, pytest_command_index, without_pytest_xdist
 from mimir.output_capture import OutputSink, open_output_pair
 from mimir.otel_credentials import filter_otlp_env, is_sensitive_otlp_env
 from ..contained_execution import (
@@ -430,32 +431,19 @@ def _pr_focused_test_argv(argv: list[str]) -> list[str]:
     # Unlike default_paths, positional pytest targets written into the command
     # would still run alongside the new selectors. Replace that selection, and
     # keep focused runs serial even on repos with xdist in pytest's ini addopts.
-    pytest = {"pytest", "py.test"}
-    if runner in pytest:
-        index = 0
-    elif runner == "uv" and argv[1:2] == ["run"]:
-        index = next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
-    elif re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
-        index = 2
-    else:
-        return argv
+    index = pytest_command_index(argv)
     if index is None:
         return argv
     focused = argv[:index + 1]
     # Preserve common whitespace-separated option values. Other value-taking
     # options use the --option=value spelling so they cannot be mistaken for paths.
-    options_with_value = {"-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
-                          "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
-                          "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture"}
-    options = iter(argv[index + 1:])
+    options = iter(without_pytest_xdist(argv[index + 1:]))
     for arg in options:
         if arg == "--":
             break
-        if arg in {"-n", "--numprocesses", "--dist"}:
-            next(options, None)
-        elif arg.startswith("-") and not arg.startswith(("-n", "--numprocesses=", "--dist=")):
+        if arg.startswith("-"):
             focused.append(arg)
-            if arg in options_with_value:
+            if arg in PYTEST_OPTIONS_WITH_VALUE:
                 value = next(options, None)
                 if value is None:
                     raise ValueError(f"configured PR pytest option {arg} requires a value")
@@ -479,6 +467,7 @@ def _pr_worker_test_commands(
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
             validate_configured_job_environment(directives.environment, ordinary)
             routing = suite.selector_routing if not leg.is_setup else None
+            tier = "small" if routing is not None and ordinary.get("MIMIR_HEAVY_LOCK_FILE") else leg.tier
             resolved, *args = leg.command
             for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]
@@ -489,19 +478,19 @@ def _pr_worker_test_commands(
                     continue
                 # JobService and its listener use a 64 KiB JSON line, including
                 # the fixed-width token and the checkout cwd.
-                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": leg.tier, "argv": argv}
+                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": tier, "argv": argv}
                 if len(json.dumps(request)) <= 65536:
                     break
             else:
                 raise ValueError(
                     f"configured PR suite {suite.name!r} is outside the ordinary leaf shell allowlist or job limits"
                 )
-            step: dict[str, object] = {"name": leg.name, "tier": leg.tier, "setup": leg.is_setup}
+            step: dict[str, object] = {"name": leg.name, "tier": tier, "setup": leg.is_setup}
             if directives.environment or routing is not None:
                 # Keep env and argv together in the controller-to-worker request.
                 # The prompt only needs a reference; the job CLI cannot supply env.
                 step_id = str(len(configured) + 1)
-                job: ConfiguredJobStep = {"argv": argv, "tier": leg.tier, "environment": dict(directives.environment)}
+                job: ConfiguredJobStep = {"argv": argv, "tier": tier, "environment": dict(directives.environment)}
                 if routing is not None:
                     job["selector_routing"] = routing
                     step["selectors"] = {
@@ -807,16 +796,19 @@ def _pr_admission_wire_limit() -> int:
 
 
 def _pr_admission_size(spec: WorkSpec, *, reserve_lease: bool = False) -> int:
-    from .lease_wait import AUTH_ENV, SOCKET_ENV
+    from .lease_wait import AUTH_ENV, SOCKET_ENV, with_small_lease_auth
     from .worker_client import EXECUTOR_PROTOCOL_IDENTITY
 
-    checkout, request = spec.pr_remediation_checkout, spec.session_request
-    assert checkout is not None and request is not None
+    checkout = spec.pr_remediation_checkout
+    assert checkout is not None
     if reserve_lease:
         # Use the Unix path limit, the relay's hex credential width and its
         # maximum deadline extension. _launch checks the real values again.
         spec = with_worker_environment(spec, {SOCKET_ENV: "/" + "x" * 106, AUTH_ENV: "0" * 64})
+        spec = with_small_lease_auth(spec, "0" * 64)
         spec = replace(spec, timeout_s=spec.timeout_s + 14400)
+    request = spec.session_request
+    assert request is not None
     # This is the existing WorkerClient session_create envelope. The generation
     # validated by daemon health is a fixed-width UUID. Size its JSON escaping,
     # not just the prompt; the transport regression checks the real serializer.

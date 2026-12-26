@@ -1,6 +1,7 @@
 """Controller-owned lease relay and bounded builder deadline credit.
 
-The worker may request a tier and class, never report a duration or a state transition.
+The worker may request a main tier and class, never report a duration or a state
+transition. The controller passes small-lane authority only to configured steps.
 Only our installed helper, spawned with fixed argv and private pipes, can enter
 and leave the credited queue interval. Neither checkout code nor lease owner
 files (which are writable by participants) are trusted as timing evidence.
@@ -8,9 +9,11 @@ files (which are writable by participants) are trusted as timing evidence.
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -20,10 +23,17 @@ import time
 from typing import Literal, TYPE_CHECKING
 
 from mimir.heavy_run import helper_path
-from mimir.heavy_run.heavy_run import EXCLUSIVE_CLASS_ENV, validate_exclusive_class
+from mimir.heavy_run.heavy_run import (
+    EXCLUSIVE_CLASS_ENV, small_memory_minimum, small_run_limit, small_slots, validate_exclusive_class,
+)
 
 SOCKET_ENV = "WORKLINK_LEASE_SOCKET"
 AUTH_ENV = "WORKLINK_LEASE_AUTH"
+_SMALL_LEASE_SETTINGS = ("MIMIR_HEAVY_SMALL_SLOTS", "MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "MIMIR_HEAVY_SMALL_MAX_S")
+# JobService normally takes up to one second to TERM/KILL descendants, then
+# allows two seconds for the output pump. Leave time for reaping and socket I/O.
+SMALL_LEASE_CLEANUP_S = 5
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .compute import WorkSpec, ComputeResult
@@ -59,11 +69,25 @@ class BuilderDeadlineExceeded(TimeoutError):
         self.timeout = timeout
 
 
+def with_small_lease_auth(spec: WorkSpec, token: str) -> WorkSpec:
+    """Send the small credential only in private configured-step data, never in the shell environment."""
+    request = spec.session_request
+    if request is None:
+        return spec
+    steps = {
+        name: {**step, "small_lease_auth": token}
+        if step["tier"] == "small" and step.get("selector_routing") is not None else step
+        for name, step in request.configured_job_steps.items()
+    }
+    return replace(spec, session_request=replace(request, configured_job_steps=steps))
+
+
 class LeaseRelay:
     def __init__(self, environment: dict[str, str]) -> None:
         self.environment = environment
         self.cap = min(float(environment.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200")), 14400)
         self.token = secrets.token_hex(32)
+        self.small_token = secrets.token_hex(32)
         self.started = time.monotonic()
         self.total = 0.0
         self.queued_since: float | None = None
@@ -111,9 +135,13 @@ class LeaseRelay:
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
             if (not isinstance(request, dict) or request.keys() - {"auth", "tier", "exclusive_class"}
                     or not isinstance(request.get("auth"), str)
-                    or not hmac.compare_digest(request["auth"], self.token)
                     or not isinstance(request.get("tier"), str)
-                    or request["tier"] not in {"medium", "large"}):
+                    or request["tier"] not in {"small", "medium", "large"}):
+                return
+            # Validate the requested tier before selecting its credential.
+            tier = request["tier"]
+            token = self.small_token if tier == "small" else self.token
+            if not hmac.compare_digest(request["auth"], token):
                 return
             exclusive_class = (validate_exclusive_class(request["exclusive_class"])
                                if "exclusive_class" in request else None)
@@ -121,11 +149,11 @@ class LeaseRelay:
             async with self.lock:
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
-                    await self._hold(request["tier"], exclusive_class, writer, disconnected)
+                    await self._hold(tier, exclusive_class, writer, disconnected)
                 finally:
                     disconnected.cancel()
                     await asyncio.gather(disconnected, return_exceptions=True)
-        except (OSError, ValueError, TimeoutError):
+        except (OSError, TypeError, ValueError, TimeoutError):
             pass  # Malformed/forged reports fail closed, granting no time.
         finally:
             try:
@@ -141,52 +169,92 @@ class LeaseRelay:
         env = {**self.environment, "MIMIR_HEAVY_TIER": tier, "MIMIR_HEAVY_REPORT_FD": "1"}
         if exclusive_class is not None:
             env[EXCLUSIVE_CLASS_ENV] = exclusive_class
-        # Not worker argv, PATH, Python settings, or checkout helper code.
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",
-            "import sys; sys.stdin.buffer.read()",
-            env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        cap = None
+        if tier == "small":
+            try:
+                cap = small_run_limit(env)
+                small_slots(env)
+                small_memory_minimum(env)
+            except ValueError as exc:
+                # These validators report the setting and rule, never its value.
+                logger.warning("Worklink small lease refused: %s", exc)
+                return
+            holder_argv = ["--hold-small-lease"]
+            acquired = f"acquired {cap}\n".encode()
+        else:
+            holder_argv = [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"]
+            acquired = b"acquired\n"
+        process = None
+        missing_report = None
+        stage = "helper launch"
         try:
-            async with asyncio.timeout(float(self.environment.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
-                for expected in (b"queued\n", b"acquired\n"):
+            # Not worker argv, PATH, Python settings, or checkout helper code.
+            launch = asyncio.create_task(asyncio.create_subprocess_exec(
+                sys.executable, "-I", str(helper_path()), *holder_argv,
+                env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            ))
+            try:
+                process = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                process = await launch
+                raise
+            async with asyncio.timeout(float(self.environment.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))) as deadline:
+                for stage in ("queued", "acquired"):
                     event = asyncio.create_task(process.stdout.readline())
                     try:
                         done, _ = await asyncio.wait((event, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                        if disconnected in done or await event != expected:
+                        if disconnected in done:
+                            return
+                        if await event != (stage + "\n").encode():
+                            missing_report = stage
                             return
                     finally:
                         event.cancel()
                         await asyncio.gather(event, return_exceptions=True)
-                    if expected == b"queued\n":
+                    if stage == "queued":
                         self.queued_since = time.monotonic()
                     else:
                         self._stop_wait()
-                writer.write(b"acquired\n")
+                stage = "lease hold"
+                if cap is not None:
+                    # Queue time is over. The relay enforces its own deadline
+                    # even if the client stays connected beyond payload cleanup.
+                    deadline.reschedule(asyncio.get_running_loop().time() + cap + SMALL_LEASE_CLEANUP_S)
+                writer.write(acquired)
                 await writer.drain()
                 await disconnected
+        except TimeoutError:
+            logger.warning("Worklink %s lease timed out during %s", tier, stage)
+        except OSError as exc:
+            logger.warning("Worklink %s lease failed during %s: %s (errno=%s)",
+                           tier, stage, type(exc).__name__, exc.errno)
         finally:
             self._stop_wait()
+            if process is not None:
+                async def retire() -> None:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), 5)
+                    except TimeoutError:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        await process.wait()
 
-            async def retire() -> None:
-                if process.returncode is None:
-                    process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), 5)
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
-
-            # close() can cancel a handler already retiring after disconnect.
-            # Never let that second cancellation detach the holder's cleanup.
-            retirement = asyncio.create_task(retire())
-            while True:
-                try:
-                    await asyncio.shield(retirement)
-                    break
-                except asyncio.CancelledError:
-                    continue
+                # close() can cancel a handler already retiring after disconnect.
+                # Never let that second cancellation detach the holder's cleanup.
+                retirement = asyncio.create_task(retire())
+                while True:
+                    try:
+                        await asyncio.shield(retirement)
+                        break
+                    except asyncio.CancelledError:
+                        continue
+                if missing_report is not None:
+                    logger.warning("Worklink %s lease helper failed to report %s (exit status %s)",
+                                   tier, missing_report, process.returncode)
 
     def _stop_wait(self) -> None:
         if self.queued_since is not None:
@@ -243,12 +311,14 @@ class BuilderLeaseCompute:
             if spec.builder_lease_credit:
                 environment = _heavy_lock_environment()
                 if environment:
+                    environment.update({name: os.environ[name] for name in _SMALL_LEASE_SETTINGS if name in os.environ})
                     candidate = LeaseRelay(environment)
                     await candidate.start()
                     relay = candidate
                     # Inner executors get the maximum budget, not authority to grant
                     # it. This controller enforces the dynamic, credited deadline.
                     spec = with_worker_environment(spec, relay.env)
+                    spec = with_small_lease_auth(spec, relay.small_token)
                     spec = replace(spec, timeout_s=spec.timeout_s + int(relay.cap))
             if relay is None:
                 handle = await self._launch(spec)
