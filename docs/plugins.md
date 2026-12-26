@@ -332,7 +332,11 @@ see [Heavy-run lanes](configuration.md#heavy-run-lanes) and
    jobs can instead promote to medium. The repair cap starts when the payload
    is launched; the relay also bounds the lease after admission, allowing time
    for payload cleanup. Without a shared lease, the focused step uses its
-   configured tier. Focused pytest steps run serially in either case.
+    configured tier. With or without a shared lease, recognized focused pytest
+    commands run serially: Worklink removes xdist execution options from their
+    arguments and `PYTEST_ADDOPTS`, clears ini addopts, and preserves explicit
+    xdist plugin loads for fixtures. A wrapper can still pass its own xdist
+    options to pytest.
 
 ### Upgrading a coding deployment
 

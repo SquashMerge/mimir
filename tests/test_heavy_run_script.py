@@ -1312,7 +1312,7 @@ def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, sta
     assert done.exists() and not ticket.exists()
 
 
-def _legacy_lease(path: Path, tier: str, role: str, **metadata: str | int) -> None:
+def _legacy_lease(path: Path, tier: str, role: str, **metadata: object) -> None:
     path.mkdir()
     (path / "owner").write_text(json.dumps({"tier": tier, "role": role, **metadata}))
     (path / "heartbeat").write_text("1\n")
@@ -1605,6 +1605,103 @@ def test_focused_waiter_yields_main_priority_to_an_earlier_small_memory_gate(tmp
     later_go.touch()
     assert later.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     assert small.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0 and small_in.exists()
+
+
+def test_legacy_small_memory_marker_releases_and_restores_focused_priority(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    small_queue.mkdir()
+    legacy = small_queue / "000000000001"
+    _legacy_lease(legacy, "small", "ticket")  # No small_memory_min_gib on older helpers.
+    module._write_host_memory(snapshot, 30)
+
+    focused = start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="0")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
+    focused_priority, = _tickets(main_queue)
+    legacy_ticket, focused_ticket = _tickets(small_queue)
+    assert legacy_ticket == legacy
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large"])
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large", "medium"])
+    assert not large_in.exists() and not medium_in.exists()
+
+    module._write_host_memory(snapshot, 20)
+    marker = legacy / "wait_reason"
+    marker.write_text("host_memory\n")
+    _wait(large_in.exists)
+    assert not focused_priority.exists()
+    assert [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["medium"]
+    assert _tickets(small_queue) == [legacy, focused_ticket]
+    assert not medium_in.exists() and not _slot(tmp_path, "small.lease").exists()
+
+    module._write_host_memory(snapshot, 30)
+    marker.unlink()
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["medium", "small"])
+    assert _tickets(small_queue) == [legacy, focused_ticket]
+
+    shutil.rmtree(legacy)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+
+
+@pytest.mark.parametrize("floors", [(10, 30), (30, 10)])
+def test_focused_waiter_uses_highest_predecessor_memory_floor(tmp_path: Path, floors) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    for number, floor in enumerate(floors, 1):
+        _legacy_lease(queue.dir / f"{number:012d}", "small", "ticket", small_memory_min_gib=floor)
+    mine = queue.dir / "000000000003"
+    snapshot = _slot(tmp_path, "hostmem")
+
+    module._write_host_memory(snapshot, 20)
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
+    module._write_host_memory(snapshot, 30)
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale"])
+def test_predecessor_memory_floor_needs_a_current_snapshot(tmp_path: Path, fault) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    _legacy_lease(queue.dir / "000000000001", "small", "ticket", small_memory_min_gib=30)
+    mine = queue.dir / "000000000002"
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 20)
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
+
+    if fault == "missing":
+        snapshot.unlink()
+    else:
+        record = json.loads(snapshot.read_text())
+        record["time"] -= module._HOST_MEMORY_MAX_AGE + 1
+        snapshot.write_text(json.dumps(record))
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+
+
+@pytest.mark.parametrize("floor", ["30", True, 30.5, -30, None, {"gib": 30}])
+def test_malformed_predecessor_memory_floor_does_not_block(tmp_path: Path, floor) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    ticket = queue.dir / "000000000001"
+    _legacy_lease(ticket, "small", "ticket", small_memory_min_gib=floor)
+    mine = queue.dir / "000000000002"
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 0)
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+    (ticket / "wait_reason").write_text("host_memory\n")
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
 
 
 def test_focused_step_recovers_a_stale_large_holder(tmp_path: Path, start) -> None:
@@ -2201,7 +2298,8 @@ def test_unleased_small_still_enforces_cap(tmp_path: Path) -> None:
 @pytest.mark.parametrize("args,addopts", [
     (["-n", "2"], ""), (["-nauto"], ""), (["--numprocesses=2"], ""),
     (["--dist", "load"], ""), (["--tx=popen"], ""), ([], "-n auto"),
-    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""),
+    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""), (["-p=xdist.plugin"], ""),
+    ([], "-p xdist.plugin"), ([], "-pxdist.plugin"), ([], "-p=xdist.plugin"),
 ])
 def test_small_refuses_xdist_before_running(
         tmp_path: Path, args: list[str], addopts: str) -> None:
@@ -2219,9 +2317,12 @@ def test_small_refuses_xdist_before_running(
     (["-n6"], []),
     (["-xn2"], ["-x"]),
     (["-xn", "2"], ["-x"]),
+    (["-xf", "-dx", "-df", "-xfn", "2"], ["-x", "-x", "-x"]),
+    (["-xfds", "test_file.py"], ["-xs", "test_file.py"]),
     (["--numprocesses=6"], []),
-    (["-p", "xdist.plugin"], []),
-    (["-pxdist.plugin"], []),
+    (["-p", "xdist.plugin"], ["-p", "xdist.plugin"]),
+    (["-pxdist.plugin"], ["-pxdist.plugin"]),
+    (["-p=xdist.plugin"], ["-p=xdist.plugin"]),
     (["--loadscope-reorder", "--no-loadscope-reorder"], []),
     (["-k", "--no-loadscope-reorder", "-m", "-xn2"], ["-k", "--no-loadscope-reorder", "-m", "-xn2"]),
     (["--log-format", "-n 6"], ["--log-format", "-n 6"]),
@@ -2238,6 +2339,18 @@ def test_focused_pytest_normalization_keeps_the_end_of_options_marker() -> None:
     module = _helper()
     assert module.without_pytest_xdist(["-n6", "--", "-n6"]) == ["--", "-n6"]
     assert shlex.split(module.serial_pytest_addopts("-n6 -- -n6")) == ["-o", "addopts=", "--", "-n6"]
+
+
+@pytest.mark.parametrize("prefix,index", [
+    (["python", "-m", "pytest"], 2),
+    (["python3", "-u", "-m", "pytest"], 3),
+    (["/venv/bin/python3.12", "-IB", "-u", "-m", "pytest"], 4),
+    (["python", "-c", "print(1)", "-m", "pytest"], None),
+    (["python", "-W", "ignore", "-m", "pytest"], None),
+    (["python", "test_runner.py", "-m", "pytest"], None),
+])
+def test_focused_pytest_recognizes_value_free_interpreter_flags(prefix, index) -> None:
+    assert _helper().pytest_command_index([*prefix, "-n", "2"]) == index
 
 
 @pytest.mark.parametrize("requested,expected", [

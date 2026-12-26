@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 import inspect
 import json
 import os
@@ -31,6 +31,7 @@ from mimir_cultivate.worklink.daemon_processes import _alive, _process, _signal
 from mimir_cultivate.worklink.daemon_service import read_json
 from mimir_cultivate.worklink.daemon_sessions import SessionController, session_environment, session_permissions
 from mimir_cultivate.worklink.lease_wait import BuilderLeaseCompute, LeaseRelay
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Worklink executor jobs")
@@ -217,7 +218,7 @@ def test_local_scheduler_startup_redaction_mutation_killed(monkeypatch, capsys):
 
 async def check_local_scheduler_tier_guard():
     scheduler = jobs.LocalScheduler()
-    for tier in (b"invalid\n", b"medium\n", b"small\n"):
+    for tier in (b"invalid\n", b"small\n", b"medium\n", b"large\n"):
         reader = asyncio.StreamReader()
         reader.feed_data(tier + b"poll\n")
         reader.feed_eof()
@@ -232,15 +233,17 @@ async def check_local_scheduler_tier_guard():
             close = staticmethod(writer.close)
             wait_closed = staticmethod(writer.wait_closed)
         await scheduler.accept(reader, Writer())
-        if tier == b"invalid\n":
-            assert not output
-        else:
+        if tier in {b"medium\n", b"large\n"}:
             assert b'"state": "running"' in output
-        assert not scheduler.entries and not scheduler.small_entries
+        else:
+            assert not output
+        assert not scheduler.entries
 
 
 async def test_local_scheduler_tier_guard():
     await check_local_scheduler_tier_guard()
+    with pytest.raises(ValueError, match="invalid local job tier"):
+        jobs.LocalJobSlot("unused", "small")
 
 
 async def until(predicate):
@@ -375,8 +378,8 @@ async def start_job(reference, tmp_path, code="print('complete')", **extra):
                           cwd=str(tmp_path), tier="medium", **extra)
 
 
-async def done(reference, identifier):
-    async with asyncio.timeout(8):
+async def done(reference, identifier, *, timeout=8):
+    async with asyncio.timeout(timeout):
         while True:
             result = await jobs.rpc(reference, "wait", id=identifier, timeout=0.05)
             if result["state"] == "done":
@@ -941,14 +944,20 @@ def repair_jobs(service, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("shared_lease", [True, False])
-@pytest.mark.parametrize("python_flags,workers", [((), "-xn2"), (("-I",), "-xn 2")])
+@pytest.mark.parametrize("python_flags,execution_options", [
+    ((), ("-n", "2", "-x")),
+    (("-I",), ("-xn2",)),
+    (("-u",), ("-xn", "2")),
+    (("-B",), ("-n", "2", "-xf")),
+])
 async def test_configured_focused_pytest_strips_xdist_and_keeps_other_options(
-    repair_jobs, lease_env, tmp_path, shared_lease, python_flags, workers,
+    repair_jobs, lease_env, tmp_path, shared_lease, python_flags, execution_options,
 ):
     (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -n 2\n")
     (tmp_path / "test_other.py").write_text("def test_wrong_serial_selection(): assert False\n")
-    test_env = {"PYTEST_ADDOPTS": "-n 6 --no-loadscope-reorder -k 'serial or unused'"}
-    pytest_args = (*workers.split(), "-p", "xdist.plugin", "--no-loadscope-reorder",
+    test_env = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTEST_ADDOPTS": "-n 6 --no-loadscope-reorder -k 'serial or unused'"}
+    pytest_args = ("-p", "xdist.plugin", *execution_options, "--no-loadscope-reorder",
                     "--maxprocesses=2", "-d", "--tx", "popen", "--ramp", "10s",
                     "-q", "--tb", "short", "test_other.py")
     async with repair_jobs(lease_env if shared_lease else {}, pytest_args=pytest_args,
@@ -962,24 +971,26 @@ async def test_configured_focused_pytest_strips_xdist_and_keeps_other_options(
                 assert pytestconfig.getoption("maxfail") == 1
         """))
         job = await repair.focused()
-        result = await done(repair.reference, job["id"])
+        result = await done(repair.reference, job["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
         assert result["tier"] == ("small" if shared_lease else "medium")
         assert result["exit_code"] == 0 and "1 passed" in result["log"], result
 
 
-async def test_configured_focused_pytest_wrapper_can_use_xdist(repair_jobs, lease_env, tmp_path):
+@pytest.mark.parametrize("shared_lease", [True, False])
+async def test_configured_focused_pytest_wrapper_can_use_xdist(repair_jobs, lease_env, tmp_path, shared_lease):
     wrapper = textwrap.dedent("""\
         import subprocess, sys
         raise SystemExit(subprocess.call([sys.executable, "-I", "-m", "pytest", "-n", "2", "-q", *sys.argv[1:]]))
     """)
-    async with repair_jobs(lease_env, code=wrapper) as (repair, _):
+    test_env = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "-p xdist.plugin"}
+    async with repair_jobs(lease_env if shared_lease else {}, code=wrapper, test_env=test_env) as (repair, _):
         (tmp_path / "test_repair.py").write_text(textwrap.dedent("""\
             def test_wrapper(worker_id):
                 assert worker_id in {"gw0", "gw1"}
         """))
         job = await repair.focused()
-        result = await done(repair.reference, job["id"])
-        assert result["tier"] == "small"
+        result = await done(repair.reference, job["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert result["tier"] == ("small" if shared_lease else "medium")
         assert result["exit_code"] == 0 and "1 passed" in result["log"], result
 
 
@@ -993,13 +1004,10 @@ async def test_repair_focused_step_bypasses_full_main_and_local_pools(
         print(*(os.environ[key] for key in keys), os.getpriority(os.PRIO_PROCESS, 0))
         print(json.dumps(list(os.environ.values())))
     """)
-    with ExitStack() as local:
-        # A focused step must reach the shared scheduler and run even if
-        # older workers occupy all of the local scheduler's small slots.
-        for tier in ("large", "small", "small"):
-            slot = jobs.LocalJobSlot(scheduler_key, tier)
-            local.callback(slot.close)
-            assert slot.poll()
+    # A focused step must reach the shared scheduler even when the local
+    # scheduler's main slots are occupied.
+    with closing(jobs.LocalJobSlot(scheduler_key, "large")) as slot:
+        assert slot.poll()
         async with occupying_lease(lease_env, "medium"), occupying_lease(lease_env, "medium"):
             async with repair_jobs(lease_env, code=code) as (repair, commands):
                 job = await repair.focused()
@@ -1564,7 +1572,7 @@ def test_command_cleanup_exclusion_mutation_killed(monkeypatch):
 
 async def test_local_scheduler_tier_guard_mutation_killed(monkeypatch):
     monkeypatch.setattr(jobs.LocalScheduler, "accept", mutant(
-        jobs.LocalScheduler.accept, 'if tier not in {b"small\\n", b"medium\\n", b"large\\n"}:', "if False:",
+        jobs.LocalScheduler.accept, 'if tier not in {b"medium\\n", b"large\\n"}:', "if False:",
     ))
     with pytest.raises(AssertionError):
         await check_local_scheduler_tier_guard()

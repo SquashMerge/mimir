@@ -416,6 +416,21 @@ class Lease:
         finally:
             os.close(fd)
 
+    def waiting_for_memory(self) -> bool:
+        # The legacy marker is advisory; don't follow links or block on a FIFO.
+        marker = _MEMORY_WAIT_REASON.encode()
+        try:
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
+            try:
+                reason_fd = os.open("wait_reason", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(reason_fd, "rb") as reason:
+                    return (stat.S_ISREG(os.fstat(reason_fd).st_mode)
+                            and reason.read(len(marker) + 2) in (marker, marker + b"\n"))
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+
     def holder_tier(self) -> str | None:
         """None if free; the holder's tier if held. Unknown counts as large."""
         owner = self.owner()
@@ -573,7 +588,7 @@ def _ticket_wait_reason(fd: int, reason: str | None) -> None:
         else:
             _write(fd, "wait_reason", reason + "\n")
     except OSError:
-        pass  # Display-only; a failed update must not abort admission.
+        pass  # Advisory; a failed update must not abort admission.
 
 
 class Heartbeat:
@@ -678,15 +693,28 @@ class Queue:
 
     def focused_small_turn(self, mine: Path, snapshot: Path) -> tuple[bool, bool]:
         """Return whether we're first in the small FIFO and whether it is blocked by memory ahead."""
-        ahead = [owner for lease in self._preceding(mine) if (owner := lease.owner()) is not None]
+        at_head = True
+        highest_floor = 0
+        marked_waiting = False
         # Use the earlier waiters' own floors, including ones that have yet to
-        # reach the head and check their memory gate.
-        floors = [floor for owner in ahead if type(floor := owner.get("small_memory_min_gib")) is int]
-        if floors:
+        # reach the head. Legacy helpers only publish a marker when they check.
+        for lease in self._preceding(mine):
+            owner = lease.owner()
+            if owner is None:
+                continue
+            at_head = False
+            floor = owner.get("small_memory_min_gib")
+            if type(floor) is int and floor >= 0:
+                highest_floor = max(highest_floor, floor)
+            else:
+                marked_waiting = marked_waiting or lease.waiting_for_memory()
+        if marked_waiting:
+            return False, True
+        if highest_floor:
             free, _ = _read_host_memory(snapshot)
-            if free is not None and free < max(floors):
+            if free is not None and free < highest_floor:
                 return False, True
-        return not ahead, False
+        return at_head, False
 
 
 def _main_slot_number(base: str, name: str) -> int | None:
@@ -1172,14 +1200,16 @@ def pytest_command_index(argv: list[str]) -> int | None:
     if runner == "uv" and argv[1:2] == ["run"]:
         return next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
     if re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner):
-        module_flag = 2 if argv[1:2] == ["-I"] else 1
+        module_flag = 1
+        while module_flag < len(argv) and re.fullmatch(r"-[bBdEiIOPqRsSuvx]+", argv[module_flag]):
+            module_flag += 1
         if argv[module_flag:module_flag + 2] == ["-m", "pytest"]:
             return module_flag + 1
     return None
 
 
-def _split_pytest_options(args: list[str]) -> tuple[list[str], list[str]]:
-    """Strip xdist options before the end-of-options marker, keeping its tail intact."""
+def _split_pytest_options(args: list[str], *, disable_xdist: bool) -> tuple[list[str], list[str]]:
+    """Strip xdist execution options, and plugin loads when xdist is disabled."""
     kept = []
     options = iter(args)
     for arg in options:
@@ -1191,22 +1221,22 @@ def _split_pytest_options(args: list[str]) -> tuple[list[str], list[str]]:
                 next(options, None)
         elif name in _XDIST_SWITCHES:
             continue
-        elif combined := re.fullmatch(r"-([dfhlqsvx]*)n(.*)", arg):
+        elif combined := re.fullmatch(r"-([dfhlqsvx]+|[dfhlqsvx]*n.*)", arg):
             # Only no-operand switches can precede -n in a cluster. For
             # example, -kn2 is -k with an operand and must be kept as-is.
-            switches, workers = combined.groups()
+            switches, worker_option, workers = combined[1].partition("n")
             switches = switches.replace("d", "").replace("f", "")
             if switches:
                 kept.append(f"-{switches}")
-            if not workers:
+            if worker_option and not workers:
                 next(options, None)
-        elif arg == "-p":
+        elif disable_xdist and arg == "-p":
             plugin = next(options, None)
             if plugin is None:
                 kept.append(arg)
             elif plugin.split(".", 1)[0] != "xdist":
                 kept.extend((arg, plugin))
-        elif arg.startswith("-p") and arg[2:].lstrip("=").split(".", 1)[0] == "xdist":
+        elif disable_xdist and arg.startswith("-p") and arg[2:].lstrip("=").split(".", 1)[0] == "xdist":
             continue
         else:
             kept.append(arg)
@@ -1215,14 +1245,14 @@ def _split_pytest_options(args: list[str]) -> tuple[list[str], list[str]]:
     return kept, []
 
 
-def without_pytest_xdist(args: list[str]) -> list[str]:
-    """Remove xdist options and their operands from a pytest argument list."""
-    options, tail = _split_pytest_options(args)
+def without_pytest_xdist(args: list[str], *, disable_xdist: bool = False) -> list[str]:
+    """Remove xdist execution options, keeping explicit plugin loads by default."""
+    options, tail = _split_pytest_options(args, disable_xdist=disable_xdist)
     return options + tail
 
 
 def serial_pytest_addopts(addopts: str, *, disable_xdist: bool = False) -> str:
-    options, tail = _split_pytest_options(shlex.split(addopts))
+    options, tail = _split_pytest_options(shlex.split(addopts), disable_xdist=disable_xdist)
     options.extend(("-o", "addopts="))
     if disable_xdist:
         options.extend(("-p", "no:xdist"))
@@ -1270,7 +1300,8 @@ def small_execution_environment(
             if Path(token).name not in ("pytest", "py.test"):
                 continue
             args = command[index + 1:]
-            if without_pytest_xdist(options) != options or without_pytest_xdist(args) != args:
+            if (without_pytest_xdist(options, disable_xdist=True) != options
+                    or without_pytest_xdist(args, disable_xdist=True) != args):
                 raise ValueError("small lane refuses pytest -n/xdist arguments; rerun as medium")
             break
     env = {

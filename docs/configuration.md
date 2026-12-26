@@ -466,20 +466,26 @@ suite's normal tier.
 
 A focused step at the head of the small FIFO can start once memory and a small
 slot are available and no large job holds or reserves a main slot. An earlier
-large ticket alone does not block it. A focused waiter takes a priority ticket
-in the main queue so later large jobs cannot keep overtaking it. It keeps its
-small FIFO position but gives up main-queue priority while it or an earlier
-small waiter is below its own memory threshold, and drops the main ticket once
-it acquires a small slot. Medium jobs ignore these tickets and still wait
-behind a large at the head of the main queue. Main slots can therefore sit
-idle while a first-in-line focused step waits for occupied small slots. This
-wait for running small jobs is bounded by the small-lane time cap.
+large ticket alone does not block it. Every waiting focused step can take a
+priority ticket in the main queue so later large jobs cannot keep overtaking
+it. It keeps its small FIFO position but gives up its main-queue place while
+memory blocks it or an earlier small waiter. It rejoins the main queue when
+the memory gates clear and drops the main ticket once it acquires a small slot.
+Medium jobs ignore these tickets and still wait behind a large at the head of
+the main queue. Main slots can sit idle while the large waits for focused
+steps to reach a small slot. Depending on how many small jobs are ahead, this
+idle time can exceed one small-job time cap.
 
 Upgrade all helpers sharing the lease together. Older queue-based helpers
 may treat focused priority tickets as main-queue entries, blocking an
-otherwise runnable medium or letting one overtake a head large. Jobs also
-serialize within each repair session, so a queued medium step in that session
-can hold up a focused step submitted after it.
+otherwise runnable medium or letting one overtake a head large. When an older
+small waiter doesn't publish its memory threshold, a current helper can see
+the memory hold only once the older waiter writes `host_memory` to its
+`wait_reason` file, typically at the head of the small queue. Until then, a
+focused step behind it can still hold up a large job and leave main slots
+idle. Older focused helpers that only read thresholds can miss the memory
+hold entirely. Jobs also serialize within each repair session, so a queued
+medium step in that session can hold up a focused step submitted after it.
 
 Set `MIMIR_HEAVY_LOCK_FILE`, `MIMIR_HEAVY_SMALL_SLOTS`,
 `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` and `MIMIR_HEAVY_SMALL_MAX_S` in the agent's
@@ -488,9 +494,12 @@ the ready-queue poller and `pr-drain` to the controller relay. A leased focused
 step queues directly with the shared scheduler, where its lease wait is
 credited to the builder deadline. Its payload gets `nice +10` and
 `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
-`UV_CONCURRENT_BUILDS` capped at four. Focused pytest steps strip xdist options
-from recognized pytest commands and `PYTEST_ADDOPTS` and clear ini addopts
-while keeping the xdist plugin available for fixtures and wrappers.
+`UV_CONCURRENT_BUILDS` capped at four. With or without a shared lease,
+recognized focused pytest commands run serially: Worklink removes xdist
+execution options from their arguments and `PYTEST_ADDOPTS`, clears ini
+addopts, and preserves explicit xdist plugin loads for fixtures. Leased
+wrappers also get the cleaned `PYTEST_ADDOPTS` and cleared ini addopts; a
+wrapper can still pass its own xdist options to pytest.
 Queue time is separate from the run cap. A capped step exits `125`; retry the
 configured step with fewer selectors and report a single selector that still
 exceeds the cap to the operator. The relay releases the shared small lease at

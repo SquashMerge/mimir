@@ -81,14 +81,14 @@ def local_job_key(environment: dict[str, str] | None = None) -> str:
 class LocalJobSlot:
     """Connection-owned admission to the shared local scheduler.
 
-    Medium holds one main slot; large holds both. Small has a separate two-slot
-    lane. The broker executes no commands, accepts no capacity overrides and
-    releases admission on disconnect. Its abstract socket works across the
-    private mimir/worklink home boundary.
+    Medium holds one main slot; large holds both. The broker executes no
+    commands, accepts no capacity overrides and releases admission on
+    disconnect. Its abstract socket works across the private mimir/worklink
+    home boundary.
     """
 
     def __init__(self, key: str, tier: str = "medium") -> None:
-        if tier not in {"small", "medium", "large"}:
+        if tier not in {"medium", "large"}:
             raise ValueError("invalid local job tier")
         self.tier = tier
         self.position = 0
@@ -250,11 +250,10 @@ async def repository_job_admission(environment: dict[str, str]) -> AsyncIterator
 class LocalScheduler:
     def __init__(self) -> None:
         self.entries: dict[object, dict] = {}
-        self.small_entries: dict[object, dict] = {}
         self.activity = asyncio.Event()
 
     def status(self, owner: object) -> dict:
-        entries = self.small_entries if owner in self.small_entries else self.entries
+        entries = self.entries
         entry = entries[owner]
         waiting = [key for key, item in entries.items() if not item["running"]]
         occupied = sum(item["weight"] for item in entries.values() if item["running"])
@@ -266,14 +265,11 @@ class LocalScheduler:
 
     async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.activity.set()
-        entries = self.entries
         try:
             tier = await asyncio.wait_for(reader.readline(), 3)
-            if tier not in {b"small\n", b"medium\n", b"large\n"}:
+            if tier not in {b"medium\n", b"large\n"}:
                 return
-            if tier == b"small\n":
-                entries = self.small_entries
-            entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
+            self.entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
             writer.write(b"ready\n")
             await writer.drain()
             while await reader.readline() == b"poll\n":
@@ -282,7 +278,7 @@ class LocalScheduler:
         except (OSError, ValueError, TimeoutError):
             pass
         finally:
-            entries.pop(writer, None)
+            self.entries.pop(writer, None)
             self.activity.set()
             writer.close()
             await writer.wait_closed()
@@ -303,7 +299,7 @@ async def _serve_local_scheduler(key: str) -> None:
             try:
                 await asyncio.wait_for(scheduler.activity.wait(), 5)
             except TimeoutError:
-                if not (scheduler.entries or scheduler.small_entries):
+                if not scheduler.entries:
                     return
 
 
