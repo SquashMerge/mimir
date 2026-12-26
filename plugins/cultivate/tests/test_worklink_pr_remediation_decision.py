@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
@@ -153,6 +155,47 @@ async def test_worklink_run_validates_nullable_payload_before_refusing_unauthori
     assert result.status == "error"
     assert result.content == "worklink_run refused: no authorized current-turn PR candidate for the target"
     assert provenance == ProtectedResultProvenance((), content_free_error=result.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "attested"), [
+    ("queued", True), ("attached", True), ("no_job", True), ("consumed", True),
+    ("stale", False), ("queued with a provider diagnostic", False),
+])
+async def test_pr_remediation_attests_only_fixed_receipt_outcomes(tmp_path, monkeypatch, outcome, attested):
+    from mimir import access_control
+    from mimir.tools import registry
+    from mimir_cultivate.worklink import pr_ownership
+
+    scope = SimpleNamespace(
+        canonical_repo="owner/repo", pr_number=372, observed_head_sha="a" * 40,
+        canonical_root=str(tmp_path), canonical_origin="https://github.com/owner/repo.git",
+        scope_id="bound-scope", head_repo="owner/repo", destination_ref="refs/heads/fix",
+    )
+    binding = SimpleNamespace(delivery_id="bound-delivery", expires_at=1, actor="reviewer")
+    state = policy.RepoReviewState(scope, dispatch_binding=binding)
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setitem(registry._STATE, "arbiter", None)
+    monkeypatch.setattr(policy, "pr_remediation_dispatch_state", lambda *_: state)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: SimpleNamespace(
+        binding=(scope.canonical_root, scope.canonical_origin),
+    ))
+    monkeypatch.setattr(forge, "prepare_pr_remediation_delivery", lambda *_, **__: (None, "b" * 40))
+    monkeypatch.setattr(pr_ownership, "admit_or_attach", lambda *_, **__: outcome)
+    capture = begin_protected_result_capture()
+    try:
+        result = await worklink_run.ainvoke({
+            "name": "worklink_run", "type": "tool_call", "id": "worklink_run",
+            "args": {"pr_remediation": {
+                "candidate_id": CANDIDATE_ID, "decision": "code_change", "requested_changes": REQUESTED_CHANGES,
+            }},
+        })
+    finally:
+        provenance = end_protected_result_capture(capture)
+
+    expected = f"worklink_run PR owner/repo#372 at {'a' * 40}: {outcome}"
+    assert result.status == "success" and result.content == expected
+    assert provenance == (ProtectedResultProvenance((), pr_remediation_receipt=expected) if attested else None)
 
 
 @pytest.mark.asyncio

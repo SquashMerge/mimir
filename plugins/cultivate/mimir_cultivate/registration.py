@@ -63,6 +63,10 @@ _NO_LIVE_PR_REMEDIATION_OWNER = (
     'no Worklink remediation job owns this PR; settle this candidate with decision "code_change" to start one'
 )
 
+# Admission can also return a prior disposition from the ledger. Attest only
+# successful settlements, never arbitrary admission output or model input.
+_PR_REMEDIATION_RECEIPT_OUTCOMES = frozenset({"queued", "attached", "no_job", "consumed"})
+
 # PRRemediationDeferred and _StaleRemediationSource accept arbitrary text.
 # Only these fixed diagnostics from PR evidence and admission can be attested.
 _CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
@@ -142,7 +146,7 @@ def _pr_remediation_reason_error(disposition: str, reason: str) -> ToolException
 def _submit_pr_remediation(
     home: Path, context: AuthContext, decision: PRRemediationDecision, *, allow_new_arm: bool,
 ) -> str | GithubPRReviewBinding:
-    from mimir.access_control import _canonical_repo_binding_resolution
+    from mimir.access_control import _canonical_repo_binding_resolution, publish_protected_result
 
     from .forge import (
         ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof,
@@ -239,7 +243,10 @@ def _submit_pr_remediation(
         )
     if status == "pressure_check":
         return binding
-    return f"worklink_run PR {state.repo}#{state.pr_number} at {scope.observed_head_sha}: {status}"
+    receipt = f"worklink_run PR {scope.canonical_repo}#{scope.pr_number} at {scope.observed_head_sha}: {status}"
+    if status in _PR_REMEDIATION_RECEIPT_OUTCOMES:
+        publish_protected_result((), pr_remediation_receipt=receipt)
+    return receipt
 
 
 async def _worklink_pressure_refusal(tool_name: str) -> FireDecision | None:
