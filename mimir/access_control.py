@@ -62,6 +62,7 @@ from .read_policy import (
     framework_large_tool_results_root,
     read_target_from_arguments,
     requested_read_target_from_arguments,
+    reserved_log_read_scope,
     resolved_read_target_from_arguments,
     resolve_large_tool_results_target,
 )
@@ -4853,6 +4854,7 @@ _SHELL_RECURSIVE_READ_ENTRY_LIMIT = 256
 _SHELL_RECURSIVE_READ_BYTE_LIMIT = 8 * 1024 * 1024
 
 
+@reserved_log_read_scope()
 def _service_shell_read_operand_refusal(
     service: "ServicePrincipal",
     argv: list[str],
@@ -5669,6 +5671,7 @@ def _trigger_service_read_target_is_allowed(
     shell_roots: bool = False,
 ) -> bool:
     """Authorize a service read against frozen roots and verified ownership."""
+    from .ci_job_logs import service_ci_job_log_access
     from .read_policy import (
         _has_protected_read_name,
         file_contains_secret,
@@ -5761,7 +5764,11 @@ def _trigger_service_read_target_is_allowed(
             return False
     if not candidate.is_absolute():
         return False
-    log_access = service_reserved_log_access(candidate, auth_context)
+    log_access = (
+        service_reserved_log_access(candidate, auth_context)
+        if service.authority_profile == "github"
+        else service_ci_job_log_access(candidate, auth_context)
+    )
     if log_access is not None:
         return log_access and not shell_roots and tool_name in {"read_file", "aread", "grep", "agrep"}
     try:
@@ -13430,21 +13437,22 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
     home_raw = os.environ.get("MIMIR_HOME", "").strip()
     if not home_raw:
         return False
-    home = Path(home_raw).resolve()
-    cwd_raw = arguments.get("cwd")
-    if isinstance(cwd_raw, str) and cwd_raw:
-        cwd = _shell_search_path(cwd_raw, home, home)
-    else:
-        from ._context import get_current_turn
-        from .tools.extra import _effective_shell_cwd
-        turn = get_current_turn()
-        cwd = (_effective_shell_cwd() if turn is None or hasattr(turn, "session_id") else home) or home
-    cwd = cwd.resolve()
-    # Nonrecursive reads from a remembered content-store cwd remain protected.
     try:
+        home = Path(home_raw).resolve()
+        cwd_raw = arguments.get("cwd")
+        if isinstance(cwd_raw, str) and cwd_raw:
+            cwd = _shell_search_path(cwd_raw, home, home)
+        else:
+            from ._context import get_current_turn
+            from .tools.extra import _effective_shell_cwd
+            turn = get_current_turn()
+            cwd = (_effective_shell_cwd()
+                   if turn is None or hasattr(turn, "session_id") else home) or home
+            cwd = cwd.resolve()
+        # Nonrecursive reads from a remembered content-store cwd remain protected.
         relative = _relative_to_same_target(cwd, home)
     except OSError:
-        relative = None
+        return True
     if relative is not None:
         parts = tuple(part.casefold() for part in relative.parts)
         if any(part in {"logs", "messages", "conversation_history", "large_tool_results"}
@@ -13477,13 +13485,16 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
             segments[-1].append(token)
     for words in segments:
         if words[:1] == ["cd"] and len(words) >= 2:
-            cwd = _shell_search_path(words[1], cwd, home)
-        elif _shell_recursive_segment(words):
-            paths = [_shell_search_path(word, cwd, home)
-                     for word in _shell_search_operands(words[1:])] or [cwd]
-            if all(_shell_search_self_authored(path, home) for path in paths):
-                continue
             try:
+                cwd = _shell_search_path(words[1], cwd, home)
+            except OSError:
+                return True
+        elif _shell_recursive_segment(words):
+            try:
+                paths = [_shell_search_path(word, cwd, home)
+                         for word in _shell_search_operands(words[1:])] or [cwd]
+                if all(_shell_search_self_authored(path, home) for path in paths):
+                    continue
                 if (
                     (_relative_to_same_target(cwd, home) is not None
                      and not _shell_search_self_authored(cwd, home))

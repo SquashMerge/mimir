@@ -5,7 +5,10 @@ from __future__ import annotations
 import errno
 import os
 import re
+import stat
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +23,10 @@ if TYPE_CHECKING:
 
 _read_policy_refusal_capture: ContextVar[list[ToolPolicyRefusal] | None] = ContextVar(
     "read_policy_refusal_capture", default=None,
+)
+_LogRootRoutes = tuple[Path, tuple[tuple[Path, Path], ...]]
+_reserved_log_roots: ContextVar[dict[str, _LogRootRoutes] | None] = ContextVar(
+    "reserved_log_roots", default=None,
 )
 
 _PEM_PRIVATE_KEY_PATTERN = re.compile(
@@ -323,17 +330,27 @@ def is_operator_secret_read_path(path: Path) -> bool:
     if not secrets or "\x00" in str(path):
         return False
     try:
-        resolved = _resolve_for_protected_name_check(path)
-        if _is_dev_fd_operand(resolved):
+        operand = path if _is_dev_fd_operand(path) else _resolve_for_protected_name_check(path)
+        if _is_dev_fd_operand(operand):
+            # /dev/fd/N can stat as a device node rather than the open file.
             try:
-                resolved.stat()
-            except FileNotFoundError:
+                opened = os.fstat(int(operand.name))
+            except (ValueError, OverflowError):
                 return False
             except OSError as exc:
                 if exc.errno == errno.EBADF:
                     return False
                 raise
-        return any(_same_secret_target(resolved, secret) for secret in secrets)
+            if operand in secrets:
+                return True
+            for secret in secrets:
+                try:
+                    if os.path.samestat(opened, secret.stat()):
+                        return True
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+            return False
+        return any(_same_secret_target(operand, secret) for secret in secrets)
     except NotADirectoryError:
         # A path below a regular file cannot name the configured file.
         return False
@@ -450,7 +467,7 @@ def _has_protected_read_name(path: Path) -> bool:
             or suffix in _PROTECTED_SUFFIXES
         )
         or any(part.casefold() in _PROTECTED_DIR_NAMES for part in resolved.parts)
-        or is_operator_secret_read_path(resolved)
+        or is_operator_secret_read_path(path)
     )
 
 
@@ -501,15 +518,52 @@ def _matches_reserved_root(path: Path, root: Path) -> bool:
     return True
 
 
-def is_reserved_service_read_path(path: Path, root: Path) -> bool:
-    """Check a reserved directory on both the requested and resolved routes."""
-    if _matches_reserved_root(path, root):
-        return True
-    resolved = path.resolve(strict=False)
-    if resolved != path and _matches_reserved_root(resolved, root):
-        return True
-    resolved_root = root.resolve(strict=False)
-    return resolved_root != root and _matches_reserved_root(resolved, resolved_root)
+@contextmanager
+def reserved_log_read_scope() -> Iterator[None]:
+    """Reuse directory routes within one bounded listing or search."""
+    token = _reserved_log_roots.set({})
+    try:
+        yield
+    finally:
+        _reserved_log_roots.reset(token)
+
+
+def _resolve_log_route(path: Path) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        # Missing paths still have a reservation; all other errors fail closed.
+        return path.resolve(strict=False)
+
+
+def _resolve_log_directory(path: Path) -> Path:
+    """Check one directory entry under an already resolved parent."""
+    try:
+        if stat.S_ISLNK(path.lstat().st_mode):
+            return _resolve_log_route(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return path
+
+
+def _github_log_roots(home_raw: str) -> _LogRootRoutes:
+    from .ci_job_logs import LOG_ROOT
+    from .repo_test_jobs import LIVE_OUTPUT_ROOT
+
+    cache = _reserved_log_roots.get()
+    if cache is not None and home_raw in cache:
+        return cache[home_raw]
+    home = _resolve_log_route(Path(home_raw))
+    state = _resolve_log_directory(home / "state")
+    worklink = _resolve_log_directory(state / "worklink")
+    routes = (home, (
+        (home / LOG_ROOT, _resolve_log_directory(state / LOG_ROOT.name)),
+        (home / LIVE_OUTPUT_ROOT, _resolve_log_directory(state / LIVE_OUTPUT_ROOT.name)),
+        (home / "state/worklink/transcripts", _resolve_log_directory(worklink / "transcripts")),
+    ))
+    if cache is not None:
+        cache[home_raw] = routes
+    return routes
 
 
 def is_memory_read_path(path: Path) -> bool:
@@ -597,14 +651,22 @@ def _memory_read_path_denied(path: Path, auth_context: Any) -> bool:
     return is_memory_read_path(path) and not is_memory_read_path_allowed(path, auth_context)
 
 
-def protected_read_denial_reason(path: Path) -> str | None:
+def protected_read_denial_reason(
+    path: Path, *, allow_log_file: bool = True,
+) -> str | None:
     """Name the path-policy rule that withholds ``path``, if any."""
     from ._context import get_current_turn
 
     auth_context = getattr(get_current_turn(), "auth_context", None)
+    log_access = service_reserved_log_access(path, auth_context, allow_file=allow_log_file)
+    return _protected_read_denial_reason(path, auth_context, log_access)
+
+
+def _protected_read_denial_reason(
+    path: Path, auth_context: Any, log_access: bool | None,
+) -> str | None:
     if is_protected_model_path(path):
         return "protected_name_match"
-    log_access = service_reserved_log_access(path, auth_context)
     if log_access is False:
         return "service_scoped_read_boundary"
     service_scoped = (
@@ -696,18 +758,51 @@ def is_current_service_protected_read_path(path: Path) -> bool:
     return False
 
 
-def service_reserved_log_access(path: Path, auth_context: Any) -> bool | None:
-    """Apply log reservations before considering the general service read grant."""
-    if not getattr(auth_context, "is_service", False):
-        return None
-    from .repo_test_jobs import service_repo_test_log_access
-    from .ci_job_logs import service_ci_job_log_access
+def is_github_service(auth_context: Any) -> bool:
+    authority = getattr(auth_context, "service_authority", None)
+    return bool(getattr(auth_context, "is_service", False)) and (
+        getattr(authority, "authority_profile", None) == "github"
+    )
 
-    ci_access = service_ci_job_log_access(path, auth_context)
-    if ci_access is False:
+
+def service_reserved_log_access(
+    path: Path, auth_context: Any, *, allow_file: bool = True,
+) -> bool | None:
+    """Apply the GitHub reservation before considering general read grants."""
+    if not is_github_service(auth_context):
+        return None
+
+    from .ci_job_logs import LOG_ROOT, ci_job_log_lease
+    from .repo_test_jobs import LIVE_OUTPUT_ROOT, repo_test_output_lease
+
+    home_raw = os.environ.get("MIMIR_HOME", "").strip()
+    if not home_raw:
+        return None
+    try:
+        home, roots = _github_log_roots(home_raw)
+        resolved = _resolve_log_route(path)
+        state = home / "state"
+        requested_in_state = _matches_reserved_root(path, state)
+        resolved_in_state = resolved != path and _matches_reserved_root(resolved, state)
+        # Outside state, only displaced roots can match. Keep those routes even
+        # if the request names the symlink's target directly.
+        matched = [
+            root for root, target in roots
+            if (requested_in_state and _matches_reserved_root(path, root))
+            or (resolved_in_state and _matches_reserved_root(resolved, root))
+            or (target != root and _matches_reserved_root(resolved, target))
+        ]
+    except (OSError, RuntimeError):
         return False
-    repo_access = service_repo_test_log_access(path, auth_context)
-    return ci_access if repo_access is None else repo_access
+    if not matched:
+        return None
+    if not allow_file:
+        return False
+    if matched == [home / LOG_ROOT]:
+        return ci_job_log_lease(path, auth_context, home=home) is not None
+    if matched == [home / LIVE_OUTPUT_ROOT]:
+        return repo_test_output_lease(path, auth_context, home=home) is not None
+    return False
 
 
 def is_current_service_scoped_read_path(path: Path) -> bool:
@@ -762,6 +857,13 @@ def _is_service_scoped_read_path(path: Path, auth_context: Any) -> bool:
             return not is_memory_read_path(path) or is_memory_read_path_allowed(path, auth_context)
         except (OSError, RuntimeError, ValueError):
             return False
+    # Main's CI-log check can withhold a scoped grant. The ordinary backend
+    # read policy (e.g. access to state/) still applies for other profiles.
+    from .ci_job_logs import service_ci_job_log_access
+
+    ci_access = service_ci_job_log_access(path, auth_context)
+    if ci_access is not None:
+        return ci_access
     if is_memory_read_path_allowed(path, auth_context):
         return True
     for raw_root in service_filesystem_read_roots(authority, auth_context=auth_context):
@@ -842,11 +944,19 @@ def is_tracked_file_in_current_pr_lease(path: Path) -> bool:
     return hooks.tracked_file(state, path) if hooks is not None else False
 
 
-def protected_read_result_reason(path: Path, *, text: str | None = None) -> str | None:
+def protected_read_result_reason(
+    path: Path, *, text: str | None = None, allow_log_file: bool = True,
+) -> str | None:
     """Name the path or content rule that withholds one resolved result."""
+    from ._context import get_current_turn
+
+    auth = getattr(get_current_turn(), "auth_context", None)
+    log_access = service_reserved_log_access(path, auth, allow_file=allow_log_file)
+    if log_access is False:
+        return "service_scoped_read_boundary"
     if is_large_tool_results_path(path):
         return None
-    path_reason = protected_read_denial_reason(path)
+    path_reason = _protected_read_denial_reason(path, auth, log_access)
     if path_reason is not None:
         return path_reason
     contains_protected_content = (
@@ -861,8 +971,6 @@ def protected_read_result_reason(path: Path, *, text: str | None = None) -> str 
 
 def result_is_protected(path: Path, *, text: str | None = None) -> bool:
     """Check a result, exempting only published files in an authorized PR lease."""
-    if is_large_tool_results_path(path):
-        return False
     return protected_read_result_reason(path, text=text) is not None
 
 

@@ -65,6 +65,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from .models import AuthContext
+from .read_policy import reserved_log_read_scope
 
 log = logging.getLogger(__name__)
 
@@ -943,7 +944,6 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             is_current_service_protected_read_path,
             is_current_service_scoped_read_path,
             non_admin_read_filter_enabled,
-            service_reserved_log_access,
         )
 
         resolved = self._resolve_path(key)
@@ -963,11 +963,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         # Composite routes strip the shared lease parent, not the caller's
         # lease. Preserve that scope and protected path components before
         # following symlinks.
-        if getattr(authority, "authority_profile", None) == "github":
-            scope_denied = not is_current_service_scoped_read_path(lexical)
-        else:
-            scope_denied = service_reserved_log_access(lexical, auth) is False
-        if scope_denied:
+        if (
+            getattr(authority, "authority_profile", None) == "github"
+            and not is_current_service_scoped_read_path(lexical)
+        ):
             raise ValueError("Read denied: service_scoped_read_boundary")
         if is_current_service_protected_read_path(lexical):
             raise ValueError("Read denied: protected_name_match")
@@ -997,7 +996,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         )
 
         reason = (
-            protected_read_denial_reason(path)
+            protected_read_denial_reason(path, allow_log_file=tool == "grep")
             if non_admin_read_filter_enabled() and not is_mimir_home_root(path)
             else None
         )
@@ -1333,6 +1332,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         return results, f"matched more than {self._max_grep_matches} lines"
         return results, truncated
 
+    @reserved_log_read_scope()
     def grep(
         self,
         pattern: str,
@@ -1417,6 +1417,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             max_lines=max_lines,
         )
 
+    @reserved_log_read_scope()
     def glob(
         self, pattern: str, path: str | None = None,
     ) -> GlobResult:  # noqa: C901, PLR0912
@@ -1472,7 +1473,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             )
 
             if non_admin_read_filter_enabled() and not is_mimir_home_root(search_path):
-                reason = protected_read_result_reason(search_path)
+                reason = protected_read_result_reason(search_path, allow_log_file=False)
                 if reason is not None:
                     from .read_policy import emit_hard_read_denial, record_read_policy_refusal
 
@@ -1525,7 +1526,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
 
                 reason = (
-                    protected_read_result_reason(matched_path)
+                    protected_read_result_reason(matched_path, allow_log_file=False)
                     if non_admin_read_filter_enabled()
                     else None
                 )
@@ -1604,6 +1605,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             return GlobResult(error=error, matches=[], truncated=True)
         return GlobResult(matches=results, truncated=truncated is not None)
 
+    @reserved_log_read_scope()
     def ls(self, path: str) -> LsResult:
         """List direct children, omitting excluded traversal roots by default."""
         from .read_policy import (
@@ -1618,11 +1620,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         filtering = non_admin_read_filter_enabled()
         if filtering:
             try:
-                requested = self._resolve_read_path(path)
                 reason = (
                     None
                     if is_mimir_home_root(requested)
-                    else protected_read_result_reason(requested)
+                    else protected_read_result_reason(requested, allow_log_file=False)
                 )
             except (OSError, RuntimeError, ValueError):
                 from .read_policy import emit_hard_read_denial, record_read_policy_refusal
@@ -1672,7 +1673,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         withheld.get("unresolved_read_target", 0) + 1
                     )
                     continue
-                reason = protected_read_result_reason(resolved)
+                reason = protected_read_result_reason(resolved, allow_log_file=False)
                 if reason is None:
                     safe.append(entry)
                 else:
