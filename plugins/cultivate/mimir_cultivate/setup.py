@@ -2826,12 +2826,14 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                          "OpenCode builders; pass --mimir-version with a release that can.")
 
     rollback_stack = stack.enter_context(ExitStack())
-    paths = [deploy / name for name in (*writes, *retired_assets)]
-    if not getattr(args, "no_start", False):
-        paths.append(key_path)
-    paths.extend(wheel_dir / wheel.filename for wheel in (release.agent, release.cultivate))
-    directories = [deploy, wheel_dir] + ([deploy / "codex"] if codex else [])
-    rollback_stack.enter_context(_deployment_update(deploy, paths, directories))
+    # Only upgrades have a prior deployment to restore, including with --force.
+    if old_image:
+        paths = [deploy / name for name in (*writes, *retired_assets)]
+        if not getattr(args, "no_start", False):
+            paths.append(key_path)
+        paths.extend(wheel_dir / wheel.filename for wheel in (release.agent, release.cultivate))
+        directories = [deploy, wheel_dir] + ([deploy / "codex"] if codex else [])
+        rollback_stack.enter_context(_deployment_update(deploy, paths, directories))
     deploy.mkdir(parents=True, exist_ok=True)
     deploy.chmod(0o700)
     if codex:
@@ -2877,10 +2879,6 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                 image="Mimir root image")
     docker_step("build", ["docker", "build", "--platform", docker_platform, "-t", layer_tag, "-f", "Dockerfile.toolchain", "."],
                 image="agent toolchain layer")
-    if not old_image:
-        # Keep the first deployment's files for login and provisioning retries
-        # once both images exist.
-        rollback_stack.close()
     _verify_project_tools_image(layer_tag, project_tools, run=lambda argv: run(argv, cwd=deploy))
     docker_step("init", ["docker", "compose", "run", "--rm", "init"])
     if codex and not no_start:

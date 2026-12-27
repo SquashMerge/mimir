@@ -2130,20 +2130,6 @@ def test_setup_force_build_failure_rolls_back_all_generated_files(upgrade_setup,
     assert state["running"]
 
 
-def test_setup_first_build_failure_removes_new_files(setup_environment):
-    deploy, args, state, calls, invoke = setup_environment
-
-    def fail(argv):
-        assert argv[:2] == ["docker", "build"]
-        assert (deploy / "compose.yml").is_file()
-        raise installer._CommandFailed("build exited", "fixture build error")
-
-    state["fail"] = fail
-    with pytest.raises(installer.SetupError, match="Docker build failed"):
-        invoke()
-    assert not deploy.exists()
-
-
 @pytest.mark.parametrize("failure", ["up-timeout", "daemon", "daemon-timeout", "container", "key", "verification"])
 def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypatch, capsys, failure):
     deploy, args, state, calls, invoke = upgrade_setup
