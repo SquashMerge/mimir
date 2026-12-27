@@ -73,6 +73,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from .models import AuthContext
+from .read_policy import reserved_log_read_scope
 
 if TYPE_CHECKING:
     from .access_control import ProtectedResultProvenance
@@ -1233,19 +1234,25 @@ class _BoundedFilesystemBackend(FilesystemBackend):
     @staticmethod
     def _check_lexical_read_boundary(lexical: Path, resolved: Path) -> None:
         from ._context import get_current_turn
-        from .read_policy import is_current_service_scoped_read_path, non_admin_read_filter_enabled
+        from .read_policy import (
+            is_current_service_protected_read_path,
+            is_current_service_scoped_read_path,
+            non_admin_read_filter_enabled,
+        )
 
+        if not non_admin_read_filter_enabled() or lexical == resolved:
+            return
         auth = getattr(get_current_turn(), "auth_context", None)
         authority = getattr(auth, "service_authority", None)
         # Composite routes strip the shared lease parent, not the caller's
         # selected lease. Check that spelling before resolution loses it.
         if (
-            lexical != resolved
-            and getattr(authority, "authority_profile", None) == "github"
-            and non_admin_read_filter_enabled()
+            getattr(authority, "authority_profile", None) == "github"
             and not is_current_service_scoped_read_path(lexical)
         ):
             raise _ReadBoundaryViolation("service_scoped_read_boundary")
+        if is_current_service_protected_read_path(lexical):
+            raise _ReadBoundaryViolation("protected_name_match")
 
     def _resolve_discovered_path(self, path: Path) -> Path:
         """Resolve a filesystem entry without treating its name as a tool argument."""
@@ -1283,7 +1290,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         )
 
         reason = (
-            protected_read_denial_reason(path)
+            protected_read_denial_reason(path, allow_log_file=tool == "grep")
             if non_admin_read_filter_enabled() and not is_mimir_home_root(path)
             else None
         )
@@ -1936,6 +1943,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             _publish_content_free_error(result.error)
         return result
 
+    @reserved_log_read_scope()
     def grep(
         self,
         pattern: str,
@@ -2062,6 +2070,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             publish_protected_result(sources)
         return lines
 
+    @reserved_log_read_scope()
     def glob(
         self, pattern: str, path: str | None = None,
     ) -> GlobResult:  # noqa: C901, PLR0912
@@ -2117,7 +2126,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             )
 
             if non_admin_read_filter_enabled() and not is_mimir_home_root(search_path):
-                reason = protected_read_result_reason(search_path)
+                reason = protected_read_result_reason(search_path, allow_log_file=False)
                 if reason is not None:
                     from .read_policy import emit_hard_read_denial, record_read_policy_refusal
 
@@ -2170,7 +2179,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
 
                 reason = (
-                    protected_read_result_reason(matched_path)
+                    protected_read_result_reason(matched_path, allow_log_file=False)
                     if non_admin_read_filter_enabled()
                     else None
                 )
@@ -2249,6 +2258,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             return GlobResult(error=error, matches=[], truncated=True)
         return GlobResult(matches=results, truncated=truncated is not None)
 
+    @reserved_log_read_scope()
     def ls(self, path: str) -> LsResult:
         """List direct children, omitting excluded traversal roots by default."""
         from .access_control import publish_protected_result
@@ -2335,7 +2345,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 reason = (
                     None
                     if is_mimir_home_root(requested)
-                    else protected_read_result_reason(requested)
+                    else protected_read_result_reason(requested, allow_log_file=False)
                 )
             except (OSError, RuntimeError, ValueError):
                 return self._unresolved_ls(path, deadline)
@@ -2385,7 +2395,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         self._check_lexical_read_boundary(child_path, resolved)
                         _check_traversal_deadline(deadline)
                         if filtering:
-                            reason = protected_read_result_reason(resolved)
+                            reason = protected_read_result_reason(resolved, allow_log_file=False)
                             _check_traversal_deadline(deadline)
                             if reason is not None:
                                 emit_hard_read_denial("ls", str(resolved), reason)
@@ -2400,7 +2410,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                             raise ValueError("Listing entry changed during verification")
                     except _ReadBoundaryViolation as exc:
                         _check_traversal_deadline(deadline)
-                        if exc.reason == "service_scoped_read_boundary":
+                        if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
                             emit_hard_read_denial("ls", str(child_path), exc.reason)
                         incomplete = True
                         continue
@@ -2766,14 +2776,38 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         symlink cannot make lease integrity records model-writable. This also
         protects .git pointer files and routes rooted inside a Git directory.
         """
+        from .memory_proposals import same_model_target
+
+        def contains_git_metadata(path: Path) -> bool:
+            for component in (path, *path.parents):
+                if not component.name:
+                    continue
+                if component.name == ".git":
+                    return True
+                git_entry = component.with_name(".git")
+                case_variant = component.name.casefold() == ".git"
+                try:
+                    matches = (
+                        same_model_target(component, git_entry)
+                        if case_variant else component.samefile(git_entry)
+                    )
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    continue
+                except OSError:
+                    # An unverified case alias must not allow a metadata write.
+                    matches = case_variant
+                if matches:
+                    return True
+            return False
+
         root = str(self.cwd).rstrip("/")
         key = file_path
         if key == root or key.startswith(root + "/"):
             key = key[len(root):]
         lexical = self.cwd / key.lstrip("/")
-        denied = ".git" in lexical.parts
+        denied = contains_git_metadata(lexical)
         try:
-            denied = denied or ".git" in lexical.resolve(strict=False).parts
+            denied = denied or contains_git_metadata(lexical.resolve(strict=False))
         except (OSError, RuntimeError, ValueError):
             # Existing path-confinement guards own unresolved/outside paths.
             # Do not mislabel their refusals as Git metadata violations.
@@ -3260,11 +3294,25 @@ class WriteGuardBackend(_ReadForwardingBackend):
 
     def _is_scheduler_write(self, file_path: str) -> bool:
         configured_home = os.environ.get("MIMIR_HOME", "").strip()
-        if not configured_home or self._root != Path(configured_home).resolve():
+        if not configured_home:
             return False
-        candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+        from .read_policy import _relative_to_same_target
+
         try:
-            return candidate.resolve(strict=False) == (self._root / "scheduler.yaml").resolve(strict=False)
+            if not self._same_write_target(self._root, Path(configured_home).resolve()):
+                return False
+            candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+            scheduler = (self._root / "scheduler.yaml").resolve()
+            if self._same_write_target(candidate.resolve(), scheduler):
+                return True
+            # Also screen an absolute spelling of HOME by identity. The write
+            # router and its writable-root check still use their original keys.
+            requested = Path(file_path)
+            if requested == candidate or _relative_to_same_target(
+                requested, self._root, lexical_route=True,
+            ) is None:
+                return False
+            return self._same_write_target(requested.resolve(), scheduler)
         except (OSError, RuntimeError):
             return True
 

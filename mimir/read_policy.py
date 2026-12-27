@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
+import stat
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .secret_scan import contains_secret
+from .memory_proposals import is_protected_model_path, same_model_target
 from .plugins.core import policy_membership
+from .secret_scan import contains_secret
 
 if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
 
 _read_policy_refusal_capture: ContextVar[list[ToolPolicyRefusal] | None] = ContextVar(
     "read_policy_refusal_capture", default=None,
+)
+_LogRootRoutes = tuple[Path, tuple[tuple[Path, Path], ...]]
+_reserved_log_roots: ContextVar[dict[str, _LogRootRoutes] | None] = ContextVar(
+    "reserved_log_roots", default=None,
 )
 
 _PEM_PRIVATE_KEY_PATTERN = re.compile(
@@ -55,7 +65,7 @@ def framework_large_tool_results_root(home: Path | None = None) -> Path | None:
 
 
 def is_large_tool_results_path(path: Path) -> bool:
-    """Return whether a path is within the framework-owned artifact prefix."""
+    """Return whether a path qualifies for the framework artifact exemption."""
     root = framework_large_tool_results_root()
     if root is None:
         return False
@@ -63,7 +73,7 @@ def is_large_tool_results_path(path: Path) -> bool:
         resolved = path.resolve()
     except (OSError, RuntimeError):
         return False
-    return resolved == root or resolved.is_relative_to(root)
+    return resolved.is_relative_to(root) and not is_operator_secret_read_path(resolved)
 
 
 def resolve_large_tool_results_target(raw_path: str) -> Path | None:
@@ -133,11 +143,14 @@ def resolved_read_target_from_arguments(
 
     # Composite filesystem routes preserve configured absolute paths. Other
     # absolute spellings are backend-virtual paths rooted at MIMIR_HOME.
-    if candidate == home or candidate.is_relative_to(home):
-        return str(candidate.resolve(strict=False))
-    for root in configured_non_admin_read_roots():
-        if candidate == root or candidate.is_relative_to(root):
+    try:
+        if _relative_to_same_target(candidate, home, lexical_route=True) is not None or any(
+            _relative_to_same_target(candidate, root, lexical_route=True) is not None
+            for root in configured_non_admin_read_roots()
+        ):
             return str(candidate.resolve(strict=False))
+    except (OSError, RuntimeError):
+        return None
     return str((home / raw_path.lstrip("/")).resolve(strict=False))
 
 
@@ -240,19 +253,113 @@ def _operator_secret_paths() -> tuple[Path, ...]:
         raw = os.environ.get(variable, "").strip()
         if raw:
             try:
-                paths.append(Path(raw).expanduser().resolve())
+                path = Path(raw).expanduser().absolute()
             except (OSError, RuntimeError):
                 continue
+            try:
+                path = _resolve_for_protected_name_check(path)
+            except (OSError, RuntimeError):
+                # Keep the configured name for a live identity check even if
+                # canonicalization could not verify it.
+                pass
+            paths.append(path)
     return tuple(paths)
 
 
-def is_operator_secret_read_path(path: Path) -> bool:
-    """Return whether a path is an exact operator-configured secret file."""
+def _is_dev_fd_operand(path: Path) -> bool:
+    return path.parent == Path("/dev/fd") and path.name.isascii() and path.name.isdecimal()
+
+
+def _resolve_for_protected_name_check(path: Path) -> Path:
+    """Resolve available components for a name check without requiring a live target."""
     try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError):
+        return path.resolve()
+    except OSError as exc:
+        if exc.errno == errno.EBADF and _is_dev_fd_operand(path):
+            # Some systems report a closed descriptor here rather than ENOENT.
+            return path
+        if not isinstance(exc, PermissionError) and exc.errno != errno.ELOOP:
+            raise
+    except RuntimeError:
+        # Before Python 3.13, Path.resolve reports symlink loops this way.
+        pass
+    # Keep any resolvable prefix (including symlinks to the unavailable name).
+    return Path(os.path.realpath(path, strict=False))
+
+
+def _secret_entry_is_missing(path: Path) -> bool:
+    # Unlike Path.exists(), stat distinguishes absence from a failed lookup.
+    try:
+        path.stat()
+    except FileNotFoundError:
         return True
-    return any(resolved == secret for secret in _operator_secret_paths())
+    return False
+
+
+def _same_secret_target(path: Path, secret: Path) -> bool:
+    while True:
+        try:
+            try:
+                return path.samefile(secret)
+            except FileNotFoundError:
+                if path != secret and (
+                    not _secret_entry_is_missing(path) or not _secret_entry_is_missing(secret)
+                ):
+                    # One absent name cannot alias a known live entry.
+                    return False
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno != errno.ELOOP:
+                raise
+        if path == secret:
+            return True
+        # Missing or uninspectable names can still be case/normalization
+        # aliases. Walk only matching components, without probing the disk
+        # with writes in the operator's secret directory.
+        if (
+            not path.name
+            or unicodedata.normalize("NFC", path.name.casefold())
+            != unicodedata.normalize("NFC", secret.name.casefold())
+        ):
+            return False
+        path, secret = path.parent, secret.parent
+
+
+def is_operator_secret_read_path(path: Path) -> bool:
+    """Return whether a path names an operator-configured secret file."""
+    secrets = _operator_secret_paths()
+    if not secrets or "\x00" in str(path):
+        return False
+    try:
+        operand = path if _is_dev_fd_operand(path) else _resolve_for_protected_name_check(path)
+        if _is_dev_fd_operand(operand):
+            # /dev/fd/N can stat as a device node rather than the open file.
+            try:
+                opened = os.fstat(int(operand.name))
+            except (ValueError, OverflowError):
+                return False
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    return False
+                raise
+            if operand in secrets:
+                return True
+            for secret in secrets:
+                try:
+                    if os.path.samestat(opened, secret.stat()):
+                        return True
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+            return False
+        return any(_same_secret_target(operand, secret) for secret in secrets)
+    except NotADirectoryError:
+        # A path below a regular file cannot name the configured file.
+        return False
+    except OSError as exc:
+        # The shell operand screen also sees literal arguments that cannot be
+        # filenames. Other lookup failures leave possible identity unverified.
+        return exc.errno != errno.ENAMETOOLONG
+    except RuntimeError:
+        return True
 
 
 def _resolved_mimir_home() -> Path | None:
@@ -271,27 +378,39 @@ def is_mimir_home_root(path: Path) -> bool:
     if home is None:
         return False
     try:
-        return path.resolve() == home
+        return _relative_to_same_target(path.resolve(), home) == Path(".")
     except (OSError, RuntimeError):
         return False
 
 
 def is_protected_read_path(path: Path) -> bool:
-    """Cheap path-only check shared by authz and collection backends."""
+    """Check names, home roots, and channel scope for indexed search results."""
+    from ._context import get_current_turn
+
+    auth_context = getattr(get_current_turn(), "auth_context", None)
+    return (
+        _memory_read_path_denied(path, auth_context)
+        or _is_generally_protected_read_path(path)
+        or is_current_service_protected_read_path(path)
+    )
+
+
+def _is_generally_protected_read_path(path: Path) -> bool:
+    """Check protected names and the general home boundary."""
     try:
         resolved = path.resolve()
+        home = _resolved_mimir_home()
+        home_relative = _relative_to_same_target(resolved, home) if home is not None else None
     except (OSError, RuntimeError):
         return True
 
-    from .memory_proposals import is_protected_model_path
     if is_protected_model_path(path):
         return True
 
     if _has_protected_read_name(resolved):
         return True
 
-    home = _resolved_mimir_home()
-    if home is not None and (resolved == home or resolved.is_relative_to(home)):
+    if home is not None and home_relative is not None:
         state = home / "state"
         memory = home / "memory"
         docs = home / "docs"
@@ -308,7 +427,6 @@ def is_protected_read_path(path: Path) -> bool:
         if not (
             resolved == state
             or resolved.is_relative_to(state)
-            or resolved == memory
             or resolved.is_relative_to(memory)
             or resolved == docs
             or resolved.is_relative_to(docs)
@@ -323,18 +441,23 @@ def is_protected_read_path(path: Path) -> bool:
             or turn_scratch is not None
             and (resolved == turn_scratch or resolved.is_relative_to(turn_scratch))
         ):
-            return True
+            try:
+                # Recognize another spelling of memory/, without making a
+                # distinct HOME directory generally readable through a symlink.
+                return _relative_to_same_target(resolved, memory, lexical_route=True) is None
+            except (OSError, RuntimeError):
+                return True
     return False
 
 
 def _has_protected_read_name(path: Path) -> bool:
     """Return whether a path matches the protected-name portion of policy."""
     try:
-        resolved = path.resolve()
+        resolved = _resolve_for_protected_name_check(path)
     except (OSError, RuntimeError):
         return False
-    name = resolved.name.lower()
-    suffix = resolved.suffix.lower()
+    name = resolved.name.casefold()
+    suffix = resolved.suffix.casefold()
     return (
         # Template markers exempt only the basename, never its enclosing path.
         suffix not in _TEMPLATE_SUFFIXES
@@ -343,9 +466,104 @@ def _has_protected_read_name(path: Path) -> bool:
             or name.startswith(".env.")
             or suffix in _PROTECTED_SUFFIXES
         )
-        or any(part.lower() in _PROTECTED_DIR_NAMES for part in resolved.parts)
-        or is_operator_secret_read_path(resolved)
+        or any(part.casefold() in _PROTECTED_DIR_NAMES for part in resolved.parts)
+        or is_operator_secret_read_path(path)
     )
+
+
+def _relative_to_same_target(
+    path: Path, root: Path, *, lexical_route: bool = False,
+) -> Path | None:
+    """Match a root spelling by live prefix identity, without probing missing names."""
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    if not path.is_absolute() or len(path.parts) < len(root.parts):
+        return None
+    prefix = Path(*path.parts[:len(root.parts)])
+    try:
+        if not prefix.samefile(root):
+            return None
+        if lexical_route:
+            # Symlinks can bring a path under additional restrictions, but a
+            # different symlink cannot establish a lexical grant to this root.
+            for actual, expected in zip((prefix, *prefix.parents), (root, *root.parents)):
+                if actual == expected:
+                    break
+                if (actual.is_symlink() or expected.is_symlink()) and not os.path.samestat(
+                    actual.lstat(), expected.lstat(),
+                ):
+                    return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return path.relative_to(prefix)
+
+
+def _matches_reserved_root(path: Path, root: Path) -> bool:
+    if not path.is_absolute() or len(path.parts) < len(root.parts):
+        return False
+    prefix = Path(*path.parts[:len(root.parts)])
+    while prefix != root:
+        try:
+            return prefix.samefile(root)
+        except (FileNotFoundError, NotADirectoryError):
+            # A reservation must also cover an alias of a not-yet-created root.
+            # Compare missing components without creating a probe on disk.
+            if (
+                not prefix.name
+                or unicodedata.normalize("NFC", prefix.name.casefold())
+                != unicodedata.normalize("NFC", root.name.casefold())
+            ):
+                return False
+            prefix, root = prefix.parent, root.parent
+    return True
+
+
+@contextmanager
+def reserved_log_read_scope() -> Iterator[None]:
+    """Reuse directory routes within one bounded listing or search."""
+    token = _reserved_log_roots.set({})
+    try:
+        yield
+    finally:
+        _reserved_log_roots.reset(token)
+
+
+def _resolve_log_route(path: Path) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        # Missing paths still have a reservation; all other errors fail closed.
+        return path.resolve(strict=False)
+
+
+def _resolve_log_directory(path: Path) -> Path:
+    """Check one directory entry under an already resolved parent."""
+    try:
+        if stat.S_ISLNK(path.lstat().st_mode):
+            return _resolve_log_route(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return path
+
+
+def _github_log_roots(home_raw: str) -> _LogRootRoutes:
+    from .ci_job_logs import LOG_ROOT
+    from .repo_test_jobs import LIVE_OUTPUT_ROOT
+
+    cache = _reserved_log_roots.get()
+    if cache is not None and home_raw in cache:
+        return cache[home_raw]
+    home = _resolve_log_route(Path(home_raw))
+    state = _resolve_log_directory(home / "state")
+    worklink = _resolve_log_directory(state / "worklink")
+    routes = (home, (
+        (home / LOG_ROOT, _resolve_log_directory(state / LOG_ROOT.name)),
+        (home / LIVE_OUTPUT_ROOT, _resolve_log_directory(state / LIVE_OUTPUT_ROOT.name)),
+        (home / "state/worklink/transcripts", _resolve_log_directory(worklink / "transcripts")),
+    ))
+    if cache is not None:
+        cache[home_raw] = routes
+    return routes
 
 
 def is_memory_read_path(path: Path) -> bool:
@@ -354,13 +572,39 @@ def is_memory_read_path(path: Path) -> bool:
     if home is None:
         return False
     memory = home / "memory"
-    if path.is_absolute() and (path == memory or path.is_relative_to(memory)):
-        return True
     try:
-        resolved = path.resolve()
+        return (
+            _relative_to_same_target(path, memory) is not None
+            or _relative_to_same_target(path.resolve(), memory.resolve()) is not None
+        )
     except (OSError, RuntimeError):
+        # If identity could not be checked, keep the channel check in force.
+        return True
+
+
+def _channel_memory_read_allowed(root: Path, relative: Path, channel_id: str | None) -> bool:
+    if len(relative.parts) < 2:
+        return True
+    namespace, requested_id = relative.parts[:2]
+    requested_root = root / namespace
+    channels = root / "channels"
+    if requested_root != channels and not same_model_target(requested_root, channels):
+        return True
+    if requested_id == channel_id:
+        return True
+    if not channel_id or Path(channel_id).name != channel_id or channel_id in {".", ".."}:
         return False
-    return resolved == memory or resolved.is_relative_to(memory)
+    requested = requested_root / requested_id
+    own = channels / channel_id
+    # In the lexical check, keep symlinks from transferring channel ownership.
+    # Distinct case-sensitive directory entries also have distinct identities.
+    # If both channel folders are absent, same_model_target creates and removes
+    # a private probe under the nearest existing parent (normally memory/channels).
+    return (
+        not requested.is_symlink()
+        and not own.is_symlink()
+        and same_model_target(requested, own)
+    )
 
 
 def is_memory_read_path_allowed(path: Path, auth_context: Any) -> bool:
@@ -382,45 +626,52 @@ def is_memory_read_path_allowed(path: Path, auth_context: Any) -> bool:
         return False
     memory = home / "memory"
     try:
-        resolved = path.resolve(strict=True)
-        resolved_memory = memory.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError):
-        resolved = Path(os.path.realpath(path))
-        # A link through a missing folder can still lead to an existing file.
-        if os.path.lexists(resolved):
+        try:
+            resolved = path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            resolved = Path(os.path.realpath(path))
+            # A link through a missing folder can still lead to an existing file.
+            if os.path.lexists(resolved):
+                return False
+        resolved_memory = memory.resolve()
+        relative = _relative_to_same_target(resolved, resolved_memory)
+        if relative is None:
             return False
-        resolved_memory = Path(os.path.realpath(memory))
+        if is_job_bound_tick:
+            return True
+        lexical = _relative_to_same_target(path, memory)
+        return _channel_memory_read_allowed(resolved_memory, relative, channel_id) and (
+            lexical is None or _channel_memory_read_allowed(memory, lexical, channel_id)
+        )
     except (OSError, RuntimeError):
         return False
-    if not (resolved == resolved_memory or resolved.is_relative_to(resolved_memory)):
-        return False
-
-    relatives: list[Path] = [resolved.relative_to(resolved_memory)]
-    try:
-        if path.is_absolute() and (path == memory or path.is_relative_to(memory)):
-            relatives.append(path.relative_to(memory))
-    except ValueError:
-        return False
-    for relative in relatives:
-        if (
-            not is_job_bound_tick
-            and relative.parts[:1] == ("channels",)
-            and len(relative.parts) > 1
-        ):
-            if relative.parts[1] != channel_id:
-                return False
-    return True
 
 
-def protected_read_denial_reason(path: Path) -> str | None:
+def _memory_read_path_denied(path: Path, auth_context: Any) -> bool:
+    return is_memory_read_path(path) and not is_memory_read_path_allowed(path, auth_context)
+
+
+def protected_read_denial_reason(
+    path: Path, *, allow_log_file: bool = True,
+) -> str | None:
     """Name the path-policy rule that withholds ``path``, if any."""
-    service_scoped = is_current_service_scoped_read_path(path)
     from ._context import get_current_turn
 
     auth_context = getattr(get_current_turn(), "auth_context", None)
-    from .memory_proposals import is_protected_model_path
+    log_access = service_reserved_log_access(path, auth_context, allow_file=allow_log_file)
+    return _protected_read_denial_reason(path, auth_context, log_access)
+
+
+def _protected_read_denial_reason(
+    path: Path, auth_context: Any, log_access: bool | None,
+) -> str | None:
     if is_protected_model_path(path):
         return "protected_name_match"
+    if log_access is False:
+        return "service_scoped_read_boundary"
+    service_scoped = (
+        _is_service_scoped_read_path(path, auth_context) if log_access is None else log_access
+    )
     authority = getattr(auth_context, "service_authority", None)
     # The backend route spans the lease directory, not just this turn's lease.
     # Recheck the live grant so sibling or revoked checkouts cannot be read
@@ -431,13 +682,10 @@ def protected_read_denial_reason(path: Path) -> str | None:
         and not service_scoped
     ):
         return "service_scoped_read_boundary"
-    memory_scope_denied = (
-        is_memory_read_path(path)
-        and not is_memory_read_path_allowed(path, auth_context)
-    )
+    memory_scope_denied = _memory_read_path_denied(path, auth_context)
     service_name_protected = is_current_service_protected_read_path(path)
     protected_name = _has_protected_read_name(path)
-    general_protected = is_protected_read_path(path)
+    general_protected = _is_generally_protected_read_path(path)
     # A service root may widen the general home boundary, but it must not erase
     # a protected component consumed by that root.
     if service_scoped and not (service_name_protected or protected_name):
@@ -461,7 +709,7 @@ def protected_read_denial_reason(path: Path) -> str | None:
 
 
 def is_current_service_protected_read_path(path: Path) -> bool:
-    """Apply the stricter trigger-service protected names during tool execution."""
+    """Apply stricter protected names within service roots and all turns' memory."""
     from ._context import get_current_turn
 
     turn = get_current_turn()
@@ -469,12 +717,10 @@ def is_current_service_protected_read_path(path: Path) -> bool:
     authority = getattr(auth_context, "service_authority", None)
     from .access_control import service_filesystem_read_roots
 
-    roots = tuple(str(root) for root in service_filesystem_read_roots(
-        authority, auth_context=auth_context,
-    ))
+    roots = service_filesystem_read_roots(authority, auth_context=auth_context)
     home = _resolved_mimir_home()
     if home is not None:
-        roots += (str(home / "memory"),)
+        roots += (home / "memory",)
     if not roots:
         return False
     if is_operator_secret_read_path(path):
@@ -484,19 +730,27 @@ def is_current_service_protected_read_path(path: Path) -> bool:
     # from the authorization path that scans individual file contents.
     from .access_control import _is_service_protected_read_path
 
-    for raw_root in roots:
-        root = Path(raw_root)
+    for root in roots:
         try:
-            if path == root or path.is_relative_to(root):
-                lexical = path.relative_to(root)
-                if _is_service_protected_read_path(authority, root, lexical):
-                    return True
+            lexical = _relative_to_same_target(path, root)
+            if lexical is not None and _is_service_protected_read_path(authority, root, lexical):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    try:
+        # A missing leaf can still be reached through a symlink to a protected
+        # directory. Keep the same policy decision before and after creation.
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for root in roots:
+        try:
             resolved_root = root.resolve(strict=True)
-            resolved = path.resolve(strict=True)
-            if resolved == resolved_root or resolved.is_relative_to(resolved_root):
-                relative = resolved.relative_to(resolved_root)
-                if _is_service_protected_read_path(authority, resolved_root, relative):
-                    return True
+            relative = _relative_to_same_target(resolved, resolved_root)
+            if relative is not None and _is_service_protected_read_path(
+                authority, resolved_root, relative,
+            ):
+                return True
         except (OSError, RuntimeError, ValueError):
             # Read roots, including the artifact root, may be created lazily.
             # One absent root must not deny a target inside another valid root.
@@ -504,23 +758,68 @@ def is_current_service_protected_read_path(path: Path) -> bool:
     return False
 
 
+def is_github_service(auth_context: Any) -> bool:
+    authority = getattr(auth_context, "service_authority", None)
+    return bool(getattr(auth_context, "is_service", False)) and (
+        getattr(authority, "authority_profile", None) == "github"
+    )
+
+
+def service_reserved_log_access(
+    path: Path, auth_context: Any, *, allow_file: bool = True,
+) -> bool | None:
+    """Apply the GitHub reservation before considering general read grants."""
+    if not is_github_service(auth_context):
+        return None
+
+    from .ci_job_logs import LOG_ROOT, ci_job_log_lease
+    from .repo_test_jobs import LIVE_OUTPUT_ROOT, repo_test_output_lease
+
+    home_raw = os.environ.get("MIMIR_HOME", "").strip()
+    if not home_raw:
+        return None
+    try:
+        home, roots = _github_log_roots(home_raw)
+        resolved = _resolve_log_route(path)
+        state = home / "state"
+        requested_in_state = _matches_reserved_root(path, state)
+        resolved_in_state = resolved != path and _matches_reserved_root(resolved, state)
+        # Outside state, only displaced roots can match. Keep those routes even
+        # if the request names the symlink's target directly.
+        matched = [
+            root for root, target in roots
+            if (requested_in_state and _matches_reserved_root(path, root))
+            or (resolved_in_state and _matches_reserved_root(resolved, root))
+            or (target != root and _matches_reserved_root(resolved, target))
+        ]
+    except (OSError, RuntimeError):
+        return False
+    if not matched:
+        return None
+    if not allow_file:
+        return False
+    if matched == [home / LOG_ROOT]:
+        return ci_job_log_lease(path, auth_context, home=home) is not None
+    if matched == [home / LIVE_OUTPUT_ROOT]:
+        return repo_test_output_lease(path, auth_context, home=home) is not None
+    return False
+
+
 def is_current_service_scoped_read_path(path: Path) -> bool:
-    """Return whether the resolved path is inside a frozen service read root."""
+    """Return whether the current turn has a service read grant for the path."""
     from ._context import get_current_turn
 
-    turn = get_current_turn()
-    auth_context = getattr(turn, "auth_context", None)
-    authority = getattr(auth_context, "service_authority", None)
-    from .access_control import service_filesystem_read_roots
-
-    from .repo_test_jobs import service_repo_test_log_access
-    from .ci_job_logs import service_ci_job_log_access
-
-    log_access = service_ci_job_log_access(path, auth_context)
-    if log_access is None:
-        log_access = service_repo_test_log_access(path, auth_context)
+    auth_context = getattr(get_current_turn(), "auth_context", None)
+    log_access = service_reserved_log_access(path, auth_context)
     if log_access is not None:
         return log_access
+    return _is_service_scoped_read_path(path, auth_context)
+
+
+def _is_service_scoped_read_path(path: Path, auth_context: Any) -> bool:
+    from .access_control import service_filesystem_read_roots
+
+    authority = getattr(auth_context, "service_authority", None)
     if getattr(authority, "authority_profile", None) == "github":
         roots = service_filesystem_read_roots(authority, auth_context=auth_context)
         home = _resolved_mimir_home()
@@ -528,7 +827,10 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
             roots = (*roots, home / "memory")
         try:
             root = max(
-                (root for root in roots if path.is_relative_to(root)),
+                (
+                    root for root in roots
+                    if _relative_to_same_target(path, root, lexical_route=True) is not None
+                ),
                 key=lambda root: len(root.parts),
             )
             resolved_root = root.resolve(strict=True)
@@ -547,27 +849,31 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
                         if ancestor == ancestor.parent:
                             return False
                         ancestor = ancestor.parent
-                if not resolved_ancestor.is_relative_to(resolved_root):
+                if _relative_to_same_target(resolved_ancestor, resolved_root) is None:
                     return False
                 resolved = path.resolve(strict=False)
-            if not resolved.is_relative_to(resolved_root):
+            if _relative_to_same_target(resolved, resolved_root) is None:
                 return False
             return not is_memory_read_path(path) or is_memory_read_path_allowed(path, auth_context)
         except (OSError, RuntimeError, ValueError):
             return False
+    # Main's CI-log check can withhold a scoped grant. The ordinary backend
+    # read policy (e.g. access to state/) still applies for other profiles.
+    from .ci_job_logs import service_ci_job_log_access
+
+    ci_access = service_ci_job_log_access(path, auth_context)
+    if ci_access is not None:
+        return ci_access
     if is_memory_read_path_allowed(path, auth_context):
         return True
-    authority = getattr(auth_context, "service_authority", None)
-    from .access_control import service_filesystem_read_roots
-
     for raw_root in service_filesystem_read_roots(authority, auth_context=auth_context):
         try:
             root = Path(raw_root).resolve(strict=True)
             resolved = path.resolve(strict=True)
+            if _relative_to_same_target(resolved, root) is not None:
+                return True
         except (OSError, RuntimeError):
             continue
-        if resolved == root or resolved.is_relative_to(root):
-            return True
     return False
 
 
@@ -638,11 +944,19 @@ def is_tracked_file_in_current_pr_lease(path: Path) -> bool:
     return hooks.tracked_file(state, path) if hooks is not None else False
 
 
-def protected_read_result_reason(path: Path, *, text: str | None = None) -> str | None:
+def protected_read_result_reason(
+    path: Path, *, text: str | None = None, allow_log_file: bool = True,
+) -> str | None:
     """Name the path or content rule that withholds one resolved result."""
+    from ._context import get_current_turn
+
+    auth = getattr(get_current_turn(), "auth_context", None)
+    log_access = service_reserved_log_access(path, auth, allow_file=allow_log_file)
+    if log_access is False:
+        return "service_scoped_read_boundary"
     if is_large_tool_results_path(path):
         return None
-    path_reason = protected_read_denial_reason(path)
+    path_reason = _protected_read_denial_reason(path, auth, log_access)
     if path_reason is not None:
         return path_reason
     contains_protected_content = (
@@ -657,8 +971,6 @@ def protected_read_result_reason(path: Path, *, text: str | None = None) -> str 
 
 def result_is_protected(path: Path, *, text: str | None = None) -> bool:
     """Check a result, exempting only published files in an authorized PR lease."""
-    if is_large_tool_results_path(path):
-        return False
     return protected_read_result_reason(path, text=text) is not None
 
 
@@ -760,10 +1072,9 @@ def resolve_non_admin_read_target(
 ) -> Path | None:
     """Resolve one absolute target within the non-admin read roots.
 
-    ``allow_home_root`` is only for collection operations.  The home directory
-    may be traversed as a routing node so the backend can expose ``state/``, but
-    every non-state descendant remains protected.  Single-file reads never set
-    it and therefore cannot read the home directory itself.
+    ``allow_home_root`` lets a collection operation use HOME as a routing node.
+    The backend still filters its descendants. Single-file reads never set it
+    and therefore cannot read the home directory itself.
     """
     if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
         return None
@@ -800,43 +1111,48 @@ def resolve_non_admin_read_target(
         turn_scratch = current_turn_scratch_root()
     except (OSError, RuntimeError):
         return None
+
+    def matching_roots(path: Path) -> list[tuple[Path, Path]]:
+        return [
+            (root, resolved_root) for root, resolved_root in root_pairs
+            if _relative_to_same_target(path, root, lexical_route=True) is not None
+        ]
+
     if allow_home_root and all(
         resolved_root != home for _root, resolved_root in root_pairs
     ):
         root_pairs.append((home, home))
-    lexical_roots = [
-        (root, resolved_root) for root, resolved_root in root_pairs
-        if candidate == root or candidate.is_relative_to(root)
-    ]
-    if not lexical_roots:
-        try:
+    try:
+        lexical_roots = matching_roots(candidate)
+        if not lexical_roots:
             from .readonly_backend import _RootAwareFilesystemBackend
 
             candidate = _RootAwareFilesystemBackend(
                 root_dir=home, virtual_mode=True,
             )._resolve_path(raw_path)
-            lexical_roots = [
-                (root, resolved_root) for root, resolved_root in root_pairs
-                if candidate == root or candidate.is_relative_to(root)
-            ]
-        except (OSError, RuntimeError, ValueError):
+            lexical_roots = matching_roots(candidate)
+        if not lexical_roots:
             return None
-    if not lexical_roots:
-        return None
-    try:
         resolved = candidate.resolve(strict=True)
-    except (OSError, RuntimeError):
+        inside_memory = _relative_to_same_target(resolved, memory) is not None
+        home_relative = _relative_to_same_target(resolved, home)
+        # Bind the call to the most specific root named by the caller. A repo
+        # path cannot escape into the broader /tmp allowance through a symlink.
+        _, selected_root = max(lexical_roots, key=lambda pair: len(pair[0].parts))
+        if _relative_to_same_target(resolved, selected_root) is None:
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
     # /tmp commonly contains MIMIR_HOME in tests and local deployments. The
     # narrower home carve-out wins so /tmp never accidentally exposes all home.
-    if resolved == home:
+    at_home = home_relative == Path(".")
+    if at_home:
         if not allow_home_root:
             return None
-    elif resolved.is_relative_to(home) and not (
+    elif home_relative is not None and not (
         resolved == state
         or resolved.is_relative_to(state)
-        or resolved == memory
-        or resolved.is_relative_to(memory)
+        or inside_memory
         or resolved == docs
         or resolved.is_relative_to(docs)
         or resolved == skills
@@ -852,21 +1168,14 @@ def resolve_non_admin_read_target(
         or is_current_service_scoped_read_path(resolved)
     ):
         return None
-    # Bind the call to the most specific root named by the caller. A repo path
-    # cannot escape into the broader /tmp allowance through ``..`` or a symlink.
-    _selected_lexical_root, selected_root = max(
-        lexical_roots, key=lambda pair: len(pair[0].parts)
-    )
-    if not (resolved == selected_root or resolved.is_relative_to(selected_root)):
-        return None
     if (
-        protected_read_denial_reason(resolved) is not None
+        protected_read_denial_reason(candidate) is not None
         and not is_large_tool_results_path(resolved)
-        and not (allow_home_root and resolved == home)
+        and not (allow_home_root and at_home)
     ):
         return None
-    if is_memory_read_path(resolved) and not is_memory_read_path_allowed(
-        resolved, auth_context,
+    if is_memory_read_path(candidate) and not is_memory_read_path_allowed(
+        candidate, auth_context,
     ):
         return None
     if scan_file and (

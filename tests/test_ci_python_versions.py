@@ -13,6 +13,8 @@ from packaging.specifiers import SpecifierSet
 import pytest
 import yaml
 
+from tests.test_ci_verify import matrix_values
+
 
 ROOT = Path(__file__).resolve().parents[1]
 JOBS = ("pytest", "pytest-core", "pytest-macos")
@@ -36,17 +38,19 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
     requires_python = project["project"]["requires-python"]
     assert requires_python == ">=3.11", "#1757 extends CI; do not narrow package support"
     versions = job["strategy"]["matrix"]["python-version"]
-    if job_name != "pytest-macos":
+    if job_name == "pytest-macos":
+        versions = matrix_values(versions, "merge_group")
+    else:
         versions = [
             version for name in ("pytest", "pytest-core")
             for version in workflow["jobs"][name]["strategy"]["matrix"]["python-version"]
         ]
     _assert_matrix_matches(requires_python, versions)
     assert job["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
-    assert job["strategy"]["matrix"]["python-version"] == {
-        "pytest": ["3.11", "3.13"], "pytest-core": ["3.12"],
-        "pytest-macos": ["3.11", "3.12", "3.13"],
-    }[job_name]
+    if job_name != "pytest-macos":
+        assert job["strategy"]["matrix"]["python-version"] == {
+            "pytest": ["3.11", "3.13"], "pytest-core": ["3.12"],
+        }[job_name]
     for step in job["steps"]:
         assert "UV_PYTHON" not in step.get("env", {}), "Do not override matrix selection"
 
@@ -75,7 +79,8 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
         jobs = workflow["jobs"]
         assert set(jobs) == {
             "package", "skill-conformance", "chainlink-cli-audit", "pytest",
-            "pytest-worker-uid", "pytest-macos", "pytest-fresh-resolve", "pytest-enforced",
+            "pytest-worker-uid", "pytest-macos", "pytest-macos-queue-only",
+            "pytest-fresh-resolve", "pytest-enforced",
             "worklink-image-identity", "claude-code-extra-smoke", "frontend",
             "pytest-core", "pytest-312", "pytest-enforced-core",
             "pytest-cultivate-shadow", "pytest-cultivate-enforced",
@@ -192,6 +197,19 @@ def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -
         _assert_matrix_matches(requires_python, versions)
 
 
+def test_pull_requests_defer_other_macos_versions_to_the_merge_queue() -> None:
+    """A pull request occupies one macOS runner; test_ci_verify.py checks the reported names."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
+    macos, deferred = jobs["pytest-macos"], jobs["pytest-macos-queue-only"]
+    versions = macos["strategy"]["matrix"]["python-version"]
+    assert matrix_values(versions, "pull_request") == ["3.13"]
+    assert matrix_values(versions, "merge_group") == ["3.11", "3.12", "3.13"]
+    # The short job must not wait for a macOS runner or another job.
+    assert deferred["runs-on"].startswith("ubuntu-")
+    assert deferred["timeout-minutes"] == 5
+    assert "needs" not in deferred
+
+
 def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> None:
     """Hosted macOS is unpaid; the job runs on the project's self-hosted runner.
 
@@ -215,6 +233,11 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 4
     suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
     assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
+    # The merge queue is the only proof for Python 3.11 and 3.12 on macOS, so the suite
+    # must run for every event and its failure must fail the check.
+    assert "if" not in suite
+    assert "continue-on-error" not in suite
+    assert "continue-on-error" not in job
     # Concurrent matrix jobs on one host: each has its own evidence/basetemp root and
     # removes only that root, last, whatever the outcome.
     assert "${{ matrix.python-version }}" in env["PYTEST_EVIDENCE_DIR_NAME"]

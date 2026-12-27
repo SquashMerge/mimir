@@ -8,6 +8,24 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc45] — 2026-12-27
+
+- Keep verified Worklink PR remediation receipts from blocking checkout cleanup and PR acknowledgments in the same turn (#2480).
+
+- Run PR repair steps with configured test selectors in Worklink’s small lane, with lower CPU priority and a reported time-limit failure if the step runs too long (#2486).
+
+- `list_channels` now defaults to trusted, internal routing metadata. In a clean, verified interactive Slack admin turn, authorized local forge operations (including checkout and cleanup) and a bound `pr_submit_review` still work after the default listing. In those Slack turns, sends to public channels or another person's DM remain restricted, as do other published forge writes such as `pr_comment`, `pr_inline_review_comment`, and `repo_push`. After the default listing in a clean interactive admin turn outside Slack, sends follow ordinary admin permissions, and forge tools, including checkout, are refused. Keep listed channel IDs and people out of published reviews. Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes. Opt in with `include_names=True` to read untrusted display names and channel notes, which can block later writes in the turn (#2488).
+
+- Order PR checkout cleanup after same-batch reviews and checkout operations. Keep the checkout when a related call has an unknown outcome or a review or comment could not be confirmed, and allow the same pinned PR head to be checked out again after a successful cleanup (#2506).
+
+- Start queued Worklink PR repairs even when the PR ledger lock is busy, and report unreadable ledgers in the ready-queue scan (#2521).
+
+- Prevent Git checks of the agent home at prompt time, at startup, and before social outbox dispatch from leaving stale index locks. Log prompt status timeouts with a rate-limited warning (#2524).
+
+- Keep review-only turns eligible for Worklink repairs after `pr_spec` by attesting the result at the pinned PR commit (#2530).
+
+- Documentation overhaul for 1.0: update `README.md`, add `docs/index.md`, `docs/docker.md`, `docs/cli-reference.md`, and `docs/bridges-and-mcp.md`, rewrite deployment/ops, configuration, credentials, proposals, Web UI/auth, memory/diagnostics, authorization/security, plugins/Cultivate/Worklink, and ACP docs for accuracy and clarity, fold scheduled-instruction veto into `docs/authorization.md`, and archive historical design/cutover docs under `docs/internal/`.
+
 ## [1.0.0rc44] — 2026-12-24
 
 - Worklink now has one priority: that of the poller or scheduled tick that

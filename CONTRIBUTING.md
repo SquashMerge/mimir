@@ -135,6 +135,8 @@ with a comment explaining why; do not raise or disable the default globally.
 
 For Worklink issue builds, run only focused tests locally; PR CI (both legs, all
 checks) supplies full-suite evidence. Keep the PR draft until CI is green.
+On a pull request, the macOS suite runs on Python 3.13 only; its 3.11 and 3.12
+checks pass without running tests. The merge queue runs all three.
 Outside the factory and Worklink CI workflows, before submitting a test, run
 it alone **and** in the full suite using the [commands above](#heavy-run-rule).
 

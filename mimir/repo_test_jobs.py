@@ -6,11 +6,13 @@ in memory: recovery never resurrects a grant from disk.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any, Awaitable, Callable
 import uuid
@@ -41,13 +43,41 @@ _output_receipts: dict[Path, tuple[str, str, tuple[int, ...]]] = {}
 
 
 def _output_identity(path: Path) -> tuple[int, ...]:
-    import stat
-
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or path.resolve(strict=True) != path:
         raise ValueError("repo-test log is not a direct regular file")
     return (metadata.st_dev, metadata.st_ino, metadata.st_size,
-            metadata.st_mtime_ns, metadata.st_ctime_ns)
+             metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def _log_receipt_path(
+    path: Path, auth: Any, relative_root: Path, receipts: Mapping[Path, object], *, home: Path | None,
+) -> Path:
+    """Find an existing receipt key through a direct case alias of its file."""
+    from .read_policy import _relative_to_same_target, is_github_service
+
+    if path in receipts or not is_github_service(auth):
+        return path
+    folders = path.parent.parts[-len(relative_root.parts):]
+    if tuple(folder.casefold() for folder in folders) != relative_root.parts:
+        return path
+    try:
+        if home is None:
+            home_raw = os.environ.get("MIMIR_HOME", "").strip()
+            if not home_raw:
+                return path
+            home = Path(home_raw).resolve()
+        canonical = home / relative_root / path.name.casefold()
+        if canonical not in receipts or _relative_to_same_target(
+            path.parent, canonical.parent, lexical_route=True,
+        ) != Path("."):
+            return path
+        requested = path.lstat()
+        if stat.S_ISREG(requested.st_mode) and os.path.samestat(requested, canonical.lstat()):
+            return canonical
+    except (OSError, RuntimeError):
+        pass
+    return path
 
 
 def register_repo_test_output(path: Path, scope_id: str, lease_path: Path) -> None:
@@ -55,7 +85,7 @@ def register_repo_test_output(path: Path, scope_id: str, lease_path: Path) -> No
     _output_receipts[path] = (scope_id, str(lease_path), _output_identity(path))
 
 
-def repo_test_output_lease(path: Path, auth: Any) -> Any:
+def repo_test_output_lease(path: Path, auth: Any, *, home: Path | None = None) -> Any:
     """Resolve one unchanged publication to this turn's live scoped PR lease."""
     from .access_control import (
         _target_within_active_pr_checkout_lease, _valid_scoped_pr_grant,
@@ -63,6 +93,7 @@ def repo_test_output_lease(path: Path, auth: Any) -> Any:
     )
     from .plugins.core import selected_policy_registry
 
+    path = _log_receipt_path(path, auth, LIVE_OUTPUT_ROOT, _output_receipts, home=home)
     receipt = _output_receipts.get(path)
     if receipt is None:
         return None
@@ -92,27 +123,6 @@ def repo_test_output_lease(path: Path, auth: Any) -> Any:
                                           scope, state, tool_name="read_file")
                 and pr_checkout_lease_attestation(auth, scope, lease).ok):
             return lease
-    return None
-
-
-def service_repo_test_log_access(path: Path, auth: Any) -> bool | None:
-    """Exact log exception; backend transcripts never become remediation input."""
-    service = getattr(auth, "service_authority", None)
-    if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
-        return None
-    home = os.environ.get("MIMIR_HOME")
-    if not home:
-        return None
-    root = Path(home).resolve()
-    try:
-        candidates = (path, path.resolve(strict=False))
-    except (OSError, RuntimeError):
-        return False
-    for candidate in candidates:
-        if candidate.is_relative_to(root / "state/worklink/transcripts"):
-            return False
-    if any(candidate.is_relative_to(root / LIVE_OUTPUT_ROOT) for candidate in candidates):
-        return repo_test_output_lease(path, auth) is not None
     return None
 
 
