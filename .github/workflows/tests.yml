@@ -843,10 +843,11 @@ jobs:
 
   pytest-macos-queue-only:
     # Branch protection requires the same check names on a pull request and in the merge
-    # queue, so a pull request reports these versions here without testing them. Every
-    # merge goes through the queue, where pytest-macos runs them for real. For other
-    # events this job keeps its own name and still runs: Worklink doesn't count CI as
-    # green when a job on the commit was skipped.
+    # queue, so a pull request reports these versions here without testing them. The merge
+    # queue is where pytest-macos runs them for real: green pull request checks alone don't
+    # prove them. For other events this job keeps its own name and still runs, because a
+    # parked Worklink PR repair doesn't count CI as green when a job on the commit was
+    # skipped.
     name: ${{ github.event_name == 'pull_request' && 'pytest-macos' || 'pytest-macos-queue-only' }} (${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5

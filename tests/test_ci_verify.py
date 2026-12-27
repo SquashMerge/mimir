@@ -560,7 +560,7 @@ def test_fixed_required_names_match_workflow_check_runs(event: str) -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     names = []
     for job_id, job in workflow["jobs"].items():
-        # Worklink doesn't count CI as green when a job on the commit was skipped.
+        # A parked Worklink PR repair doesn't count CI as green when a job was skipped.
         assert job.get("if") in (None, "${{ always() }}"), "a job that can be skipped"
         matrix = job.get("strategy", {}).get("matrix", {})
         assert not {"include", "exclude"} & matrix.keys(), "extend expansion for new matrix rules"

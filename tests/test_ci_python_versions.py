@@ -233,6 +233,11 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 4
     suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
     assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
+    # The merge queue is the only proof for Python 3.11 and 3.12 on macOS, so the suite
+    # must run for every event and its failure must fail the check.
+    assert "if" not in suite
+    assert "continue-on-error" not in suite
+    assert "continue-on-error" not in job
     # Concurrent matrix jobs on one host: each has its own evidence/basetemp root and
     # removes only that root, last, whatever the outcome.
     assert "${{ matrix.python-version }}" in env["PYTEST_EVIDENCE_DIR_NAME"]
