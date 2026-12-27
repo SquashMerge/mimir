@@ -80,8 +80,14 @@ def _wait(predicate, seconds: float = 15) -> None:
 def start(tmp_path: Path):
     children = []
 
-    def launch(*args: str, script: Path = SCRIPT, **extra: str):
-        child = subprocess.Popen(["sh", str(script), *args], env=_env(tmp_path, **extra),
+    def launch(*args: str, script: Path = SCRIPT, hold_small_lease: bool = False, **extra: str):
+        if hold_small_lease:
+            argv = [sys.executable, str(SCRIPT.with_suffix(".py")), "--hold-small-lease"]
+            extra["MIMIR_HEAVY_TIER"] = "small"
+        else:
+            argv = ["sh", str(script), *args]
+        child = subprocess.Popen(argv, env=_env(tmp_path, **extra),
+                                 stdin=subprocess.PIPE if hold_small_lease else None,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         children.append(child)
         return child
@@ -1306,7 +1312,7 @@ def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, sta
     assert done.exists() and not ticket.exists()
 
 
-def _legacy_lease(path: Path, tier: str, role: str, **metadata: str | int) -> None:
+def _legacy_lease(path: Path, tier: str, role: str, **metadata: object) -> None:
     path.mkdir()
     (path / "owner").write_text(json.dumps({"tier": tier, "role": role, **metadata}))
     (path / "heartbeat").write_text("1\n")
@@ -1452,6 +1458,278 @@ def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
 
 def _tickets(queue: Path) -> list[Path]:
     return sorted(path for path in queue.glob("*") if path.name.isdigit())
+
+
+def test_focused_step_passes_an_inactive_large_with_both_main_slots_busy(tmp_path: Path, start) -> None:
+    mediums = [_hold_job(start, tmp_path, f"medium-{n}", MIMIR_HEAVY_TIER="medium") for n in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    queue = _slot(tmp_path, "queue")
+    _wait(lambda: any(queue.glob("*/owner")))
+
+    focused = start(hold_small_lease=True)
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert not large_in.exists()
+    assert all(_published_tier(_slot(tmp_path, name)) == "medium" for name in ("lease", "lease2"))
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+    for medium, _, release in mediums:
+        release.touch()
+        assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_all_focused_waiters_keep_priority_over_later_large_arrivals(tmp_path: Path, start) -> None:
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", MIMIR_HEAVY_TIER="large")
+    _wait(active_in.exists)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    focused = []
+    for count in range(1, 4):
+        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_SLOTS="1"))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == count)
+        assert len(_tickets(small_queue)) == count
+    priority_tickets = _tickets(main_queue)
+    later = []
+    for count in range(1, 3):
+        later.append(_hold_job(start, tmp_path, f"later-{count}", MIMIR_HEAVY_TIER="large"))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == len(focused) + count)
+    active_go.touch()
+    assert active.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+    for child, priority_ticket in zip(focused, priority_tickets, strict=True):
+        _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+        assert _slot_owner_pid(tmp_path, "small.lease") == child.pid
+        _wait(lambda: not priority_ticket.exists())  # Retired at admission, before this step exits.
+        assert child.poll() is None and not any(entered.exists() for _, entered, _ in later)
+        _, stderr = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert child.returncode == 0, stderr
+    for child, entered, release in later:
+        _wait(entered.exists)
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+@pytest.mark.parametrize("follower_floor", ["25", "0"])
+def test_focused_waiters_give_up_main_priority_until_memory_recovers(
+        tmp_path: Path, start, follower_floor: str) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 25)
+    active, active_in, active_go = _hold_job(start, tmp_path, "active", MIMIR_HEAVY_TIER="large")
+    _wait(active_in.exists)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    focused = []
+    for count, floor in enumerate(["25", follower_floor], 1):
+        focused.append(start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB=floor))
+        _wait(lambda: len(list(main_queue.glob("*/owner"))) == count)
+    small_tickets = _tickets(small_queue)
+    assert len(small_tickets) == 2
+
+    module._write_host_memory(snapshot, 24)
+    _wait(lambda: not _tickets(main_queue))
+    assert (small_tickets[0] / "wait_reason").read_text().strip() == "host_memory"
+    if follower_floor == "25":
+        assert (small_tickets[1] / "wait_reason").read_text().strip() == "host_memory"
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    active_go.touch()
+    assert active.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert _tickets(small_queue) == small_tickets
+    heartbeat = small_tickets[0] / "heartbeat"
+    seen = int(heartbeat.read_text())
+    _wait(lambda: int(heartbeat.read_text()) >= seen + 2)
+    assert not list(tmp_path.glob("heavy.lock.small.lease*"))
+
+    module._write_host_memory(snapshot, 25)
+    for child, ticket in zip(focused, small_tickets, strict=True):
+        _wait(lambda: not ticket.exists())
+        assert child.poll() is None
+        _, stderr = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert child.returncode == 0, stderr
+    assert not _tickets(main_queue)
+
+
+def test_focused_waiter_yields_main_priority_to_an_earlier_small_memory_gate(tmp_path: Path, start) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 20)
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    small_in = tmp_path / "small-in"
+    small = start("touch", str(small_in), script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="30")
+    _wait(lambda: any(small_queue.glob("*/wait_reason")))
+    small_ticket, = _tickets(small_queue)
+    small_pid = json.loads((small_ticket / "owner").read_text())["pid"]
+
+    # Keep the real standalone ticket in place until recovery. Otherwise the
+    # standalone helper promotes to medium as soon as the first large takes a slot.
+    os.kill(small_pid, signal.SIGSTOP)
+    try:
+        focused = start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="0")
+        _wait(lambda: len(list(small_queue.glob("*/owner"))) == 2)
+        focused_ticket = _tickets(small_queue)[1]
+        heartbeat = focused_ticket / "heartbeat"
+        _wait(lambda: heartbeat.exists() and int(heartbeat.read_text()) >= 2)
+        assert not _tickets(main_queue)
+
+        large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+        _wait(lambda: large_in.exists() or any(main_queue.glob("*/owner")))
+        medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium")
+        _wait(large_in.exists)
+        _wait(lambda: any(_published_tier(ticket) == "medium" for ticket in _tickets(main_queue)))
+        assert not medium_in.exists() and not small_in.exists()
+        assert _tickets(small_queue) == [small_ticket, focused_ticket]
+
+        module._write_host_memory(snapshot, 30)
+        # Publish recovery on behalf of the paused standalone helper.
+        (small_ticket / "wait_reason").unlink()
+        _wait(lambda: any(_published_tier(ticket) == "small" for ticket in _tickets(main_queue)))
+        later, later_in, later_go = _hold_job(start, tmp_path, "later-large", MIMIR_HEAVY_TIER="large")
+        _wait(lambda: any(_published_tier(ticket) == "large" for ticket in _tickets(main_queue)))
+    finally:
+        os.kill(small_pid, signal.SIGCONT)
+
+    _wait(lambda: not small_ticket.exists())
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid and not later_in.exists()
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert not later_in.exists()
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+    _wait(later_in.exists)
+    later_go.touch()
+    assert later.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert small.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0 and small_in.exists()
+
+
+@pytest.mark.parametrize("snapshot_state", ["legacy", "missing", "clock-skewed"])
+def test_first_small_memory_marker_releases_and_restores_focused_priority(
+        tmp_path: Path, start, snapshot_state: str) -> None:
+    module = _helper()
+    snapshot = _slot(tmp_path, "hostmem")
+    main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
+    small_queue.mkdir()
+    first, second = (small_queue / f"{number:012d}" for number in (1, 2))
+    if snapshot_state == "legacy":
+        _legacy_lease(first, "small", "ticket")  # Older helpers publish no floor.
+    else:
+        _legacy_lease(first, "small", "ticket", small_memory_min_gib=30)
+    _legacy_lease(second, "small", "ticket", small_memory_min_gib=10)
+    module._write_host_memory(snapshot, 30)
+
+    focused = start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="0")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
+    focused_priority, = _tickets(main_queue)
+    first_ticket, second_ticket, focused_ticket = _tickets(small_queue)
+    assert (first_ticket, second_ticket) == (first, second)
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large"])
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium")
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large", "medium"])
+    assert not large_in.exists() and not medium_in.exists()
+
+    if snapshot_state == "missing":
+        snapshot.unlink()
+    elif snapshot_state == "clock-skewed":
+        record = json.loads(snapshot.read_text())
+        record.update(time=time.time() + 3600, free_gib=20)
+        snapshot.write_text(json.dumps(record))
+        assert module._read_host_memory(snapshot) == (None, "stale or clock-skewed")
+    else:
+        module._write_host_memory(snapshot, 20)
+    marker = first / "wait_reason"
+    marker.write_text("host_memory\n")
+    _wait(large_in.exists)
+    assert not focused_priority.exists()
+    assert [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["medium"]
+    assert _tickets(small_queue) == [first, second, focused_ticket]
+    assert not medium_in.exists() and not _slot(tmp_path, "small.lease").exists()
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert _tickets(small_queue) == [first, second, focused_ticket]
+    assert not _tickets(main_queue)
+
+    module._write_host_memory(snapshot, 30)
+    marker.unlink()
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
+    assert _tickets(small_queue) == [first, second, focused_ticket]
+    shutil.rmtree(first)
+    shutil.rmtree(second)
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
+
+
+@pytest.mark.parametrize("floors", [(10, 30), (30, 10)])
+def test_focused_waiter_uses_highest_predecessor_memory_floor(tmp_path: Path, floors) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    for number, floor in enumerate(floors, 1):
+        _legacy_lease(queue.dir / f"{number:012d}", "small", "ticket", small_memory_min_gib=floor)
+    mine = queue.dir / "000000000003"
+    snapshot = _slot(tmp_path, "hostmem")
+
+    module._write_host_memory(snapshot, 20)
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
+    module._write_host_memory(snapshot, 30)
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale"])
+def test_predecessor_memory_floor_needs_a_current_snapshot(tmp_path: Path, fault) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    _legacy_lease(queue.dir / "000000000001", "small", "ticket", small_memory_min_gib=30)
+    mine = queue.dir / "000000000002"
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 20)
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
+
+    if fault == "missing":
+        snapshot.unlink()
+    else:
+        record = json.loads(snapshot.read_text())
+        record["time"] -= module._HOST_MEMORY_MAX_AGE + 1
+        snapshot.write_text(json.dumps(record))
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+
+
+@pytest.mark.parametrize("floor", ["30", True, 30.5, -30, None, {"gib": 30}])
+def test_malformed_predecessor_memory_floor_does_not_block(tmp_path: Path, floor) -> None:
+    module = _helper()
+    queue = module.Queue(str(_slot(tmp_path, "small")), 600)
+    queue.dir.mkdir()
+    ticket = queue.dir / "000000000001"
+    _legacy_lease(ticket, "small", "ticket", small_memory_min_gib=floor)
+    mine = queue.dir / "000000000002"
+    snapshot = _slot(tmp_path, "hostmem")
+    module._write_host_memory(snapshot, 0)
+    assert queue.focused_small_turn(mine, snapshot) == (False, False)
+    (ticket / "wait_reason").write_text("host_memory\n")
+    assert queue.focused_small_turn(mine, snapshot) == (False, True)
+
+
+def test_focused_step_recovers_a_stale_large_holder(tmp_path: Path, start) -> None:
+    slot = _slot(tmp_path, "lease3")
+    _legacy_lease(slot, "large", "slot3")  # Its former owner no longer heartbeats.
+    focused = start(hold_small_lease=True, MIMIR_HEAVY_STALE_SECONDS="0.3")
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert not slot.exists()
+    _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert focused.returncode == 0, stderr
 
 
 def test_host_memory_wait_keeps_small_fifo_position_and_heartbeat(tmp_path: Path, start) -> None:
@@ -1647,35 +1925,96 @@ def test_host_memory_snapshot_caps_even_valid_json(tmp_path: Path, size: int, ex
     assert module._read_host_memory(snapshot) == expected
 
 
-def test_host_memory_snapshot_does_not_follow_a_symlink(tmp_path: Path) -> None:
-    module = _helper()
-    target = tmp_path / "other"
-    module._write_host_memory(target, 1)
-    snapshot = _slot(tmp_path, "hostmem")
-    snapshot.symlink_to(target)
-    assert module._read_host_memory(snapshot) == (None, "unreadable")
+@pytest.mark.parametrize("content, expected", [
+    (b"host_memory", True),
+    (b"host_memory\n", True),
+    (b"host_memory\n\n", False),
+    (b"host_memory\nextra", False),
+    (b"host_memory_later", False),
+    (b" host_memory", False),
+    (b"host_memory ", False),
+    (b"host_memory\r\n", False),
+])
+def test_waiting_for_memory_requires_an_exact_marker(tmp_path: Path, content: bytes, expected: bool) -> None:
+    (tmp_path / "wait_reason").write_bytes(content)
+    assert _helper().Lease(tmp_path, 600).waiting_for_memory() is expected
 
 
-def test_host_memory_snapshot_never_waits_on_or_reads_a_fifo(tmp_path: Path, monkeypatch) -> None:
+@pytest.fixture(params=["marker", "snapshot"])
+def memory_input(tmp_path: Path, request):
     module = _helper()
+    if request.param == "marker":
+        lease = module.Lease(tmp_path, 600)
+        return tmp_path / "wait_reason", b"host_memory\n", lease.waiting_for_memory, False
     snapshot = _slot(tmp_path, "hostmem")
     record = tmp_path / "record"
     module._write_host_memory(record, 1)
-    os.mkfifo(snapshot)
-    # Leave a valid reading buffered so accepting a non-regular file is visible.
-    reader = os.open(snapshot, os.O_RDONLY | os.O_NONBLOCK)
+    return snapshot, record.read_bytes(), lambda: module._read_host_memory(snapshot), (None, "unreadable")
+
+
+def test_memory_input_does_not_follow_a_symlink(tmp_path: Path, memory_input) -> None:
+    path, content, read, rejected = memory_input
+    target = tmp_path / "other"
+    target.write_bytes(content)
+    path.symlink_to(target)
+    assert read() == rejected
+
+
+def test_memory_input_never_waits_on_or_reads_a_fifo(memory_input, monkeypatch) -> None:
+    path, content, read, rejected = memory_input
+    os.mkfifo(path)
+    # Buffer an otherwise valid input so accepting a nonregular file is visible.
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        snapshot.write_bytes(record.read_bytes())
+        path.write_bytes(content)
         real_open = os.open
 
-        def nonblocking_open(path, flags):
-            assert flags & os.O_NONBLOCK
-            return real_open(path, flags)
+        def nonblocking_open(name, flags, *, dir_fd=None):
+            if name in (path, path.name):
+                assert flags & os.O_NONBLOCK
+            return real_open(name, flags, dir_fd=dir_fd)
 
-        monkeypatch.setattr(module.os, "open", nonblocking_open)
-        assert module._read_host_memory(snapshot) == (None, "unreadable")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", nonblocking_open)
+            assert read() == rejected
     finally:
         os.close(reader)
+
+
+@pytest.mark.parametrize("failure", ["directory", "fdopen"])
+def test_rejected_memory_input_closes_all_descriptors(memory_input, monkeypatch, failure: str) -> None:
+    path, content, read, rejected = memory_input
+    if failure == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(content)
+    real_open = os.open
+    opened = []
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError(errno.EIO, "fdopen failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track_open)
+        if failure == "fdopen":
+            patch.setattr(os, "fdopen", fail_fdopen)
+        result = read()
+
+    leaked = []
+    for fd in opened:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+        else:
+            leaked.append(fd)
+    assert opened and not leaked, f"leaked descriptors: {leaked}"
+    assert result == rejected
 
 
 @pytest.mark.parametrize("replace_fails", [False, True])
@@ -2038,7 +2377,9 @@ def test_unleased_small_still_enforces_cap(tmp_path: Path) -> None:
 @pytest.mark.parametrize("args,addopts", [
     (["-n", "2"], ""), (["-nauto"], ""), (["--numprocesses=2"], ""),
     (["--dist", "load"], ""), (["--tx=popen"], ""), ([], "-n auto"),
-    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""),
+    (["-xf"], ""), (["-xd"], ""),
+    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""), (["-p=xdist.plugin"], ""),
+    ([], "-p xdist.plugin"), ([], "-pxdist.plugin"), ([], "-p=xdist.plugin"),
 ])
 def test_small_refuses_xdist_before_running(
         tmp_path: Path, args: list[str], addopts: str) -> None:
@@ -2051,7 +2392,54 @@ def test_small_refuses_xdist_before_running(
     assert not _slot(tmp_path, "small.queue").exists()
 
 
-def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("options,expected", [
+    (["-n", "6"], []),
+    (["-n6"], []),
+    (["-xn2"], ["-x"]),
+    (["-xn", "2"], ["-x"]),
+    (["-xf", "-dx", "-df", "-xfn", "2"], ["-x", "-x", "-x"]),
+    (["-xfds", "test_file.py"], ["-xs", "test_file.py"]),
+    (["--numprocesses=6"], []),
+    (["-p", "xdist.plugin"], ["-p", "xdist.plugin"]),
+    (["-pxdist.plugin"], ["-pxdist.plugin"]),
+    (["-p=xdist.plugin"], ["-p=xdist.plugin"]),
+    (["--loadscope-reorder", "--no-loadscope-reorder"], []),
+    (["-k", "--no-loadscope-reorder", "-m", "-xn2"], ["-k", "--no-loadscope-reorder", "-m", "-xn2"]),
+    (["--log-format", "-n 6"], ["--log-format", "-n 6"]),
+    (["-kn2", "-p", "other.plugin"], ["-kn2", "-p", "other.plugin"]),
+])
+def test_focused_pytest_xdist_option_normalization(options, expected) -> None:
+    module = _helper()
+    assert module.without_pytest_xdist([*options, "-q"]) == [*expected, "-q"]
+    addopts = module.serial_pytest_addopts(shlex.join(options))
+    assert shlex.split(addopts) == [*expected, "-o", "addopts="]
+
+
+def test_focused_pytest_normalization_keeps_the_end_of_options_marker() -> None:
+    module = _helper()
+    assert module.without_pytest_xdist(["-n6", "--", "-n6"]) == ["--", "-n6"]
+    assert shlex.split(module.serial_pytest_addopts("-n6 -- -n6")) == ["-o", "addopts=", "--", "-n6"]
+
+
+@pytest.mark.parametrize("prefix,index", [
+    (["python", "-m", "pytest"], 2),
+    (["python3", "-u", "-m", "pytest"], 3),
+    (["/venv/bin/python3.12", "-IB", "-u", "-m", "pytest"], 4),
+    (["python", "-c", "print(1)", "-m", "pytest"], None),
+    (["python", "-W", "ignore", "-m", "pytest"], None),
+    (["python", "-X", "dev", "-m", "pytest"], None),
+    (["python", "-Im", "pytest"], None),
+    (["python", "test_runner.py", "-m", "pytest"], None),
+])
+def test_focused_pytest_recognizes_value_free_interpreter_flags(prefix, index) -> None:
+    assert _helper().pytest_command_index([*prefix, "-n", "2"]) == index
+
+
+@pytest.mark.parametrize("requested,expected", [
+    (("32", "auto", "0"), ("4", "4", "4")),
+    (("1", "2", "3"), ("1", "2", "3")),
+])
+def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path, requested, expected) -> None:
     config = tmp_path / "pytest.ini"
     config.write_text("[pytest]\naddopts = -n auto\n")
     selection = tmp_path / "test_serial.py"
@@ -2059,14 +2447,14 @@ def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> No
         "import os\n"
         "def test_small_limits(pytestconfig):\n"
         "    assert pytestconfig.pluginmanager.is_blocked('xdist')\n"
-        "    for name in ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS'):\n"
-        "        assert os.environ[name] == '4'\n"
+        "    names = ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS')\n"
+        f"    assert tuple(os.environ[name] for name in names) == {expected!r}\n"
         "    assert os.getpriority(os.PRIO_PROCESS, 0) == min(19, "
         + str(os.getpriority(os.PRIO_PROCESS, 0) + 10) + ")\n"
     )
     result = _run(tmp_path, sys.executable, "-m", "pytest", "-c", str(config), "-q", str(selection),
-                  script=SMALL_SCRIPT, CARGO_BUILD_JOBS="32", NEXTEST_TEST_THREADS="32",
-                  UV_CONCURRENT_BUILDS="32", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+                   script=SMALL_SCRIPT, CARGO_BUILD_JOBS=requested[0], NEXTEST_TEST_THREADS=requested[1],
+                   UV_CONCURRENT_BUILDS=requested[2], PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     assert result.returncode == 0 and "1 passed" in result.stdout, result
 
 
@@ -2136,12 +2524,18 @@ def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: st
     assert result.stdout == "" and not _slot(tmp_path, "small.queue").exists()
 
 
-def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypatch) -> None:
+def test_empty_small_settings_use_defaults() -> None:
+    module = _helper()
+    assert module.small_slots({"MIMIR_HEAVY_SMALL_SLOTS": ""}) == 2
+    assert module.small_run_limit({"MIMIR_HEAVY_SMALL_MAX_S": ""}) == 900
+
+
+def test_small_relay_requires_a_configured_worklink_step(tmp_path: Path, monkeypatch) -> None:
     module = _helper()
     monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
     monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
     monkeypatch.setattr(module, "_relay_run", lambda *args: pytest.fail("relayed a small job"))
-    with pytest.raises(ValueError, match="relay does not support the small lane"):
+    with pytest.raises(ValueError, match="require a controller-configured test step"):
         module.run(["true"])
 
 
@@ -2646,6 +3040,25 @@ def _admit_main(module, tmp_path: Path, monkeypatch, tier: str, *,
         for path, fd in reversed(held.held.items()):
             module._release(path, fd)
             os.close(fd)
+
+
+def test_medium_ignores_focused_ticket_but_respects_head_large(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    focused = _seed_main_ticket(tmp_path, 1, "small")
+    with _admit_main(module, tmp_path, monkeypatch, "medium") as medium:
+        assert list(medium.held) == [_lease(tmp_path)]
+        assert not medium.backfill and _tickets(focused.parent) == [focused]
+
+    large = _seed_main_ticket(tmp_path, 2, "large")
+
+    def stop_follower():
+        assert not _lease(tmp_path).exists()
+        raise module.Interrupted(signal.SIGTERM)
+
+    with pytest.raises(module.Interrupted):
+        with _admit_main(module, tmp_path, monkeypatch, "medium", on_wait=stop_follower):
+            pytest.fail("medium overtook the first main-queue job")
+    assert _tickets(focused.parent) == [focused, large]
 
 
 def test_backfill_replays_the_class_blocked_host_snapshot(tmp_path: Path, monkeypatch) -> None:
