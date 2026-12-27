@@ -750,6 +750,130 @@ def _read_events(tmp_path: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _repo_git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_commit", [False, True], ids=["unborn", "checked-out"])
+async def test_auto_commit_excludes_pr_repair_clone(
+    home_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_commit: bool,
+) -> None:
+    source = home_repo
+    if not has_commit:
+        source = tmp_path / "empty-source"
+        _repo_git(tmp_path, "init", "-q", "-b", "main", str(source))
+
+    clone = ".mimir/cultivate/pr-publication/tmp-test/merge"
+    _repo_git(home_repo, "clone", "-q", str(source), clone)
+    (home_repo / ".gitignore").write_text("*\n!*/\n!.gitignore\n!README.md\n")
+    (home_repo / "README.md").write_text("saved turn\n")
+
+    # The home's ignore rules leave the clone itself eligible for staging.
+    assert f"{clone}/" in _repo_git(
+        home_repo, "ls-files", "--others", "--exclude-standard",
+    ).splitlines()
+
+    # Check the real index immediately after staging, before a reset could
+    # conceal a gitlink that entered the index.
+    home_commit_git = git_tracking._home_commit_git
+
+    async def check_staging(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        result = await home_commit_git(*args, **kwargs)
+        if args[0] == "add":
+            entries = _repo_git(home_repo, "ls-files", "--stage").splitlines()
+            assert not any(entry.startswith("160000 ") for entry in entries), entries
+        return result
+
+    monkeypatch.setattr(git_tracking, "_home_commit_git", check_staging)
+    try:
+        await git_tracking.commit_turn_changes(
+            turn_id="repair", trigger="test", home=home_repo,
+        )
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "saved turn"
+    entries = _repo_git(home_repo, "ls-tree", "-r", "HEAD").splitlines()
+    assert not any(entry.startswith("160000 ") for entry in entries)
+    assert ".mimir/" not in _repo_git(home_repo, "log", "-1", "--format=%B")
+    assert _read_events(tmp_path) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_staged", [False, True])
+async def test_auto_commit_keeps_tracked_controller_files(
+    home_repo: Path, tmp_path: Path, pre_staged: bool,
+) -> None:
+    tracked = home_repo / ".mimir" / "intentionally-tracked.txt"
+    tracked.parent.mkdir()
+    tracked.write_text("operator commit\n")
+    relative = str(tracked.relative_to(home_repo))
+    _repo_git(home_repo, "add", "--", relative)
+    _repo_git(home_repo, "commit", "-qm", "track controller file manually")
+    previous = _repo_git(home_repo, "rev-parse", "HEAD")
+    tracked.unlink()
+    (tracked.parent / "runtime.json").write_text("{}\n")
+    if pre_staged:
+        _repo_git(home_repo, "add", "-A", "--", ".mimir")
+
+    await git_tracking.commit_turn_changes(turn_id="controller-only", trigger="test", home=home_repo)
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == previous
+
+    (home_repo / "README.md").write_text("other change\n")
+    (home_repo / ".mimir-not-controller").write_text("also eligible\n")
+    try:
+        await git_tracking.commit_turn_changes(turn_id="mixed", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "other change"
+    assert _repo_git(home_repo, "show", "HEAD:.mimir-not-controller") == "also eligible"
+    assert _repo_git(home_repo, "show", f"HEAD:{relative}") == "operator commit"
+    assert _repo_git(home_repo, "ls-files", "--", ".mimir") == relative
+    assert not tracked.exists()
+    assert _read_events(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_auto_commit_skips_and_reports_unignored_embedded_repositories(
+    home_repo: Path, tmp_path: Path,
+) -> None:
+    unborn = "scratch/repair [old]\nworktree"
+    clone = "sandbox/clone"
+    _repo_git(home_repo, "init", "-q", unborn)
+    _repo_git(home_repo, "clone", "-q", str(home_repo), clone)
+    _repo_git(home_repo, "init", "-q", "sandbox/ignored")
+    (home_repo / ".gitignore").write_text("/sandbox/ignored/\n")
+    sibling = "scratch/repair o\nworktree"
+    (home_repo / sibling).write_text("literal match only\n")
+    (home_repo / "README.md").write_text("ordinary change\n")
+
+    try:
+        await git_tracking.commit_turn_changes(turn_id="embedded", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary change"
+    assert _repo_git(home_repo, "show", f"HEAD:{sibling}") == "literal match only"
+    entries = _repo_git(home_repo, "ls-tree", "-r", "HEAD").splitlines()
+    assert not any(entry.startswith("160000 ") for entry in entries)
+    events = _read_events(tmp_path)
+    assert [event["type"] for event in events] == ["git_embedded_repo_skipped"]
+    assert events[0]["turn_id"] == "embedded"
+    assert sorted(events[0]["paths"]) == [clone, unborn]
+
+    previous = _repo_git(home_repo, "rev-parse", "HEAD")
+    await git_tracking.commit_turn_changes(turn_id="only-embedded", trigger="test", home=home_repo)
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == previous
+    new_events = _read_events(tmp_path)[len(events):]
+    assert [event["type"] for event in new_events] == ["git_embedded_repo_skipped"]
+    assert new_events[0]["turn_id"] == "only-embedded"
+    assert sorted(new_events[0]["paths"]) == [clone, unborn]
+
+
 def _short_debounce(
     monkeypatch: pytest.MonkeyPatch, seconds: float = 0.05,
 ) -> None:
@@ -2225,14 +2349,16 @@ async def test_commit_failure_emits_event_skips_push(
     log ``git_commit_failed`` and do NOT schedule a push."""
     _short_debounce(monkeypatch, 0.05)
 
-    # Install a refusing pre-commit hook.
-    hooks_dir = home_repo / ".git" / "hooks"
-    hook = hooks_dir / "pre-commit"
-    hook.write_text("#!/bin/sh\necho 'refused' >&2\nexit 1\n")
+    from mimir import git_bootstrap
+
+    hook = home_repo / ".git" / "hooks" / "pre-commit"
+    hook.write_bytes((git_bootstrap._TEMPLATES_DIR / "pre-commit").read_bytes())
     hook.chmod(0o755)
+    _repo_git(home_repo, "init", "-q", ".mimir/cultivate/pr-publication/tmp-test/merge")
+    previous = _repo_git(home_repo, "rev-parse", "HEAD")
 
     (home_repo / "memory").mkdir()
-    (home_repo / "memory" / "secret.md").write_text("trip the hook\n")
+    (home_repo / "memory" / "secret.md").write_text("Authorization: Bearer " + "a" * 30 + "\n")
     await git_tracking.commit_turn_changes(
         turn_id="t1", trigger="user_message", home=home_repo, enabled=True,
     )
@@ -2242,6 +2368,8 @@ async def test_commit_failure_emits_event_skips_push(
     assert len(commit_failures) == 1
     assert commit_failures[0]["stage"] == "commit"
     assert commit_failures[0]["turn_id"] == "t1"
+    assert "refusing to commit content" in commit_failures[0]["error"]
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == previous
 
     # No push should have been scheduled.
     assert git_tracking._pending_push_task is None
@@ -2467,6 +2595,7 @@ async def test_debounced_push_reconciles_squash_merged_proposal_surface(
     )
     subprocess.run(["git", "push", "-q", "origin", "main"], cwd=remote_work, check=True)
 
+    _repo_git(home_repo, "init", "-q", ".mimir/cultivate/pr-publication/tmp-test/merge")
     await git_tracking._debounced_push(turn_id="t-squash", home=home_repo)
 
     assert rule.read_text() == "local tightened rule\n"

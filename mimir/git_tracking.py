@@ -850,6 +850,27 @@ async def _cleanup_resolved_proposal_branches(*, home: Path, turn_id: str) -> No
 # ─── public API: commit_turn_changes ──────────────────────────────────
 
 
+_HOME_PATHS = (".", ":(top,exclude).mimir")
+_TURN_STAGE_PATHS = (*_HOME_PATHS, ":(top,exclude)state/social-outbox")
+
+
+async def _embedded_repo_exclusions(
+    *pathspecs: str, home: Path, turn_id: str,
+) -> list[str]:
+    # Without --directory, ls-files lists individual files except for embedded
+    # repositories, which Git reports with a trailing slash even on unborn HEAD.
+    args = ("ls-files", "--others", "--exclude-standard", "-z", "--", *pathspecs)
+    returncode, stdout, stderr = await _git_bytes(
+        *args, cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+    if returncode != 0:
+        raise GitError(returncode or -1, stderr.decode("utf-8", errors="replace"), args)
+    paths = [os.fsdecode(path[:-1]) for path in stdout.split(b"\0") if path.endswith(b"/")]
+    if paths:
+        await log_event("git_embedded_repo_skipped", turn_id=turn_id, paths=paths)
+    return [f":(top,exclude,literal){path}" for path in paths]
+
+
 def _porcelain_summary(porcelain: str, max_paths: int = 5) -> str:
     """Build a compact "X file(s): a, b, c…+N" summary for the commit
     message body. Each line of porcelain output is "<XY> <path>"."""
@@ -928,7 +949,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     otherwise race the git index (#482)."""
     # 1. Fast check — anything to commit? Most turns hit this branch.
     try:
-        result = await _git("status", "--porcelain", cwd=home)
+        result = await _git("status", "--porcelain", "--", *_HOME_PATHS, cwd=home)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="status", turn_id=turn_id, exc=exc,
@@ -940,15 +961,19 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
 
     porcelain = result.stdout
 
-    # 2. Social outboxes must arrive through a reviewed forge merge, never the
-    # per-turn auto-commit. Exclude them even when already tracked; unstage any
-    # pre-staged changes without changing the worktree or approved HEAD blobs.
+    # 2. Leave controller state outside automatic staging regardless of the
+    # home's ignore rules. Social outboxes require a reviewed forge merge.
+    # Restore both paths to HEAD in the index if pre-staged, keeping any
+    # intentionally tracked files and leaving their worktree alone.
     try:
+        embedded = await _embedded_repo_exclusions(
+            *_TURN_STAGE_PATHS, home=home, turn_id=turn_id,
+        )
         await _home_commit_git(
-            "add", "-A", "--", ".", ":(top,exclude)state/social-outbox",
+            "add", "-A", "--", *_TURN_STAGE_PATHS, *embedded,
             home=home, turn_id=turn_id,
         )
-        await _git("reset", "-q", "HEAD", "--", "state/social-outbox", cwd=home)
+        await _git("reset", "-q", "HEAD", "--", "state/social-outbox", ".mimir", cwd=home)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="add", turn_id=turn_id, exc=exc,
@@ -968,7 +993,11 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     if summary:
         msg = f"{msg}\n\n{summary}"
     try:
-        await _home_commit_git("commit", "-m", msg, home=home, turn_id=turn_id)
+        # Untracked paths were already considered during staging. Don't scan
+        # them again for the commit status, including when only skipped repos remain.
+        await _home_commit_git(
+            "commit", "-m", msg, "--untracked-files=no", home=home, turn_id=turn_id,
+        )
     except GitError as exc:
         # "nothing to commit" / "no changes added" / "working tree clean" is a
         # soft no-op (everything staged got gitignored, or only embedded-repo
@@ -1421,10 +1450,14 @@ async def _reconcile_redundant_remote_changes(
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         has_cached = await _has_diff(home, "--cached")
-        has_worktree = await _has_diff(home)
+        has_worktree = await _has_diff(home, "--", *_HOME_PATHS)
         if has_cached or has_worktree:
+            embedded = await _embedded_repo_exclusions(
+                *_HOME_PATHS, home=home, turn_id=turn_id,
+            )
             await _git(
-                "add", "-A", cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
+                "add", "-A", "--", *_HOME_PATHS, *embedded,
+                cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
             )
             await _git(
                 "commit", "-m",
@@ -1432,6 +1465,7 @@ async def _reconcile_redundant_remote_changes(
                     f"Reconcile local state after {remote_ref} merge\n\n"
                     f"turn {turn_id}; branch {branch}"
                 ),
+                "--untracked-files=no",
                 cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
             )
     except (GitError, asyncio.TimeoutError, OSError):
