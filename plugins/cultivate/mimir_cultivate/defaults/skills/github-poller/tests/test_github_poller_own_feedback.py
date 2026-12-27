@@ -7038,21 +7038,30 @@ async def test_pr_remediation_review_final_attestation_withholds_results(fork_re
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_review_tracker_read_does_not_publish_git_provenance(fork_review, monkeypatch):
+async def test_pr_remediation_review_tracker_read_publishes_pinned_provenance(fork_review, monkeypatch):
     from mimir_cultivate import forge
 
     api = fork_review
     await api.fire()
     api.now += 10
     _, auth = await api.fire(api.feedback(tag=True)[0])
+    args = {"repository": REPO, "pull_request": 372}
+    refused, executed = await _review_tool(api, auth, "pr_spec", args)
+    assert refused.status == "error" and not executed, refused.content
+    assert not auth.ifc_state.has_untrusted_active_ingest()
+
     # No tracker subprocess should be needed to check the no-document result.
     monkeypatch.setattr(forge, "_issue_bound_to_pr", lambda *_: None)
     with policy_scope(api.policy):
         capture = access_control.begin_protected_result_capture()
         try:
-            assert forge.pr_spec.func(REPO, 372, runtime=Runtime(context=auth)) == {"error": "no_bound_spec"}
+            assert forge.pr_spec.func(**args, runtime=Runtime(context=auth)) == {"error": "no_bound_spec"}
         finally:
-            assert access_control.end_protected_result_capture(capture) is None
+            provenance = access_control.end_protected_result_capture(capture)
+    assert provenance is not None
+    [source] = provenance.sources
+    assert source.integrity == "trusted"
+    assert source.resource_id == f"{REPO}#pull/372@{api.head}"
 
 
 # The contained execution snapshot's boundary is group-owned by the mimir
