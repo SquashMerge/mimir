@@ -2191,7 +2191,10 @@ def test_upgrade_interrupt_before_up_restores_files(upgrade_setup, capsys, force
 
 
 @pytest.mark.parametrize("filename", ["build.sh", "manifest.json"])
-def test_upgrade_second_interrupt_during_rollback_finishes_restore(upgrade_setup, monkeypatch, filename):
+@pytest.mark.parametrize("initial_error", [KeyboardInterrupt, installer.SetupError])
+def test_upgrade_second_interrupt_during_rollback_finishes_restore(
+    upgrade_setup, monkeypatch, filename, initial_error
+):
     deploy, args, state, calls, invoke = upgrade_setup
     args.mimir_version = "1.0.1"
     args.force = True
@@ -2209,11 +2212,11 @@ def test_upgrade_second_interrupt_during_rollback_finishes_restore(upgrade_setup
 
     def fail(argv):
         if argv[-2:] == ["--rm", "init"]:
-            raise KeyboardInterrupt("interrupted during init")
+            raise initial_error("initial failure during init")
 
     monkeypatch.setattr(installer.shutil, "copy2", copy)
     state["fail"] = fail
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt, match="interrupted during restore"):
         invoke()
     assert interrupted
     assert _deployment_snapshot(deploy) == before
@@ -2296,7 +2299,8 @@ def test_setup_failed_stop_retry_reports_manual_recovery(upgrade_setup, capsys):
     assert "run docker compose start agent" in output
 
 
-def test_setup_second_interrupt_during_restart_reports_manual_recovery(upgrade_setup, capsys):
+@pytest.mark.parametrize("initial_error", [KeyboardInterrupt, installer.SetupError])
+def test_setup_second_interrupt_during_restart_reports_manual_recovery(upgrade_setup, capsys, initial_error):
     deploy, args, state, calls, invoke = upgrade_setup
     args.mimir_version = "1.0.1"
     before = _deployment_snapshot(deploy)
@@ -2304,7 +2308,7 @@ def test_setup_second_interrupt_during_restart_reports_manual_recovery(upgrade_s
 
     def fail(argv):
         if "compose.provision.yml" in argv:
-            raise KeyboardInterrupt("interrupted during provision")
+            raise initial_error("initial failure during provision")
         if argv == start:
             raise KeyboardInterrupt("interrupted during start")
 
