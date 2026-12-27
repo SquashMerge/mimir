@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import shlex
+import signal
 import tomllib
 from pathlib import Path
 import subprocess
@@ -2099,12 +2100,57 @@ def test_upgrade_late_failure_restores_files_and_allows_corrected_retry(upgrade_
     assert json.loads((deploy / "manifest.json").read_text())["mimir_version"] == "1.0.1"
 
 
-@pytest.mark.parametrize("failure", ["daemon", "container", "key", "verification"])
-def test_upgrade_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypatch, capsys, failure):
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_setup_force_build_failure_rolls_back_all_generated_files(upgrade_setup, failure):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.force = True
+    args.mimir_version = "1.0.1"
+    args.factory_epics = False  # Change compose.env as well as the image settings.
+    compose = deploy / "compose.yml"
+    compose.write_text(compose.read_text() + "\n# operator edit\n")
+    names = ("compose.yml", "compose.env", "manifest.json", "build.sh")
+    before = {name: (deploy / name).read_bytes() for name in names}
+
+    def fail(argv):
+        if argv[:2] != ["docker", "build"] or "Dockerfile.toolchain" not in argv:
+            return
+        assert all((deploy / name).read_bytes() != before[name] for name in names)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 7200)
+        raise installer._CommandFailed("build exited", "fixture build error")
+
+    state["fail"] = fail
+    expected = ("Docker build failed" if failure == "exit"
+                else r"Docker build \(agent toolchain layer\) timed out after 2 hours")
+    with pytest.raises(installer.SetupError, match=expected):
+        invoke()
+    assert {name: (deploy / name).read_bytes() for name in names} == before
+    assert sum(argv[:2] == ["docker", "build"] for argv in calls) == 2
+    assert not any(argv[-2:] == ["stop", "agent"] or argv[-3:] == ["up", "-d", "agent"] for argv in calls)
+    assert state["running"]
+
+
+def test_setup_first_build_failure_removes_new_files(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+
+    def fail(argv):
+        assert argv[:2] == ["docker", "build"]
+        assert (deploy / "compose.yml").is_file()
+        raise installer._CommandFailed("build exited", "fixture build error")
+
+    state["fail"] = fail
+    with pytest.raises(installer.SetupError, match="Docker build failed"):
+        invoke()
+    assert not deploy.exists()
+
+
+@pytest.mark.parametrize("failure", ["up-timeout", "daemon", "daemon-timeout", "container", "key", "verification"])
+def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypatch, capsys, failure):
     deploy, args, state, calls, invoke = upgrade_setup
     old_manifest = json.loads((deploy / "manifest.json").read_text())
     verified_before = len(state["verified"])
     args.mimir_version = "1.0.1"
+    args.force = failure in {"up-timeout", "daemon-timeout"}
     args.rotate_web_key = failure in {"container", "key"}
     capsys.readouterr()
     original_setup = installer._setup
@@ -2123,6 +2169,13 @@ def test_upgrade_post_replacement_failure_keeps_new_files(upgrade_setup, monkeyp
     def failing_setup(args, **kw):
         run = kw["run"]
         def fail_after_up(argv, **options):
+            if failure == "up-timeout" and argv[-3:] == ["up", "-d", "agent"]:
+                run(argv, **options)  # Docker starts the new container before the CLI times out.
+                at_failure.update(_deployment_snapshot(deploy))
+                raise subprocess.TimeoutExpired(argv, 1200)
+            if failure == "daemon-timeout" and argv[-1] == installer._OPENCODE_DAEMON_PROBE:
+                at_failure.update(_deployment_snapshot(deploy))
+                raise subprocess.TimeoutExpired(argv, 1200)
             if failure == "daemon" and argv[-1] == installer._OPENCODE_DAEMON_PROBE:
                 refuse("deliberate daemon failure")
             if failure == "container" and argv[-3:] == ["ps", "-q", "agent"] and any(
@@ -2147,7 +2200,9 @@ def test_upgrade_post_replacement_failure_keeps_new_files(upgrade_setup, monkeyp
         if failure == "key":
             guarded.setattr(installer.subprocess, "run", fail_key)
         with pytest.raises(installer.SetupError, match={
-            "daemon": "deliberate daemon failure", "container": "Cannot locate running agent",
+            "up-timeout": "Docker up timed out after 20 minutes",
+            "daemon": "deliberate daemon failure", "daemon-timeout": "OpenCode daemon verification timed out after 20 minutes",
+            "container": "Cannot locate running agent",
             "key": "Could not retrieve owner web key", "verification": "deliberate verification failure",
         }[failure]):
             invoke()
@@ -2167,6 +2222,75 @@ def test_upgrade_post_replacement_failure_keeps_new_files(upgrade_setup, monkeyp
     assert manifest["layer_tag"] != old_manifest["layer_tag"]
     assert yaml.safe_load((deploy / "compose.yml").read_text())["services"]["agent"]["image"] == manifest["layer_tag"]
     assert len(state["verified"]) == verified_before
+
+
+def test_setup_build_timeout_terminates_docker_process(tmp_path, monkeypatch):
+    processes = []
+
+    class StandInBuild(subprocess.Popen):
+        def __init__(self, argv, **kwargs):
+            assert argv[:2] == ["docker", "build"]
+            assert kwargs["start_new_session"]
+            super().__init__([sys.executable, "-c", "import signal; signal.pause()"], **kwargs)
+            processes.append(self)
+
+        def communicate(self, *, timeout):
+            assert timeout == 7200
+            raise subprocess.TimeoutExpired(["docker", "build", "private-argument"], timeout,
+                                            output=b"private-build-output", stderr=b"private-token")
+
+        def wait(self, timeout=None):
+            # Fail promptly and clean up if timeout handling stops killing the build.
+            try:
+                return super().wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+            except subprocess.TimeoutExpired:
+                self.kill()
+                super().wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+                pytest.fail("Setup left the build process running")
+
+    monkeypatch.setattr(installer.subprocess, "Popen", StandInBuild)
+    with pytest.raises(installer.SetupError) as caught:
+        installer._run_step("Docker build (Mimir root image)", installer._run, ["docker", "build", "."], cwd=tmp_path)
+    assert [process.returncode for process in processes] == [-signal.SIGKILL]
+    assert str(caught.value) == (
+        "Docker build (Mimir root image) timed out after 2 hours. "
+        "Finished image layers are cached, so retrying setup will continue from there."
+    )
+
+
+def test_setup_provision_timeout_uses_default_limit_without_output(upgrade_setup, monkeypatch):
+    deploy, args, state, calls, invoke = upgrade_setup
+
+    def expire(argv, **kwargs):
+        assert kwargs["timeout"] == 1200
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"],
+                                        output=b"private-stdout", stderr=b"private-stderr")
+
+    def fail(argv):
+        if "compose.provision.yml" in argv:
+            installer._run(argv, cwd=deploy)
+
+    state["fail"] = fail
+    monkeypatch.setattr(installer.subprocess, "run", expire)
+    with pytest.raises(installer.SetupError) as caught:
+        invoke()
+    assert str(caught.value) == (
+        "Docker provision timed out after 20 minutes. "
+        "Finished image layers are cached, so retrying setup will continue from there."
+    )
+    assert state["running"]
+
+
+def test_setup_io_error_keeps_permissions_message(setup_environment, monkeypatch, capsys):
+    _, args, *_ = setup_environment
+    args.cultivate_action = "setup"
+
+    def fail(args):
+        raise PermissionError("private-path")
+
+    monkeypatch.setattr(installer, "_license_gate", fail)
+    assert installer.dispatch(args) == 1
+    assert capsys.readouterr().err == "setup: I/O timed out or failed; check deployment permissions and retry.\n"
 
 
 @pytest.mark.parametrize("failure", ["copy", "unlink", "chmod", "rmdir"])
@@ -6650,6 +6774,7 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(installer.subprocess, "run", subprocess_run)
+    monkeypatch.setattr(installer, "_run_image_build", subprocess_run)
     verified = []
     if push_ok:
         installer.setup(args, request=request, verify=lambda *a: verified.append(a))
@@ -6764,6 +6889,7 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(installer.subprocess, "run", subprocess_run)
+    monkeypatch.setattr(installer, "_run_image_build", subprocess_run)
 
     def setup(*extra):
         installer.setup(parser.parse_args(base_argv + list(extra)), request=request, verify=lambda *a, **kw: None)

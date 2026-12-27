@@ -23,6 +23,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -251,6 +252,20 @@ class _CommandFailed(SetupError):
         super().__init__(message)
         self.output = output
         self.stdout = stdout
+
+
+class _CommandTimedOut(SetupError):
+    """A timeout diagnostic built only from the setup step and its time limit."""
+
+    def __init__(self, step: str, seconds: float) -> None:
+        if seconds >= 3600 and seconds % 3600 == 0:
+            limit = f"{seconds / 3600:g} hours"
+        elif seconds >= 60 and seconds % 60 == 0:
+            limit = f"{seconds / 60:g} minutes"
+        else:
+            limit = f"{seconds:g} seconds"
+        super().__init__(f"{step} timed out after {limit}. Finished image layers are cached, "
+                         "so retrying setup will continue from there.")
 
 
 _SECRET_ENV_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PAT\b|OTLP_HEADERS", re.IGNORECASE)
@@ -981,8 +996,10 @@ def _verify_project_tools_image(image: str, tools: ResolvedProjectTools, *, run)
             "--workdir", "/tmp", "--entrypoint", command[0], image, *command[1:]]
     succeeded = False
     try:
-        output = run(argv)
+        output = _run_step("Project tool image verification", run, argv)
         succeeded = True
+    except _CommandTimedOut:
+        raise
     except _CommandFailed as exc:
         output = exc.stdout
     except subprocess.CalledProcessError as exc:
@@ -1370,14 +1387,14 @@ def _check_in_flight(deploy: Path, run) -> None:
                "mimir", "worklink", "status"]
     json_output = True
     try:
-        status = run(command + ["--json"], cwd=deploy)
+        status = _run_step("Worklink status check", run, command + ["--json"], cwd=deploy)
     except _CommandFailed as exc:
         # Only an explicit old-parser rejection permits the legacy text path.
         # Transport/status failures and malformed JSON must never imply idle.
         if not re.search(r"(?m)(?:^|: )error: unrecognized arguments: --json\s*$", exc.output):
             raise
         json_output = False
-        status = run(command, cwd=deploy)
+        status = _run_step("Worklink status check", run, command, cwd=deploy)
     active = []
     for issue_id, classification in _parse_worklink_status(status, json_output=json_output):
         if classification in RETAINED_CLASSIFICATIONS:
@@ -1385,8 +1402,9 @@ def _check_in_flight(deploy: Path, run) -> None:
         if classification not in NON_BLOCKING_CLASSIFICATIONS:
             active.append(f"Worklink #{issue_id} ({classification})")
     try:
-        leases = json.loads(run(["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
-                                 "python", "-c", _PR_LEASE_PROBE], cwd=deploy))
+        leases = json.loads(_run_step("PR checkout lease check", run,
+                                      ["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
+                                       "python", "-c", _PR_LEASE_PROBE], cwd=deploy))
     except ValueError:
         raise SetupError("Cannot read PR checkout leases; retry after inspecting the agent.") from None
     if not isinstance(leases, list) or any(not isinstance(lease, str) for lease in leases):
@@ -1709,9 +1727,12 @@ _CODEX_LOGIN_PROBE = ("import os\nfrom pathlib import Path\n"
 
 def _require_codex_login(deploy: Path, run) -> None:
     try:
-        result = run(["docker", "compose", "run", "--rm", "--no-deps", "--user", "1001:1001",
-                      "--entrypoint", "python", "agent", "-c", _CODEX_LOGIN_PROBE], cwd=deploy)
-    except (SetupError, OSError, subprocess.TimeoutExpired):
+        result = _run_step("Codex subscription login check", run,
+                           ["docker", "compose", "run", "--rm", "--no-deps", "--user", "1001:1001",
+                            "--entrypoint", "python", "agent", "-c", _CODEX_LOGIN_PROBE], cwd=deploy)
+    except _CommandTimedOut:
+        raise
+    except (SetupError, OSError):
         result = "missing"
     if result != "ok":
         raise SetupError("Codex subscription login missing or invalid. " + _codex_login_command(deploy))
@@ -1832,9 +1853,42 @@ def _port() -> int:
     raise SetupError("No free loopback port found; pass --port after freeing a port.")
 
 
+_COMMAND_TIMEOUT = 20 * 60
+_IMAGE_BUILD_TIMEOUT = 2 * 60 * 60
+
+
+def _run_step(step: str, run, *args, **kwargs):
+    try:
+        return run(*args, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        # The original exception can include argv and captured output.
+        raise _CommandTimedOut(step, exc.timeout) from None
+
+
+def _run_image_build(
+    args: list[str], *, cwd: Path | None, env: dict[str, str] | None,
+) -> subprocess.CompletedProcess[str]:
+    # BuildKit can run through a Docker CLI plugin. Kill the whole local build
+    # group on timeout, then let Popen close the pipes and reap the Docker CLI.
+    with subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as build:
+        try:
+            stdout, stderr = build.communicate(timeout=_IMAGE_BUILD_TIMEOUT)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(build.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return subprocess.CompletedProcess(args, build.returncode, stdout, stderr)
+
+
 def _run(args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=1200, check=False)
+    if args[:2] == ["docker", "build"]:
+        result = _run_image_build(args, cwd=cwd, env=env)
+    else:
+        result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=_COMMAND_TIMEOUT, check=False)
     if result.returncode:
         # Docker/gh may reflect a secret in their error output. Never relay it.
         if _PUSH_PROBE_FAILED in result.stdout.splitlines():
@@ -1994,10 +2048,12 @@ print(json.dumps(toolchain_probe_environment(WorklinkConfig.load(Path('/home/mim
 
 
 def _verify_toolchain(deploy: Path, kind: str, version: str) -> None:
-    configured = _agent_exec(deploy, '/home/mimir/venv/bin/python', '-c', _TOOLCHAIN_ENV_PROBE)
-    check = _run(["docker", "compose", "exec", "-T", "-u", "worklink", "-w", "/tmp",
-                  "agent", "/usr/local/bin/python", "-c", _TOOLCHAIN_WORKER_PROBE,
-                  configured, kind, version], cwd=deploy)
+    configured = _run_step("Toolchain environment check", _agent_exec,
+                           deploy, '/home/mimir/venv/bin/python', '-c', _TOOLCHAIN_ENV_PROBE)
+    check = _run_step("Leaf toolchain verification", _run,
+                      ["docker", "compose", "exec", "-T", "-u", "worklink", "-w", "/tmp",
+                       "agent", "/usr/local/bin/python", "-c", _TOOLCHAIN_WORKER_PROBE,
+                       configured, kind, version], cwd=deploy)
     if check != "ok":
         tools = {"rust": {"rustc", "cargo", "cargo-fmt", "cargo-clippy", "cargo-nextest", "cc", "sccache"},
                  "node": {"node", "npm", "npx", "c++"}, "python": {"uv", "python", "cc"}}
@@ -2009,8 +2065,11 @@ def _verify_system_packages(deploy: Path, packages: list[str]) -> None:
     for package in validate_system_packages(packages):
         name = package.split("=", 1)[0]
         try:
-            status = _run(["docker", "compose", "exec", "-T", "-u", "worklink", "-w", "/tmp",
-                           "agent", "dpkg-query", "-W", "-f=${Status}", name], cwd=deploy)
+            status = _run_step("System package verification", _run,
+                               ["docker", "compose", "exec", "-T", "-u", "worklink", "-w", "/tmp",
+                                "agent", "dpkg-query", "-W", "-f=${Status}", name], cwd=deploy)
+        except _CommandTimedOut:
+            raise
         except SetupError:
             status = ""
         if status != "install ok installed":
@@ -2040,10 +2099,13 @@ print(json.dumps(result))
 
 
 def _verify_opencode_daemon(deploy: Path, *, run=None) -> None:
+    step = "OpenCode daemon verification"
     try:
-        output = (_agent_exec(deploy, "python", "-c", _OPENCODE_DAEMON_PROBE) if run is None else
-                  run(["docker", "compose", "exec", "-T", "--user", "mimir", "agent",
-                       "python", "-c", _OPENCODE_DAEMON_PROBE], cwd=deploy))
+        if run is None:
+            output = _run_step(step, _agent_exec, deploy, "python", "-c", _OPENCODE_DAEMON_PROBE)
+        else:
+            output = _run_step(step, run, ["docker", "compose", "exec", "-T", "--user", "mimir", "agent",
+                                           "python", "-c", _OPENCODE_DAEMON_PROBE], cwd=deploy)
         state = json.loads(output)
     except (ValueError, TypeError):
         state = {}
@@ -2099,19 +2161,20 @@ def _verify(deploy: Path, port: int, slug: str, owner_key: str, kind: str, versi
         time.sleep(2)
     else:
         raise SetupError("/health did not become ready; inspect docker compose logs.")
-    rows = json.loads(_agent_exec(deploy, "mimir", "plugins", "list", "--json"))
+    rows = json.loads(_run_step("Cultivate plugin verification", _agent_exec,
+                               deploy, "mimir", "plugins", "list", "--json"))
     if not any(row.get("name") == "cultivate" and row.get("enabled") is True for row in rows):
         raise SetupError("mimir plugins list did not show cultivate enabled; check process MIMIR_PLUGINS.")
     # Check current binding, not historical logs (a resolved alert may remain
     # in the log forever after an operator fixes the checkout).
-    binding = _agent_exec(deploy, "python", "-c",
-                    "import json; from mimir_cultivate.repository import repo_binding_startup_alerts; "
-                    "print(json.dumps(repo_binding_startup_alerts()))")
+    binding = _run_step("Repository binding verification", _agent_exec, deploy, "python", "-c",
+                        "import json; from mimir_cultivate.repository import repo_binding_startup_alerts; "
+                        "print(json.dumps(repo_binding_startup_alerts()))")
     if json.loads(binding):
         raise SetupError("Repository binding attention required; check checkout origin and repositories.yaml.")
     # The executor answers from its own image/service environment, never from a
     # root included in a controller request. Also detects a stale executor image.
-    root_check = _agent_exec(deploy, "python", "-c",
+    root_check = _run_step("Worklink executor verification", _agent_exec, deploy, "python", "-c",
         "import asyncio\n"
         "from mimir_cultivate.worklink.worker_client import (verify_executor_identity, "
         "CheckoutRootMismatchError, StaleWorkerExecutorError)\n"
@@ -2128,7 +2191,7 @@ def _verify(deploy: Path, port: int, slug: str, owner_key: str, kind: str, versi
     }
     if root_check != "ok":
         raise SetupError(root_errors.get(root_check, "Worklink executor verification returned an unexpected result; inspect the executor service."))
-    identity_check = _agent_exec(deploy, "python", "-c",
+    identity_check = _run_step("Worklink base identity verification", _agent_exec, deploy, "python", "-c",
         "import os, subprocess\n"
         "repo = os.environ.get('WORKLINK_REPO', '')\n"
         "expected = (os.environ.get('GH_USER_NAME', '').strip(), os.environ.get('GH_USER_EMAIL', '').strip())\n"
@@ -2327,7 +2390,7 @@ def dispatch(args: argparse.Namespace) -> int:
         return 2
     try:
         setup(args)
-    except (SetupError, ReleaseError, OSError, subprocess.TimeoutExpired) as exc:
+    except (SetupError, ReleaseError, OSError) as exc:
         # Never interpolate arbitrary third-party exception text: it may contain secrets.
         message = str(exc) if isinstance(exc, (SetupError, ReleaseError)) else "I/O timed out or failed; check deployment permissions and retry."
         print(f"setup: {message}", file=sys.stderr)
@@ -2654,7 +2717,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                      force=bool(getattr(args, "force", False)),
                      new_files=PROJECT_TOOLS_CONTEXT_FILES | assets.keys())
     # Query the old running container before publishing the new Compose image.
-    was_running = bool(run(["docker", "compose", "ps", "-q", "agent"], cwd=deploy)) if old_image else False
+    was_running = False
+    if old_image:
+        was_running = bool(_run_step("Existing agent status check", run,
+                                     ["docker", "compose", "ps", "-q", "agent"], cwd=deploy))
     if was_running and not getattr(args, "force", False):
         _check_in_flight(deploy, run)
     if old_image and previous["mimir_version"] != mimir_version:
@@ -2760,13 +2826,12 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                          "OpenCode builders; pass --mimir-version with a release that can.")
 
     rollback_stack = stack.enter_context(ExitStack())
-    if old_image and not getattr(args, "force", False):
-        paths = [deploy / name for name in (*writes, *retired_assets)]
-        if not getattr(args, "no_start", False):
-            paths.append(key_path)
-        paths.extend(wheel_dir / wheel.filename for wheel in (release.agent, release.cultivate))
-        directories = [deploy, wheel_dir] + ([deploy / "codex"] if codex else [])
-        rollback_stack.enter_context(_deployment_update(deploy, paths, directories))
+    paths = [deploy / name for name in (*writes, *retired_assets)]
+    if not getattr(args, "no_start", False):
+        paths.append(key_path)
+    paths.extend(wheel_dir / wheel.filename for wheel in (release.agent, release.cultivate))
+    directories = [deploy, wheel_dir] + ([deploy / "codex"] if codex else [])
+    rollback_stack.enter_context(_deployment_update(deploy, paths, directories))
     deploy.mkdir(parents=True, exist_ok=True)
     deploy.chmod(0o700)
     if codex:
@@ -2787,7 +2852,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     no_start = bool(getattr(args, "no_start", False))
     def docker_step(step: str, argv: list[str], *, image: str | None = None) -> str:
         try:
-            return run(argv, cwd=deploy)
+            label = f"Docker {step} ({image})" if image is not None else f"Docker {step}"
+            return _run_step(label, run, argv, cwd=deploy)
+        except _CommandTimedOut:
+            raise
         except SetupError as exc:
             if str(exc) in {_PUSH_PROBE_HELP, _PUSH_PROBE_UNREACHABLE_HELP, _WORKLINK_EDITED_HELP} or str(exc).startswith("Modified Cultivate skill cultivate:"):
                 raise
@@ -2809,6 +2877,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                 image="Mimir root image")
     docker_step("build", ["docker", "build", "--platform", docker_platform, "-t", layer_tag, "-f", "Dockerfile.toolchain", "."],
                 image="agent toolchain layer")
+    if not old_image:
+        # Keep the first deployment's files for login and provisioning retries
+        # once both images exist.
+        rollback_stack.close()
     _verify_project_tools_image(layer_tag, project_tools, run=lambda argv: run(argv, cwd=deploy))
     docker_step("init", ["docker", "compose", "run", "--rm", "init"])
     if codex and not no_start:
@@ -2837,7 +2909,12 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     if not no_start:
         # s6 starts the agent and daemon independently; setup and daemon-backed
         # workloads seed/reconcile the agent's login before checking readiness.
-        docker_step("up", ["docker", "compose", "up", "-d", "agent"])
+        try:
+            docker_step("up", ["docker", "compose", "up", "-d", "agent"])
+        except _CommandTimedOut:
+            # Docker may have started the new container before the CLI timed out.
+            rollback_stack.close()
+            raise
         # New code has provisioned the volume and replaced the old container.
         # Restoring only host files now would describe the wrong running image.
         rollback_stack.close()
@@ -2865,12 +2942,14 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     if key_path.is_symlink() or (key_path.exists() and not key_path.is_file()):
         raise SetupError("Owner web key path must be a regular file; move it aside and retry.")
     if not key_path.exists() or args.rotate_web_key:
-        container = run(["docker", "compose", "ps", "-q", "agent"], cwd=deploy)
+        container = _run_step("Running agent status check for owner web key retrieval", run,
+                              ["docker", "compose", "ps", "-q", "agent"], cwd=deploy)
         if not re.fullmatch(r"[a-f0-9]{12,64}", container):
             raise SetupError("Cannot locate running agent for web-key retrieval.")
         with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as out:
-            proc = subprocess.run(["docker", "exec", "-u", "1001", container, "cat", "/home/mimir/agent/owner-web-key"],
-                                  stdout=out, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            proc = _run_step("Owner web key retrieval", subprocess.run,
+                             ["docker", "exec", "-u", "1001", container, "cat", "/home/mimir/agent/owner-web-key"],
+                             stdout=out, stderr=subprocess.DEVNULL, timeout=30, check=False)
         key_path.chmod(0o600)
         if proc.returncode:
             raise SetupError("Could not retrieve owner web key; check container home volume.")
