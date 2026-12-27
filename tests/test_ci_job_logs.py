@@ -115,7 +115,7 @@ def test_ci_job_log_linked_directory_refused(tmp_path, component):
 @pytest.mark.parametrize("case", [
     "valid", "other_pr", "other_repo", "other_head", "modified", "replaced",
     "symlink", "unpublished", "expired", "lease_head", "grant", "lease",
-    "attestation", "protocol", "missing_state", "missing_lease",
+    "attestation", "protocol", "missing_state", "missing_lease", "case_distinct",
 ])
 def test_ci_job_log_read_boundaries(tmp_path, monkeypatch, case):
     from mimir.plugins import core
@@ -124,7 +124,10 @@ def test_ci_job_log_read_boundaries(tmp_path, monkeypatch, case):
     bound = scope()
     lease = SimpleNamespace(path=tmp_path / "checkout", head_sha=bound.observed_head_sha)
     state = SimpleNamespace(action_scope=bound, checkout_lease=lease)
-    auth = SimpleNamespace(repo_pr_scope_registry=SimpleNamespace(review_states=(state,)))
+    auth = SimpleNamespace(
+        is_service=True, service_authority=SimpleNamespace(authority_profile="github"),
+        repo_pr_scope_registry=SimpleNamespace(review_states=(state,)),
+    )
     protocol = SimpleNamespace(action_type=lambda value: value)
     monkeypatch.setattr(core, "selected_policy_registry", lambda: SimpleNamespace(scoped_actions={"cultivate": protocol}))
     monkeypatch.setattr(ac, "_target_within_active_pr_checkout_lease", lambda *a: case != "lease")
@@ -162,6 +165,13 @@ def test_ci_job_log_read_boundaries(tmp_path, monkeypatch, case):
         state.action_scope = None
     elif case == "missing_lease":
         state.checkout_lease = None
+    elif case == "case_distinct":
+        assert logs.ci_job_log_lease(path, auth) is lease
+        distinct = path.with_name(path.name.upper())
+        if distinct.exists():
+            pytest.skip("test requires case-distinct filenames")
+        distinct.write_bytes(path.read_bytes())
+        path = distinct
     result = logs.ci_job_log_lease(path, auth)
     assert result is lease if case == "valid" else result is None
     if case == "other_head":

@@ -25,6 +25,7 @@ import sys
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Protocol, Sequence
 
+from mimir.heavy_run.heavy_run import PYTEST_OPTIONS_WITH_VALUE, pytest_command_index, without_pytest_xdist
 from mimir.output_capture import OutputSink, open_output_pair
 from mimir.otel_credentials import filter_otlp_env, is_sensitive_otlp_env
 from ..contained_execution import (
@@ -97,6 +98,26 @@ class PRRemediationReview:
         _pr_text(self.excerpt, 4096, required=False)
         if type(self.truncated) is not bool:
             raise ValueError("invalid review truncation flag")
+
+
+@dataclass(frozen=True)
+class PRRemediationFeedback:
+    """Provider evidence for settlement, separate from bounded builder excerpts."""
+
+    source_type: str
+    provider_id: int
+    version: str
+    changes_requested_at: str | None = None
+    has_text: bool | None = None  # Older orders did not distinguish empty and omitted bodies.
+
+    def __post_init__(self) -> None:
+        _pr_text(self.source_type, 64)
+        _pr_id(self.provider_id)
+        _pr_digest(self.version)
+        if self.changes_requested_at is not None:
+            _pr_oid(self.changes_requested_at)
+        if self.has_text is not None and type(self.has_text) is not bool:
+            raise ValueError("invalid feedback body flag")
 
 
 @dataclass(frozen=True)
@@ -273,6 +294,7 @@ class PRRemediationOrder:
     # update-branch pinned to the head. ``merge``: a conflicting PR; the builder
     # merges base_oid. None: no base update (review or CI remediation).
     base_update: Literal["update_branch", "merge"] | None = None
+    feedback: tuple[PRRemediationFeedback, ...] = field(default=(), repr=False)
     kind: Literal["pr_remediation"] = field(default="pr_remediation", init=False)
 
     def __post_init__(self) -> None:
@@ -294,6 +316,8 @@ class PRRemediationOrder:
         reviews = _pr_items(self.reviews, 8, PRRemediationReview)
         if len({(item.source_type, item.provider_id) for item in reviews}) != len(reviews):
             raise ValueError("duplicate PR review source")
+        # The provider reads at most three pages of review rows and three of comments.
+        feedback = _pr_items(self.feedback, 600, PRRemediationFeedback)
         ci = _pr_items(self.ci, 4, PRRemediationCI)
         if (any((item.repo_slug, item.head_oid) != (self.repo_slug, self.head_oid) for item in ci)
                 or len({(item.run_id, item.job_id) for item in ci}) != len(ci)):
@@ -317,6 +341,7 @@ class PRRemediationOrder:
         ):
             raise ValueError("invalid PR remediation base update")
         object.__setattr__(self, "reviews", reviews)
+        object.__setattr__(self, "feedback", feedback)
         object.__setattr__(self, "ci", ci)
         object.__setattr__(self, "suite_ids", suite_ids)
 
@@ -430,32 +455,19 @@ def _pr_focused_test_argv(argv: list[str]) -> list[str]:
     # Unlike default_paths, positional pytest targets written into the command
     # would still run alongside the new selectors. Replace that selection, and
     # keep focused runs serial even on repos with xdist in pytest's ini addopts.
-    pytest = {"pytest", "py.test"}
-    if runner in pytest:
-        index = 0
-    elif runner == "uv" and argv[1:2] == ["run"]:
-        index = next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
-    elif re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner) and argv[1:3] == ["-m", "pytest"]:
-        index = 2
-    else:
-        return argv
+    index = pytest_command_index(argv)
     if index is None:
         return argv
     focused = argv[:index + 1]
     # Preserve common whitespace-separated option values. Other value-taking
     # options use the --option=value spelling so they cannot be mistaken for paths.
-    options_with_value = {"-c", "-k", "-m", "-o", "-p", "--override-ini", "--rootdir", "--tb",
-                          "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
-                          "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture"}
-    options = iter(argv[index + 1:])
+    options = iter(without_pytest_xdist(argv[index + 1:]))
     for arg in options:
         if arg == "--":
             break
-        if arg in {"-n", "--numprocesses", "--dist"}:
-            next(options, None)
-        elif arg.startswith("-") and not arg.startswith(("-n", "--numprocesses=", "--dist=")):
+        if arg.startswith("-"):
             focused.append(arg)
-            if arg in options_with_value:
+            if arg in PYTEST_OPTIONS_WITH_VALUE:
                 value = next(options, None)
                 if value is None:
                     raise ValueError(f"configured PR pytest option {arg} requires a value")
@@ -479,6 +491,7 @@ def _pr_worker_test_commands(
         for leg, directives in zip(suite.legs, suite.directives, strict=True):
             validate_configured_job_environment(directives.environment, ordinary)
             routing = suite.selector_routing if not leg.is_setup else None
+            tier = "small" if routing is not None and ordinary.get("MIMIR_HEAVY_LOCK_FILE") else leg.tier
             resolved, *args = leg.command
             for spelling in _pr_runner_spellings(directives.runner, resolved, root=root, worker_path=ordinary["PATH"]):
                 argv = [spelling, *args]
@@ -489,19 +502,19 @@ def _pr_worker_test_commands(
                     continue
                 # JobService and its listener use a 64 KiB JSON line, including
                 # the fixed-width token and the checkout cwd.
-                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": leg.tier, "argv": argv}
+                request = {"auth": "0" * 64, "op": "start", "cwd": str(root), "tier": tier, "argv": argv}
                 if len(json.dumps(request)) <= 65536:
                     break
             else:
                 raise ValueError(
                     f"configured PR suite {suite.name!r} is outside the ordinary leaf shell allowlist or job limits"
                 )
-            step: dict[str, object] = {"name": leg.name, "tier": leg.tier, "setup": leg.is_setup}
+            step: dict[str, object] = {"name": leg.name, "tier": tier, "setup": leg.is_setup}
             if directives.environment or routing is not None:
                 # Keep env and argv together in the controller-to-worker request.
                 # The prompt only needs a reference; the job CLI cannot supply env.
                 step_id = str(len(configured) + 1)
-                job: ConfiguredJobStep = {"argv": argv, "tier": leg.tier, "environment": dict(directives.environment)}
+                job: ConfiguredJobStep = {"argv": argv, "tier": tier, "environment": dict(directives.environment)}
                 if routing is not None:
                     job["selector_routing"] = routing
                     step["selectors"] = {
@@ -566,6 +579,7 @@ class PreparedPRRemediation:
     spec: WorkSpec
     suites: tuple[PRRemediationSuite, ...]
     projection: PREvidenceProjection | None = field(default=None, repr=False)
+    omitted_excerpts: tuple[tuple[str, int], ...] = ()
 
 
 def prepare_pr_remediation_leaf(
@@ -654,6 +668,10 @@ def prepare_pr_remediation_leaf(
     wire_limit = _pr_admission_wire_limit()
     records = [*evidence["reviews"], *ci]
     excerpts = [record["excerpt"] for record in records]
+    review_excerpts = {(item.source_type, item.provider_id) for item in order.reviews if item.excerpt.strip()}
+    feedback_with_text = review_excerpts | {
+        (item.source_type, item.provider_id) for item in order.feedback if item.has_text is True
+    }
     paths = order.ci_limit.requested_edit_paths if order.ci_limit else ()
     for edit_limit, manifest in _pr_edit_limit_forms(paths):
         for excerpt_limit in (4096, 2048, 1024, 512, 256, 128, 0):
@@ -663,6 +681,15 @@ def prepare_pr_remediation_leaf(
                     record["excerpt_truncated"] = True
                 else:
                     record.pop("excerpt_truncated", None)
+            included_excerpts = {
+                (record["source_type"], record["provider_id"])
+                for record in evidence["reviews"] if record["excerpt"].strip()
+            }
+            omitted_texts = len(feedback_with_text - included_excerpts)
+            if omitted_texts:
+                evidence["omitted_review_texts"] = omitted_texts
+            else:
+                evidence.pop("omitted_review_texts", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
                 order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
                 base_tip=base_tip, focused=focused,
@@ -683,6 +710,7 @@ def prepare_pr_remediation_leaf(
     projection = _project_pr_remediation_evidence(checkout, files)
     return PreparedPRRemediation(
         work_order, replace(spec, pr_remediation_projection=projection), suites, projection,
+        omitted_excerpts=tuple(sorted(review_excerpts - included_excerpts)),
     )
 
 
@@ -813,16 +841,19 @@ def _pr_admission_wire_limit() -> int:
 
 
 def _pr_admission_size(spec: WorkSpec, *, reserve_lease: bool = False) -> int:
-    from .lease_wait import AUTH_ENV, SOCKET_ENV
+    from .lease_wait import AUTH_ENV, SOCKET_ENV, with_small_lease_auth
     from .worker_client import EXECUTOR_PROTOCOL_IDENTITY
 
-    checkout, request = spec.pr_remediation_checkout, spec.session_request
-    assert checkout is not None and request is not None
+    checkout = spec.pr_remediation_checkout
+    assert checkout is not None
     if reserve_lease:
         # Use the Unix path limit, the relay's hex credential width and its
         # maximum deadline extension. _launch checks the real values again.
         spec = with_worker_environment(spec, {SOCKET_ENV: "/" + "x" * 106, AUTH_ENV: "0" * 64})
+        spec = with_small_lease_auth(spec, "0" * 64)
         spec = replace(spec, timeout_s=spec.timeout_s + 14400)
+    request = spec.session_request
+    assert request is not None
     # This is the existing WorkerClient session_create envelope. The generation
     # validated by daemon health is a fixed-width UUID. Size its JSON escaping,
     # not just the prompt; the transport regression checks the real serializer.

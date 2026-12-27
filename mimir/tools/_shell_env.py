@@ -231,7 +231,7 @@ def refuse_protected_shell_operands(command: str, cwd: Path | None, tool: str) -
     screen. The child environment scrub and non-dumpable Linux mimir CLI
     processes are the controls preventing recovery of their ambient credentials.
     """
-    from ..read_policy import _has_protected_read_name
+    from ..read_policy import _has_protected_read_name, _resolve_for_protected_name_check
     from .refusals import ToolPolicyRefusal
 
     try:
@@ -270,7 +270,7 @@ def refuse_protected_shell_operands(command: str, cwd: Path | None, tool: str) -
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
             candidate = base / candidate
-        resolved = candidate.resolve()
+        resolved = _resolve_for_protected_name_check(candidate)
         if (
             (candidate.parts[:2] == ("/", "proc")
              and candidate.name in {"environ", "cmdline", "mem"})

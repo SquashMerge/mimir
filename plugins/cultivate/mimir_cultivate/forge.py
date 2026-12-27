@@ -31,8 +31,10 @@ if TYPE_CHECKING:
 
     from .policy import RepoReviewState
     from .worklink.compute import (
-        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationOrder, PRRemediationReview,
+        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationFeedback, PRRemediationOrder,
+        PRRemediationReview,
     )
+    from .worklink.pr_ownership import RepairReceiptProofs
 
 
 class ForgeError(RuntimeError):
@@ -2568,6 +2570,13 @@ def remediation_feedback_version(raw: dict) -> str:
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
+def _remediation_settlement_version(kind: str, raw: dict) -> str:
+    if kind == "pr_review_comment":
+        # GitHub can relocate an inline comment without editing its text.
+        raw = {**raw, "commit_id": None, "line": None}
+    return remediation_feedback_version(raw)
+
+
 def remediation_check_version(rows: list[dict]) -> str:
     failures = sorted({
         (row["id"], row["conclusion"], row.get("completed_at") or "", row.get("details_url") or "")
@@ -4883,9 +4892,9 @@ def _observed_dispatch_review(
 
 def _remediation_reviews(
     binding: GithubPRReviewBinding, sources: list[tuple[str, dict]], token: str,
-) -> tuple[PRRemediationReview, ...]:
+) -> tuple[tuple[PRRemediationReview, ...], tuple[PRRemediationFeedback, ...]]:
     from mimir.pollers import _github_author_is_trusted
-    from .worklink.compute import PRRemediationReview
+    from .worklink.compute import PRRemediationFeedback, PRRemediationReview
 
     review_ids = {raw["id"] for kind, raw in sources if kind == "pr_review"}
     if review_ids:
@@ -4897,14 +4906,26 @@ def _remediation_reviews(
                     and _github_author_is_trusted(binding.head.repo, actor, token) is True):
                 sources.append(("pr_review_comment", raw))
     excerpts = []
+    feedback = []
     for kind, raw in sources:
         body = raw.get("body")
-        if isinstance(body, str) and body.strip():
+        has_text = None
+        if isinstance(body, str):
+            has_text = bool(body.strip())
+        elif "body" in raw and body is None:
+            has_text = False
+        if has_text and len(excerpts) < 8:
             text, truncated = _bounded_remediation_excerpt(body)
-            excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
-        if len(excerpts) == 8:
-            break
-    return tuple(excerpts)
+            if text.strip():
+                excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
+        # Keep blocking-review evidence even when there is no excerpt.
+        change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        feedback.append(PRRemediationFeedback(
+            kind, raw["id"], _remediation_settlement_version(kind, raw),
+            changes_requested_at=raw.get("commit_id") if change_request else None,
+            has_text=has_text,
+        ))
+    return tuple(excerpts), tuple(feedback)
 
 
 _ACTIONS_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
@@ -5032,13 +5053,27 @@ def remediation_ci_job(
     return min(matches) if matches else None
 
 
+def _pr_remediation_receipt_proofs(home: Path, order: PRRemediationOrder, token: str) -> RepairReceiptProofs:
+    from .worklink.pr_ownership import prove_repair_receipts, read_pr_ledger
+
+    if not order.feedback:
+        return frozenset()
+    snapshot = read_pr_ledger(home)
+    if order.order_id in snapshot["deliveries"]:
+        return frozenset()
+    return prove_repair_receipts(
+        snapshot, order.repo_slug, order.pr_number, order.head_oid, (asdict(order),),
+        is_ancestor=lambda older, newer: _remediation_base_descends(order.repo_slug, older, newer, token),
+    )
+
+
 def prepare_pr_remediation_delivery(
     context: AuthContext, state: RepoReviewState, *, requested_changes: str | None,
     code_change: bool, actionable: bool, reason: str | None,
     revalidate_ci: Callable[[PRRemediationCILimit, RemediationCIEvidence], None],
     revalidate_unrelated_ci: Callable[[RemediationCIEvidence], None],
-) -> tuple[PRRemediationOrder | None, str]:
-    """Prepare the disposition with the base OID from the closing forge observation."""
+) -> tuple[PRRemediationOrder | None, str, RepairReceiptProofs]:
+    """Prepare the disposition, closing base OID, and proof of earlier repairs."""
     from .repository import RepositoryInventory
     from .worklink.compute import (
         PR_BASE_UPDATES, PRRemediationHandoff, PRRemediationOrder, resolve_pr_remediation_suites,
@@ -5072,13 +5107,13 @@ def prepare_pr_remediation_delivery(
                 context, state, client, reason=reason, before_close=lambda: revalidate_unrelated_ci(current_ci()),
             )
         _require_started_remediation_offer(binding)
-        return None, base_oid
+        return None, base_oid, frozenset()
     if not requested_changes:
         raise ForgeError("PR remediation requires current change feedback and verified ownership")
     limit = _remediation_proof(
         state.ci_remediation_limit, "no verified relevant CI failure and edit scope on the reviewed head",
     ) if ci_only else None
-    reviews = _remediation_reviews(binding, sources, token)
+    reviews, feedback = _remediation_reviews(binding, sources, token)
     ci = ()
     if limit is not None:
         ci = current_ci().jobs
@@ -5101,7 +5136,7 @@ def prepare_pr_remediation_delivery(
         # A CI edit limit binds the base it was derived at. The live tip descends
         # from that base, and Worklink merges the tip before it builds (#2414).
         f"refs/heads/{scope.base_ref}", limit.base_oid if limit else base_oid, basis, requested_changes,
-        reviews=reviews, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
+        reviews=reviews, feedback=feedback, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
         suite_ids=suites, ci_limit=limit,
         handoff=PRRemediationHandoff(
             "assignment" if proof.kind == "assigned" else "tag", proof.provider_event_id, proof.version_digest,
@@ -5128,8 +5163,11 @@ def prepare_pr_remediation_delivery(
     )
     if limit is None and latest_base_oid != base_oid:
         order = replace(order, base_oid=latest_base_oid)
+    # Do this after the required forge reads. An unavailable comparison must
+    # leave the order eligible without blocking those checks.
+    proven_receipts = _pr_remediation_receipt_proofs(Path(binding.home), order, token)
     _require_started_remediation_offer(binding)
-    return order, latest_base_oid
+    return order, latest_base_oid, proven_receipts
 
 
 def _require_started_remediation_offer(binding: GithubPRReviewBinding) -> None:
@@ -6290,42 +6328,42 @@ def pr_spec(
 ) -> dict[str, Any]:
     """Read the armed Chainlink spec of record bound by Worklink evidence to this PR."""
     scope = _scope(runtime, repository, pull_request)
-    if scope.pinned_review:
-        # The tracker document is not an object from the reviewed Git tree.
-        _trusted_pr_head(runtime, scope, _client(scope), "pr_spec")
-    else:
-        _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
 
-    home = os.environ.get("MIMIR_HOME", "").strip()
-    issue_id = _issue_bound_to_pr(Path(home), scope.canonical_repo, scope.pr_number) if home else None
-    if issue_id is None:
-        return {"error": "no_bound_spec"}
-    try:
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                [os.environ.get("CHAINLINK_BIN") or "chainlink", "issue", "show", str(issue_id), "--json"],
-                cwd=home, stdout=output, stderr=subprocess.DEVNULL, timeout=5, check=False,
-            )
-            if result.returncode != 0 or output.tell() > 131_072:
+    def read_spec() -> dict[str, Any]:
+        home = os.environ.get("MIMIR_HOME", "").strip()
+        issue_id = _issue_bound_to_pr(Path(home), scope.canonical_repo, scope.pr_number) if home else None
+        if issue_id is None:
+            return {"error": "no_bound_spec"}
+        try:
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run(
+                    [os.environ.get("CHAINLINK_BIN") or "chainlink", "issue", "show", str(issue_id), "--json"],
+                    cwd=home, stdout=output, stderr=subprocess.DEVNULL, timeout=5, check=False,
+                )
+                if result.returncode != 0 or output.tell() > 131_072:
+                    return {"error": "spec_read_failed"}
+                output.seek(0)
+                payload = json.load(output)
+            if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != issue_id:
                 return {"error": "spec_read_failed"}
-            output.seek(0)
-            payload = json.load(output)
-        if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != issue_id:
+            labels = payload.get("labels")
+            if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+                return {"error": "spec_read_failed"}
+            if not any(label.startswith("worklink:") for label in labels):
+                return {"error": "spec_not_armed"}
+            if not all(isinstance(payload.get(key), str) for key in ("title", "status", "description")):
+                return {"error": "spec_read_failed"}
+            spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
+            spec["description"] = strip_external_record(payload["description"])
+            return spec
+        except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
             return {"error": "spec_read_failed"}
-        labels = payload.get("labels")
-        if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
-            return {"error": "spec_read_failed"}
-        if not any(label.startswith("worklink:") for label in labels):
-            return {"error": "spec_not_armed"}
-        if not all(isinstance(payload.get(key), str) for key in ("title", "status", "description")):
-            return {"error": "spec_read_failed"}
-        spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
-        spec["description"] = strip_external_record(payload["description"])
-        if scope.pinned_review:
-            _confirm_pr_head(scope, _client(scope), "pr_spec", scope.observed_head_sha, context=runtime.context)
-        return spec
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        return {"error": "spec_read_failed"}
+
+    if scope.pinned_review:
+        # Attest the pinned PR around the tracker read, including fixed diagnostics.
+        return _read_pr_content(runtime, scope, _client(scope), "pr_spec", read_spec)
+    _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
+    return read_spec()
 
 
 @tool

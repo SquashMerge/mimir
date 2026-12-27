@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("mimir_cultivate")
 
 from mimir.heavy_run import helper_path
-from mimir_cultivate.worklink.lease_wait import LeaseRelay, BuilderLeaseCompute
+from mimir_cultivate.worklink.lease_wait import SMALL_LEASE_CLEANUP_S, LeaseRelay, BuilderLeaseCompute
 from mimir_cultivate.worklink.compute import ComputeResult, WorkSpec, LaunchHandle
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord, ShutdownAbortRecord, LEASE_WAIT_PREFIX, SHUTDOWN_ABORT_PREFIX
 from mimir_cultivate.worklink.dispatch_failures import (
@@ -354,7 +354,8 @@ async def test_daemon_ceiling_snapshots_queue_before_cleanup(lease_environment, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forgery", [
     "wrong_auth", "reported_wait", "reported_acquired", "bad_tier", "garbage_tier",
-    "bad_class", "class_not_string",
+    "bad_class", "class_not_string", "ordinary_auth_for_small", "small_auth_for_main",
+    "small_duration", "small_state",
 ])
 async def test_forged_builder_wait_reports_grant_no_extension(lease_environment, forgery, monkeypatch):
     # An invalid tier can also be refused by the installed helper itself. Zero
@@ -367,6 +368,14 @@ async def test_forged_builder_wait_reports_grant_no_extension(lease_environment,
         request = {"auth": relay.token, "tier": "large"}
         if forgery == "wrong_auth":
             request["auth"] = "another-run"
+        elif forgery == "ordinary_auth_for_small":
+            request["tier"] = "small"
+        elif forgery == "small_auth_for_main":
+            request["auth"] = relay.small_token
+        elif forgery == "small_duration":
+            request = {"auth": relay.small_token, "tier": "small", "duration": 14400}
+        elif forgery == "small_state":
+            request = {"auth": relay.small_token, "tier": "small", "state": "acquired"}
         elif forgery == "bad_tier":
             request["tier"] = "unknown"
         elif forgery == "garbage_tier":
@@ -387,6 +396,56 @@ async def test_forged_builder_wait_reports_grant_no_extension(lease_environment,
         spawn.assert_not_called()
         writer.close()
         await writer.wait_closed()
+    finally:
+        await relay.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_expires_small_lease_with_client_still_connected(lease_environment):
+    relay = LeaseRelay({**lease_environment, "MIMIR_HEAVY_LOCK_TIMEOUT": "30",
+                        "MIMIR_HEAVY_SMALL_MAX_S": "0.25", "MIMIR_HEAVY_SMALL_SLOTS": "1"})
+    slot = Path(lease_environment["MIMIR_HEAVY_LOCK_FILE"] + ".small.lease")
+    await relay.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(relay.path)
+        try:
+            writer.write(json.dumps({"auth": relay.small_token, "tier": "small"}).encode() + b"\n")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readline(), 5) == b"acquired 0.25\n"
+            assert slot.exists()
+            # The client sends nothing and never initiates a disconnect.
+            assert await asyncio.wait_for(reader.readline(), SMALL_LEASE_CLEANUP_S + 3) == b""
+            assert not slot.exists()
+            large = await holder(lease_environment)
+            large.stdin.close()
+            assert await large.wait() == 0
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [
+    "MIMIR_HEAVY_SMALL_SLOTS", "MIMIR_HEAVY_SMALL_MIN_FREE_GIB", "MIMIR_HEAVY_SMALL_MAX_S",
+])
+async def test_relay_logs_only_safe_small_setting_validation(lease_environment, setting, caplog):
+    bogus_value = "should-not-be-in-logs"
+    relay = LeaseRelay({**lease_environment, setting: bogus_value})
+    await relay.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(relay.path)
+        try:
+            writer.write(json.dumps({"auth": relay.small_token, "tier": "small"}).encode() + b"\n")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readline(), 5) == b""
+            assert f"Worklink small lease refused: {setting} must be" in caplog.text
+            assert bogus_value not in caplog.text and relay.small_token not in caplog.text
+            assert relay.credit_s == 0
+        finally:
+            writer.close()
+            await writer.wait_closed()
     finally:
         await relay.close()
 
@@ -519,9 +578,10 @@ async def test_relay_start_failure_removes_its_private_directory(monkeypatch, le
 
 
 @pytest.mark.asyncio
-async def test_relay_ignores_out_of_order_helper_events(tmp_path, monkeypatch, lease_environment):
+async def test_relay_ignores_out_of_order_helper_events(tmp_path, monkeypatch, lease_environment, caplog):
     script = tmp_path / "broken-helper.py"
-    script.write_text("print('acquired', flush=True)\n")
+    script.write_text("import sys\nprint('private-helper-output', file=sys.stderr)\n"
+                      "print('acquired', flush=True)\n")
     monkeypatch.setattr("mimir_cultivate.worklink.lease_wait.helper_path", lambda: script)
     relay = LeaseRelay(lease_environment)
     await relay.start()
@@ -531,6 +591,8 @@ async def test_relay_ignores_out_of_order_helper_events(tmp_path, monkeypatch, l
         await writer.drain()
         assert await asyncio.wait_for(reader.readline(), 2) == b""
         assert relay.credit_s == 0
+        assert "large lease helper failed to report queued (exit status " in caplog.text
+        assert "private-helper-output" not in caplog.text
         writer.close()
         await writer.wait_closed()
     finally:
