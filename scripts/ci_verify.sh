@@ -210,7 +210,7 @@ while True:
             for name, check in newest.items() if check["status"] == "completed"
         }
     except (ValueError, KeyError, TypeError):
-        unavailable("invalid check-runs response")
+        unavailable("invalid workflow-runs or check-runs response")
 
     seen_required = seen_required or bool(newest)
     failures = [name for name, result in completed.items() if result in ("failure", "timed_out")]
