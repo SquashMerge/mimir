@@ -1579,8 +1579,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if max_count is not None and match_count >= max_count:
                     truncated = truncated or f"matched more than {max_count} lines"
                     break
-                encoding = "utf-8-sig" if number == 1 else "utf-8"
-                text = raw.decode(encoding, errors="replace").removesuffix("\n")
+                # Ripgrep has already stripped the file's initial BOM.
+                text = raw.decode("utf-8", errors="replace").removesuffix("\n")
                 _check_traversal_deadline(deadline)
                 results[p, expected] = file_matches
                 file_matches.append((number, text))
@@ -1761,8 +1761,12 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             except (FileNotFoundError, NotADirectoryError, ValueError):
                 # Disappeared entries and policy refusals are not read errors.
                 continue
-            except (OSError, RuntimeError):
-                mark_unreadable()
+            except RuntimeError:
+                # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
+                continue
+            except OSError as exc:
+                if exc.errno != errno.ELOOP:
+                    mark_unreadable()
                 continue
             if include_glob and not fp.match(include_glob):
                 continue
@@ -1898,10 +1902,14 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         except _TraversalDeadlineExceeded as exc:
             if isinstance(exc, _TraversalWorkersBusy):
                 log.warning("Grep truncated: file workers are busy")
-                state.incomplete_notice = state.incomplete_notice or _GREP_BUSY_NOTICE
+                stop_notice = _GREP_BUSY_NOTICE
             else:
                 _log_truncation("Grep", f"ran longer than {self._grep_timeout_seconds:g}s")
-                state.incomplete_notice = state.incomplete_notice or _GREP_TIMEOUT_NOTICE
+                stop_notice = _GREP_TIMEOUT_NOTICE
+            # A stop takes precedence over read/context failures. Keep its advice
+            # if another root is skipped because the same Python deadline expired.
+            if state.incomplete_notice not in (_GREP_BUSY_NOTICE, _GREP_TIMEOUT_NOTICE):
+                state.incomplete_notice = stop_notice
             # Take only the prefix whose file checks and sources finished.
             result = GrepResult(matches=verified_matches(), truncated=True)
             context_provenance = None
