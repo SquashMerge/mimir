@@ -1363,26 +1363,29 @@ async def list_channels(platform: Optional[str] = None, include_names: bool = Fa
     channel no send works. Web access is refused. Send or fetch before listing
     if possible.
 
-    After the default listing, clean, verified interactive Slack admins can
-    still use authorized local forge operations (including checkout and cleanup)
-    and a bound ``pr_submit_review``. Other published forge writes (e.g.
+    In a clean, verified interactive Slack admin turn, authorized local forge
+    operations (including checkout and cleanup) and a bound ``pr_submit_review``
+    still work after the default listing. Other published forge writes (e.g.
     ``pr_comment``, ``pr_inline_review_comment``, ``repo_push``) are refused.
-    Outside Slack, clean interactive admins keep ordinary send and web access;
-    forge writes and tools that need a checkout are refused, but plain reads
-    like ``pr_list`` still work. Keep listed channel IDs and people out of all
-    public destinations.
+
+    After the default listing in a clean interactive admin turn outside Slack,
+    ordinary send and web permissions still apply. Forge writes and new checkouts
+    are refused. ``pr_list`` still works; single-PR reads such as ``pr_diff`` and
+    ``pr_metadata`` require an existing checkout. Keep listed channel IDs and
+    people out of all public destinations.
 
     Args:
         platform: Filter by bridge (e.g. ``"slack"`` or ``"discord"``).
-        include_names: Add display names and channel notes. This user-editable text
-            makes the result untrusted and can block later writes. Default: false.
+        include_names: Default false. Set true to add display names and channel
+            notes. This untrusted text can block later writes and sends to other
+            conversations.
 
     Both views filter unrecognized IDs and prefixes. Returns JSON with:
       - ``channels``: validated channel_id and kind (null for unknown kinds by default).
       - ``dms``: canonical person, platform and channel_id, captured on each
         person's first message on a bridge.
       - ``live_prefixes``: connected bridges' prefixes (e.g. ``dm-slack-``).
-        ``send_message`` raises UnknownChannelError for an unserved prefix.
+        ``send_message`` fails for an unserved prefix.
 
     For an allowed DM, use ``dms[].channel_id`` (e.g. ``dm-slack-D…``), never the user ID.
     """

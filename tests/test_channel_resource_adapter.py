@@ -689,9 +689,8 @@ async def test_slack_sends_after_default_channel_listing(channel_listing, origin
         other_targets += ("dm-slack-D123",)  # The admin's own DM.
 
     assert _listing_authorization(auth, "send_message").allowed  # Implicit reply.
-    if channel_type == "channel":
-        for target in other_targets:
-            assert _listing_authorization(auth, "send_message", target).allowed, target
+    for target in other_targets:
+        assert _listing_authorization(auth, "send_message", target).allowed, target
 
     await channel_listing(auth)
 
@@ -702,6 +701,24 @@ async def test_slack_sends_after_default_channel_listing(channel_listing, origin
     for target in other_targets:
         send = _listing_authorization(auth, "send_message", target)
         assert (send.allowed, send.reason) == (False, "ifc_label_blocked:same_channel"), target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "bridge", "sensitivity"), [
+    pytest.param("discord-123", "discord", "public", id="discord"),
+    pytest.param("web-alice", "web", "private", id="web"),
+    pytest.param("acp:stdio", "acp-stdio", "private", id="acp"),
+])
+async def test_non_slack_sends_after_default_channel_listing(channel_listing, origin, bridge, sensitivity):
+    auth = _listing_admin(origin, bridge, sensitivity=sensitivity)
+
+    before = _listing_authorization(auth, "send_message", "discord-456")
+    assert before.allowed, before
+
+    await channel_listing(auth)
+
+    after = _listing_authorization(auth, "send_message", "discord-456")
+    assert after.allowed, after
 
 
 @pytest.mark.asyncio
@@ -754,13 +771,11 @@ async def test_non_slack_forge_tools_after_default_channel_listing(channel_listi
 
     await channel_listing(auth)
 
-    for tool in ("repo_checkout", "repo_test", "pr_comment"):
+    for tool in ("repo_checkout", "repo_test", "pr_comment", "pr_submit_review", "repo_push"):
         decision = _listing_authorization(auth, tool, **pr)
         assert (decision.allowed, decision.reason) == (False, "ifc_label_blocked:forge"), decision
     read = _listing_authorization(auth, "pr_list", **repo)
     assert read.allowed, read
-    send = _listing_authorization(auth, "send_message", "discord-456")
-    assert send.allowed, send
 
 
 class TestShadowMode:
