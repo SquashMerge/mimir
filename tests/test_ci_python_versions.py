@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -14,6 +12,8 @@ import tomllib
 from packaging.specifiers import SpecifierSet
 import pytest
 import yaml
+
+from tests.test_ci_verify import matrix_values
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,16 +30,6 @@ def _assert_matrix_matches(requires_python: str, versions: list[str]) -> None:
     assert len(versions) == len(set(versions)), "Duplicate Python matrix entries"
 
 
-def _macos_versions(job: dict, event: str) -> list[str]:
-    """The versions the macOS job runs for an event, read from its matrix expression."""
-    match = re.fullmatch(
-        r"\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(\[.+?\])' \|\| '(\[.+?\])'\) \}\}",
-        job["strategy"]["matrix"]["python-version"],
-    )
-    assert match, "Only pull requests may run fewer macOS versions"
-    return json.loads(match[1 if event == "pull_request" else 2])
-
-
 @pytest.mark.parametrize("job_name", JOBS)
 def test_ci_python_versions_match_package(job_name: str) -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
@@ -49,7 +39,7 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
     assert requires_python == ">=3.11", "#1757 extends CI; do not narrow package support"
     versions = job["strategy"]["matrix"]["python-version"]
     if job_name == "pytest-macos":
-        versions = _macos_versions(job, "merge_group")
+        versions = matrix_values(versions, "merge_group")
     else:
         versions = [
             version for name in ("pytest", "pytest-core")
@@ -211,12 +201,13 @@ def test_pull_requests_defer_other_macos_versions_to_the_merge_queue() -> None:
     """A pull request reports every required macOS check but occupies one macOS runner."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
     macos, deferred = jobs["pytest-macos"], jobs["pytest-macos-queue-only"]
-    tested = _macos_versions(macos, "pull_request")
+    versions = macos["strategy"]["matrix"]["python-version"]
+    tested = matrix_values(versions, "pull_request")
     assert tested == ["3.13"]
     # Together they report exactly the names that the merge queue proves, each once.
     # An unreported required name would keep every pull request out of the queue.
     reported = tested + deferred["strategy"]["matrix"]["python-version"]
-    assert sorted(reported) == sorted(_macos_versions(macos, "merge_group"))
+    assert sorted(reported) == sorted(matrix_values(versions, "merge_group"))
     assert "name" not in macos
     assert deferred["name"] == "pytest-macos (${{ matrix.python-version }})"
     # Outside a pull request this job must not report success for an untested version.

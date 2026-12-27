@@ -534,7 +534,19 @@ def test_invalid_deadline_is_unavailable(ci: FakeCI, value: str) -> None:
     ci.assert_cleanup()
 
 
-def test_fixed_required_names_match_workflow_check_runs() -> None:
+def matrix_values(values: list | str, event: str) -> list:
+    """The matrix entries for an event. Only pull requests may run a shorter list."""
+    if isinstance(values, list):
+        return values
+    match = re.fullmatch(
+        r"\$\{\{ fromJSON\(github[.]event_name == 'pull_request' && '(.+?)' \|\| '(.+?)'\) \}\}", values,
+    )
+    assert match, "extend expansion for new matrix expressions"
+    return json.loads(match[1 if event == "pull_request" else 2])
+
+
+@pytest.mark.parametrize("event", ["pull_request", "merge_group", "push", "workflow_dispatch"])
+def test_fixed_required_names_match_workflow_check_runs(event: str) -> None:
     source = SCRIPT.read_text().split("<<'PY_VERIFY'\n", 1)[1].split("\nPY_VERIFY", 1)[0]
     assignment = next(
         node for node in ast.parse(source).body
@@ -547,9 +559,11 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     names = []
     for job_id, job in workflow["jobs"].items():
+        if job.get("if") == "${{ github.event_name == 'pull_request' }}" and event != "pull_request":
+            continue
         matrix = job.get("strategy", {}).get("matrix", {})
         assert not {"include", "exclude"} & matrix.keys(), "extend expansion for new matrix rules"
-        for values in itertools.product(*matrix.values()):
+        for values in itertools.product(*(matrix_values(values, event) for values in matrix.values())):
             if "name" in job:
                 name = job["name"]
                 for key, value in zip(matrix, values):
