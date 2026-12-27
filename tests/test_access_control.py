@@ -16465,6 +16465,178 @@ def test_service_shell_operandless_ls_keeps_explicit_operand_compatibility(
     ]
 
 
+@pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
+@pytest.mark.parametrize("explicit_cwd", [True, False], ids=["tool-cwd", "process-cwd"])
+@pytest.mark.parametrize(
+    ("command", "directory", "refusal", "stdin_only"),
+    [
+        ("grep -r needle", "state", "recursive read preflight withheld {cwd}/ci-job-logs", False),
+        ("grep --recursive needle", "state", "recursive read preflight withheld {cwd}/ci-job-logs", False),
+        ("rg --no-config needle", "state", "recursive read preflight withheld {cwd}/ci-job-logs", False),
+        (
+            "rg --no-config --files", "state",
+            "recursive read preflight withheld {cwd}/ci-job-logs", False,
+        ),
+        (
+            "grep -r needle", "memory/channels/other",
+            "the filesystem operand {cwd!r} is outside the read roots or withheld", False,
+        ),
+        (
+            "ls", "state/ci-job-logs",
+            "the filesystem operand {cwd!r} is outside the read roots or withheld", False,
+        ),
+        ("grep -r needle", "state/public", None, False),
+        ("grep --recursive needle", "state/public", None, False),
+        ("rg --no-config needle", "state/public", None, False),
+        ("rg --no-config --files", "state/public", None, False),
+        ("rg --no-config -- --files", "state/public", None, False),
+        ("ls", "state", None, False),
+        ("ls", "state/public", None, False),
+        ("wc", "memory/channels/other", None, True),
+        ("grep needle", "memory/channels/other", None, True),
+        ("grep -- -r", "memory/channels/other", None, True),
+        ("jq -r .", "memory/channels/other", None, True),
+    ],
+)
+def test_service_shell_read_checks_default_operands_through_live_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    maintenance_pinned_executables: dict[str, Path],
+    turn_kind: str,
+    explicit_cwd: bool,
+    command: str,
+    directory: str,
+    refusal: str | None,
+    stdin_only: bool,
+) -> None:
+    from langchain_core.messages import ToolMessage
+
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+
+    home = tmp_path.resolve() / "home"
+    cwd = home / directory
+    cwd.mkdir(parents=True)
+    (cwd / "notes.txt").write_text("needle\n", encoding="utf-8")
+    reserved = home / "state" / "ci-job-logs"
+    reserved.mkdir(parents=True, exist_ok=True)
+    (reserved / "diagnostic.log").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr("mimir.tools.budget_gate._emit_event_sync", lambda *_args, **_kw: None)
+    if not explicit_cwd:
+        monkeypatch.chdir(cwd)
+
+    if turn_kind == "heartbeat":
+        service = access_control.builtin_trigger_service_principal("heartbeat", home)
+    elif turn_kind == "scheduled":
+        service = access_control.build_scheduled_tick_service_principal("scheduled", home)
+        if directory == "memory/channels/other":
+            # Job-bound scheduled ticks have a broader channel-memory grant.
+            refusal = None
+    elif turn_kind == "upgrade":
+        service = get_service_principal("upgrade")
+    else:
+        service = build_trigger_service_principal(
+            canonical="scheduler:custom", trigger="scheduled_tick", profile="custom",
+            tier=CapabilityTier.CODE_EXECUTION,
+            capabilities=("shell_exec", "bash_jobs_list", "bash_job_output"),
+            creation_path="test",
+        )
+    assert service is not None
+    channel_id = f"scheduler:{turn_kind}" if service.trigger == "scheduled_tick" else "upgrade"
+    event = AgentEvent(
+        trigger=service.trigger, channel_id=channel_id,
+        service_principal=service.canonical, service_authority=service,
+    )
+    seen_args = []
+
+    def handler(request):
+        seen_args.append(request.tool_call["args"])
+        return ToolMessage(content="ran", tool_call_id=request.tool_call["id"])
+
+    commands = [command] if stdin_only else [command, f"{command} ."]
+    cwd_arg = {"cwd": str(cwd)} if explicit_cwd else {}
+    gate = BudgetGateMiddleware()
+    results = []
+    for index, text in enumerate(commands):
+        # Each spelling starts with fresh IFC state; an admitted shell result
+        # can affect authorization of subsequent tool calls in the same turn.
+        labels = InformationFlowLabels(
+            labels=frozenset({"private"}), source_channels=frozenset({channel_id}),
+        )
+        auth = create_auth_context(event, enforce=True, ifc_labels=labels)
+        ctx = _turn(f"turn-shell-read-{index}", "saga-shell-read", auth)
+        ctx.trigger = service.trigger
+        ctx.ifc_labels = labels
+        token = set_current_turn(ctx)
+        try:
+            results.append(gate.wrap_tool_call(
+                _tool_request(auth, args={"command": text, **cwd_arg}),
+                handler,
+            ))
+        finally:
+            reset_current_turn(token)
+
+    if refusal is not None:
+        assert [result.status for result in results] == ["error", "error"]
+        assert results[0].content == results[1].content
+        assert refusal.format(cwd=str(cwd)) in str(results[0].content)
+        assert "binding_rule=read_operand_policy" in str(results[0].content)
+        assert seen_args == []
+    else:
+        assert [result.content for result in results] == ["ran"] * len(commands)
+        for text, args in zip(commands, seen_args, strict=True):
+            executable, *arguments = shlex.split(text)
+            assert args["command"] == text
+            assert args["mimir_direct_argv"] == [
+                str(maintenance_pinned_executables[executable]), *arguments,
+            ]
+            assert args.get("cwd") == (str(cwd) if explicit_cwd else None)
+
+
+def test_service_shell_read_default_operand_requires_authoritative_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = get_service_principal("scheduled_tick")
+    assert service is not None
+
+    def cwd_unavailable(cls):
+        raise FileNotFoundError("working directory was removed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "cwd", classmethod(cwd_unavailable))
+        refusal = access_control._service_shell_read_operand_refusal(service, ["ls"])
+
+    assert refusal == "a relative filesystem operand has no authoritative execution cwd"
+
+
+@pytest.mark.parametrize("directory", ["ci-job-logs", "repo-test-logs", "worklink/transcripts"])
+def test_github_service_shell_read_refuses_default_operands_in_reserved_logs(
+    directory: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path.resolve() / "home"
+    cwd = home / "state" / directory
+    cwd.mkdir(parents=True)
+    (cwd / "diagnostic.log").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION,
+        capabilities=("shell_exec", "bash_jobs_list", "bash_job_output"),
+        creation_path="test",
+    )
+    auth = _trusted_service_auth(service, channel_id="poller:github-activity")
+
+    for command in ("grep -r needle", "grep -r needle ."):
+        # The production repo_review profile rejects grep before inspecting paths.
+        assert not ToolRegistry().authorize_tool(
+            "shell_exec", auth, enforce=True, target_channel=command,
+            arguments={"command": command, "cwd": str(cwd)},
+        ).allowed
+        assert access_control._service_shell_read_operand_refusal(
+            service, shlex.split(command), auth_context=auth, read_cwd=cwd,
+        ) == f"the filesystem operand {str(cwd)!r} is outside the read roots or withheld"
+
+
 @pytest.mark.parametrize(
     ("authority_profile", "command"),
     [
