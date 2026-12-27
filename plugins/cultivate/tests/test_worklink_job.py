@@ -817,6 +817,95 @@ async def test_worklink_job_recovery_retries_once_and_names_safe_cause(monkeypat
     assert "private-auth-material" not in str(error.value)
 
 
+@pytest.mark.parametrize("op", ["wait", "start"])
+async def test_worklink_job_connection_reset_before_listener_reads_request(monkeypatch, op):
+    suffix = os.urandom(8).hex()
+    reference = {"auth": "own", "socket": f"@reset-listener-{suffix}", "host_socket": f"@reset-host-{suffix}"}
+    loop = asyncio.get_running_loop()
+    open_connection = asyncio.open_unix_connection
+    readers = []
+
+    async def connect(*args, **kwargs):
+        reader, writer = await open_connection(*args, **kwargs)
+        readers.append(reader)
+        return reader, writer
+
+    attempt = AsyncMock(side_effect=connect)
+    monkeypatch.setattr(asyncio, "open_unix_connection", attempt)
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(jobs.address(reference["socket"]))
+        listener.listen()
+        listener.setblocking(False)
+
+        async def close_without_reading():
+            peer, _ = await loop.sock_accept(listener)
+            with peer:
+                # Closing a Linux Unix socket with an unread request causes a
+                # reset. Wait for readable data so this cannot be a clean EOF.
+                readable = asyncio.Event()
+                loop.add_reader(peer.fileno(), readable.set)
+                try:
+                    await readable.wait()
+                finally:
+                    loop.remove_reader(peer.fileno())
+
+        peer = asyncio.create_task(close_without_reading())
+        try:
+            async with asyncio.timeout(5):
+                if op == "wait":
+                    with pytest.raises(jobs.JobWaitConnectionLost, match="retry worklink-job wait"):
+                        await jobs.rpc(reference, op, id="owned", timeout=60)
+                else:
+                    with pytest.raises(jobs.JobServiceUnavailable, match=(
+                        r"(ConnectionResetError|BrokenPipeError).*admission uncertain, not replayed"
+                    )) as error:
+                        await jobs.rpc(reference, op, argv=["git", "status"])
+                    assert not isinstance(error.value, jobs.JobWaitConnectionLost)
+                await peer
+            assert attempt.await_count == 1
+            reader, = readers
+            assert isinstance(reader.exception(), (ConnectionResetError, BrokenPipeError))
+        finally:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
+
+
+async def test_worklink_job_wait_connection_lost_after_listener_recovery():
+    suffix = os.urandom(8).hex()
+    reference = {"auth": "own", "socket": f"@retry-listener-{suffix}", "host_socket": f"@retry-host-{suffix}"}
+    requests = []
+
+    async def disconnect(reader, writer):
+        try:
+            requests.append(json.loads(await reader.readline()))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with AsyncExitStack() as servers:
+        async def recover(reader, writer):
+            try:
+                requests.append(json.loads(await reader.readline()))
+                # The first connect is refused; only recovery starts the listener.
+                await servers.enter_async_context(await asyncio.start_unix_server(
+                    disconnect, jobs.address(reference["socket"])))
+                writer.write(b'{"recovered": true}\n')
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        await servers.enter_async_context(await asyncio.start_unix_server(
+            recover, jobs.address(reference["host_socket"])))
+        with pytest.raises(jobs.JobWaitConnectionLost, match="retry worklink-job wait"):
+            await asyncio.wait_for(jobs.rpc(reference, "wait", id="owned", timeout=60), 5)
+    assert requests == [
+        {"auth": "own", "op": "recover"},
+        {"auth": "own", "op": "wait", "id": "owned", "timeout": 60},
+    ]
+
+
 async def test_worklink_job_downstream_connection_failure_names_service(service, tmp_path):
     _, reference, _ = await service(environment={
         "WORKLINK_LEASE_SOCKET": "\0missing-relay-" + os.urandom(8).hex(), "WORKLINK_LEASE_AUTH": "private"})
@@ -1680,12 +1769,14 @@ def cli_shell_wait(monkeypatch):
     monkeypatch.setenv(jobs.AUTH_ENV, "owner")
     monkeypatch.setenv(jobs.SHELL_TIMEOUT_ENV, "625000")
     monkeypatch.setenv(jobs.SHELL_DEADLINE_ENV, str(clock.ms + 625_000))
-    rpc = AsyncMock(return_value={"state": "queued", "queue_notice": "controller credit"})
+    rpc = AsyncMock()
     monkeypatch.setattr(jobs, "rpc", rpc)
 
-    def wait(identifier, *args):
+    def wait(identifier, *args, state="queued"):
+        rpc.return_value = {"state": state, "queue_notice": "controller credit"}
         monkeypatch.setattr(sys, "argv", ["worklink-job", "wait", identifier, *args])
         assert jobs.main() == 0
+        assert rpc.await_args.args[1] == "wait"
         assert rpc.await_args.kwargs["id"] == identifier
         return rpc.await_args.kwargs["timeout"]
 
@@ -1713,6 +1804,15 @@ def test_job_wait_with_only_shell_reserve_left_reports_current_state(cli_shell_w
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "queued" and result["queue_notice"] == "controller credit"
     assert "fresh shell call" in result["wait_notice"]
+
+
+def test_job_wait_without_shell_budget_reports_done_without_notice(cli_shell_wait, capsys):
+    clock, wait = cli_shell_wait
+    clock.ms += 625_000
+    assert wait("finished", state="done") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "done"
+    assert "wait_notice" not in result
 
 
 @pytest.mark.parametrize("value, expected_limit, expected_remaining, expected_wait", [
@@ -2038,6 +2138,68 @@ async def test_worklink_job_long_wait_wakes_for_start_refusal_and_exit_status(
             waiting.cancel()
             await asyncio.gather(waiting, return_exceptions=True)
         await relay.close()
+
+
+async def test_lease_relay_close_retires_connected_worker(lease_env, monkeypatch):
+    relay = LeaseRelay({**lease_env, "MIMIR_HEAVY_LOCK_TIMEOUT": "60"})
+    await relay.start()
+    writer = None
+    try:
+        async with asyncio.timeout(8):
+            reader, writer = await asyncio.open_unix_connection(relay.path)
+            writer.write(json.dumps({"auth": relay.token, "tier": "medium"}).encode() + b"\n")
+            await writer.drain()
+            assert await reader.readline() == b"acquired\n"
+        handler, = relay.tasks
+        assert not handler.done()
+        wait_closed = relay.server.wait_closed
+
+        async def check_wait_closed():
+            # Enforce the ordering on 3.11 too, where wait_closed can return
+            # early despite an open worker connection.
+            assert not relay.server.is_serving()
+            assert handler.done(), "relay still has a live handler in wait_closed"
+            await wait_closed()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(relay.server, "wait_closed", check_wait_closed)
+            await asyncio.wait_for(relay.close(), 5)
+        assert not relay.tasks
+        assert await asyncio.wait_for(reader.read(), 5) == b""
+    finally:
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+        await asyncio.wait_for(relay.close(), 8)
+
+
+async def test_lease_relay_close_rejects_late_accept(monkeypatch):
+    relay = LeaseRelay({})
+    await relay.start()
+    reader = asyncio.StreamReader()
+    reader.feed_data(json.dumps({"auth": relay.token, "tier": "medium"}).encode() + b"\n")
+    writer = Mock(wait_closed=AsyncMock())
+    hold = AsyncMock()
+    monkeypatch.setattr(relay, "_hold", hold)
+    wait_closed = relay.server.wait_closed
+
+    async def finish_server_shutdown():
+        assert not relay.server.is_serving()
+        # Run a callback already scheduled by the server after close() has
+        # cancelled and gathered its snapshot of handlers.
+        await asyncio.create_task(relay._accept(reader, writer))
+        await wait_closed()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(relay.server, "wait_closed", finish_server_shutdown)
+            await asyncio.wait_for(relay.close(), 5)
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+        hold.assert_not_awaited()
+        assert not relay.tasks
+    finally:
+        await asyncio.wait_for(relay.close(), 8)
 
 
 @pytest.mark.parametrize("waited,capped,extension", [(80, False, 80), (130, True, 120)])

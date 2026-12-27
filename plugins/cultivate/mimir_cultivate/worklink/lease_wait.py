@@ -132,6 +132,7 @@ class LeaseRelay:
         self.started = time.monotonic()
         self.total = 0.0
         self.queued_since: float | None = None
+        self.closing = False
         self.tasks: set[asyncio.Task] = set()
         self.lock = asyncio.Lock()
 
@@ -149,9 +150,9 @@ class LeaseRelay:
             os.chmod(self.path, 0o666)
         except BaseException:
             if hasattr(self, "server"):
-                self.server.close()
-                await self.server.wait_closed()
-            self.directory.cleanup()
+                await self.close()
+            else:
+                self.directory.cleanup()
             raise
 
     @property
@@ -173,6 +174,8 @@ class LeaseRelay:
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
+            if self.closing:
+                return  # The server accepted this connection before shutdown stopped it.
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
             if not isinstance(request, dict) or not isinstance(request.get("auth"), str):
                 return
@@ -311,11 +314,14 @@ class LeaseRelay:
             self.queued_since = None
 
     async def close(self) -> None:
+        self.closing = True
         self.server.close()
-        await self.server.wait_closed()
-        for task in list(self.tasks):
+        pending = tuple(self.tasks)
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*pending, return_exceptions=True)
+        # On Python 3.12+, this also waits for open client connections.
+        await self.server.wait_closed()
         self.directory.cleanup()
 
     def timeout_at(self, now: float, *, ceiling: bool = False) -> BuilderTimeout:
