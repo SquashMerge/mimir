@@ -391,6 +391,97 @@ def test_service_reserved_logs_are_withheld_through_case_aliases(
     assert cat_refusal(public) is None
 
 
+def test_service_ls_omits_reserved_log_even_when_its_contents_are_readable(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mimir import ci_job_logs, read_policy
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    log = home / ci_job_logs.LOG_ROOT / "diagnostic.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("ordinary diagnostic\n", encoding="utf-8")
+    memory = home / "memory"
+    memory.mkdir()
+    (memory / "note.md").write_text("ordinary note\n", encoding="utf-8")
+    alias = memory / log.name
+    alias.symlink_to(log)
+    # Keep the per-file grant positive to isolate the listing restriction.
+    lease = object()
+    monkeypatch.setattr(
+        ci_job_logs, "ci_job_log_lease",
+        lambda path, auth, *, home=None: lease if path in (log, alias) else None,
+    )
+    denials = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
+    auth = create_auth_context(_github_poller(home), enforce=True)
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+    token = set_current_turn(SimpleNamespace(turn_id="reserved-log-ls", auth_context=auth))
+    try:
+        assert read_policy.protected_read_result_reason(log) is None
+        result = backend.ls("/memory")
+    finally:
+        reset_current_turn(token)
+
+    assert result.error is None
+    assert [entry["path"] for entry in result.entries] == ["/memory/note.md"]
+    denials.assert_called_once_with("ls", str(log), "service_scoped_read_boundary")
+
+
+@pytest.mark.parametrize("tool", ["ls", "grep", "glob"])
+def test_discovered_protected_name_link_is_withheld_before_reading(tmp_path, monkeypatch, tool):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mimir import read_policy
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    folder = home / "memory" / "folder"
+    folder.mkdir(parents=True)
+    target = folder.parent / "note.md"
+    target.write_text("needle\ncontext\n", encoding="utf-8")
+    alias = folder / "secrets"
+    alias.symlink_to(target)
+
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+    # Exercise entry verification independently of the traversal prefilter.
+    monkeypatch.setattr(read_policy, "protected_read_denial_reason", lambda *args, **kwargs: None)
+    read_result = Mock(wraps=read_policy.protected_read_result_reason)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", read_result)
+    read_grep = Mock(wraps=backend._read_grep_file)
+    monkeypatch.setattr(backend, "_read_grep_file", read_grep)
+    denials = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    path = "/memory/folder"
+    token = set_current_turn(SimpleNamespace(turn_id="protected-name-link", auth_context=auth))
+    try:
+        if tool == "ls":
+            result = backend.ls(path)
+            assert not result.entries
+        elif tool == "grep":
+            result = backend.grep("needle", path, after_context=1)
+            assert not result.matches
+        else:
+            result = backend.glob("*", path)
+            assert not result.matches
+    finally:
+        reset_current_turn(token)
+
+    assert result.error is None
+    assert all(call.args[0] == folder for call in read_result.call_args_list)
+    read_grep.assert_not_called()
+    denials.assert_called_once_with(tool, str(alias), "protected_name_match")
+
+
 @pytest.mark.parametrize("turn", [_scheduled_tick, _heartbeat, _upgrade])
 @pytest.mark.parametrize(("state_name", "ci_name"), [
     ("state", "ci-job-logs"),

@@ -609,7 +609,7 @@ def test_python_grep_reports_incomplete_on_policy_lookup_failure(tmp_path, monke
         runtime=SimpleNamespace(tool_call_id="grep-policy-error"),
     )
 
-    policy.assert_called_once_with(target)
+    policy.assert_called_once_with(target, allow_log_file=True)
     assert message.status == "success"
     assert message.content == "Grep could not read all files; results are incomplete."
 
@@ -2067,7 +2067,7 @@ def test_ls_checks_the_lexical_lease_path_of_a_symlink(tmp_path, monkeypatch):
     scope_check = Mock(side_effect=lambda path: path.is_relative_to(lease))
     monkeypatch.setattr(read_policy, "is_current_service_scoped_read_path", scope_check)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
-    monkeypatch.setattr(read_policy, "protected_read_result_reason", lambda path: None)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", Mock(return_value=None))
     denials = Mock()
     monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
@@ -2129,7 +2129,7 @@ def test_ls_refuses_directory_without_verified_source(tmp_path, monkeypatch, fai
         provenance = end_protected_result_capture(token)
 
     assert checked == ([] if failure == "swapped-at-resolution" else [directory])
-    check.assert_called_once_with(directory)
+    check.assert_called_once_with(directory, allow_log_file=False)
     assert result.error == "Read denied: unresolved path"
     assert not result.entries
     assert provenance.sources == ()
@@ -2146,7 +2146,7 @@ async def test_ls_forwards_policy_refusal_to_caller(tmp_path, monkeypatch, use_a
     backend = FileToolRouter(default=default, routes={"/repo/": default})
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "is_mimir_home_root", lambda path: False)
-    monkeypatch.setattr(read_policy, "protected_read_result_reason", lambda path: "protected_read_result")
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", Mock(return_value="protected_read_result"))
 
     token = read_policy.begin_read_policy_refusal_capture()
     capture = begin_protected_result_capture()

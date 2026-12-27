@@ -1563,6 +1563,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         _check_traversal_deadline(deadline)
                         target = self._resolve_discovered_path(p)
                         _check_traversal_deadline(deadline)
+                        self._check_lexical_read_boundary(p, target)
                         verified = target == expected and target.is_file()
                     except (OSError, RuntimeError, ValueError):
                         verified = False
@@ -1773,6 +1774,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 _check_traversal_deadline(deadline)
                 if not stat.S_ISREG(target.stat().st_mode):
                     continue
+            except _ReadBoundaryViolation as exc:
+                if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                    emit_hard_read_denial("grep", str(fp), exc.reason)
+                continue
             except (FileNotFoundError, NotADirectoryError, ValueError):
                 # Disappeared entries and policy refusals are not read errors.
                 continue
@@ -1988,6 +1993,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         deadline: float | None = None,
         ripgrep: bool = False,
     ) -> tuple[list[GrepMatch], str | None]:
+        from .read_policy import emit_hard_read_denial
+
         max_lines = self._max_grep_matches
         if max_count is not None:
             max_lines = min(max_lines, max_count)
@@ -1995,9 +2002,16 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         def read_context(
             file_path: str, windows: list[tuple[int, int]], limit: int,
         ) -> list[tuple[int, str | None]] | None:
-            result = self._read_discovered_grep_context(
-                targets[file_path], windows, limit, deadline, ripgrep,
-            )
+            target = targets[file_path]
+            lexical = self.cwd / file_path.lstrip("/") if self.virtual_mode else Path(file_path)
+            _check_traversal_deadline(deadline)
+            try:
+                self._check_lexical_read_boundary(lexical, target)
+            except _ReadBoundaryViolation as exc:
+                refused_context.add(file_path)
+                emit_hard_read_denial("grep", str(lexical), exc.reason)
+                return None
+            result = self._read_discovered_grep_context(target, windows, limit, deadline, ripgrep)
             if result is None:
                 refused_context.add(file_path)
             _check_traversal_deadline(deadline)
@@ -2075,6 +2089,14 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         self, pattern: str, path: str | None = None,
     ) -> GlobResult:  # noqa: C901, PLR0912
         """Find files matching a glob pattern without walking excluded trees forever."""
+        from .read_policy import (
+            emit_hard_read_denial,
+            is_mimir_home_root,
+            non_admin_read_filter_enabled,
+            protected_read_result_reason,
+            record_read_policy_refusal,
+        )
+
         if not isinstance(pattern, str):
             return GlobResult(
                 error=(
@@ -2119,17 +2141,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     prefix.append(part)
                 if prefix:
                     search_path = self._resolve_read_path("/" + "/".join(prefix))
-            from .read_policy import (
-                is_mimir_home_root,
-                non_admin_read_filter_enabled,
-                protected_read_result_reason,
-            )
-
             if non_admin_read_filter_enabled() and not is_mimir_home_root(search_path):
                 reason = protected_read_result_reason(search_path, allow_log_file=False)
                 if reason is not None:
-                    from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
                     emit_hard_read_denial("glob", str(search_path), reason)
                     message = _read_denied_message(reason, search_path)
                     record_read_policy_refusal(message)
@@ -2175,43 +2189,35 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     break
                 if self._is_excluded(candidate, tool="glob") or not candidate.match(pattern):
                     continue
-                matched_path = candidate
-                from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
+                try:
+                    target = self._resolve_discovered_path(candidate)
+                    self._check_lexical_read_boundary(candidate, target)
+                except _ReadBoundaryViolation as exc:
+                    if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                        emit_hard_read_denial("glob", str(candidate), exc.reason)
+                        record_withheld(exc.reason)
+                    continue
+                except (OSError, RuntimeError):
+                    continue
 
                 reason = (
-                    protected_read_result_reason(matched_path, allow_log_file=False)
+                    protected_read_result_reason(candidate, allow_log_file=False)
                     if non_admin_read_filter_enabled()
                     else None
                 )
                 if reason is not None:
-                    from .read_policy import emit_hard_read_denial
-
-                    emit_hard_read_denial("glob", str(matched_path), reason)
+                    emit_hard_read_denial("glob", str(candidate), reason)
                     record_withheld(reason)
                     continue
                 try:
-                    is_file = matched_path.is_file()
+                    is_file = target.is_file()
                 except (PermissionError, OSError, RuntimeError):
                     continue
                 if not is_file:
                     continue
-                if self.virtual_mode:
-                    try:
-                        matched_path.resolve().relative_to(self.cwd)
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    try:
-                        out_path = self._to_virtual_path(matched_path)
-                    except ValueError:
-                        log.debug("Skipping glob result outside root: %s", matched_path)
-                        continue
-                    except (OSError, RuntimeError):
-                        log.warning("Could not resolve glob result path: %s", matched_path, exc_info=True)
-                        continue
-                else:
-                    out_path = str(matched_path)
+                out_path = self._display_discovered_path(candidate)
                 try:
-                    st = matched_path.stat()
+                    st = target.stat()
                     results.append({
                         "path": out_path,
                         "is_dir": False,
