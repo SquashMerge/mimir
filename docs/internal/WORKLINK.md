@@ -1217,11 +1217,12 @@ mirror, with a positive loose-object threshold (`gc.auto=1024`) and both
 maintenance and GC running in the foreground. Mirror Git operations (including
 fetch, local push, and clone) hold a shared lock that Git subprocesses inherit.
 If the controller cannot take that mirror's exclusive lock immediately, it skips
-maintenance. Once it holds the lock, it removes any stale Git `maintenance.lock`.
-At the 600-second deadline it stops the Git process group, removes temporary pack
-files under the lock, and logs a 24-hour maintenance pause for that mirror.
-Successful maintenance clears the pause marker. Repairs continue during the pause
-and after maintenance failures.
+maintenance. Before starting a run under the exclusive lock, it removes any stale
+Git `maintenance.lock` and temporary pack files (`tmp_*` and `.tmp-*` in
+`objects/pack`). At the 600-second deadline it stops the Git process group. A
+timeout or failed run triggers another temporary pack cleanup under the lock and
+a logged 24-hour maintenance pause for that mirror. Successful maintenance clears
+the pause marker. Repairs continue during the pause.
 
 While CI is parked, a new verified `code_change` order for a changes-requested
 review on that published SHA can take over before the checks finish. One ledger

@@ -291,6 +291,13 @@ def _run_mirror_maintenance(mirror: Path, fd: int) -> int:
             raise
 
 
+def _clean_temporary_packs(mirror: Path) -> None:
+    pack_dir = mirror / "objects" / "pack"
+    for pattern in ("tmp_*", ".tmp-*"):
+        for temporary_pack in pack_dir.glob(pattern):
+            temporary_pack.unlink(missing_ok=True)
+
+
 def _maintain_mirror(mirror: Path) -> None:
     try:
         with _mirror_lock(mirror, maintenance=True) as fd:
@@ -298,25 +305,31 @@ def _maintain_mirror(mirror: Path) -> None:
                 return
             cooldown = mirror.with_suffix(".maintenance-paused")
             with contextlib.suppress(FileNotFoundError):
-                if time.time() - cooldown.stat().st_mtime < _MIRROR_MAINTENANCE_COOLDOWN:
+                age = time.time() - cooldown.stat().st_mtime
+                if 0 <= age < _MIRROR_MAINTENANCE_COOLDOWN:
                     return
             # Any live Worklink maintenance still holds our lock. Git does
-            # not reclaim its own maintenance.lock after a crash.
+            # not reclaim its own maintenance.lock or all temporary packs after a crash.
             (mirror / "objects" / "maintenance.lock").unlink(missing_ok=True)
+            _clean_temporary_packs(mirror)
+            status = None
+            failure = f"failed for {mirror.name}"
             try:
                 status = _run_mirror_maintenance(mirror, fd)
+                if status:
+                    failure += f" (exit {status})"
             except subprocess.TimeoutExpired:
-                log.warning("PR mirror maintenance timed out for %s (%.1fs); maintenance is paused for 24 hours",
-                            mirror.name, _MIRROR_MAINTENANCE_TIMEOUT)
-                try:
-                    cooldown.touch(mode=0o600)
-                finally:
-                    for temporary_pack in (mirror / "objects" / "pack").glob("tmp_*"):
-                        temporary_pack.unlink(missing_ok=True)
-                return
-            if status:
-                log.warning("PR mirror maintenance failed for %s (exit %d)", mirror.name, status)
-            else:
+                failure = f"timed out for {mirror.name} ({_MIRROR_MAINTENANCE_TIMEOUT:.1f}s)"
+            except OSError as exc:
+                failure += f" ({type(exc).__name__})"
+            finally:
+                if status != 0:
+                    log.warning("PR mirror maintenance %s; maintenance is paused for 24 hours", failure)
+                    try:
+                        cooldown.touch(mode=0o600)
+                    finally:
+                        _clean_temporary_packs(mirror)
+            if status == 0:
                 cooldown.unlink(missing_ok=True)
     except OSError as exc:
         log.warning("PR mirror maintenance failed for %s (%s)", mirror.name, type(exc).__name__)
@@ -341,36 +354,38 @@ def _resolve(mirror: Path, oid: str) -> str:
 def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
     """A bare repository only the controller writes; the gate allocator's source."""
     path = mirror_path(runtime.home, order.repo_slug)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    # Serialize initialization and config writes across PRs. Take the shared
-    # use lock only once setup is our turn, so queued setup doesn't prevent maintenance.
     try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        # Serialize initialization and config writes across PRs. Take the shared
+        # use lock only once setup is our turn, so queued setup doesn't prevent maintenance.
         setup = os.open(path.with_suffix(".setup.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except OSError as exc:
-        raise PRPublishDeferred("the PR mirror setup lock could not be opened") from exc
-    try:
-        fcntl.flock(setup, fcntl.LOCK_EX)
-        with _mirror_lock(path) as fd:
-            if not (path / "HEAD").exists():
-                with tempfile.TemporaryDirectory(prefix=".mirror-", dir=path.parent) as scratch:
-                    staging = Path(scratch) / "repo.git"
-                    staging.mkdir(mode=0o700)
-                    _git(staging, "init", "--quiet", "--bare", "--template=")
-                    os.replace(staging, path)
-            if path.is_symlink() or path.stat().st_uid != os.geteuid():
-                raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
-            _git(path, "config", "remote.origin.url", runtime.origin_url, mirror_lock_fd=fd, setup_lock_fd=setup)
-            branch = order.head_ref.removeprefix("refs/heads/")
-            for name in (branch, "worklink/pr-gate"):
-                _git(path, "config", f"branch.{name}.remote", "origin", mirror_lock_fd=fd, setup_lock_fd=setup)
-            for key in ("user.name", "user.email"):
-                value = _git(runtime.identity_repo, "config", "--get", key, check=False,
-                             mirror_lock_fd=fd, setup_lock_fd=setup).stdout.strip()
-                if value:
-                    _git(path, "config", key, value, mirror_lock_fd=fd, setup_lock_fd=setup)
-    finally:
-        os.close(setup)
+        try:
+            fcntl.flock(setup, fcntl.LOCK_EX)
+            with _mirror_lock(path) as fd:
+                if not (path / "HEAD").exists():
+                    with tempfile.TemporaryDirectory(prefix=".mirror-", dir=path.parent) as scratch:
+                        staging = Path(scratch) / "repo.git"
+                        staging.mkdir(mode=0o700)
+                        _git(staging, "init", "--quiet", "--bare", "--template=")
+                        os.replace(staging, path)
+                if path.is_symlink() or path.stat().st_uid != os.geteuid():
+                    raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
+                # Only setup writes this config, and any live writer still holds the setup lock.
+                (path / "config.lock").unlink(missing_ok=True)
+                _git(path, "config", "remote.origin.url", runtime.origin_url, mirror_lock_fd=fd, setup_lock_fd=setup)
+                branch = order.head_ref.removeprefix("refs/heads/")
+                for name in (branch, "worklink/pr-gate"):
+                    _git(path, "config", f"branch.{name}.remote", "origin", mirror_lock_fd=fd, setup_lock_fd=setup)
+                for key in ("user.name", "user.email"):
+                    value = _git(runtime.identity_repo, "config", "--get", key, check=False,
+                                 mirror_lock_fd=fd, setup_lock_fd=setup).stdout.strip()
+                    if value:
+                        _git(path, "config", key, value, mirror_lock_fd=fd, setup_lock_fd=setup)
+        finally:
+            os.close(setup)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PRPublishDeferred(f"the PR mirror could not be set up ({type(exc).__name__})") from exc
     return path
 
 
@@ -620,7 +635,7 @@ class _Generation:
                 # The published candidate is already in the controller mirror.
                 try:
                     return _is_ancestor(self.mirror, older, newer)
-                except (OSError, subprocess.SubprocessError):
+                except (PRPublishDeferred, OSError, subprocess.SubprocessError):
                     return None
 
             proven_receipts = prove_repair_receipts(
@@ -1652,7 +1667,11 @@ def observe_parked_ci(runtime: PRPublishRuntime) -> dict[str, str]:
             # Another controller may have taken over since the scan.
             row = read_pr_ledger(runtime.home)["prs"][key]
             if row["owner_kind"] == "pr" and row["phase"] == "parked_ci" and (row.get("ci") or {}).get("head"):
-                outcomes[key] = _observe_one(runtime, key, row)
+                try:
+                    outcomes[key] = _observe_one(runtime, key, row)
+                except PRPublishDeferred as exc:
+                    log.warning("Parked PR CI observation deferred for %s: %s", key, exc)
+                    outcomes[key] = "deferred"
     return outcomes
 
 

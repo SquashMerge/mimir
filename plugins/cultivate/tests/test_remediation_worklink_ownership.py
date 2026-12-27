@@ -1852,18 +1852,95 @@ async def test_pr_remediation_defers_when_mirror_lock_cannot_open(publish_case, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["mkdir", "chmod", "flock", "replace", "git_init", "git_config"])
+async def test_pr_remediation_defers_on_mirror_setup_failure(publish_case, monkeypatch, caplog, operation):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    ensure_mirror = pr_publish.ensure_mirror
+    if operation == "git_config":
+        ensure_mirror(case.runtime, case.order)
+    target, attribute = {
+        "mkdir": (Path, "mkdir"),
+        "chmod": (os, "chmod"),
+        "flock": (fcntl, "flock"),
+        "replace": (os, "replace"),
+        "git_init": (pr_publish, "_git"),
+        "git_config": (pr_publish, "_git"),
+    }[operation]
+
+    def fail_setup(*args, **kwargs):
+        if operation.startswith("git_"):
+            command = operation.removeprefix("git_")
+            assert args[1] == command
+            raise subprocess.TimeoutExpired(["git", command], 1)
+        raise PermissionError(f"mirror setup {operation} failed")
+
+    def ensure_with_failure(runtime, order):
+        with monkeypatch.context() as failed:
+            failed.setattr(target, attribute, fail_setup)
+            return ensure_mirror(runtime, order)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(pr_publish, "ensure_mirror", ensure_with_failure)
+        assert await case.drain() == "deferred"
+    row = case.row()
+    assert (row["phase"], row["charged"]) == ("queued", 0)
+    assert "the PR mirror could not be set up" in caplog.text
+    assert case.builds == [] and case.pushes == []
+    assert await case.drain() == "parked_ci"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symlink", [False, True], ids=["controller_owned", "symlink"])
+async def test_pr_remediation_mirror_config_lock_cleanup_requires_ownership(publish_case, symlink):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    repository = mirror
+    if symlink:
+        repository = mirror.rename(mirror.with_name("other.git"))
+        mirror.symlink_to(repository, target_is_directory=True)
+    stale = repository / "config.lock"
+    stale.touch()
+
+    if symlink:
+        assert await case.drain() == "refused:mirror_not_controller_owned"
+        assert stale.exists()
+        assert case.builds == []
+    else:
+        assert await case.drain() == "parked_ci"
+        assert not stale.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", ["git_exit", "lock_open"])
 async def test_pr_remediation_mirror_maintenance_is_best_effort(publish_case, monkeypatch, caplog, problem):
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
     mirror = pr_publish.mirror_path(case.home, _SLUG)
+    cooldown = mirror.with_suffix(".maintenance-paused")
     if problem == "git_exit":
+        pr_publish.ensure_mirror(case.runtime, case.order)
+        oid = _seed_mirror_loose_objects(case, mirror, 2)
+        _sh(mirror, "repack", "-ad")
+        pack_dir = mirror / "objects" / "pack"
+        kept = set(pack_dir.glob("pack-*"))
+        temporary = [pack_dir / "tmp_pack_failed", pack_dir / ".tmp-123-pack-failed.pack"]
+        attempts = []
         real_popen = subprocess.Popen
 
         def popen(argv, *args, **kwargs):
             if argv[0] == "git" and "maintenance" in argv and "run" in argv:
-                argv = [sys.executable, "-c", "raise SystemExit(17)"]
+                attempts.append(argv)
+                script = (
+                    "from pathlib import Path\n"
+                    f"for path in {list(map(str, temporary))!r}: Path(path).touch()\n"
+                    "raise SystemExit(17)\n"
+                )
+                argv = [sys.executable, "-c", script]
             return real_popen(argv, *args, **kwargs)
 
         monkeypatch.setattr(subprocess, "Popen", popen)
@@ -1886,6 +1963,13 @@ async def test_pr_remediation_mirror_maintenance_is_best_effort(publish_case, mo
     assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
     reason = "exit 17" if problem == "git_exit" else "PermissionError"
     assert f"PR mirror maintenance failed for {mirror.name} ({reason})" in caplog.text
+    if problem == "git_exit":
+        assert "paused for 24 hours" in caplog.text and cooldown.is_file()
+        assert not any(path.exists() for path in temporary)
+        assert kept and all(path.is_file() for path in kept)
+        assert _sh(mirror, "cat-file", "-t", oid) == "blob"
+        pr_publish._maintain_mirror(mirror)
+        assert len(attempts) == 1
 
 
 @pytest.mark.asyncio
@@ -1897,10 +1981,14 @@ async def test_pr_remediation_mirror_maintenance_timeout_pauses_and_cleans_packs
 
     case = publish_case
     mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    oid = _seed_mirror_loose_objects(case, mirror, 2)
+    _sh(mirror, "repack", "-ad")
     pack_dir = mirror / "objects" / "pack"
-    temporary = [pack_dir / "tmp_pack_interrupted", pack_dir / "tmp_index_interrupted"]
-    kept = pack_dir / "keep"
-    kept.touch()
+    temporary = [
+        pack_dir / "tmp_pack_interrupted", pack_dir / "tmp_index_interrupted",
+        pack_dir / ".tmp-123-pack-interrupted.pack", pack_dir / ".tmp-123-pack-interrupted.idx",
+    ]
+    kept = set(pack_dir.glob("pack-*"))
     cooldown = mirror.with_suffix(".maintenance-paused")
     real_popen = subprocess.Popen
     real_killpg = os.killpg
@@ -1960,7 +2048,9 @@ async def test_pr_remediation_mirror_maintenance_timeout_pauses_and_cleans_packs
     assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
     assert ready.is_file() and not survived.exists()
     assert signals == [signal.SIGTERM, signal.SIGKILL]
-    assert cleaned == set(temporary) and not list(pack_dir.glob("tmp_*")) and kept.is_file()
+    assert cleaned == set(temporary) and not any(path.exists() for path in temporary)
+    assert kept and all(path.is_file() for path in kept)
+    assert _sh(mirror, "cat-file", "-t", oid) == "blob"
     assert "PR mirror maintenance timed out" in caplog.text and "paused for 24 hours" in caplog.text
     assert "PR mirror maintenance failed" not in caplog.text
     assert cooldown.is_file()
@@ -1973,6 +2063,41 @@ async def test_pr_remediation_mirror_maintenance_timeout_pauses_and_cleans_packs
     os.utime(cooldown, (now, now - 24 * 60 * 60 - 60))
     pr_publish._maintain_mirror(mirror)
     assert len(processes) == 2 and processes[1].returncode == 0
+    assert not cooldown.exists()
+
+
+@pytest.mark.parametrize("future_marker", [False, True], ids=["no_marker", "future_marker"])
+def test_pr_remediation_mirror_maintenance_cleans_crash_leftovers_before_run(publish_case, monkeypatch, future_marker):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    oid = _seed_mirror_loose_objects(case, mirror, 2)
+    _sh(mirror, "repack", "-ad")
+    pack_dir = mirror / "objects" / "pack"
+    kept = set(pack_dir.glob("pack-*"))
+    leftovers = [pack_dir / "tmp_pack_crash", pack_dir / ".tmp-123-pack-crash.pack"]
+    for path in leftovers:
+        path.touch()
+    cooldown = mirror.with_suffix(".maintenance-paused")
+    if future_marker:
+        cooldown.touch()
+        future = time.time() + 3600
+        os.utime(cooldown, (future, future))
+    runs = []
+
+    def run_maintenance(path, _fd):
+        runs.append(path)
+        with pr_publish._mirror_lock(path, maintenance=True) as acquired:
+            assert acquired is None
+        assert not any(pack.exists() for pack in leftovers)
+        assert kept and all(pack.is_file() for pack in kept)
+        assert _sh(path, "cat-file", "-t", oid) == "blob"
+        return 0
+
+    monkeypatch.setattr(pr_publish, "_run_mirror_maintenance", run_maintenance)
+    pr_publish._maintain_mirror(mirror)
+    assert runs == [mirror]
     assert not cooldown.exists()
 
 
@@ -3063,6 +3188,43 @@ async def test_parked_ci_reads_latest_owner_after_acquiring_lock(review_case, mo
 
 
 @pytest.mark.asyncio
+async def test_parked_ci_observes_later_prs_after_one_defers(publish_case, monkeypatch, caplog):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    first = case.row()
+    second = _queue_second_pr(case, monkeypatch)
+    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
+    running = ownership.try_arm_pr(case.home, _SLUG, second.pr_number, claims=claims, cap=1,
+                                   controller_identity={"pid": 1})
+    assert running is not None
+    ownership.update_pr_owner(
+        case.home, _SLUG, second.pr_number, owner_id=second.order_id, generation=running["launch_generation"],
+        phase="parked_ci", ci={"head": second.head_oid, "deadline": first["ci"]["deadline"]},
+    )
+    first_key, second_key = f"{_SLUG}#31", f"{_SLUG}#{second.pr_number}"
+    observations = []
+
+    def live_pr(repo, number):
+        observations.append(number)
+        if number == 31:
+            raise pr_publish.PRPublishDeferred("the live PR could not be observed")
+        return {"state": "open", "head_oid": second.head_oid}
+
+    case.provider.ci = "green"
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(case.provider, "live_pr", live_pr)
+        assert pr_publish.observe_parked_ci(case.runtime) == {first_key: "deferred", second_key: "green"}
+    assert observations == [31, second.pr_number]
+    assert f"deferred for {first_key}: the live PR could not be observed" in caplog.text
+    rows = ownership.read_pr_ledger(case.home)["prs"]
+    assert rows[first_key] == first and first["phase"] == "parked_ci"
+    assert rows[second_key]["phase"] == "terminal" and rows[second_key]["ci"]["outcome"] == "green"
+    assert pr_publish.observe_parked_ci(case.runtime) == {first_key: "green"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("feedback", ["old_review", "old_order", "comment", "commented_review", "attach_only", "expired"])
 async def test_parked_ci_rejects_ineligible_attached_feedback(review_case, feedback):
     from mimir_cultivate.worklink import pr_publish
@@ -3294,7 +3456,8 @@ def _second_review(case):
 
 
 @pytest.mark.asyncio
-async def test_parked_ci_queues_combined_reminder_when_receipt_history_times_out(review_case, monkeypatch):
+@pytest.mark.parametrize("unavailable", ["timeout", "missing_pr_mirror_parent"])
+async def test_parked_ci_queues_combined_reminder_when_receipt_history_times_out(review_case, monkeypatch, unavailable):
     from mimir_cultivate.worklink import pr_publish
 
     case = review_case
@@ -3311,11 +3474,17 @@ async def test_parked_ci_queues_combined_reminder_when_receipt_history_times_out
     reminder = case.make_order("combined", case.first_review, second, head=second_publication)
     assert _admit_review_order(case, reminder) == "attached"
 
+    is_ancestor = pr_publish._is_ancestor
+    if unavailable == "missing_pr_mirror_parent":
+        parent = pr_publish.mirror_path(case.home, _SLUG).parent
+        parent.rename(parent.with_name("pr-mirror-removed"))
     comparisons = []
 
-    def unreadable_history(_mirror, older, newer):
+    def unreadable_history(mirror, older, newer):
         comparisons.append((older, newer))
-        raise subprocess.TimeoutExpired(["git", "merge-base", "--is-ancestor", older, newer], 1)
+        if unavailable == "timeout":
+            raise subprocess.TimeoutExpired(["git", "merge-base", "--is-ancestor", older, newer], 1)
+        return is_ancestor(mirror, older, newer)
 
     case.provider.ci = "green"
     with monkeypatch.context() as patch:
