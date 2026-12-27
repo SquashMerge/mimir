@@ -1750,7 +1750,15 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if self._is_excluded(fp, tool="grep"):
                     continue
                 _check_traversal_deadline(deadline)
-                target = self._resolve_discovered_path(fp)
+                try:
+                    target = self._resolve_discovered_path(fp)
+                except RuntimeError:
+                    # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        continue
+                    raise
                 _check_traversal_deadline(deadline)
                 self._check_lexical_read_boundary(fp, target)
                 if target != fp and self._is_excluded(target, tool="grep"):
@@ -1761,12 +1769,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             except (FileNotFoundError, NotADirectoryError, ValueError):
                 # Disappeared entries and policy refusals are not read errors.
                 continue
-            except RuntimeError:
-                # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
-                continue
-            except OSError as exc:
-                if exc.errno != errno.ELOOP:
-                    mark_unreadable()
+            except (OSError, RuntimeError):
+                mark_unreadable()
                 continue
             if include_glob and not fp.match(include_glob):
                 continue

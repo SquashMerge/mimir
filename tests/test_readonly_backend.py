@@ -591,6 +591,29 @@ def test_python_grep_skips_discovered_symlink_loops(tmp_path, monkeypatch, error
     assert "incomplete" not in message.content
 
 
+@pytest.mark.parametrize("error", [
+    pytest.param(RuntimeError("deepagents returned an invalid artifact prefix"), id="runtime-error"),
+    pytest.param(OSError(errno.ELOOP, "policy lookup failed"), id="eloop"),
+])
+def test_python_grep_reports_incomplete_on_policy_lookup_failure(tmp_path, monkeypatch, error):
+    target = tmp_path / "note.txt"
+    target.write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    policy = Mock(side_effect=error)
+    monkeypatch.setattr(read_policy, "protected_read_denial_reason", policy)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    message = tool.func(
+        pattern="needle", path="/note.txt", output_mode="content",
+        runtime=SimpleNamespace(tool_call_id="grep-policy-error"),
+    )
+
+    policy.assert_called_once_with(target)
+    assert message.status == "success"
+    assert message.content == "Grep could not read all files; results are incomplete."
+
+
 def test_python_grep_checks_deadline_after_directory_error(tmp_path, monkeypatch, traversal_clock):
     real_scandir = os.scandir
 
@@ -2356,6 +2379,49 @@ async def test_admin_ripgrep_keeps_healthy_routes(
     assert ("Grep timed out" in message.content) is (home_failure == "slow-home")
 
 
+@pytest.mark.parametrize("later_failure", ["unreadable", "unverified-match", "missing-context"])
+def test_routed_ripgrep_keeps_first_timeout_notice(tmp_path, monkeypatch, ripgrep_output, later_failure):
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    default = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+    route = _RootAwareFilesystemBackend(root_dir=repo, virtual_mode=True)
+    router = FileToolRouter(default=default, routes={"/repo/": route})
+
+    frames = []
+    if later_failure == "unverified-match":
+        frames.append(_ripgrep_match(repo / "gone.txt", 1, "needle unverified"))
+    elif later_failure == "missing-context":
+        target = repo / "note.txt"
+        target.write_text("before\n")  # Shortened after ripgrep saw a match on line 2.
+        frames.append(_ripgrep_match(target, 2, "needle verified"))
+    popen = ripgrep_output(*frames)
+    later_process = popen.return_value
+    # Ripgrep exits 2 for unreadable input, such as a directory it could not open.
+    later_process.wait.return_value = 2 if later_failure == "unreadable" else 0
+    timed_out_process = SimpleNamespace(stdout=io.StringIO(), kill=Mock(), wait=Mock(return_value=-9))
+    popen.side_effect = [timed_out_process, later_process]
+
+    def timer(interval, callback):
+        expire = callback if popen.call_count == 1 else None
+        return SimpleNamespace(start=Mock(side_effect=expire), cancel=Mock(), join=Mock())
+
+    monkeypatch.setattr(readonly_backend.threading, "Timer", timer)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=router).tools if tool.name == "grep")
+    message = tool.func(
+        pattern="needle", path="/", output_mode="content",
+        after_context=int(later_failure == "missing-context"),
+        runtime=SimpleNamespace(tool_call_id="routed-ripgrep-timeout"),
+    )
+
+    assert [Path(call.args[0][-1]) for call in popen.call_args_list] == [home, repo]
+    timed_out_process.kill.assert_called_once()
+    assert message.status == "success"
+    assert "Grep timed out; results are incomplete. Narrow the path or pattern." in message.content
+    assert ("needle verified" in message.content) is (later_failure == "missing-context")
+    assert "needle unverified" not in message.content
+
+
 # Match locations from main's rg search. Context must keep those locations
 # even when reopening a file is subject to different limits from rg itself.
 @pytest.mark.skipif(shutil.which("rg") is None, reason="requires ripgrep")
@@ -2687,6 +2753,28 @@ def test_ripgrep_reports_missing_context_when_file_shrinks_after_the_match(tmp_p
     assert "/log.txt" in message.content and "needle" in message.content
     assert "lost context" not in message.content
     assert "Grep could not recover all requested context; results are incomplete." in message.content
+
+
+def test_ripgrep_unverified_match_notice_wins_over_missing_context(tmp_path, ripgrep_output):
+    lost = tmp_path / "gone.txt"
+    shortened = tmp_path / "shortened.txt"
+    shortened.write_text("before\n")  # Shortened after ripgrep saw a match on line 2.
+    ripgrep_output(
+        _ripgrep_match(lost, 1, "needle unverified"),
+        _ripgrep_match(shortened, 2, "needle verified"),
+    )
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+    message = tool.func(
+        pattern="needle", path="/", output_mode="content", after_context=1,
+        runtime=SimpleNamespace(tool_call_id="ripgrep-notice-precedence"),
+    )
+
+    assert message.status == "success"
+    assert "needle verified" in message.content
+    assert "needle unverified" not in message.content
+    assert "Grep could not verify a match source; results are incomplete." in message.content
+    assert "Grep could not recover all requested context" not in message.content
 
 
 @pytest.mark.parametrize("lost_context", [False, True], ids=["normal-limit", "restore-matches"])
