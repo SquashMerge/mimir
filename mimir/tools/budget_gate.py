@@ -2976,21 +2976,20 @@ def _returned_value_is_error(tool_name: str, content: Any, *, policy: Any = None
     )
 
 
-def _result_is_error(tool_name: str, result: ToolMessage | Command, *, policy: Any = None) -> bool:
+def _result_tool_messages(result: ToolMessage | Command) -> Iterator[ToolMessage]:
     if isinstance(result, ToolMessage):
-        return (
-            getattr(result, "status", None) == "error"
-            or _returned_value_is_error(tool_name, getattr(result, "content", ""), policy=policy)
-        )
+        yield result
+        return
     update = getattr(result, "update", None)
-    messages = update.get("messages", ()) if isinstance(update, dict) else ()
+    if isinstance(update, dict):
+        yield from (message for message in update.get("messages", ()) if isinstance(message, ToolMessage))
+
+
+def _result_is_error(tool_name: str, result: ToolMessage | Command, *, policy: Any = None) -> bool:
     return any(
-        isinstance(message, ToolMessage)
-        and (
-            getattr(message, "status", None) == "error"
-            or _returned_value_is_error(tool_name, getattr(message, "content", ""), policy=policy)
-        )
-        for message in messages
+        getattr(message, "status", None) == "error"
+        or _returned_value_is_error(tool_name, getattr(message, "content", ""), policy=policy)
+        for message in _result_tool_messages(result)
     )
 
 
@@ -4729,6 +4728,11 @@ def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage
 _pr_cleanup_batch_lock = Lock()
 _pr_number_adapter = TypeAdapter(int)
 _PR_DELIVERY_TOOLS = {"pr_submit_review", "pr_inline_review_comment", "pr_comment"}
+_DEEPAGENTS_TASK_FAILURE_PREFIXES = (
+    "We cannot invoke subagent ",
+    "The subagent stopped because a model refused the request.",
+    "You are a subagent and cannot delegate to another subagent.",
+)
 _PR_CALL_INTERRUPTED = "another call was interrupted"
 # An outer wrapper may short-circuit a sibling, or a bounded executor may
 # queue it behind cleanup. Only entry into this wrapper has a short deadline.
@@ -4754,21 +4758,25 @@ def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: An
         except ValidationError:
             return None
         return (repo.lower(), pr) if pr > 0 else None
-    if name in {"shell_exec", "bash_async"}:
+    is_shell = name in {"shell_exec", "bash_async"}
+    if is_shell:
         # For bash_async (including shell_exec in async mode), this orders job
         # start only. Wait for the background job to finish before calling cleanup.
         command = arguments.get("command")
+        cwd = arguments.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            return None
         try:
             argv = shlex.split(command) if isinstance(command, str) else []
-        except ValueError:
+            git_args = _git_arguments_without_restrictive_global_options(argv[1:]) if argv[:1] == ["git"] else []
+            candidate = (
+                Path(git_args[1]).expanduser()
+                if git_args[:1] == ["-C"] and len(git_args) >= 2
+                else None
+            )
+        except (OSError, RuntimeError, ValueError):
             return None
-        git_args = _git_arguments_without_restrictive_global_options(argv[1:]) if argv[:1] == ["git"] else []
-        if git_args[:1] == ["-C"] and len(git_args) >= 2:
-            candidate = Path(git_args[1])
-        else:
-            cwd = arguments.get("cwd")
-            if cwd is not None and not isinstance(cwd, str):
-                return None
+        if candidate is None or not candidate.is_absolute():
             service = get_trusted_service_from_auth_context(auth) if not cwd else None
             if service is not None:
                 # Trusted-service shells use their authorized scope, not the
@@ -4785,9 +4793,12 @@ def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: An
             from .extra import _effective_shell_cwd
 
             try:
-                candidate = _effective_shell_cwd(cwd)
+                start = _effective_shell_cwd(cwd)
             except (OSError, RuntimeError, ValueError):
                 return None
+            if start is None:
+                return None
+            candidate = start if candidate is None else start / candidate
     elif name in {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "replace_file"}:
         path = arguments.get("file_path") or arguments.get("path")
         if path is None and name == "glob":
@@ -4797,11 +4808,11 @@ def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: An
         candidate = Path(path)
     else:
         return None
-    if candidate is None or ".." in candidate.parts:
+    if ".." in candidate.parts:
         return None
-    if not candidate.is_absolute():
+    if not is_shell and not candidate.is_absolute():
         home = os.environ.get("MIMIR_HOME")
-        if not home or name in {"shell_exec", "bash_async"}:
+        if not home:
             return None
         candidate = Path(home) / candidate
     try:
@@ -4863,10 +4874,19 @@ class _PRCleanupBatch:
     ambiguous_ids: set[str]
 
 
-def _pr_peer_cleanup_reason(name: str, result: ToolMessage | Command, policy: Any) -> str | None:
+def _pr_peer_cleanup_reason(
+    name: str, result: ToolMessage | Command, policy: Any, *, resumed: bool = False,
+) -> str | None:
     """Require successful tasks and confirmed PR posts before cleanup."""
     if name == "task":
-        return "a subagent task failed" if _result_is_error(name, result, policy=policy) else None
+        # A live task returns a Command on success. After resuming we only have
+        # the messages, so inspect their status and DeepAgents' failure notices.
+        failed = (not resumed and isinstance(result, ToolMessage)) or any(
+            (isinstance(message.content, str) and message.content.startswith(_DEEPAGENTS_TASK_FAILURE_PREFIXES))
+            or _result_is_error(name, message, policy=policy)
+            for message in _result_tool_messages(result)
+        )
+        return "a subagent task failed" if failed else None
     if name not in _PR_DELIVERY_TOOLS:
         return None
     unconfirmed = "a PR post was not confirmed"
@@ -4933,7 +4953,7 @@ def _pr_cleanup_barrier(
                         # This snapshot already has the peer's terminal answer,
                         # for example after resuming an interrupted batch.
                         completion.set_result(
-                            _pr_peer_cleanup_reason(peer_name, answered[peer_id], policy)
+                            _pr_peer_cleanup_reason(peer_name, answered[peer_id], policy, resumed=True)
                         )
                     elif available and peer_name not in available:
                         # We cannot observe a result for this call here.
