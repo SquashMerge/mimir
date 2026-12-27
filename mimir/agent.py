@@ -2919,7 +2919,7 @@ class Agent:
             from .access_control import (
                 LeaseAttestationReason, ScopedPRGrants, _valid_scoped_pr_grant,
                 consume_scoped_pr_checkout, observe_scoped_pr_checkout,
-                pr_checkout_lease_attestation,
+                pr_checkout_lease_attestation, run_pr_trust_check,
             )
             grants = getattr(auth_ctx, "scoped_pr_grants", None)
             registry = getattr(auth_ctx, "repo_pr_scope_registry", None)
@@ -2936,7 +2936,8 @@ class Agent:
                         scope.owner, scope, protocol.checkout_action.value, checkout=True,
                     ) is None:
                         continue
-                    if not _valid_scoped_pr_grant(
+                    if not await run_pr_trust_check(
+                        _valid_scoped_pr_grant,
                         auth_ctx, scope.owner, protocol.checkout_action, protocol,
                         scope, state, tool_name=protocol.checkout_tool,
                     ):
@@ -2947,7 +2948,7 @@ class Agent:
                     hook = checkout_hooks.get((scope.owner, "pr_checkout"))
                     if hook is None:
                         raise RuntimeError("repository checkout rejected: checkout provider unavailable")
-                    result = await asyncio.to_thread(
+                    result = await run_pr_trust_check(
                         hook, scope.canonical_repo, scope.pr_number,
                         SimpleNamespace(context=auth_ctx, pre_turn_checkout=True),
                     )
@@ -3006,8 +3007,11 @@ class Agent:
                         token = consume_scoped_pr_checkout(auth_ctx, scope, scope.owner)
                         if token is None:
                             raise RuntimeError("repository checkout rejected: refreshed PR scope has no checkout grant")
-                    live = protocol.live_lease(scope, state) if protocol.live_lease is not None else None
-                    attestation = pr_checkout_lease_attestation(auth_ctx, scope, live)
+                    live = (
+                        await run_pr_trust_check(protocol.live_lease, scope, state)
+                        if protocol.live_lease is not None else None
+                    )
+                    attestation = await run_pr_trust_check(pr_checkout_lease_attestation, auth_ctx, scope, live)
                     if not attestation.ok:
                         reason = LeaseAttestationReason(attestation.reason)
                         if reason is LeaseAttestationReason.OK:
@@ -3024,8 +3028,8 @@ class Agent:
                             "reason": reason.value,
                         })
                         continue
-                    if not observe_scoped_pr_checkout(
-                        auth_ctx, scope, state, token, scope.owner, protocol,
+                    if not await run_pr_trust_check(
+                        observe_scoped_pr_checkout, auth_ctx, scope, state, token, scope.owner, protocol,
                     ):
                         raise RuntimeError("repository checkout rejected: lease attestation refused")
                     if live is None or auth_ctx.ifc_state is None:

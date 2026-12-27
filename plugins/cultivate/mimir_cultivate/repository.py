@@ -1250,11 +1250,19 @@ class PRCheckoutLease:
     @property
     def is_active(self) -> bool:
         if self.pinned_review:
+            from mimir.access_control import live_pr_trust_check
+
             active = (
                 not self.revoked and self.path.is_dir() and datetime.now(UTC) < self.expires_at
-                and self.review_validator is not None and self.review_validator()
-                and _pinned_checkout_matches(self)
+                and self.review_validator is not None
             )
+            if active:
+                with live_pr_trust_check():
+                    if not self.review_validator():
+                        if not self.revoked and self.review_invalidator is not None:
+                            self.review_invalidator()
+                        return False
+                active = _pinned_checkout_matches(self)
             if not active and not self.revoked and self.review_invalidator is not None:
                 self.review_invalidator()
             return active and not self.revoked
@@ -10566,17 +10574,24 @@ def checkout_scoped_pr(
         # Record only turn-local authority, never trust checkout metadata.
         trust = context.ifc_state.pr_checkout_author_trust
         causes = context.ifc_state.pr_checkout_author_trust_cause
-        _github_author_trust_cause.set(None)
+        cause_token = _github_author_trust_cause.set(None)
         verdict = None
+        cancelled = False
         try:
             verdict = pr_trust_verdict(context, scope, _client(scope))
+        except asyncio.CancelledError:
+            # A cancelled verification is not an unanswered author lookup.
+            cancelled = True
+            _github_author_trust_cause.reset(cause_token)
+            raise
         finally:
-            if verdict is None:
-                causes[scope.scope_id] = github_author_trust_cause() or "author_unresolved"
-            else:
-                causes.pop(scope.scope_id, None)
-            if renew or verdict is not True:
-                trust[scope.scope_id] = verdict
+            if not cancelled:
+                if verdict is None:
+                    causes[scope.scope_id] = github_author_trust_cause() or "author_unresolved"
+                else:
+                    causes.pop(scope.scope_id, None)
+                if renew or verdict is not True:
+                    trust[scope.scope_id] = verdict
         return verdict
 
     if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
@@ -10628,8 +10643,6 @@ def checkout_scoped_pr(
         if author_resolved:
             return
         author_resolved = True
-        context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
-        context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
         live_review_verdict()
 
     def attest_resume(lease: PRCheckoutLease) -> None:
@@ -11277,11 +11290,6 @@ async def _queue_repo_test_locked(
                 updates["workers"] = [*job.record["workers"], worker]
             registry.save(job, **updates)
 
-        # The queue receipt is still being attested. A cancelled caller must
-        # not start this job, and cancelling the job must not cancel the check.
-        if publication_complete is not None and not await asyncio.shield(publication_complete):
-            raise asyncio.CancelledError
-
         # Use the frozen scoped carrier, not whatever channel is currently active.
         # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
         try:
@@ -11299,9 +11307,9 @@ async def _queue_repo_test_locked(
                 # A removed/reclaimed checkout cannot invalidate execution on
                 # the frozen snapshot, nor may it be renewed as fresh authority.
                 try:
-                    with hold_pr_checkout_lease(checkout_lease):
-                        _renew_pr_checkout_handoff(
-                            checkout_lease, last_turn_id=checkout_lease.last_turn_id,
+                    async with _hold_pr_checkout_lease_async(checkout_lease):
+                        await run_pr_trust_check(
+                            _renew_pr_checkout_handoff, checkout_lease, last_turn_id=checkout_lease.last_turn_id,
                         )
                 except (OSError, RuntimeError, ValueError):
                     registry.release_binding(binding)
@@ -11459,6 +11467,7 @@ async def _queue_repo_test_locked(
             auth=auth, labels=labels, run=run, grant_binding=binding,
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
             autonomous_priority=getattr(ctx, "autonomous_priority", None),
+            publication_complete=publication_complete,
         )
         handed_off = True
         if not retained:
@@ -11473,7 +11482,9 @@ async def _queue_repo_test_locked(
                 registry.jobs[queued["job_id"]],
                 queue_position=prepared.local_slot.position, tier=prepared.local_slot.tier,
             )
-            queued = _queued_test_status(registry, registry.jobs[queued["job_id"]])
+            queued = _queued_test_status(
+                registry, registry.jobs[queued["job_id"]], publication=publication_complete,
+            )
         return queued
     except (OSError, RuntimeError, ValueError) as exc:
         if isinstance(exc, ProjectTestRefusal):
@@ -11492,7 +11503,11 @@ async def _queue_repo_test_locked(
             await executor.close_prepared(prepared, execution_started=False)
 
 
-def _queued_test_status(registry: Any, job: Any) -> dict[str, Any]:
+def _queued_test_status(
+    registry: Any, job: Any, *, publication: asyncio.Future[bool] | None = None,
+) -> dict[str, Any]:
+    if job.record.get("publication_pending") and job.publication is not publication:
+        raise ToolPolicyRefusal("a matching background test has not published its queue receipt")
     result = registry.queued(job)
     for name in ("queue_position", "tier"):
         if name in job.record:
@@ -11593,7 +11608,7 @@ async def repo_test(
                 raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
             if publication_complete is not None:
                 await run_pr_trust_check(_publish_attested_lease_result, runtime, state)
-                publication_complete.set_result(True)
+                registry.publish_receipt(queued["job_id"], publication_complete)
             return queued
         finally:
             if publication_complete is not None and not publication_complete.done():

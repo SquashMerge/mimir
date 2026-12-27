@@ -196,6 +196,29 @@ async def deliver(api, kind, monkeypatch=None):
     return event
 
 
+@pytest.mark.parametrize("kind", ["request", "feedback"])
+async def test_whole_poller_turn_keeps_github_reads_off_loop(turn, monkeypatch, kind):
+    event = await deliver(turn, kind)
+    loop_thread = threading.get_ident()
+    request = turn.http
+    reads = []
+    before_model = []
+
+    def slow_request(endpoint, *args, **kwargs):
+        reads.append((endpoint, threading.get_ident()))
+        time.sleep(0.03)
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", slow_request)
+    turn.before_tools = lambda: before_model.extend(reads)
+    await turn.run(event)
+
+    assert turn.model.invocations and turn.results[0].status == "success"
+    assert any(endpoint == PULL for endpoint, _ in before_model)
+    assert any("/collaborators/" in endpoint for endpoint, _ in before_model)
+    assert [endpoint for endpoint, thread in reads if thread == loop_thread] == []
+
+
 async def poll_again(api, event):
     """Reconcile the finished turn as the next poll does; return its summary."""
     return await poller_recovery.reconcile_failed_turns(
@@ -527,13 +550,158 @@ async def test_live_review_trust_keeps_loop_responsive(turn, checked_out_review,
     assert all(thread != loop_thread for _, thread in calls)
 
 
+@pytest.mark.parametrize("tool", ["aread", "als", "aglob", "agrep"])
+@pytest.mark.parametrize("pinned", [False, True], ids=["ordinary", "pinned"])
+async def test_file_tools_cancel_during_filesystem_work(turn, checked_out_review, monkeypatch, tmp_path, tool, pinned):
+    from mimir import readonly_backend
+
+    auth, lease, _ = checked_out_review
+    root = lease.path if pinned else tmp_path / "ordinary-files"
+    if not pinned:
+        root.mkdir()
+        (root / "file.txt").write_text("pull request\n")
+    backend = readonly_backend.WriteGuardBackend(root, [])
+    monkeypatch.setattr(backend._fs, "_ripgrep_search", lambda *args: None)
+    owner, method, args = {
+        "aread": (readonly_backend.FilesystemBackend, "read", ("/file.txt",)),
+        "als": (backend._fs, "_ls_entry_info", ("/",)),
+        "aglob": (backend._fs, "_resolve_discovered_path", ("*.txt", "/")),
+        "agrep": (backend._fs, "_read_grep_file", ("pull request", "/file.txt")),
+    }[tool]
+
+    loop = asyncio.get_running_loop()
+    entered, exited = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    syscall = getattr(owner, method)
+
+    def slow_filesystem(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(timeout=8)
+            return syscall(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(exited.set)
+
+    monkeypatch.setattr(owner, method, slow_filesystem)
+    turn.reads.clear()
+    with policy_scope(turn.policy), _review_turn(auth) if pinned else nullcontext():
+        call = asyncio.create_task(getattr(backend, tool)(*args))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert (PULL in turn.reads) is pinned
+            call.cancel()
+            done, _ = await asyncio.wait((call,), timeout=1)
+            assert call in done and call.cancelled()
+            assert not exited.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(call, return_exceptions=True)
+            if entered.is_set():
+                await asyncio.wait_for(exited.wait(), timeout=5)
+
+
+@pytest.mark.parametrize("tool", ["als", "agrep"])
+async def test_live_trust_time_does_not_spend_search_budget(turn, checked_out_review, monkeypatch, tool):
+    from mimir import readonly_backend
+
+    auth, lease, _ = checked_out_review
+    backend = readonly_backend.WriteGuardBackend(lease.lease_root, [])
+    request = turn.http
+    elapsed = 0
+    loop_thread = threading.get_ident()
+
+    def slow_request(endpoint, *args, **kwargs):
+        nonlocal elapsed
+        assert threading.get_ident() != loop_thread
+        time.sleep(0.02)
+        elapsed += 11  # One GitHub read costs more than the whole 10-second search budget.
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(turn, "http", slow_request)
+    with policy_scope(turn.policy), _review_turn(auth):
+        if tool == "als":
+            result = await backend.als(str(lease.path))
+            assert [Path(entry["path"]).name for entry in result.entries] == ["file.txt"]
+            assert not getattr(result, "incomplete_notice", None)
+        else:
+            result = await backend.agrep("pull request", str(lease.path / "file.txt"))
+            assert result.matches and not result.truncated
+    assert result.error is None
+    assert elapsed > 10
+
+
+@pytest.mark.parametrize("tool", ["als", "agrep"])
+async def test_live_search_refusal_preserves_author_cause(turn, checked_out_review, tool):
+    from mimir.readonly_backend import WriteGuardBackend
+
+    auth, lease, _ = checked_out_review
+    backend = WriteGuardBackend(lease.lease_root, [])
+    turn.unavailable.add("outside-author")
+    token = pollers._github_author_trust_cause.set("membership_timeout")
+    try:
+        with policy_scope(turn.policy), _review_turn(auth):
+            if tool == "als":
+                result = await backend.als(str(lease.path))
+                assert result.error and not result.entries
+            else:
+                result = await backend.agrep("pull request", str(lease.path / "file.txt"))
+                assert not result.matches
+        assert pollers.github_author_trust_cause() == "collaborator_unexpected_status"
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+    assert lease.revoked
+
+
+@pytest.mark.parametrize("tool", ["aread", "agrep"])
+@pytest.mark.parametrize("author_trusted", [False, True], ids=["refused", "trusted"])
+async def test_file_tool_cancellation_settles_in_flight_verdict(
+    turn, checked_out_review, monkeypatch, author_trusted, tool,
+):
+    from mimir.readonly_backend import WriteGuardBackend
+
+    auth, lease, _ = checked_out_review
+    backend = WriteGuardBackend(lease.lease_root, [])
+    if not author_trusted:
+        turn.collaborators.remove("outside-author")
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    request = turn.http
+
+    def in_flight(endpoint, *args, **kwargs):
+        if "/collaborators/outside-author" in endpoint:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=8)
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", in_flight)
+    path = str(lease.path / "file.txt")
+    with policy_scope(turn.policy), _review_turn(auth):
+        call = asyncio.create_task(backend.aread(path) if tool == "aread" else backend.agrep("pull request", path))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            call.cancel()
+            await asyncio.sleep(0)
+            assert not call.done()
+        finally:
+            release.set()
+            await asyncio.gather(call, return_exceptions=True)
+    assert call.cancelled()
+    assert lease.revoked is not author_trusted
+    assert auth.repo_review_state.pinned_checkout_refused is not author_trusted
+    assert "author_unresolved" not in auth.ifc_state.pr_checkout_author_trust_cause.values()
+    if not author_trusted:
+        assert auth.ifc_state.pr_checkout_author_trust[lease.scope_id] is False
+
+
 async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop(
     turn, checked_out_review, monkeypatch, tmp_path,
 ):
     from mimir import access_control, repo_test_jobs
     from mimir_cultivate.policy import RepoPRScopeRegistry
     from tests.test_repo_tools import _lineage_turn, _repo_scope_and_state
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
 
     review_auth, _, _ = checked_out_review
     writable = tmp_path / "writable"
@@ -545,6 +713,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
     monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: REPO)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    monkeypatch.setattr(registry, "publish_receipt", Mock())
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     queued = {"status": "queued", "job_id": "rt_1"}
     monkeypatch.setattr(repository, "_queue_repo_test", AsyncMock(return_value=queued))
@@ -563,6 +732,67 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
 
     assert result == queued
     assert threads and caller not in threads
+    registry.publish_receipt.assert_called_once()
+
+
+@pytest.mark.parametrize("author_trusted", [False, True], ids=["refused", "trusted"])
+async def test_pinned_repo_test_rechecks_live_result_off_loop(
+    turn, checked_out_review, monkeypatch, tmp_path, author_trusted,
+):
+    import shutil
+    from unittest.mock import AsyncMock
+
+    from mimir import repo_test_jobs
+    from mimir.contained_snapshot import create_git_snapshot
+    from tests.test_repo_tools import _configure_test_suites
+
+    auth, _, _ = checked_out_review
+    _configure_test_suites(turn.home, auth.repo_review_state, review_tests="full")
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    snapshot = tmp_path / "pinned-snapshot"
+
+    def checkout(source, **kwargs):
+        create_git_snapshot(source, snapshot, scan_tracked_credentials=False)
+        info = snapshot.stat()
+        capability = SimpleNamespace(path=snapshot, device=info.st_dev, inode=info.st_ino)
+        return SimpleNamespace(path=snapshot, capability=capability, close=lambda: shutil.rmtree(snapshot))
+
+    project_tests = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: project_tests(state, checkout_factory=checkout))
+    result_reads = []
+    transport = turn.http
+    testing_finished = False
+
+    async def execute(*args, **kwargs):
+        nonlocal testing_finished
+        if not author_trusted:
+            turn.collaborators.remove("outside-author")
+        testing_finished = True
+        return repository.ProjectTestResult(True, "tests_passed", 0)
+
+    def read(endpoint, *args, **kwargs):
+        if testing_finished:
+            result_reads.append((endpoint, threading.get_ident()))
+            time.sleep(0.02)
+        return transport(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(project_tests, "execute_prepared", execute)
+    monkeypatch.setattr(turn, "http", read)
+    caller = threading.get_ident()
+    with policy_scope(turn.policy), _review_turn(auth):
+        queued = await repository.repo_test.coroutine(REPO, 372, suite="python", runtime=SimpleNamespace(context=auth))
+        job = registry.jobs[queued["job_id"]]
+        await asyncio.wait_for(job.task, timeout=10)
+
+    assert job.record["status"] == "completed", job.record
+    assert job.record["result"]["evidence"] is author_trusted
+    assert job.record["result"].get("stale", False) is not author_trusted
+    assert any("/collaborators/" in endpoint for endpoint, _ in result_reads)
+    assert all(thread != caller for _, thread in result_reads)
+    assert not snapshot.exists()
+    registry.on_complete.assert_awaited_once()
 
 
 async def test_live_review_trust_withdrawn_before_checkout_hold(turn, checked_out_review, monkeypatch):

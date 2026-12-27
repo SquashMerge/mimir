@@ -180,6 +180,7 @@ class RepoTestJob:
     task: asyncio.Task | None = None
     grant_binding: Any = None
     cleanup: Callable[[], Awaitable[None]] | None = None
+    publication: asyncio.Future[bool] | None = None
     # Review delivery state only; neither field can reserve a checkout.
     completion_pending: bool = False
     deferred_reviews: bool = False
@@ -228,6 +229,7 @@ class RepoTestJobRegistry:
             record["job_id"] != path.stem
             or record["status"] not in _TERMINAL | {"queued"}
             or not isinstance(record["delivered"], bool)
+            or not isinstance(record.get("publication_pending", False), bool)
             or not isinstance(record["key"], list)
             or not isinstance(record["workers"], list)
             or not all(isinstance(worker, str) for worker in record["workers"])
@@ -267,7 +269,7 @@ class RepoTestJobRegistry:
         delivered = []
         for job in self.jobs.values():
             if (job.grant_binding is not None or job.completion_pending or job.record["status"] not in _TERMINAL
-                    or not job.record["delivered"]):
+                    or not (job.record["delivered"] or job.record.get("publication_pending"))):
                 continue
             path = self.directory / f"{job.job_id}.json"
             try:
@@ -327,6 +329,7 @@ class RepoTestJobRegistry:
         snapshot: dict[str, Any] | None = None,
         cleanup: Callable[[], Awaitable[None]] | None = None,
         autonomous_priority: str | None = None,
+        publication_complete: asyncio.Future[bool] | None = None,
     ) -> dict[str, Any]:
         key = [repository.casefold(), pull_request, head_sha, suite, list(selectors)]
         # No await between lookup, publication and task creation: atomic on the
@@ -341,7 +344,8 @@ class RepoTestJobRegistry:
             "channel_id": channel_id, "starting_turn_id": starting_turn_id,
             "workers": [], "snapshot": snapshot, "delivered": False,
             "autonomous_priority": autonomous_priority,
-        }, auth, labels, grant_binding=grant_binding, cleanup=cleanup)
+            "publication_pending": publication_complete is not None,
+        }, auth, labels, grant_binding=grant_binding, cleanup=cleanup, publication=publication_complete)
         self.save(job)
         self.jobs[job.job_id] = job
         job.task = asyncio.create_task(self._run(job, run), name=job.job_id)
@@ -350,6 +354,21 @@ class RepoTestJobRegistry:
     @staticmethod
     def queued(job: RepoTestJob) -> dict[str, Any]:
         return {name: job.record[name] for name in ("status", "job_id", "suite", "head_sha")}
+
+    def publish_receipt(self, job_id: str, publication: asyncio.Future[bool]) -> None:
+        """Release a new job only once its originating call can return its receipt."""
+        job = self.jobs[job_id]
+        if publication.cancelled():
+            from .tools.refusals import ToolPolicyRefusal
+
+            raise ToolPolicyRefusal("repository test cancelled before its queue receipt was published")
+        if job.publication is publication:
+            try:
+                self.save(job, publication_pending=False)
+            except OSError:
+                job.record["publication_pending"] = True
+                raise
+        publication.set_result(True)
 
     def pending_for_scope(
         self, repository: str, pull_request: int, *, include_completions: bool = False,
@@ -394,6 +413,9 @@ class RepoTestJobRegistry:
     async def _run(self, job: RepoTestJob, run: Callable) -> None:
         try:
             try:
+                if job.publication is not None:
+                    if not await asyncio.shield(job.publication):
+                        raise asyncio.CancelledError
                 result = await run(job)
             finally:
                 await self._cleanup(job)
@@ -405,9 +427,18 @@ class RepoTestJobRegistry:
             # Exceptions may include raw repository output or controller paths.
             result = self._failure_result(exc)
             status = "failed"
+        finally:
+            self._retire_unpublished(job)
         self.save(job, status=status, result=result)
         if not job.record.get("interrupting"):
             await self.deliver(job)
+
+    def _retire_unpublished(self, job: RepoTestJob) -> None:
+        if job.record.get("publication_pending"):
+            if job.publication is not None and not job.publication.done():
+                job.publication.cancel()
+            self.release_completion(job.job_id)
+        job.publication = None
 
     @staticmethod
     def _failure_detail(exc: Exception) -> str:
@@ -435,6 +466,8 @@ class RepoTestJobRegistry:
 
     async def deliver(self, job: RepoTestJob) -> None:
         record = job.record
+        if record.get("publication_pending"):
+            return
         event = AgentEvent(
             trigger="repo_test_complete", channel_id=record["channel_id"],
             source="system", source_id=f"repo_test:{job.job_id}",
@@ -480,6 +513,7 @@ class RepoTestJobRegistry:
         for job in tuple(self.jobs.values()):
             if job.task is not None:
                 continue
+            unpublished = job.record.get("publication_pending", False)
             if job.record["status"] == "queued" or not job.record["delivered"]:
                 # Confirm retirement before reporting interruption. Cleanup
                 # failure leaves the durable record pending for the next boot.
@@ -489,7 +523,7 @@ class RepoTestJobRegistry:
                     "ok": False, "code": "interrupted",
                     "message": "No result exists: the repository test worker was interrupted.",
                 })
-            if not job.record["delivered"]:
+            if not unpublished and not job.record["delivered"]:
                 # No persisted credentials, grants, or successful results are
                 # replayed under fresh authority after restart.
                 job.labels = InformationFlowLabels(labels=frozenset({"internal", "unknown"}))
@@ -508,6 +542,7 @@ class RepoTestJobRegistry:
                 await job.task
             except asyncio.CancelledError:
                 # Cancellation before the coroutine's first instruction.
+                self._retire_unpublished(job)
                 try:
                     await self._cleanup(job)
                 except Exception as exc:
@@ -527,6 +562,7 @@ class RepoTestJobRegistry:
                 await asyncio.gather(job.task, return_exceptions=True)
                 # Also covers cancellation before the task's first instruction.
                 if job.record["status"] == "queued":
+                    self._retire_unpublished(job)
                     try:
                         await self._cleanup(job)
                     except Exception as exc:

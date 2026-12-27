@@ -71,6 +71,59 @@ if importlib.util.find_spec("mimir_cultivate") is not None:
 from mimir.tool_descriptors import TOOL_DESCRIPTORS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_pr_trust_worker_copies_result_provenance_back(refused):
+    token = access_control._protected_result_provenance.set(None)
+    source = SourceLabel("filesystem", "filesystem", "/example.txt", "test", sensitivity="internal")
+
+    def check():
+        access_control.publish_protected_result((source,))
+        if refused:
+            raise ValueError("refused")
+        return True
+
+    try:
+        if refused:
+            with pytest.raises(ValueError, match="refused"):
+                await access_control.run_pr_trust_check(check)
+        else:
+            assert await access_control.run_pr_trust_check(check) is True
+        assert access_control._protected_result_provenance.get().sources == (source,)
+    finally:
+        access_control._protected_result_provenance.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", [access_control.run_pr_trust_check, access_control.run_pr_file_work])
+async def test_pr_worker_does_not_start_after_cancellation(monkeypatch, runner):
+    loop = asyncio.get_running_loop()
+    submitted = loop.create_future()
+    finished = loop.create_future()
+
+    def defer_worker(executor, run, operation):
+        submitted.set_result((run, operation))
+        return finished
+
+    ran = []
+    monkeypatch.setattr(loop, "run_in_executor", defer_worker)
+    task = asyncio.create_task(runner(lambda: ran.append(True)))
+    run, operation = await submitted
+    task.cancel()
+    done, _ = await asyncio.wait((task,), timeout=1)
+    try:
+        run(operation)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if not finished.done():
+            finished.set_result(None)
+    assert task in done
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not ran
+
+
 def test_core_has_no_ci_tool_classification_branches() -> None:
     from mimir.plugins.core import core_policy_registry
 

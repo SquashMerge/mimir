@@ -668,7 +668,9 @@ async def test_python_grep_shares_one_deadline_across_routed_roots(
     if method == "agrep":
         result = await result
 
-    assert started == [("first.txt", traversal_clock.deadline), ("late.txt", traversal_clock.deadline)]
+    assert [name for name, _ in started] == ["first.txt", "late.txt"]
+    assert started[0][1] is started[1][1]
+    assert started[0][1].deadline == traversal_clock.deadline
     assert result.error is None
     assert result.truncated is True
     assert result.matches == [{"path": "/first.txt", "line": 1, "text": "needle in home"}]
@@ -706,9 +708,9 @@ def test_python_grep_later_root_stop_overrides_unreadable_notice(tmp_path, monke
         real_read = route._read_grep_file
 
         def read(path, deadline):
-            assert deadline == traversal_clock.deadline
+            assert deadline.deadline == traversal_clock.deadline
             if path == late:
-                traversal_clock.now = deadline
+                traversal_clock.now = deadline.deadline
             return real_read(path, deadline)
 
         monkeypatch.setattr(route, "_read_grep_file", read)
@@ -1346,8 +1348,10 @@ def test_python_grep_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch, 
         pytest.fail("grep left the raw descriptor open after fdopen failed")
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["ls", "grep"])
-def test_sync_traversal_propagates_github_author_trust_cause(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_traversal_propagates_github_author_trust_cause(tmp_path, monkeypatch, operation, use_async):
     directory = tmp_path / "notes"
     directory.mkdir()
     (directory / "note.txt").write_text("needle\n")
@@ -1367,14 +1371,57 @@ def test_sync_traversal_propagates_github_author_trust_cause(tmp_path, monkeypat
     try:
         if operation == "grep":
             with pytest.raises(RuntimeError, match="trust check raised"):
-                backend.grep("needle", "/notes/note.txt")
+                if use_async:
+                    await backend.agrep("needle", "/notes/note.txt")
+                else:
+                    backend.grep("needle", "/notes/note.txt")
         else:
-            result = backend.ls("/notes")
+            result = await backend.als("/notes") if use_async else backend.ls("/notes")
             assert result.error is not None
             assert not result.entries
         assert pollers.github_author_trust_cause() == cause
     finally:
         pollers._github_author_trust_cause.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["ls", "glob"])
+async def test_async_ls_and_glob_publish_once_off_loop(tmp_path, monkeypatch, operation):
+    (tmp_path / "note.txt").write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    caller = threading.get_ident()
+    threads = []
+    publish = access_control.publish_protected_result
+    listing = backend.ls
+    check_root = backend._is_outside_root
+    root_checks = []
+
+    def observe_publish(*args, **kwargs):
+        threads.append(threading.get_ident())
+        publish(*args, **kwargs)
+
+    def observe_listing(path):
+        assert threading.get_ident() != caller
+        return listing(path)
+
+    def observe_root_check(path):
+        assert threading.get_ident() != caller
+        root_checks.append(path)
+        return check_root(path)
+
+    monkeypatch.setattr(access_control, "publish_protected_result", observe_publish)
+    monkeypatch.setattr(backend, "ls", observe_listing)
+    monkeypatch.setattr(backend, "_is_outside_root", observe_root_check)
+    if operation == "ls":
+        result = await backend.als("/")
+        assert [entry["path"] for entry in result.entries] == ["/note.txt"]
+    else:
+        result = await backend.aglob("*.txt", "/")
+        assert [match["path"] for match in result.matches] == ["/note.txt"]
+    assert result.error is None
+    assert root_checks == (["/"] if operation == "ls" else [])
+    [publisher] = threads
+    assert publisher != caller
 
 
 def test_worker_error_after_deadline_is_a_timeout_without_its_trust_cause(
@@ -1393,17 +1440,16 @@ def test_worker_error_after_deadline_is_a_timeout_without_its_trust_cause(
         pollers._github_author_trust_cause.set("collaborator_transport")
         raise RuntimeError("late trust check failed")
 
-    def wait_for_completed_worker(futures, *, timeout):
+    def wait_for_completed_worker(budget, future):
         # Deliver the worker's exception to the caller, rather than simulating
         # the caller giving up before the worker exits.
-        worker_futures.extend(futures)
-        done = wait(futures, timeout=5)
-        assert not done.not_done
-        return done
+        worker_futures.append(future)
+        assert not wait((future,), timeout=5).not_done
+        return True
 
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
-    monkeypatch.setattr(readonly_backend, "wait", wait_for_completed_worker)
+    monkeypatch.setattr(readonly_backend._TraversalBudget, "wait_for", wait_for_completed_worker)
     tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
 
     token = pollers._github_author_trust_cause.set("membership_transport")
@@ -1445,12 +1491,12 @@ def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
             pollers._github_author_trust_cause.set("collaborator_transport")
         return real_check(path, **kwargs)
 
-    def wait_at_deadline(futures, *, timeout):
-        worker_futures.extend(futures)
-        assert timeout == _FAKE_TRAVERSAL_BUDGET
+    def wait_at_deadline(budget, future):
+        worker_futures.append(future)
+        assert budget.remaining() == _FAKE_TRAVERSAL_BUDGET
         assert checking.wait(timeout=5)
         traversal_clock.now = traversal_clock.deadline
-        return wait(futures, timeout=0)
+        return future.done()
 
     real_scandir = os.scandir
 
@@ -1462,7 +1508,7 @@ def test_grep_and_ls_return_at_deadline_while_file_check_is_blocked(
     monkeypatch.setattr(os, "scandir", sorted_scandir)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", check_read)
-    monkeypatch.setattr(readonly_backend, "wait", wait_at_deadline)
+    monkeypatch.setattr(readonly_backend._TraversalBudget, "wait_for", wait_at_deadline)
     backend = _RootAwareFilesystemBackend(
         root_dir=tmp_path, virtual_mode=True,
         grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
@@ -1722,7 +1768,9 @@ def test_traversal_releases_worker_slot_on_prestart_failure(tmp_path, monkeypatc
 
     expected = readonly_backend._TraversalDeadlineExceeded if before_start == "deadline" else RuntimeError
     with pytest.raises(expected):
-        readonly_backend._run_before_traversal_deadline(tmp_path, traversal_clock.deadline, work)
+        readonly_backend._run_before_traversal_deadline(
+            tmp_path, readonly_backend._TraversalBudget(traversal_clock.deadline), work,
+        )
 
     work.assert_not_called()
     assert slots.acquire(blocking=False)
@@ -1757,18 +1805,17 @@ def test_saturated_traversal_root_does_not_block_ls_or_grep_on_another_root(
             assert release.wait(timeout=15)
         return real_scandir(path)
 
-    def wait_with_stalled_root(futures, *, timeout):
+    def wait_with_stalled_root(budget, future):
         if len(worker_futures) < capacity:
-            worker_futures.extend(futures)
+            worker_futures.append(future)
             assert scanning.acquire(timeout=5)
-            traversal_clock.now += timeout
-            return wait(futures, timeout=0)
-        done = wait(futures, timeout=5)
-        assert not done.not_done
-        return done
+            traversal_clock.now += budget.remaining()
+            return future.done()
+        assert not wait((future,), timeout=5).not_done
+        return True
 
     monkeypatch.setattr(os, "scandir", scandir)
-    monkeypatch.setattr(readonly_backend, "wait", wait_with_stalled_root)
+    monkeypatch.setattr(readonly_backend._TraversalBudget, "wait_for", wait_with_stalled_root)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     try:
         for _ in range(capacity):
@@ -2231,16 +2278,16 @@ def test_traversal_timeout_does_not_publish_sources_from_late_worker(
             return (late_source,)
         return ()
 
-    def wait_at_deadline(futures, *, timeout):
-        worker_futures.extend(futures)
+    def wait_at_deadline(budget, future):
+        worker_futures.append(future)
         assert collecting.wait(timeout=5)
         traversal_clock.now = traversal_clock.deadline
-        return wait(futures, timeout=0)
+        return future.done()
 
     monkeypatch.setattr(os, "scandir", sorted_scandir)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(_deepagents_summarization, "read_offload_labels", read_labels)
-    monkeypatch.setattr(readonly_backend, "wait", wait_at_deadline)
+    monkeypatch.setattr(readonly_backend._TraversalBudget, "wait_for", wait_at_deadline)
     backend = _RootAwareFilesystemBackend(
         root_dir=tmp_path, virtual_mode=True,
         ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,

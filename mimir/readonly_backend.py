@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
@@ -123,7 +123,7 @@ _grep_context: ContextVar[tuple[int, int]] = ContextVar(
 _read_withheld_notices: ContextVar[list[str] | None] = ContextVar(
     "mimir_read_withheld_notices", default=None,
 )
-_traversal_deadline: ContextVar[float | None] = ContextVar("mimir_traversal_deadline", default=None)
+_traversal_deadline: ContextVar[_TraversalBudget | None] = ContextVar("mimir_traversal_deadline", default=None)
 _listing_skill_catalog: ContextVar[bool] = ContextVar("mimir_listing_skill_catalog", default=False)
 
 
@@ -144,7 +144,7 @@ def _skill_catalog_listing() -> Iterator[None]:
 @dataclass
 class _GrepState:
     # Python traversal shares its budget across routed backends; rg has a per-root limit.
-    python_deadline: float | None = None
+    python_deadline: _TraversalBudget | None = None
     incomplete_notice: str | None = None
 
 
@@ -330,15 +330,65 @@ class _LsProgress:
     withheld: dict[str, int] = field(default_factory=dict)
 
 
-def _check_traversal_deadline(deadline: float | None) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
+@dataclass
+class _TraversalBudget:
+    """A bounded filesystem search clock that stops during live GitHub checks."""
+
+    deadline: float
+    changed: threading.Condition = field(default_factory=threading.Condition)
+    paused_at: float | None = None
+
+    def remaining(self) -> float:
+        with self.changed:
+            now = time.monotonic() if self.paused_at is None else self.paused_at
+            return max(0, self.deadline - now)
+
+    @contextmanager
+    def pause(self) -> Iterator[None]:
+        with self.changed:
+            began = time.monotonic()
+            if began >= self.deadline:
+                raise _TraversalDeadlineExceeded
+            self.paused_at = began
+            self.changed.notify_all()
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.deadline += time.monotonic() - began
+                self.paused_at = None
+                self.changed.notify_all()
+
+    def wait_for(self, result: Future) -> bool:
+        def wake(_result: Future) -> None:
+            with self.changed:
+                self.changed.notify_all()
+
+        result.add_done_callback(wake)
+        with self.changed:
+            while not result.done():
+                remaining = self.remaining()
+                if remaining == 0:
+                    return False
+                self.changed.wait(timeout=remaining if self.paused_at is None else None)
+        return True
+
+
+def _traversal_time_remaining(deadline: _TraversalBudget | float) -> float:
+    return deadline.remaining() if isinstance(deadline, _TraversalBudget) else max(0, deadline - time.monotonic())
+
+
+def _check_traversal_deadline(deadline: _TraversalBudget | float | None) -> None:
+    if deadline is not None and _traversal_time_remaining(deadline) == 0:
         raise _TraversalDeadlineExceeded
 
 
 _T = TypeVar("_T")
 
 
-def _iter_before_traversal_deadline(items: Iterable[_T], deadline: float | None) -> Iterator[_T]:
+def _iter_before_traversal_deadline(
+    items: Iterable[_T], deadline: _TraversalBudget | float | None,
+) -> Iterator[_T]:
     iterator = iter(items)
     while True:
         _check_traversal_deadline(deadline)
@@ -363,10 +413,13 @@ def _traversal_worker_slots(root: Path) -> threading.BoundedSemaphore:
 
 
 def _run_before_traversal_deadline(
-    root: Path, deadline: float | None, work: Callable[[], _T],
+    root: Path, deadline: _TraversalBudget | None, work: Callable[[], _T],
 ) -> tuple[_T, ProtectedResultProvenance | None, ToolPolicyRefusal | None]:
     """When a deadline is set, bound the caller even if a filesystem syscall stalls."""
-    from .access_control import begin_protected_result_capture, end_protected_result_capture
+    from .access_control import (
+        begin_protected_result_capture, end_protected_result_capture, pause_search_during_pr_trust,
+    )
+    from .pollers import _github_author_trust_cause
     from .read_policy import begin_read_policy_refusal_capture, end_read_policy_refusal_capture
 
     def run_isolated() -> tuple[_T, ProtectedResultProvenance | None, ToolPolicyRefusal | None]:
@@ -386,13 +439,15 @@ def _run_before_traversal_deadline(
     if deadline is None:
         return run_isolated()
 
-    from .pollers import _github_author_trust_cause
+    def search():
+        with pause_search_during_pr_trust(deadline.pause):
+            return run_isolated()
 
     def run() -> None:
         try:
             _check_traversal_deadline(deadline)
             try:
-                value = context.run(run_isolated)
+                value = context.run(search)
             finally:
                 _check_traversal_deadline(deadline)
         except BaseException as exc:
@@ -406,7 +461,7 @@ def _run_before_traversal_deadline(
 
     _check_traversal_deadline(deadline)
     slots = _traversal_worker_slots(root)
-    if not slots.acquire(timeout=max(0, deadline - time.monotonic())):
+    if not slots.acquire(timeout=deadline.remaining()):
         raise _TraversalWorkersBusy
     try:
         context = copy_context()
@@ -416,7 +471,7 @@ def _run_before_traversal_deadline(
     except BaseException:
         slots.release()
         raise
-    if not wait((result,), timeout=max(0, deadline - time.monotonic())).done:
+    if not deadline.wait_for(result):
         raise _TraversalDeadlineExceeded
     # Copy the diagnostic on exceptional completion too, but never from work
     # that exceeded the deadline.
@@ -1344,7 +1399,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         root: Path,
         *,
         tool: str,
-        deadline: float | None = None,
+        deadline: _TraversalBudget | float | None = None,
         on_visit: Callable[[], None] | None = None,
         descend: Callable[[Path], bool] | None = None,
         on_withheld: Callable[[str], None] | None = None,
@@ -1378,7 +1433,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             visited = [False]
 
         strict_deadline = tool == "grep" and deadline is not None
-        if (strict_deadline or visited[0]) and deadline is not None and time.monotonic() >= deadline:
+        if (strict_deadline or visited[0]) and deadline is not None and _traversal_time_remaining(deadline) == 0:
             raise _TraversalDeadlineExceeded
         directories: list[Path] = []
         files: list[Path] = []
@@ -1389,7 +1444,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     if tool == "grep" and deadline is not None else entries
                 )
                 for entry in candidates:
-                    if visited[0] and deadline is not None and time.monotonic() >= deadline:
+                    if visited[0] and deadline is not None and _traversal_time_remaining(deadline) == 0:
                         raise _TraversalDeadlineExceeded
                     if on_visit is not None:
                         on_visit()
@@ -1523,7 +1578,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             proc.kill()
 
         # A blocking stdout read must also be bounded when rg finds no matches.
-        timeout = self._grep_timeout_seconds if deadline is None else max(0, deadline - time.monotonic())
+        timeout = self._grep_timeout_seconds if deadline is None else deadline.remaining()
         timer = None
         timer_started = False
         returncode = None
@@ -1617,7 +1672,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     @staticmethod
     @contextmanager
-    def _open_grep_file(path: Path, deadline: float | None):
+    def _open_grep_file(path: Path, deadline: _TraversalBudget | None):
         """Open a resolved path without following replacement links."""
         if (
             not path.is_absolute() or ".." in path.parts
@@ -1644,7 +1699,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         finally:
             os.close(parent)
 
-    def _read_grep_file(self, path: Path, deadline: float | None) -> str | None:
+    def _read_grep_file(self, path: Path, deadline: _TraversalBudget | None) -> str | None:
         # The worker bounds the wait on an individual syscall. Chunking also
         # stops reads in progress and enforces the size cap if the file grows.
         with self._open_grep_file(path, deadline) as handle:
@@ -1668,7 +1723,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         return None
 
     def _read_ripgrep_context_lines(
-        self, path: Path, wanted: Iterator[int], deadline: float | None,
+        self, path: Path, wanted: Iterator[int], deadline: _TraversalBudget | None,
     ) -> list[tuple[int, str | None]] | None:
         """Read selected lines in bounded chunks for the grep formatter."""
         with self._open_grep_file(path, deadline) as handle:
@@ -1717,7 +1772,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _scan_python_grep(
         self, pattern: str, base_full: Path, include_glob: str | None,
-        max_count: int | None, deadline: float, matches: list[GrepMatch],
+        max_count: int | None, deadline: _TraversalBudget, matches: list[GrepMatch],
         targets: dict[str, Path],
         path_sources: dict[str, tuple[SourceLabel, ...]],
     ) -> str | None:  # noqa: C901, PLR0912
@@ -1851,7 +1906,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         state = _grep_state.get() or _GrepState()
         deadline = state.python_deadline
         if deadline is None:
-            deadline = time.monotonic() + self._grep_timeout_seconds
+            deadline = _TraversalBudget(time.monotonic() + self._grep_timeout_seconds)
             if non_admin_read_filter_enabled():
                 state.python_deadline = deadline
         matches: list[GrepMatch] = []
@@ -1990,7 +2045,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         before_context: int,
         after_context: int,
         max_count: int | None = None,
-        deadline: float | None = None,
+        deadline: _TraversalBudget | None = None,
         ripgrep: bool = False,
     ) -> tuple[list[GrepMatch], str | None]:
         from .read_policy import emit_hard_read_denial
@@ -2027,7 +2082,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _read_discovered_grep_context(
         self, path: Path, windows: list[tuple[int, int]], limit: int,
-        deadline: float | None, ripgrep: bool,
+        deadline: _TraversalBudget | None, ripgrep: bool,
     ) -> list[tuple[int, str | None]] | None:
         from .access_control import publish_protected_result
         from .memory_proposals import is_protected_model_path
@@ -2270,7 +2325,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         from .access_control import publish_protected_result
         from .read_policy import record_read_policy_refusal
 
-        deadline = None if _listing_skill_catalog.get() else time.monotonic() + self._ls_timeout_seconds
+        deadline = None if _listing_skill_catalog.get() else _TraversalBudget(time.monotonic() + self._ls_timeout_seconds)
         progress = _LsProgress()
         try:
             result, provenance, refusal = _run_before_traversal_deadline(
@@ -2309,7 +2364,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         return _note_ls_incomplete(replace(result, entries=entries))
 
     @staticmethod
-    def _unresolved_ls(path: str, deadline: float | None) -> LsResult:
+    def _unresolved_ls(path: str, deadline: _TraversalBudget | None) -> LsResult:
         from .read_policy import emit_hard_read_denial, record_read_policy_refusal
 
         _check_traversal_deadline(deadline)
@@ -2319,7 +2374,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         _publish_content_free_error(message)
         return LsResult(error=message)
 
-    def _ls(self, path: str, deadline: float | None, progress: _LsProgress) -> LsResult:
+    def _ls(self, path: str, deadline: _TraversalBudget | None, progress: _LsProgress) -> LsResult:
         from .memory_proposals import is_protected_model_path
         from .read_policy import (
             emit_hard_read_denial,
@@ -2454,7 +2509,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _read_path_sources(
         self, file_paths: Sequence[str | Path], *, listed_directory: str | None = None,
-        deadline: float | None = None,
+        deadline: _TraversalBudget | None = None,
     ) -> tuple[SourceLabel, ...] | None:
         """Prepare provenance without modifying the current tool's capture.
 
@@ -2538,7 +2593,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     @staticmethod
     def _only_evicted_results(
-        directory: Path, evicted_ids: Iterable[str], deadline: float | None,
+        directory: Path, evicted_ids: Iterable[str], deadline: _TraversalBudget | None,
     ) -> bool:
         children = directory.iterdir()
         if deadline is not None:
@@ -2694,19 +2749,19 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return result
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        from .access_control import run_pr_trust_check
+        from .access_control import run_pr_file_work
 
         # Both the async preflight and the read's own guard must still run.
-        refusal = await run_pr_trust_check(self._read_refusal, file_path)
+        refusal = await run_pr_file_work(self._read_refusal, file_path)
         if refusal is not None:
             return refusal
-        return await run_pr_trust_check(self.read, file_path, offset, limit)
+        return await run_pr_file_work(self.read, file_path, offset, limit)
 
     def _publish_read_provenance(self, file_path: str) -> None:
         """Publish the path only after backend resolution and a successful read."""
         self._publish_read_paths([file_path])
 
-    def _ls(self, path: str, deadline: float | None, progress: _LsProgress) -> LsResult:
+    def _ls(self, path: str, deadline: _TraversalBudget | None, progress: _LsProgress) -> LsResult:
         try:
             outside_root = self._is_outside_root(path)
         except (OSError, RuntimeError):
@@ -2723,9 +2778,9 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
             return LsResult(error=self._read_path_value_error(path, e, tool="ls"))
 
     async def als(self, path: str) -> LsResult:
-        from .access_control import run_pr_trust_check
+        from .access_control import run_pr_file_work
 
-        return await run_pr_trust_check(self.ls, path)
+        return await run_pr_file_work(self.ls, path)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         result = super().glob(pattern, path)
@@ -2738,16 +2793,9 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return result
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        from .access_control import run_pr_trust_check
+        from .access_control import run_pr_file_work
 
-        result = await run_pr_trust_check(self.glob, pattern, path)
-        if result.error is None:
-            await run_pr_trust_check(self._publish_read_paths, [
-                str(match.get("path"))
-                for match in result.matches or ()
-                if match.get("path")
-            ])
-        return result
+        return await run_pr_file_work(self.glob, pattern, path)
 
     async def agrep(
         self,
@@ -2759,9 +2807,9 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         *,
         max_count: int | None = None,
     ) -> GrepResult:
-        from .access_control import run_pr_trust_check
+        from .access_control import run_pr_file_work
 
-        return await run_pr_trust_check(
+        return await run_pr_file_work(
             self.grep, pattern, path, glob, before_context, after_context, max_count=max_count,
         )
 

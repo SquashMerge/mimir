@@ -341,10 +341,9 @@ unexpected status), Mimir repeats it up to twice, after 1 and 3 seconds or after
 the short wait GitHub names. Failed tries and waits together may take 10 seconds
 per check; after that, no failed read is repeated.
 
-- **Checks that never wait:** those made while a checkout lock is held (every
-  `repo_checkout` during a turn) and those on the event loop (such as the one
-  before each tool call of a feedback or repair turn). They repeat a read that
-  failed within a second once, at once.
+- **Checks that do not pause between attempts:** those made while a checkout
+  lock is held (including `repo_checkout` during a turn). They repeat a read
+  that failed within a second once, immediately.
 - **What is not repeated:** a read that was answered, even with a 404. The one
   exception is an author lookup that needs two reads: if the second gets no
   answer, both are repeated. Writes are never sent twice.
@@ -375,6 +374,19 @@ or the notice can be missing; the refusal itself does not change.
 
 The failed turn or the notice names the cause, such as `timeout` or `http_503`. A
 lasting `http_403` can mean that the token lacks a permission.
+
+The agent runs live GitHub trust checks in workers during turn setup, tool
+execution and background test result delivery. Each check still happens before
+the checkout, tool action or result it authorizes. The 10-second `ls` and `grep`
+search budgets count filesystem work; time spent verifying trust on GitHub does
+not use them up. Cancelling a file tool stops waiting for filesystem work. A live
+trust check already in progress is allowed to settle so a refusal still revokes
+the pinned review's access.
+
+Background tests wait for their queue receipt before starting. If publication
+of that receipt is cancelled, the job releases its reservation and sends no
+completion. When an announced writable PR test finishes, waiting for the
+checkout lock leaves the event loop free to finish other turns.
 
 ## Factory store maintenance and legacy recovery
 
