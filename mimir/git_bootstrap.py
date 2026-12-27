@@ -220,7 +220,7 @@ def bootstrap_git_repo(
         try:
             _run(["git", "add", "-A"], cwd=home, check=True)
             porc = _run(
-                ["git", "status", "--porcelain"],
+                ["git", "--no-optional-locks", "status", "--porcelain"],
                 cwd=home, check=True, capture=True,
             )
             if porc.stdout.strip():
@@ -372,7 +372,7 @@ def _ensure_live_home_on_main(home: Path, log_event: callable) -> bool:
     observed = "detached" if current == "HEAD" else current
 
     status = _run(
-        ["git", "-C", str(home), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(home), "status", "--porcelain"],
         check=False, capture=True,
     )
     dirty = bool((status.stdout or "").strip()) if status.returncode == 0 else True

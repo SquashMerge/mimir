@@ -892,9 +892,9 @@ def test_scoped_pr_reads_attest_before_fallible_fetch():
         return [node for node in ast.walk(function) if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name) and node.func.id == name]
 
-    # Checks and review requests are sanitized projections, but they still
-    # follow the PR verdict and are fetched only through the same reader (#2119).
-    verdict_first = content | {"pr_checks", "pr_review_requests"}
+    # Checks and review requests are sanitized projections, and the spec is
+    # tracker text, but they also use this reader for pinned PRs.
+    verdict_first = content | {"pr_checks", "pr_review_requests", "pr_spec"}
     checked = set()
     for name, function in functions.items():
         if not name.startswith("pr_") or name in writes | author_filtered | {"pr_list"}:
@@ -1899,6 +1899,259 @@ def test_pr_spec_is_trusted_but_never_substitutes_for_checkout_authority(tmp_pat
 
     with pytest.raises(ToolException, match="an active matching checkout lease is required"):
         repo_stage.func("owner/repo", 17, ("src/app.py",), runtime=runtime)
+
+
+@pytest.fixture
+def pr_spec_review_checkout(tmp_path, monkeypatch):
+    from mimir.plugins.core import selected_policy_registry
+    from mimir.pollers import GithubPRHead, GithubPRReviewBinding
+    from mimir_cultivate import forge, repository
+    from tests.test_pr_checkout_lease import _git, _repo_and_scope
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    source, seed = _repo_and_scope(tmp_path)
+    repo, number, bot = seed.canonical_repo, seed.pr_number, seed.principal
+    lease_root = tmp_path / "leases"
+    lease_root.mkdir()
+    for key, value in {
+        "MIMIR_HOME": str(home), "WORKLINK_REPO": str(source), "GITHUB_REPOS": repo,
+        "MIMIR_GITHUB_SELF_LOGIN": bot, "MIMIR_PR_CHECKOUT_LEASE_ROOT": str(lease_root),
+    }.items():
+        monkeypatch.setenv(key, value)
+    _bind_local_origin(monkeypatch, seed)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: (
+        access_control.RepoBindingResolution((str(source), seed.canonical_origin), (str(source),), 1)
+    ))
+    _git(Path(seed.canonical_origin), "update-ref", f"refs/pull/{number}/head", seed.observed_head_sha)
+    head = GithubPRHead(repo, number, "contributor", repo, seed.head_ref, seed.observed_head_sha)
+    binding = GithubPRReviewBinding(
+        "pr_review", head, seed.base_ref, seed.observed_base_sha, bot, "reviewer", str(home),
+        candidate_id="a" * 32, delivery_id="test-review", ordinary_author=True,
+        expires_at=int((datetime.now(timezone.utc) + timedelta(minutes=5)).timestamp()),
+    )
+    policy = selected_policy_registry()
+    authority = access_control.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=access_control.CapabilityTier.CODE_EXECUTION,
+        capabilities=("repo_checkout", "pr_metadata", "pr_spec", "worklink_run"),
+        creation_path="test", policy=policy, poller_owner="cultivate",
+    )
+    event = AgentEvent(
+        trigger="poller", source="poller", channel_id=authority.canonical,
+        service_principal=authority.canonical, service_authority=authority,
+        repo_pr_action_scope=(binding,),
+        extra={"poller_name": "github-activity", "items": [
+            {"repo": repo, "number": number, "event_type": binding.event_type},
+        ]},
+    )
+    auth = access_control.create_auth_context(
+        event, IdentityResolver(home), enforce=False, ifc_labels=InformationFlowLabels(), policy=policy,
+    )
+    state = auth.repo_pr_scope_registry.resolve(repo, number)
+    scope = state.action_scope
+    assert scope.pinned_review
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=repo, state="open", number=number, author=head.pr_author, head_repo=repo,
+        head_remote="origin", head_ref=head.head_ref, head_sha=head.head_sha,
+        base_ref=seed.base_ref, base_sha=seed.observed_base_sha,
+    )
+    provider = SimpleNamespace(snapshot=snapshot, trusted=True)
+    client = SimpleNamespace(
+        get_pull_request_identity=lambda *_: provider.snapshot,
+        author_is_trusted=lambda *_: provider.trusted,
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    checkout_token = access_control.consume_scoped_pr_checkout(auth, scope, "cultivate")
+    assert checkout_token is not None
+    lease, _ = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=lease_root, review_state=state,
+        review_validator=lambda: forge.pr_trust_verdict(auth, scope, client),
+    )
+    try:
+        assert lease.pinned_review and lease.review_only and lease.is_active
+        assert access_control.observe_scoped_pr_checkout(
+            auth, scope, state, checkout_token, "cultivate", policy.scoped_actions["cultivate"],
+        )
+        yield auth, state, provider, home
+    finally:
+        repository.cleanup_pr_checkout_lease(lease, review_state=state)
+
+
+def _stub_pr_spec_tracker(monkeypatch, home, scope, error, *, on_read=None):
+    evidence = home / "state" / "worklink" / "evidence"
+    evidence.mkdir(parents=True)
+    if error != "no_bound_spec":
+        (evidence / "42-build.json").write_text(json.dumps({
+            "pr_url": f"https://github.com/{scope.canonical_repo}/pull/{scope.pr_number}",
+        }))
+    payload = {
+        "id": 42, "title": "spec", "status": "open", "description": "do the work",
+        "labels": ["todo" if error == "spec_not_armed" else "worklink:ready"],
+    }
+    reads = []
+    original_run = subprocess.run
+    monkeypatch.setenv("CHAINLINK_BIN", "test-chainlink")
+
+    def run(argv, *args, **kwargs):
+        if argv[0] != "test-chainlink":
+            return original_run(argv, *args, **kwargs)
+        reads.append(argv)
+        if on_read is not None:
+            on_read()
+        kwargs["stdout"].write(json.dumps(payload).encode())
+        return SimpleNamespace(returncode=int(error == "spec_read_failed"))
+
+    monkeypatch.setattr("mimir_cultivate.forge.subprocess.run", run)
+    return payload, reads
+
+
+@pytest.mark.parametrize(("error", "checkout_ends", "head_moves"), [
+    pytest.param(None, False, False, id="spec"),
+    pytest.param("no_bound_spec", False, False, id="no_bound_spec"),
+    pytest.param("spec_read_failed", False, False, id="spec_read_failed"),
+    pytest.param("spec_not_armed", False, False, id="spec_not_armed"),
+    pytest.param(None, True, False, id="spec_after_cleanup"),
+    pytest.param("spec_read_failed", True, False, id="diagnostic_after_cleanup"),
+    pytest.param("spec_read_failed", True, True, id="diagnostic_after_cleanup_and_head_move"),
+])
+async def test_pr_spec_review_checkout_stays_clean_for_worklink(
+    pr_spec_review_checkout, monkeypatch, error, checkout_ends, head_moves,
+):
+    from mimir.models import TurnContext
+    from mimir.plugins.core import selected_policy_registry
+    from mimir.tools import registry as core_tools
+    from mimir_cultivate import forge, repository
+    from mimir_cultivate.worklink import pr_ownership
+
+    auth, state, provider, home = pr_spec_review_checkout
+    scope, binding = state.action_scope, state.dispatch_binding
+
+    def move_head():
+        provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
+
+    payload, reads = _stub_pr_spec_tracker(
+        monkeypatch, home, scope, error, on_read=move_head if head_moves else None,
+    )
+    published = []
+    publish = access_control.publish_protected_result
+
+    def record_sources(sources, **kwargs):
+        published.extend(sources)
+        publish(sources, **kwargs)
+
+    monkeypatch.setattr(access_control, "publish_protected_result", record_sources)
+    monkeypatch.delitem(core_tools._STATE, "arbiter", raising=False)
+    # Keep middleware, tool validation and dispatch authority checks real; use
+    # a stand-in for the provider evidence and the queue write.
+    monkeypatch.setattr(forge, "prepare_pr_remediation_delivery", lambda *_a, **_kw: (
+        None, scope.observed_base_sha,
+    ))
+    admissions = []
+
+    def admit(_home, repo, number, **fields):
+        admissions.append((repo, number, fields["mode"], fields["delivery_id"]))
+        return "queued"
+
+    monkeypatch.setattr(pr_ownership, "admit_or_attach", admit)
+    policy = selected_policy_registry()
+    gate = BudgetGateMiddleware(policy)
+
+    async def call(name, arguments):
+        tool = policy.tools[name].factory()
+        tool_call = {"name": name, "args": arguments, "id": name, "type": "tool_call"}
+        request = ToolCallRequest(
+            tool_call=tool_call, tool=tool, state={}, runtime=Runtime(context=auth),
+        )
+
+        async def invoke(req):
+            if name == "pr_spec" and checkout_ends:
+                # The gate admitted this call with a live lease. End it before
+                # invoking the tool, as a parallel cleanup could.
+                lease = state.checkout_lease
+                assert lease is not None and lease.is_active
+                assert repository.cleanup_pr_checkout_lease(lease, review_state=state)
+                assert state.checkout_lease is None
+            runtime = ToolRuntime(
+                state={}, context=auth, config={}, stream_writer=lambda _: None,
+                tool_call_id=name, store=None,
+            )
+            return await req.tool.ainvoke({
+                **req.tool_call, "args": {**req.tool_call["args"], "runtime": runtime},
+            })
+
+        return await gate.awrap_tool_call(request, invoke)
+
+    token = set_current_turn(TurnContext(
+        turn_id="pr-spec-review", session_id=auth.channel_id, trigger=auth.trigger,
+        channel_id=auth.channel_id, started_at=0.0, auth_context=auth, ifc_labels=auth.ifc_labels,
+    ))
+    try:
+        spec = await call("pr_spec", {"repository": scope.canonical_repo, "pull_request": scope.pr_number})
+        assert len(reads) == int(error != "no_bound_spec")
+        labels = auth.ifc_state.current(auth.ifc_labels)
+        assert not labels.has_untrusted_active_ingest
+        if head_moves:
+            assert spec.status == "error" and "nothing was returned" in spec.content
+            assert error not in spec.content
+            assert not published and not labels.sources
+            return
+
+        assert spec.status == "success", spec.content
+        assert json.loads(spec.content) == ({"error": error} if error else payload)
+        [source] = labels.sources
+        assert source.integrity == "trusted"
+        assert source.resource_id == f"{scope.canonical_repo}#pull/{scope.pr_number}@{scope.observed_head_sha}"
+        assert published == [source]
+        result = await call("worklink_run", {"pr_remediation": {
+            "candidate_id": binding.candidate_id, "decision": "code_change",
+            "requested_changes": "Fix tracked.txt.",
+        }})
+        assert result.status == "success", result.content
+        assert admissions == [(scope.canonical_repo, scope.pr_number, "code_change", binding.delivery_id)]
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize(("failure", "error"), [
+    ("author_before", None),
+    ("author_after", None),
+    ("head_before", None),
+    ("head_after", None),
+    ("head_after", "spec_read_failed"),
+    ("other_pr", None),
+])
+def test_pr_spec_review_checkout_refuses_without_provenance(
+    pr_spec_review_checkout, monkeypatch, failure, error,
+):
+    auth, state, provider, home = pr_spec_review_checkout
+    scope = state.action_scope
+    if failure == "author_before":
+        provider.trusted = False
+    if failure == "head_before":
+        provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
+    if failure == "other_pr":
+        provider.snapshot = replace(provider.snapshot, number=scope.pr_number + 1)
+
+    def change_authority():
+        if failure == "author_after":
+            provider.trusted = False
+        else:
+            provider.snapshot = replace(provider.snapshot, head_sha=scope.observed_base_sha)
+
+    changed_during_read = failure in {"author_after", "head_after"}
+    _, reads = _stub_pr_spec_tracker(
+        monkeypatch, home, scope, error, on_read=change_authority if changed_during_read else None,
+    )
+    message = "nothing was returned" if changed_during_read else "no content was fetched"
+    token = access_control.begin_protected_result_capture()
+    try:
+        with pytest.raises(ToolPolicyRefusal, match=message):
+            pr_spec.func(scope.canonical_repo, scope.pr_number, runtime=Runtime(context=auth))
+    finally:
+        provenance = access_control.end_protected_result_capture(token)
+    assert len(reads) == int(changed_during_read)
+    assert provenance is None or not provenance.sources
 
 
 def test_pr_spec_refuses_other_pr_even_with_evidence(tmp_path, monkeypatch):

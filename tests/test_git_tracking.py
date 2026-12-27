@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -2676,6 +2677,13 @@ def test_git_status_summary_clean_repo(home_repo: Path) -> None:
     assert health.git_status_summary(home_repo) == (0, [])
 
 
+def test_git_status_summary_git_not_found_returns_zero(
+    home_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    assert health.git_status_summary(home_repo) == (0, [])
+
+
 def test_git_status_summary_dirty_truncates(home_repo: Path) -> None:
     (home_repo / "memory").mkdir()
     for c in "abcdef":
@@ -2695,6 +2703,76 @@ def test_git_status_summary_dirty_under_topn(home_repo: Path) -> None:
     count, paths = health.git_status_summary(home_repo, top_n=3)
     assert count == 2
     assert paths == ["memory/a.md", "memory/b.md"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are unavailable")
+async def test_git_status_summary_timeout_leaves_no_index_lock(
+    home_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = home_repo / "memory"
+    directory.mkdir()
+    (directory / "note.md").write_text("next turn\n")
+    ignore = directory / ".gitignore"
+    # With no writer, Git blocks opening this FIFO during its untracked scan.
+    os.mkfifo(ignore)
+    try:
+        trace = tmp_path / "git-trace.jsonl"
+        with monkeypatch.context() as probe:
+            probe.setattr(health, "_next_timeout_warning_at", float("-inf"))
+            probe.setenv("GIT_OPTIONAL_LOCKS", "1")
+            probe.setenv("GIT_TRACE2_EVENT", str(trace))
+            assert health.git_status_summary(home_repo) == (0, [])
+
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        scan = [
+            event["event"] for event in events
+            if event.get("category") == "status" and event.get("label") == "untracked"
+        ]
+        assert scan == ["region_enter"], "Git must time out during the untracked scan"
+        assert not (home_repo / ".git" / "index.lock").exists()
+    finally:
+        ignore.unlink()  # Unblock subsequent scans; don't touch any Git lock.
+
+    try:
+        await git_tracking.commit_turn_changes(
+            turn_id="after-timeout", trigger="user_message", home=home_repo,
+        )
+        committed = subprocess.run(
+            ["git", "show", "HEAD:memory/note.md"],
+            cwd=home_repo, capture_output=True, text=True, check=True,
+        )
+        assert committed.stdout == "next turn\n"
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+
+def test_git_status_summary_timeout_warning_is_rate_limited(
+    home_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def timed_out(cmd, *, timeout, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    now = 0.0
+    monkeypatch.setattr(health, "monotonic", lambda: now)
+    monkeypatch.setattr(health, "_next_timeout_warning_at", float("-inf"))
+    monkeypatch.setattr(health, "subprocess", SimpleNamespace(
+        run=timed_out, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    caplog.set_level(logging.WARNING, logger=health.__name__)
+
+    assert health.render_git_status_line(home_repo) is None
+    assert health.render_git_status_line(home_repo) is None
+
+    warnings = [record for record in caplog.records if record.name == health.__name__]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert "'status', '--porcelain', '--untracked-files=all'" in warnings[0].getMessage()
+    assert "timed out after 5 seconds" in warnings[0].getMessage()
+
+    now += health._TIMEOUT_WARNING_INTERVAL_SECONDS
+    assert health.render_git_status_line(home_repo) is None
+    assert sum(record.name == health.__name__ for record in caplog.records) == 2
 
 
 # ─── PR 4b: render_git_status_line ──────────────────────────────────
