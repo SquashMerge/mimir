@@ -14,6 +14,7 @@ import inspect
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import threading
@@ -463,9 +464,9 @@ def test_python_grep_checks_deadline_after_directory_error(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filtering", [False, True], ids=["ripgrep", "python"])
+@pytest.mark.parametrize("filtering", [False, True], ids=["missing-rg", "protected-read"])
 @pytest.mark.parametrize("method", ["grep", "agrep"])
-async def test_grep_shares_one_deadline_across_routed_roots(
+async def test_python_grep_shares_one_deadline_across_routed_roots(
     tmp_path, monkeypatch, traversal_clock, method, filtering,
 ):
     home = tmp_path / "home"
@@ -490,16 +491,9 @@ async def test_grep_shares_one_deadline_across_routed_roots(
         traversal_clock.now += _FAKE_TRAVERSAL_BUDGET / 2
         return original_read(backend, path, deadline)
 
-    def ripgrep(backend, pattern, base, glob, max_count):
-        name, text = ("first.txt", "needle in home") if base == home else ("late.txt", "needle in route")
-        started.append(name)
-        traversal_clock.now += _FAKE_TRAVERSAL_BUDGET / 2
-        return {base / name: [(1, text)]}, None
-
-    if filtering:
-        monkeypatch.setattr(_RootAwareFilesystemBackend, "_read_grep_file", read)
-    else:
-        monkeypatch.setattr(_RootAwareFilesystemBackend, "_ripgrep_search", ripgrep)
+    monkeypatch.setattr(_RootAwareFilesystemBackend, "_read_grep_file", read)
+    if not filtering:
+        monkeypatch.setattr(readonly_backend.subprocess, "Popen", Mock(side_effect=FileNotFoundError))
     router = FileToolRouter(default=default, routes={"/route/": route})
 
     result = getattr(router, method)("needle", path="/")
@@ -659,6 +653,78 @@ def test_python_grep_rechecks_that_opened_file_is_regular(tmp_path, monkeypatch,
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
 
     assert backend.grep("needle", "/swapped.txt").matches == []
+
+
+def test_grep_reads_refuse_non_regular_descriptors_before_reading(tmp_path, monkeypatch):
+    target = tmp_path / "fifo"
+    os.mkfifo(target)
+    real_open = os.open
+
+    def open_file(path, flags, *args, **kwargs):
+        if path == target.name:
+            assert flags & os.O_NONBLOCK
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    assert backend._read_grep_file(target, None) is None
+    assert backend._read_ripgrep_context_lines(target, iter([1]), None) is None
+
+
+def test_python_grep_reports_file_open_failure_alongside_readable_matches(tmp_path, monkeypatch):
+    (tmp_path / "blocked.txt").write_text("needle hidden\n")
+    (tmp_path / "safe.txt").write_text("needle safe\n")
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    real_open = os.open
+
+    def open_file(path, flags, *args, **kwargs):
+        if path == "blocked.txt" and kwargs.get("dir_fd") is not None:
+            raise PermissionError("file denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+    message = tool.func(
+        pattern="needle", path="/", output_mode="content", runtime=SimpleNamespace(tool_call_id="grep-open-error"),
+    )
+
+    assert message.status == "success"
+    assert "needle safe" in message.content
+    assert "blocked.txt" not in message.content
+    assert "Grep could not read all files; results are incomplete." in message.content
+
+
+def test_python_grep_uses_search_only_directory_opens_when_o_path_is_unavailable(tmp_path, monkeypatch):
+    target = tmp_path / "note.txt"
+    target.write_text("needle\n")
+    real_open = os.open
+    dir_opens = []
+    # Simulate O_SEARCH with the platform's search-only flag so this also
+    # works when a pytest ancestor is searchable but not readable.
+    search_flag = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_CLOEXEC))
+    monkeypatch.delattr(os, "O_PATH", raising=False)
+    monkeypatch.setattr(os, "O_SEARCH", search_flag, raising=False)
+
+    def open_file(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            dir_opens.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    assert backend._read_grep_file(target, None) == "needle\n"
+    assert dir_opens and all(flags & search_flag for flags in dir_opens)
+
+
+def test_python_grep_decodes_invalid_utf8_in_text_files(tmp_path, monkeypatch):
+    (tmp_path / "latin.txt").write_bytes(b"needle caf\xe9\n")
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    assert backend.grep("needle", "/").matches == [{"path": "/latin.txt", "line": 1, "text": "needle caf\ufffd"}]
 
 
 def test_python_grep_checks_policy_against_the_target_it_read(tmp_path, monkeypatch):
@@ -1156,7 +1222,7 @@ async def test_routed_ls_timeout_keeps_verified_paths_in_tool_output(
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("obstacle", ["broken-link", "outside-link", "partial-timeout", "empty-timeout"])
+@pytest.mark.parametrize("obstacle", ["broken-link", "outside-link", "unreadable", "partial-timeout", "empty-timeout"])
 async def test_root_ls_preserves_configured_roots_when_home_listing_is_partial(
     tmp_path, monkeypatch, traversal_clock, use_async, obstacle,
 ):
@@ -1174,9 +1240,20 @@ async def test_root_ls_preserves_configured_roots_when_home_listing_is_partial(
     router = FileToolRouter(default=default, routes={"/repo/": route})
     route_listing = Mock(side_effect=AssertionError("listing synthetic roots must not open the repo"))
     monkeypatch.setattr(route, "ls", route_listing)
+    denials = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
     if obstacle.endswith("link"):
-        target = outside if obstacle == "outside-link" else outside / "missing"
+        target = outside if obstacle == "outside-link" else home / "missing"
         (home / "unverified").symlink_to(target, target_is_directory=True)
+    elif obstacle == "unreadable":
+        real_scandir = os.scandir
+
+        def deny_home(path):
+            if Path(path) == home:
+                raise PermissionError("home listing unavailable")
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", deny_home)
     else:
         if obstacle == "partial-timeout":
             (home / "unverified").touch()
@@ -1206,7 +1283,8 @@ async def test_root_ls_preserves_configured_roots_when_home_listing_is_partial(
     listing = await router.als("/") if use_async else router.ls("/")
     assert listing.error is None
     assert "listing is incomplete" in listing.incomplete_notice
-    expected = ["/repo/"] if obstacle == "empty-timeout" else ["/repo/", "/state/"]
+    routes_only = obstacle in ("empty-timeout", "unreadable")
+    expected = ["/repo/"] if routes_only else ["/repo/", "/state/"]
     assert [entry["path"] for entry in listing.entries] == expected
 
     traversal_clock.now = 100.0
@@ -1221,9 +1299,11 @@ async def test_root_ls_preserves_configured_roots_when_home_listing_is_partial(
     assert message.status == "success"
     assert message.content == f"{expected}\n\n{listing.incomplete_notice}"
     assert provenance.content_free_error is None
-    assert [source.resource_id for source in provenance.sources] == (
-        [] if obstacle == "empty-timeout" else [str(home)]
-    )
+    assert [source.resource_id for source in provenance.sources] == ([] if routes_only else [str(home)])
+    if obstacle == "outside-link":
+        denials.assert_called_with("ls", str(home / "unverified"), "outside_file_tool_roots")
+    else:
+        denials.assert_not_called()
     route_listing.assert_not_called()
 
 
@@ -1867,6 +1947,211 @@ def ripgrep_output(monkeypatch):
     return use_frames
 
 
+@pytest.fixture
+def admin_grep_turn():
+    auth = AuthContext(
+        principal="admin", canonical_principal="admin", roles=("admin",), event_ingress=None,
+        trigger="user_message", channel_id="test", interactivity=None,
+    )
+    token = set_current_turn(SimpleNamespace(turn_id="grep-parity", auth_context=auth))
+    try:
+        yield
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
+@pytest.mark.parametrize("home_failure", ["slow-home", "unreadable-home"])
+@pytest.mark.parametrize("method", ["func", "coroutine"])
+async def test_admin_ripgrep_keeps_healthy_routes(
+    tmp_path, monkeypatch, traversal_clock, admin_grep_turn, with_context, home_failure, method,
+):
+    home, repo1, repo2 = (tmp_path / name for name in ("home", "one", "two"))
+    for root in (home, repo1, repo2):
+        root.mkdir()
+    for repo in (repo1, repo2):
+        (repo / "note.txt").write_text(f"needle {repo.name}\ncontext in {repo.name}\n")
+    backends = [
+        _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET)
+        for root in (home, repo1, repo2)
+    ]
+    router = FileToolRouter(default=backends[0], routes={"/one/": backends[1], "/two/": backends[2]})
+    timers = []
+
+    def timer(interval, callback):
+        timers.append((interval, callback))
+        return SimpleNamespace(start=Mock(), cancel=Mock(), join=Mock())
+
+    class HomeOutput(io.StringIO):
+        def __iter__(self):
+            if home_failure == "slow-home":
+                timeout, expire = timers[-1]
+                traversal_clock.now += timeout
+                expire()
+            return super().__iter__()
+
+    def popen(cmd, **kwargs):
+        root = Path(cmd[-1])
+        if root == home:
+            exit_code = 2 if home_failure == "unreadable-home" else -9
+            return SimpleNamespace(stdout=HomeOutput(), kill=Mock(), wait=Mock(return_value=exit_code))
+        match = _ripgrep_match(root / "note.txt", 1, f"needle {root.name}")
+        return SimpleNamespace(stdout=io.StringIO(json.dumps(match) + "\n"), kill=Mock(), wait=Mock(return_value=0))
+
+    monkeypatch.setattr(readonly_backend.threading, "Timer", timer)
+    monkeypatch.setattr(readonly_backend.subprocess, "Popen", popen)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=router).tools if tool.name == "grep")
+    message = getattr(tool, method)(
+        pattern="needle", path="/", output_mode="content",
+        after_context=int(with_context), runtime=SimpleNamespace(tool_call_id="admin-routed-grep"),
+    )
+    if method == "coroutine":
+        message = await message
+
+    assert message.status == "success"
+    assert [timeout for timeout, _ in timers] == [_FAKE_TRAVERSAL_BUDGET] * 3
+    for name in ("one", "two"):
+        assert f"/{name}/note.txt" in message.content
+        assert f"needle {name}" in message.content
+        assert (f"context in {name}" in message.content) is with_context
+    assert "results are incomplete" in message.content
+    assert ("Grep timed out" in message.content) is (home_failure == "slow-home")
+
+
+# Match locations from main's rg search. Context must keep those locations
+# even when reopening a file is subject to different limits from rg itself.
+@pytest.mark.skipif(shutil.which("rg") is None, reason="requires ripgrep")
+@pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
+@pytest.mark.parametrize(("files", "path", "pattern", "expected", "context"), [
+    pytest.param(
+        {"long.txt": b"needle " + b"x" * 300_000 + b"\n", "other.txt": b"needle other\n"},
+        "/", "needle", {("/long.txt", 1), ("/other.txt", 1)}, "", id="long-and-normal",
+    ),
+    pytest.param(
+        {"long.txt": b"needle " + b"x" * 300_000 + b"\nlong match context\n"},
+        "/", "needle", {("/long.txt", 1)}, "long match context", id="long-only",
+    ),
+    pytest.param(
+        {"long.txt": b"needle one\n" + b"x" * 70_000 + b"\nneedle two\n"},
+        "/long.txt", "needle", {("/long.txt", 1), ("/long.txt", 3)}, "xxxx", id="long-neighbor-direct",
+    ),
+    pytest.param(
+        {"row.json": b"abcdefgh," * 8_000 + b"\nrow context\n"},
+        "/row.json", ",", {("/row.json", 1)}, "row context", id="many-hits-one-record",
+    ),
+    pytest.param(
+        {"large.log": b"needle log\nlog context\n" + b"padding\n" * 10_000},
+        "/", "needle", {("/large.log", 1)}, "log context", id="above-python-size-cap",
+    ),
+    pytest.param(
+        {"dos.txt": b"needle dos\r\ndos context\r\n"},
+        "/", "needle", {("/dos.txt", 1)}, "dos context", id="crlf",
+    ),
+    pytest.param(
+        {"latin.txt": b"needle caf\xe9\ncaf\xe9 context\n"},
+        "/", "needle", {("/latin.txt", 1)}, "caf\ufffd context", id="latin-1",
+    ),
+    pytest.param(
+        {".hidden": b"needle private\n", "visible.txt": b"needle visible\n"},
+        "/", "needle", {("/visible.txt", 1)}, "", id="directory-ignores-hidden",
+    ),
+    pytest.param(
+        {".hidden": b"needle hidden\nhidden context\n", "visible.txt": b"needle visible\n"},
+        "/.hidden", "needle", {("/.hidden", 1)}, "hidden context", id="direct-hidden-file",
+    ),
+])
+def test_admin_ripgrep_parity_with_main(
+    tmp_path, admin_grep_turn, with_context, files, path, pattern, expected, context,
+):
+    for name, contents in files.items():
+        (tmp_path / name).write_bytes(contents)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    backend.max_file_size_bytes = 4_096
+    result = backend.grep(pattern, path, after_context=int(with_context))
+
+    assert result.error is None
+    assert not result.truncated
+    assert {(match["path"], match["line"]) for match in result.matches if pattern in match["text"]} == expected
+    assert {match["path"] for match in result.matches} == {file_path for file_path, _ in expected}
+    if context:
+        assert any(match["text"].startswith(context) for match in result.matches) is with_context
+    if path == "/" and "dos.txt" in files:
+        assert result.matches[0]["text"] == ("needle dos" if with_context else "needle dos\r")
+
+
+def test_ripgrep_keeps_later_records_after_a_long_record(tmp_path, ripgrep_output):
+    long_line = "needle " + "x" * 300_000
+    long_file, later_file = tmp_path / "long.txt", tmp_path / "later.txt"
+    long_file.write_text(long_line + "\n")
+    later_file.write_text("needle later\n")
+    ripgrep_output(_ripgrep_match(long_file, 1, long_line), _ripgrep_match(later_file, 1, "needle later"))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    result = backend.grep("needle", "/")
+
+    assert result.error is None
+    assert [match["path"] for match in result.matches] == ["/long.txt", "/later.txt"]
+    assert all(match["text"].startswith("needle") for match in result.matches)
+
+
+@pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
+@pytest.mark.parametrize("obstacle", ["nul", "shrank", "cut-match-line", "open-error"])
+def test_ripgrep_keeps_verified_matches_if_context_is_unavailable(
+    tmp_path, monkeypatch, ripgrep_output, admin_grep_turn, obstacle, with_context,
+):
+    target = tmp_path / "notes.txt"
+    neighbor = b"x" * 5_000 + b"\x00" if obstacle == "nul" else b"neighbor"
+    target.write_bytes(b"needle one\n" + neighbor + b"\nneedle two\n")
+    ripgrep_output(_ripgrep_match(target, 1, "needle one"), _ripgrep_match(target, 3, "needle two"))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    if obstacle in ("shrank", "cut-match-line"):
+        read_context = backend._read_ripgrep_context_lines
+
+        def shorten_before_context(path, *args):
+            prefix = b"neighbor\nnee" if obstacle == "cut-match-line" else b""
+            path.write_bytes(b"needle one\n" + prefix)
+            return read_context(path, *args)
+
+        monkeypatch.setattr(backend, "_read_ripgrep_context_lines", shorten_before_context)
+    elif obstacle == "open-error":
+        monkeypatch.setattr(backend, "_open_grep_file", Mock(side_effect=PermissionError("no context")))
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    message = tool.func(
+        pattern="needle", path="/notes.txt", output_mode="content", after_context=int(with_context),
+        runtime=SimpleNamespace(tool_call_id="missing-context"),
+    )
+
+    assert message.status == "success"
+    assert "needle one" in message.content and "needle two" in message.content
+    assert ("Grep could not recover all requested context; results are incomplete." in message.content) is with_context
+    assert "\x00" not in message.content
+
+
+@pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
+def test_ripgrep_verifies_sources_under_a_symlinked_physical_root(tmp_path, ripgrep_output, with_context):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    target = actual / "note.txt"
+    target.write_text("needle\ncontext\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    ripgrep_output(_ripgrep_match(alias / target.name, 1, "needle"))
+    backend = _RootAwareFilesystemBackend(root_dir=actual, virtual_mode=False)
+
+    token = begin_protected_result_capture()
+    try:
+        result = backend.grep("needle", str(alias), after_context=int(with_context))
+    finally:
+        provenance = end_protected_result_capture(token)
+
+    assert result.error is None
+    assert not result.truncated
+    assert {match["path"] for match in result.matches} == {str(alias / target.name)}
+    assert [match["text"] for match in result.matches] == (["needle", "context"] if with_context else ["needle"])
+    assert [source.resource_id for source in provenance.sources] == [str(target)]
+
+
 @pytest.mark.parametrize("explicit_file", [False, True], ids=["directory", "file"])
 def test_ripgrep_retains_context_above_python_size_cap(tmp_path, monkeypatch, ripgrep_output, explicit_file):
     state = tmp_path / "state"
@@ -1931,7 +2216,7 @@ def test_ripgrep_context_reads_in_chunks_under_deadline(tmp_path, monkeypatch, t
                     traversal_clock.now = traversal_clock.deadline
                 return data
 
-            yield SimpleNamespace(fileno=handle.fileno, peek=handle.peek, readline=readline)
+            yield SimpleNamespace(fileno=handle.fileno, read=handle.read, seek=handle.seek, readline=readline)
 
     monkeypatch.setattr(backend, "_open_grep_file", open_file)
     if expire:
@@ -1943,6 +2228,27 @@ def test_ripgrep_context_reads_in_chunks_under_deadline(tmp_path, monkeypatch, t
             (2, "needle"), (3, "context"),
         ]
         assert position[-1] == chunk_bytes * 2 + len(b"\nneedle\ncontext\n")
+
+
+def test_ripgrep_context_stops_at_observed_size(tmp_path, monkeypatch):
+    target = tmp_path / "growing.txt"
+    target.write_bytes(b"needle\ncontext before growth")
+    inode = target.stat().st_ino
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        observed = real_fstat(fd)
+        if observed.st_ino == inode:
+            with target.open("ab") as handle:
+                handle.write(b" followed by new data\nnew line\n")
+        return observed
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+    assert backend._read_ripgrep_context_lines(target, iter([1, 2, 3]), None) == [
+        (1, "needle"), (2, "context before growth"),
+    ]
 
 
 @pytest.mark.parametrize("lost", ["unknown-source", "undecodable-path", "unresolved-path", "outside-root"])
@@ -2050,6 +2356,39 @@ def test_refused_grep_path_returns_fixed_error(tmp_path, monkeypatch, filtering,
         assert message.content == result.error
 
 
+@pytest.mark.parametrize("via", ["file-link", "directory-link", "traversal"])
+def test_routed_reads_writes_and_edits_refuse_outside_root_targets(tmp_path, via):
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    for root in (home, repo, outside):
+        root.mkdir()
+    secret = outside / "note.txt"
+    secret.write_text("outside contents\n")
+    if via == "file-link":
+        (repo / "alias").symlink_to(secret)
+        key = "alias"
+    elif via == "directory-link":
+        (repo / "alias").symlink_to(outside, target_is_directory=True)
+        key = "alias/note.txt"
+    else:
+        key = "../outside/note.txt"
+    path = str(repo / key)
+    router = FileToolRouter(
+        default=WriteGuardBackend(home, ["state"]), routes=build_file_tool_routes([(str(repo), "rw")]),
+    )
+
+    read = router.read(path)
+    edit = router.edit(path, "outside contents", "changed contents")
+    write = router.write(path, "new contents")
+    assert read.error and read.file_data is None
+    assert edit.error and write.error
+    assert secret.read_text() == "outside contents\n"
+    if via != "file-link":
+        assert router.write(str(Path(path).with_name("new.txt")), "new contents").error
+        assert not (outside / "new.txt").exists()
+
+
 def test_ripgrep_stream_stops_collecting_at_max_count(tmp_path, monkeypatch, traversal_clock):
     target = tmp_path / "a..b.txt"
     target.write_text("needle\n" * 100)
@@ -2060,7 +2399,6 @@ def test_ripgrep_stream_stops_collecting_at_max_count(tmp_path, monkeypatch, tra
         def readline(self, size=-1):
             if self.tell() == len(self.getvalue()):
                 pytest.fail("grep materialized the full ripgrep output")
-            assert 0 < size <= readonly_backend._MAX_RIPGREP_FRAME_CHARS + 1
             return super().readline(size)
 
     frames = [{

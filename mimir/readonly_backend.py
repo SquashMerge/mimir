@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from weakref import WeakValueDictionary
 
 from deepagents.backends import FilesystemBackend
-from deepagents.backends.composite import CompositeBackend, _remap_file_info_path, _route_for_path
+from deepagents.backends.composite import CompositeBackend
 # Optional upstream internals: dependency bumps must not prevent agent startup.
 try:
     from deepagents.backends.filesystem import _get_backend_read_file_type
@@ -102,7 +102,6 @@ _DEFAULT_MAX_SCAN_FILES = 20_000
 _DEFAULT_GREP_TIMEOUT_SECONDS = 10
 _DEFAULT_LS_TIMEOUT_SECONDS = 10
 _GREP_READ_CHUNK_BYTES = 64 * 1024
-_MAX_RIPGREP_FRAME_CHARS = 256 * 1024
 _MAX_TRAVERSAL_WORKERS_PER_ROOT = 8
 _traversal_workers_by_root: WeakValueDictionary[Path, threading.BoundedSemaphore] = WeakValueDictionary()
 _traversal_workers_lock = threading.Lock()
@@ -110,6 +109,10 @@ _GREP_TIMEOUT_NOTICE = "Grep timed out; results are incomplete. Narrow the path 
 _GREP_BUSY_NOTICE = "Grep could not continue because file workers are busy; results are incomplete. Retry later."
 _GREP_UNVERIFIED_SOURCE = "could not verify a match source"
 _GREP_UNVERIFIED_NOTICE = "Grep could not verify a match source; results are incomplete."
+_GREP_UNREADABLE = "could not read all files"
+_GREP_UNREADABLE_NOTICE = "Grep could not read all files; results are incomplete."
+_GREP_MISSING_CONTEXT = "could not recover all requested context"
+_GREP_MISSING_CONTEXT_NOTICE = "Grep could not recover all requested context; results are incomplete."
 _GREP_REFUSED_PATH = "Read denied: grep path is not allowed"
 _LS_UNVERIFIED_NOTICE = "ls could not verify all entries; listing is incomplete."
 MAX_GREP_CONTEXT_LINES = 200
@@ -139,8 +142,8 @@ def _skill_catalog_listing() -> Iterator[None]:
 
 @dataclass
 class _GrepState:
-    # A broad grep shares its budget across routed backends.
-    deadline: float | None = None
+    # Python traversal shares its budget across routed backends; rg has a per-root limit.
+    python_deadline: float | None = None
     incomplete_notice: str | None = None
 
 
@@ -289,11 +292,33 @@ class _TraversalWorkersBusy(_TraversalDeadlineExceeded):
     pass
 
 
+class _ReadBoundaryViolation(ValueError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Read denied: {reason}")
+        self.reason = reason
+
+
 @dataclass
 class _IncompleteLsResult(LsResult):
     """A bounded listing with an explicit notice and only verified entries."""
 
     incomplete_notice: str | None = None
+
+
+class _LsPolicyRefusal(LsResult):
+    """An explicit policy denial of the requested directory."""
+
+
+_ls_incomplete: ContextVar[list[_IncompleteLsResult] | None] = ContextVar("mimir_ls_incomplete", default=None)
+
+
+def _note_ls_incomplete(result: LsResult) -> LsResult:
+    # The router can replace a partial home result with one that also has
+    # configured entries. The middleware uses the last result it receives.
+    channel = _ls_incomplete.get()
+    if channel is not None and isinstance(result, _IncompleteLsResult):
+        channel.append(result)
+    return result
 
 
 @dataclass
@@ -867,84 +892,48 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
         })
 
     def _create_ls_tool(self) -> BaseTool:
-        from deepagents.middleware.filesystem import (
-            _apply_permissions_to_ls_results,
-            _check_fs_permission,
-            _format_file_paths,
-            validate_path,
-        )
-
         stock_tool = super()._create_ls_tool()
-        # Older supported DeepAgents releases check lexical paths only; later
-        # releases also check resolved targets and bulk interrupt scopes.
-        permission_error = getattr(deepagents_filesystem, "_permission_error", None)
-        bulk_scope = getattr(deepagents_filesystem, "_bulk_scope", None)
 
-        def error_message(runtime: ToolRuntime[AuthContext], error: str) -> ToolMessage:
-            return ToolMessage(content=error, name="ls", tool_call_id=runtime.tool_call_id, status="error")
-
-        def validate(backend: BackendProtocol, path: str) -> tuple[str, str | None]:
-            try:
-                path = validate_path(path)
-            except ValueError as exc:
-                return path, f"Error: {exc}"
-            if permission_error is not None:
-                return path, permission_error(self._permissions, "read", backend, path)
-            if _check_fs_permission(self._permissions, "read", path) == "deny":
-                return path, f"Error: permission denied for read on {path}"
-            return path, None
-
-        def format_listing(
-            runtime: ToolRuntime[AuthContext], backend: BackendProtocol, path: str, result: LsResult,
-            notices: list[str],
+        # Let DeepAgents own validation, permissions and formatting across
+        # versions. The backend supplies the notice for the effective listing.
+        def with_incomplete_notice(
+            message: ToolMessage, incomplete: list[_IncompleteLsResult], notices: list[str],
         ) -> ToolMessage:
-            if result.error:
-                return error_message(runtime, f"Error: {result.error}")
-            notice = result.incomplete_notice if isinstance(result, _IncompleteLsResult) else None
-            if notice and not result.entries:
-                _publish_content_free_error(notice)
-                return error_message(runtime, f"Error: {notice}")
-            kwargs: dict[str, Any] = {}
-            if permission_error is not None:
-                kwargs["backend"] = backend
-            if bulk_scope is not None:
-                kwargs["scope"] = bulk_scope(self._permissions, backend, path)
-            paths = _apply_permissions_to_ls_results(self._permissions, result.entries or [], **kwargs)
-            content = _format_file_paths(paths)
-            if notice:
-                # Filtering can remove all of a partial listing. Do not describe
-                # that as an empty directory or as an attested content-free error.
-                content = f"{content}\n\n{notice}" if paths else notice
-            message = ToolMessage(
-                content=content, name="ls", tool_call_id=runtime.tool_call_id, status="success",
-            )
+            if message.status == "success" and incomplete:
+                result = incomplete[-1]
+                notice = result.incomplete_notice
+                if notice and not result.entries:
+                    _publish_content_free_error(notice)
+                    return message.model_copy(update={"content": f"Error: {notice}", "status": "error"})
+                if notice:
+                    body = message.content
+                    content = notice if body == "No files found" else f"{body}\n\n{notice}"
+                    message = message.model_copy(update={"content": content})
             return self._append_withheld_notices(message, notices)
 
         def sync_ls(runtime: ToolRuntime[AuthContext], path: str) -> ToolMessage:
-            backend = self.backend
-            path, error = validate(backend, path)
-            if error:
-                return error_message(runtime, error)
             notices: list[str] = []
+            incomplete: list[_IncompleteLsResult] = []
             token = _read_withheld_notices.set(notices)
+            incomplete_token = _ls_incomplete.set(incomplete)
             try:
-                result = backend.ls(path)
+                message = stock_tool.func(runtime=runtime, path=path)
             finally:
+                _ls_incomplete.reset(incomplete_token)
                 _read_withheld_notices.reset(token)
-            return format_listing(runtime, backend, path, result, notices)
+            return with_incomplete_notice(message, incomplete, notices)
 
         async def async_ls(runtime: ToolRuntime[AuthContext], path: str) -> ToolMessage:
-            backend = self.backend
-            path, error = validate(backend, path)
-            if error:
-                return error_message(runtime, error)
             notices: list[str] = []
+            incomplete: list[_IncompleteLsResult] = []
             token = _read_withheld_notices.set(notices)
+            incomplete_token = _ls_incomplete.set(incomplete)
             try:
-                result = await backend.als(path)
+                message = await stock_tool.coroutine(runtime=runtime, path=path)
             finally:
+                _ls_incomplete.reset(incomplete_token)
                 _read_withheld_notices.reset(token)
-            return format_listing(runtime, backend, path, result, notices)
+            return with_incomplete_notice(message, incomplete, notices)
 
         for wrapper in (sync_ls, async_ls):
             wrapper.__annotations__["runtime"] = ToolRuntime[AuthContext]
@@ -1061,22 +1050,24 @@ def _publish_withheld_notice(reason_counts: dict[str, int]) -> str | None:
 def _contextualize_grep_matches(
     matches: list[GrepMatch],
     *,
-    reader: Callable[[str, list[tuple[int, int]], int], list[tuple[int, str]] | None],
+    reader: Callable[[str, list[tuple[int, int]], int], list[tuple[int, str | None]] | None],
     before_context: int,
     after_context: int,
     max_lines: int,
 ) -> tuple[list[GrepMatch], str | None]:
     """Read merged line windows around matches without crossing files."""
-    by_path: dict[str, list[int]] = {}
+    if max_lines <= 0:
+        return [], f"returned more than {max_lines} match/context lines"
+    by_path: dict[str, dict[int, str]] = {}
     for match in matches:
-        by_path.setdefault(match["path"], []).append(match["line"])
+        by_path.setdefault(match["path"], {})[match["line"]] = match["text"]
 
     contextual: list[GrepMatch] = []
     truncated = None
-    for file_path, line_numbers in by_path.items():
+    for file_path, file_matches in by_path.items():
         ranges = sorted(
             (max(1, line - before_context), line + after_context)
-            for line in line_numbers
+            for line in file_matches
         )
         merged: list[tuple[int, int]] = []
         for start, end in ranges:
@@ -1085,11 +1076,35 @@ def _contextualize_grep_matches(
             else:
                 merged.append((start, end))
 
-        lines = reader(file_path, merged, max_lines - len(contextual))
-        if not lines:
+        limit = max_lines - len(contextual)
+        lines = reader(file_path, merged, limit)
+        if lines is None:
             truncated = _GREP_UNVERIFIED_SOURCE
             continue
-        contextual.extend({"path": file_path, "line": number, "text": text} for number, text in lines)
+        recovered = {number: text for number, text in lines if text is not None}
+        # Matches beyond a full window were cut by the normal result cap.
+        # Otherwise, keep the verified text if its line is gone or has changed.
+        reached_cap = len(recovered) == limit
+        last_line = lines[-1][0] if reached_cap else max(file_matches)
+        missing = {}
+        for number, text in file_matches.items():
+            text = text.removesuffix("\r")
+            if number == 1:
+                text = text.removeprefix("\ufeff")
+            if number <= last_line and recovered.get(number) != text:
+                missing[number] = text
+        if (missing or len(recovered) < len(lines)) and truncated is None:
+            truncated = _GREP_MISSING_CONTEXT
+        if missing:
+            # Give verified matches priority over surrounding lines if an
+            # unreadable window would otherwise use up the output budget.
+            recovered.update(missing)
+            if len(recovered) > limit:
+                numbers = sorted(recovered, key=lambda number: (number not in file_matches, number))
+                recovered = {number: recovered[number] for number in numbers[:limit]}
+        contextual.extend(
+            {"path": file_path, "line": number, "text": text} for number, text in sorted(recovered.items())
+        )
         if len(contextual) >= max_lines:
             return contextual, truncated or f"returned more than {max_lines} match/context lines"
     return contextual, truncated
@@ -1232,7 +1247,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             and non_admin_read_filter_enabled()
             and not is_current_service_scoped_read_path(lexical)
         ):
-            raise ValueError("Read denied: service_scoped_read_boundary")
+            raise _ReadBoundaryViolation("service_scoped_read_boundary")
 
     def _resolve_discovered_path(self, path: Path) -> Path:
         """Resolve a filesystem entry without treating its name as a tool argument."""
@@ -1240,7 +1255,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if self.virtual_mode and not (
             path.is_relative_to(self.cwd) and resolved.is_relative_to(self.cwd)
         ):
-            raise ValueError("Discovered path is outside root directory")
+            raise _ReadBoundaryViolation("outside_file_tool_roots")
         return resolved
 
     def _display_discovered_path(self, path: Path) -> str:
@@ -1455,7 +1470,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
     def _ripgrep_search(
         self, pattern: str, base_full: Path, include_glob: str | None,
         max_count: int | None = None,
-    ) -> tuple[dict[Path, list[tuple[int, str]]], str | None] | None:
+    ) -> tuple[dict[tuple[Path, Path], list[tuple[int, str]]], str | None] | None:
         """Search with ripgrep while excluding expensive dirs and bounding time."""
         from .read_policy import non_admin_read_filter_enabled
 
@@ -1464,6 +1479,12 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if non_admin_read_filter_enabled():
             return None
         deadline = _traversal_deadline.get()
+        # Physical searches can be rooted at a symlink. Allow that spelling of
+        # the search base, but no redirection below it when verifying a match.
+        try:
+            resolved_base = base_full if self.virtual_mode else base_full.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return {}, _GREP_UNVERIFIED_SOURCE
         cmd = ["rg", "--json", "-F"]
         for name in sorted(self._traversal_excludes):
             cmd.extend(["--glob", f"!{name}/**"])
@@ -1481,7 +1502,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         except (FileNotFoundError, PermissionError):
             return None
 
-        results: dict[Path, list[tuple[int, str]]] = {}
+        results: dict[tuple[Path, Path], list[tuple[int, str]]] = {}
         match_count = 0
         truncated: str | None = None
         timed_out = threading.Event()
@@ -1494,20 +1515,21 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         timeout = self._grep_timeout_seconds if deadline is None else max(0, deadline - time.monotonic())
         timer = None
         timer_started = False
+        returncode = None
         try:
             timer = threading.Timer(timeout, kill_on_timeout)
             timer.start()
             timer_started = True
             output = proc.stdout
             assert output is not None
-            for line in iter(lambda: output.readline(_MAX_RIPGREP_FRAME_CHARS + 1), ""):
+            # A single record can contain both a long source line and thousands
+            # of submatches. Parse the whole record; only cap the displayed text.
+            for line in output:
                 _check_traversal_deadline(deadline)
-                if len(line) > _MAX_RIPGREP_FRAME_CHARS:
-                    truncated = truncated or "a ripgrep output line exceeded the size limit"
-                    break
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
+                    truncated = _GREP_UNVERIFIED_SOURCE
                     continue
                 if data.get("type") != "match":
                     continue
@@ -1520,7 +1542,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if ".." in p.parts or not p.is_relative_to(base_full):
                     truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
-                file_matches = results.get(p)
+                expected = resolved_base / p.relative_to(base_full)
+                file_matches = results.get((p, expected))
                 if file_matches is None:
                     try:
                         if self._is_excluded(p, tool="grep"):
@@ -1528,7 +1551,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         _check_traversal_deadline(deadline)
                         target = self._resolve_discovered_path(p)
                         _check_traversal_deadline(deadline)
-                        verified = target == p and target.is_file()
+                        verified = target == expected and target.is_file()
                     except (OSError, RuntimeError, ValueError):
                         verified = False
                     if not verified:
@@ -1537,35 +1560,44 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     file_matches = []
                 number = pdata.get("line_number")
                 payload = pdata.get("lines", {})
-                text = payload.get("text")
-                if text is None and "bytes" in payload:
-                    try:
-                        text = base64.b64decode(payload["bytes"], validate=True).decode("utf-8", errors="replace")
-                    except (TypeError, ValueError):
-                        pass
-                if not isinstance(text, str) or not isinstance(number, int) or number < 1:
+                if not isinstance(number, int) or number < 1:
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
+                    continue
+                try:
+                    raw = (
+                        payload["text"].encode("utf-8") if isinstance(payload.get("text"), str)
+                        else base64.b64decode(payload["bytes"], validate=True)
+                    )
+                except (KeyError, TypeError, ValueError):
                     truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
                 if max_count is not None and match_count >= max_count:
                     truncated = truncated or f"matched more than {max_count} lines"
                     break
-                results[p] = file_matches
-                file_matches.append((number, text.removesuffix("\n").removesuffix("\r")))
+                text = raw.removesuffix(b"\n")[:_GREP_READ_CHUNK_BYTES].decode("utf-8", errors="replace")
+                results[p, expected] = file_matches
+                file_matches.append((number, text))
                 match_count += 1
                 if match_count >= self._max_grep_matches:
                     truncated = truncated or f"matched more than {self._max_grep_matches} lines"
                     break
+            else:
+                returncode = proc.wait()
         finally:
             if timer is not None:
                 timer.cancel()
                 if timer_started:
                     timer.join()
-            proc.kill()
-            proc.wait()
+            if returncode is None:
+                proc.kill()
+                proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
         if timed_out.is_set():
             raise _TraversalDeadlineExceeded
+        # rg reports read errors even when it found matches in other files.
+        if returncode == 2:
+            truncated = truncated or _GREP_UNREADABLE
         return results, truncated
 
     @staticmethod
@@ -1579,7 +1611,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         ):
             raise OSError("No safe grep read available for this path")
         _check_traversal_deadline(deadline)
-        dir_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+        dir_flags = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) | os.O_DIRECTORY | os.O_NOFOLLOW
         parent = os.open(path.anchor, dir_flags)
         try:
             for part in path.parts[1:-1]:
@@ -1622,39 +1654,46 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _read_ripgrep_context_lines(
         self, path: Path, wanted: Iterator[int], deadline: float | None,
-    ) -> list[tuple[int, str]] | None:
-        """Read only selected lines, with a bounded buffer even when skipping a long line."""
+    ) -> list[tuple[int, str | None]] | None:
+        """Read selected lines, marking unavailable text and clipping long lines."""
         with self._open_grep_file(path, deadline) as handle:
             _check_traversal_deadline(deadline)
             metadata = os.fstat(handle.fileno())
             if not stat.S_ISREG(metadata.st_mode):
                 return None
             _check_traversal_deadline(deadline)
-            probe = handle.peek(_TEXT_PROBE_BYTES)[:_TEXT_PROBE_BYTES]
+            probe = handle.read(min(_TEXT_PROBE_BYTES, metadata.st_size))
             _check_traversal_deadline(deadline)
             if _probe_text_file(probe, path.suffix.lower(), metadata.st_size):
-                return None
+                return []
+            handle.seek(0)
 
-            lines: list[tuple[int, str]] = []
+            lines: list[tuple[int, str | None]] = []
             number = 1
             # Don't chase a growing log. Stop at the last requested line or
             # the size observed at open, whichever comes first.
             remaining = metadata.st_size
             for selected in wanted:
+                prefix = b""
+                contains_nul = False
                 while number <= selected and remaining > 0:
                     _check_traversal_deadline(deadline)
                     chunk = handle.readline(min(remaining, _GREP_READ_CHUNK_BYTES + 1))
                     _check_traversal_deadline(deadline)
                     if not chunk:
+                        # EOF before the observed size: the file was shortened.
+                        lines.append((selected, None))
                         return lines
                     remaining -= len(chunk)
                     if number == selected:
-                        if len(chunk) > _GREP_READ_CHUNK_BYTES or b"\x00" in chunk:
-                            return None
-                        encoding = "utf-8-sig" if number == 1 else "utf-8"
-                        text = chunk.decode(encoding, errors="replace").removesuffix("\n").removesuffix("\r")
-                        lines.append((number, text))
-                    if chunk.endswith(b"\n"):
+                        if not prefix:
+                            prefix = chunk[:_GREP_READ_CHUNK_BYTES]
+                        contains_nul |= b"\x00" in chunk
+                    if chunk.endswith(b"\n") or remaining == 0:
+                        if number == selected:
+                            encoding = "utf-8-sig" if number == 1 else "utf-8"
+                            text = prefix.decode(encoding, errors="replace").removesuffix("\n").removesuffix("\r")
+                            lines.append((number, None if contains_nul else text))
                         number += 1
                 if remaining == 0:
                     break
@@ -1707,6 +1746,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             try:
                 content = self._read_grep_file(target, deadline)
             except (OSError, RuntimeError):
+                truncated = truncated or _GREP_UNREADABLE
                 continue
             if content is None:
                 continue
@@ -1745,9 +1785,11 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 mode = base_full.stat().st_mode
             except (FileNotFoundError, NotADirectoryError):
                 return GrepResult(matches=[])
-        except (OSError, RuntimeError, ValueError):
+        except ValueError:
             _publish_content_free_error(_GREP_REFUSED_PATH)
             return GrepResult(error=_GREP_REFUSED_PATH, matches=[])
+        except (OSError, RuntimeError) as exc:
+            return GrepResult(error=f"Error searching path '{path or '.'}': {exc}", matches=[])
         return base_full if stat.S_ISREG(mode) or stat.S_ISDIR(mode) else GrepResult(matches=[])
 
     def _grep_search(
@@ -1755,33 +1797,43 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         *, before_context: int, after_context: int,
     ) -> GrepResult:
         from .access_control import publish_protected_result
+        from .read_policy import non_admin_read_filter_enabled
 
         state = _grep_state.get() or _GrepState()
-        if state.deadline is None:
-            state.deadline = time.monotonic() + self._grep_timeout_seconds
-        deadline = state.deadline
+        deadline = state.python_deadline
+        if deadline is None:
+            deadline = time.monotonic() + self._grep_timeout_seconds
+            if non_admin_read_filter_enabled():
+                state.python_deadline = deadline
         matches: list[GrepMatch] = []
         targets: dict[str, Path] = {}
         path_sources: dict[str, tuple[SourceLabel, ...]] = {}
+        refused_context: set[str] = set()
 
         def search() -> tuple[GrepResult, str | None]:
             base = self._grep_search_path(path)
             _check_traversal_deadline(deadline)
             if isinstance(base, GrepResult):
                 return base, None
-            rg_results = self._ripgrep_search(pattern, base, include_glob, max_count)
+            rg_results = None
+            if state.python_deadline is None:
+                rg_results = self._ripgrep_search(pattern, base, include_glob, max_count)
             if rg_results is None:
+                _check_traversal_deadline(deadline)
+                # rg is unavailable. Use the same deadline if another root
+                # needs the fallback during this grep call.
+                state.python_deadline = deadline
                 truncated = self._scan_python_grep(
                     pattern, base, include_glob, max_count, deadline, matches, targets, path_sources,
                 )
             else:
                 results, truncated = rg_results
-                for target, items in results.items():
+                for (path_found, target), items in results.items():
                     sources = self._read_path_sources([target], deadline=deadline)
                     if sources is None:
                         truncated = _GREP_UNVERIFIED_SOURCE
                         continue
-                    out_path = self._display_discovered_path(target)
+                    out_path = self._display_discovered_path(path_found)
                     targets[out_path] = target
                     path_sources[out_path] = sources
                     _check_traversal_deadline(deadline)
@@ -1792,14 +1844,21 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 # Distinguish a valid empty context capture from an invalid one.
                 publish_protected_result(())
                 found, context_truncated = self._add_grep_context(
-                    matches, targets, before_context=before_context, after_context=after_context,
+                    matches, targets, refused_context, before_context=before_context, after_context=after_context,
                     max_count=max_count, deadline=deadline, ripgrep=rg_results is not None,
                 )
-                if context_truncated == _GREP_UNVERIFIED_SOURCE or truncated is None:
+                if (
+                    truncated is None or context_truncated == _GREP_UNVERIFIED_SOURCE
+                    or (context_truncated == _GREP_MISSING_CONTEXT and truncated != _GREP_UNVERIFIED_SOURCE)
+                ):
                     truncated = context_truncated
             if truncated:
                 _log_truncation("Grep", truncated)
             return GrepResult(matches=found, truncated=truncated is not None), truncated
+
+        def verified_matches() -> list[GrepMatch]:
+            refused = refused_context.copy()
+            return [match for match in matches.copy() if match["path"] not in refused]
 
         try:
             (result, truncated), context_provenance, _ = _run_before_traversal_deadline(self.cwd, deadline, search)
@@ -1811,15 +1870,19 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 _log_truncation("Grep", f"ran longer than {self._grep_timeout_seconds:g}s")
                 state.incomplete_notice = state.incomplete_notice or _GREP_TIMEOUT_NOTICE
             # Take only the prefix whose file checks and sources finished.
-            result = GrepResult(matches=matches.copy(), truncated=True)
+            result = GrepResult(matches=verified_matches(), truncated=True)
             context_provenance = None
         else:
             if truncated == _GREP_UNVERIFIED_SOURCE:
                 state.incomplete_notice = state.incomplete_notice or _GREP_UNVERIFIED_NOTICE
+            elif truncated == _GREP_UNREADABLE:
+                state.incomplete_notice = state.incomplete_notice or _GREP_UNREADABLE_NOTICE
+            elif truncated == _GREP_MISSING_CONTEXT:
+                state.incomplete_notice = state.incomplete_notice or _GREP_MISSING_CONTEXT_NOTICE
             if context_provenance is None and matches and (before_context or after_context):
                 _log_truncation("Grep", "could not verify a context source")
                 state.incomplete_notice = state.incomplete_notice or _GREP_UNVERIFIED_NOTICE
-                result = GrepResult(matches=matches, truncated=True)
+                result = GrepResult(matches=verified_matches(), truncated=True)
         if result.error is None:
             paths = dict.fromkeys(match["path"] for match in result.matches or ())
             sources = tuple(source for path in paths for source in path_sources[path])
@@ -1864,6 +1927,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         self,
         matches: list[GrepMatch],
         targets: dict[str, Path],
+        refused_context: set[str],
         *,
         before_context: int,
         after_context: int,
@@ -1875,10 +1939,14 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if max_count is not None:
             max_lines = min(max_lines, max_count)
 
-        def read_context(file_path: str, windows: list[tuple[int, int]], limit: int) -> list[tuple[int, str]] | None:
+        def read_context(
+            file_path: str, windows: list[tuple[int, int]], limit: int,
+        ) -> list[tuple[int, str | None]] | None:
             result = self._read_discovered_grep_context(
                 targets[file_path], windows, limit, deadline, ripgrep,
             )
+            if result is None:
+                refused_context.add(file_path)
             _check_traversal_deadline(deadline)
             return result
 
@@ -1893,7 +1961,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
     def _read_discovered_grep_context(
         self, path: Path, windows: list[tuple[int, int]], limit: int,
         deadline: float | None, ripgrep: bool,
-    ) -> list[tuple[int, str]] | None:
+    ) -> list[tuple[int, str | None]] | None:
         from .access_control import publish_protected_result
         from .memory_proposals import is_protected_model_path
         from .read_policy import (
@@ -1908,36 +1976,45 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         filtering = non_admin_read_filter_enabled()
         _check_traversal_deadline(deadline)
         try:
-            if path.resolve(strict=True) != path:
+            if path.resolve(strict=True) != path or not path.is_file():
                 return None
             _check_traversal_deadline(deadline)
             if is_protected_model_path(path):
                 return None
             _check_traversal_deadline(deadline)
-            if ripgrep and not filtering:
-                lines = self._read_ripgrep_context_lines(path, wanted, deadline)
-            else:
-                content = self._read_grep_file(path, deadline)
-                _check_traversal_deadline(deadline)
-                if content is None:
-                    return None
-                if filtering:
-                    reason = protected_read_result_reason(path, text=content)
-                    _check_traversal_deadline(deadline)
-                    if reason is not None:
-                        emit_hard_read_denial("grep", str(path), reason)
-                        return None
-                text_lines = content.splitlines()
-                lines = [(number, text_lines[number - 1]) for number in wanted if number <= len(text_lines)]
         except (OSError, RuntimeError):
             return None
+        lines: list[tuple[int, str | None]] | None
+        if ripgrep and not filtering:
+            try:
+                lines = self._read_ripgrep_context_lines(path, wanted, deadline)
+            except (OSError, RuntimeError):
+                lines = []
+        else:
+            try:
+                content = self._read_grep_file(path, deadline)
+            except (OSError, RuntimeError):
+                content = None
+            _check_traversal_deadline(deadline)
+            if content is not None and filtering:
+                try:
+                    reason = protected_read_result_reason(path, text=content)
+                except (OSError, RuntimeError):
+                    return None
+                _check_traversal_deadline(deadline)
+                if reason is not None:
+                    emit_hard_read_denial("grep", str(path), reason)
+                    return None
+            text_lines = content.splitlines() if content is not None else []
+            lines = [(number, text_lines[number - 1]) for number in wanted if number <= len(text_lines)]
         _check_traversal_deadline(deadline)
-        if not lines:
+        if lines is None:
             return None
         sources = self._read_path_sources([path], deadline=deadline)
         if sources is None:
             return None
-        publish_protected_result(sources)
+        if lines:
+            publish_protected_result(sources)
         return lines
 
     def glob(
@@ -2168,7 +2245,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if result.error is None:
             _publish_withheld_notice(progress.withheld)
         entries = sorted((entry for entry, _ in verified), key=lambda entry: entry["path"])
-        return replace(result, entries=entries)
+        return _note_ls_incomplete(replace(result, entries=entries))
 
     @staticmethod
     def _unresolved_ls(path: str, deadline: float | None) -> LsResult:
@@ -2225,7 +2302,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 message = _read_denied_message(reason, requested)
                 record_read_policy_refusal(message)
                 _publish_content_free_error(message)
-                return LsResult(error=message)
+                return _LsPolicyRefusal(error=message)
 
         if not is_directory:
             error = f"Directory '{path}' not found or not a directory"
@@ -2276,9 +2353,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                             continue
                         if child_path.resolve(strict=True) != resolved:
                             raise ValueError("Listing entry changed during verification")
+                    except _ReadBoundaryViolation as exc:
+                        _check_traversal_deadline(deadline)
+                        emit_hard_read_denial("ls", str(child_path), exc.reason)
+                        incomplete = True
+                        continue
                     except (OSError, RuntimeError, ValueError):
                         _check_traversal_deadline(deadline)
-                        emit_hard_read_denial("ls", str(child_path), "unresolved_read_target")
                         incomplete = True
                         continue
                     # Ordinary names belong to the listed directory. A symlink
@@ -2588,7 +2669,7 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         if outside_root:
             error = self._outside_root_msg(path, tool="ls")
             _publish_content_free_error(error)
-            return LsResult(error=error)
+            return _LsPolicyRefusal(error=error)
         try:
             return super()._ls(path, deadline, progress)
         except ValueError as e:
@@ -3520,31 +3601,49 @@ class FileToolRouter(CompositeBackend):
         return []
 
     def _routed_listing(self, result: LsResult | list[FileInfo], path: str, prefix: str | None) -> LsResult:
-        result = self._coerce_ls_result(result)
-        if result.error:
-            return result
+        if not isinstance(result, LsResult):
+            result = LsResult(entries=result)
         if prefix is not None:
-            return replace(
-                result, entries=[_remap_file_info_path(entry, prefix) for entry in result.entries or ()],
-            )
+            if result.error:
+                return result
+            entries = [
+                FileInfo(**{**entry, "path": f"{prefix.rstrip('/')}{entry['path']}"})
+                for entry in result.entries or ()
+            ]
+            return _note_ls_incomplete(replace(result, entries=entries))
         if path == "/":
+            if result.error:
+                if not self.sorted_routes or isinstance(result, _LsPolicyRefusal):
+                    return result
+                from .access_control import publish_protected_result
+
+                # The configured names are available independently of home.
+                # Do not put the home error (which can contain source text)
+                # into the successful listing.
+                publish_protected_result(())
+                result = _IncompleteLsResult(entries=result.entries, incomplete_notice=_LS_UNVERIFIED_NOTICE)
             entries = list(result.entries or ())
             entries.extend(
                 FileInfo(path=route, is_dir=True, size=0, modified_at="") for route, _ in self.sorted_routes
             )
-            return replace(result, entries=sorted(entries, key=lambda entry: entry["path"]))
+            return _note_ls_incomplete(replace(result, entries=sorted(entries, key=lambda entry: entry["path"])))
         return result
 
+    def _listing_route(self, path: str) -> tuple[BackendProtocol, str, str | None]:
+        # Follow CompositeBackend's longest-prefix and route-root rules without
+        # importing private helpers that are absent in older DeepAgents releases.
+        for prefix, backend in self.sorted_routes:
+            root = prefix.rstrip("/")
+            if path == root or path.startswith(root + "/"):
+                return backend, path[len(root):] or "/", prefix
+        return self.default, path, None
+
     def ls(self, path: str) -> LsResult:
-        backend, key, prefix = _route_for_path(
-            default=self.default, sorted_routes=self.sorted_routes, path=path,
-        )
+        backend, key, prefix = self._listing_route(path)
         return self._routed_listing(backend.ls(key), path, prefix)
 
     async def als(self, path: str) -> LsResult:
-        backend, key, prefix = _route_for_path(
-            default=self.default, sorted_routes=self.sorted_routes, path=path,
-        )
+        backend, key, prefix = self._listing_route(path)
         return self._routed_listing(await backend.als(key), path, prefix)
 
     def write(self, file_path: str, content: str) -> WriteResult:
