@@ -2045,7 +2045,7 @@ async def test_pr_spec_review_checkout_stays_clean_for_worklink(
     # Keep middleware, tool validation and dispatch authority checks real; use
     # a stand-in for the provider evidence and the queue write.
     monkeypatch.setattr(forge, "prepare_pr_remediation_delivery", lambda *_a, **_kw: (
-        None, scope.observed_base_sha,
+        None, scope.observed_base_sha, frozenset(),
     ))
     admissions = []
 
