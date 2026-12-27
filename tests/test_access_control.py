@@ -14621,6 +14621,46 @@ def test_operator_arm2_reader_rewrites_safe_operands_to_canonical_paths(
     assert Path(argv[-1]).name == expected_tail
 
 
+@pytest.mark.parametrize(
+    ("command", "expected_operand"),
+    [
+        ("rg --no-config -- --files", "."),
+        ("grep -- -r sample.txt", "sample.txt"),
+        ("grep -- -r .", None),
+        ("grep -- -r", None),
+    ],
+)
+def test_operator_arm2_reader_treats_patterns_after_terminator_as_literals(
+    command: str,
+    expected_operand: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    maintenance_pinned_executables: dict[str, Path],
+) -> None:
+    from mimir.tools.budget_gate import _prepare_operator_shell_execution
+
+    _home, root, _outside = _operator_confinement_tree(tmp_path, monkeypatch)
+    (root / "sample.txt").write_text("--files and -r\n", encoding="utf-8")
+    auth = _tainted_admin_operator_write_auth()
+    request = _tool_request(auth, args={"command": command, "cwd": str(root)})
+
+    preparation = _prepare_operator_shell_execution(request, "shell_exec", auth, auth.ifc_labels)
+
+    assert preparation is not None
+    if expected_operand is None:
+        assert preparation.binding is None
+        assert preparation.binding_rule is ServiceShellBindingRule.OPERATOR_READ_OPERAND_POLICY
+    else:
+        assert preparation.binding is not None, preparation.refusal
+        executable, *arguments = shlex.split(command)
+        pattern_arguments = arguments[:arguments.index("--") + 2]
+        assert preparation.binding.argv == (
+            str(maintenance_pinned_executables[executable]),
+            *pattern_arguments,
+            str(root / expected_operand),
+        )
+
+
 @pytest.mark.parametrize("command", ["ls -- {path}", "wc -- {path}", "grep needle -- {path}", "rg --no-config needle -- {path}"])
 def test_operator_arm2_reader_operand_confinement_matrix(
     command: str,
@@ -16443,10 +16483,12 @@ def test_service_shell_refuses_read_operand_outside_principal_roots(
         ("grep --include=*.py -- -needle src", ("src",)),
         ("rg --no-config -g *.py needle -- src", ("src",)),
         ("rg --no-config --glob=*.py needle src", ("src",)),
+        ("rg --no-config --glob --files needle src", ("src",)),
+        ("rg --no-config --glob --files", None),
     ],
 )
 def test_service_shell_read_operand_parser_distinguishes_option_values(
-    command: str, expected: tuple[str, ...],
+    command: str, expected: tuple[str, ...] | None,
 ) -> None:
     assert access_control._shell_read_path_operands(shlex.split(command)) == expected
 
@@ -16490,6 +16532,11 @@ def test_service_shell_operandless_ls_keeps_explicit_operand_compatibility(
         ("rg --no-config needle", "state/public", None, False),
         ("rg --no-config --files", "state/public", None, False),
         ("rg --no-config -- --files", "state/public", None, False),
+        ("rg --no-config --files", "state/fixture", None, False),
+        (
+            "rg --no-config -- --files", "state/fixture",
+            "recursive read preflight withheld {cwd}/notes.txt", False,
+        ),
         ("ls", "state", None, False),
         ("ls", "state/public", None, False),
         ("wc", "memory/channels/other", None, True),
@@ -16516,7 +16563,8 @@ def test_service_shell_read_checks_default_operands_through_live_gate(
     home = tmp_path.resolve() / "home"
     cwd = home / directory
     cwd.mkdir(parents=True)
-    (cwd / "notes.txt").write_text("needle\n", encoding="utf-8")
+    contents = "--files ghp_" + "x" * 36 + "\n" if directory == "state/fixture" else "needle\n"
+    (cwd / "notes.txt").write_text(contents, encoding="utf-8")
     reserved = home / "state" / "ci-job-logs"
     reserved.mkdir(parents=True, exist_ok=True)
     (reserved / "diagnostic.log").write_text("needle\n", encoding="utf-8")

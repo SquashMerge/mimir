@@ -2763,14 +2763,10 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         positional.append((argument_offset + index, argument))
         index += 1
 
-    # Keep reader recognition unchanged. For path binding, only an actual
-    # --files flag (not a pattern or option value) drops rg's pattern slot.
-    if len(positional) < spec.positional_values_before_paths and not (
-        command == "rg" and "--files" in arguments
-    ):
-        return None
     lists_files = command == "rg" and "--files" in flags
     skipped = 0 if lists_files else spec.positional_values_before_paths
+    if len(positional) < skipped:
+        return None
     paths = positional[skipped:]
     effective_paths = tuple(value for _index, value in paths)
     recursive_grep = command == "grep" and bool(flags & {"-r", "--recursive"})
@@ -4344,10 +4340,8 @@ def _operator_read_execution_argv_with_diagnostics(
     except (OSError, RuntimeError, ValueError):
         return None, _OPERATOR_READ_REFUSAL, ServiceShellBindingRule.OPERATOR_READ_OPERAND_POLICY
 
-    recursive = command == "rg" or any(value in argv[1:] for value in ("-r", "--recursive"))
-    reads_content = command not in {"ls"} and not (
-        command == "rg" and "--files" in argv[1:]
-    )
+    recursive = slots.recursive
+    reads_content = slots.reads_content
     canonical: list[Path] = []
     for raw in slots.effective_paths:
         target = _operator_read_target(
