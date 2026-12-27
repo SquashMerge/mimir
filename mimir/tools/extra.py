@@ -589,9 +589,10 @@ async def shell_exec(
         command: The full shell command line (run via ``bash -lc`` for user/admin calls).
         cwd: Working directory for the command. For trusted-service calls, an
             explicit cwd must be an authorized absolute directory and is resolved
-            before execution. If omitted and the service profile does not bind a
-            cwd, relative paths are checked against the actual process working
-            directory rather than ``MIMIR_HOME``.
+            before execution. If omitted, file commands such as ``grep``, ``rg``,
+            and ``ls`` check relative paths against the actual process working
+            directory rather than ``MIMIR_HOME``. Commands that bind their own
+            working directory (Git, Chainlink, and configured tests) keep doing so.
         mode: "sync" (default) or "async" for a background job.
         session_id: Optional async-only confirmation of the current saga
             session. It cannot select a different completion channel.
