@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -1645,6 +1646,13 @@ async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, 
     assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
 
 
+def _inherited_lock_check(path, fds):
+    """Python code for the child to verify it really inherited this lock FD."""
+    info = path.stat()
+    [fd] = [fd for fd in fds if os.path.samestat(info, os.fstat(fd))]
+    return f"info = os.fstat({fd}); assert (info.st_dev, info.st_ino) == {(info.st_dev, info.st_ino)!r}\n"
+
+
 @pytest.mark.asyncio
 async def test_pr_remediation_checkout_git_does_not_start_auto_maintenance(publish_case, monkeypatch, tmp_path):
     from mimir_cultivate.worklink import pr_publish
@@ -1654,25 +1662,36 @@ async def test_pr_remediation_checkout_git_does_not_start_auto_maintenance(publi
     # The local origin stands in for GitHub, where Worklink doesn't run Git.
     _sh(case.origin, "config", "receive.autogc", "false")
     _advance_base(case)
+    _ci_limited(case, "app.py")
     mirror = pr_publish.ensure_mirror(case.runtime, case.order)
     _sh(mirror, "config", "maintenance.auto", "true")
     _sh(mirror, "config", "maintenance.autoDetach", "true")
     trace = tmp_path / "git-trace.jsonl"
     run = subprocess.run
-    mirror_operations = []
+    mirror_commands = []
 
     def trace_git(argv, **kwargs):
         if isinstance(argv, (list, tuple)) and argv[0] == "git":
             env = kwargs.get("env", os.environ)
             kwargs["env"] = {**env, "GIT_TRACE2_EVENT": str(trace)}
             if str(mirror) in argv:
-                for operation in ("fetch", "clone", "push"):
-                    if operation in argv:
-                        # Another controller cannot start maintenance while this
-                        # command is using the mirror, even from a checkout.
-                        with pr_publish._mirror_lock(mirror, maintenance=True) as acquired:
-                            assert acquired is None
-                        mirror_operations.append(operation)
+                # Probe inside each operation, including setup, capture, and
+                # the edit-limit diff, which use Git without _mirror_git.
+                with pr_publish._mirror_lock(mirror, maintenance=True) as acquired:
+                    assert acquired is None
+                mirror_commands.append(argv)
+                fds = kwargs.get("pass_fds", ())
+                script = "import os, sys\n" + _inherited_lock_check(mirror.with_suffix(".lock"), fds)
+                if "remote.origin.url" in argv and "--get-all" not in argv:
+                    setup = mirror.with_suffix(".setup.lock")
+                    probe = os.open(setup, os.O_RDWR)
+                    try:
+                        with pytest.raises(BlockingIOError):
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe)
+                    script += _inherited_lock_check(setup, fds)
+                argv = [sys.executable, "-c", script + "os.execvp(sys.argv[1], sys.argv[1:])", *argv]
         return run(argv, **kwargs)
 
     def build(work, prepared):
@@ -1701,9 +1720,16 @@ async def test_pr_remediation_checkout_git_does_not_start_auto_maintenance(publi
     receivers = [argv for argv in commands if "receive-pack" in argv and str(mirror) in argv]
     assert len(receivers) == 2
     assert all({"maintenance.auto=false", "gc.auto=0"} <= set(argv) for argv in receivers)
-    assert mirror_operations.count("clone") == 1
-    assert mirror_operations.count("push") == 2
-    assert mirror_operations.count("fetch") >= 2
+    assert sum("clone" in argv for argv in mirror_commands) == 1
+    assert sum("push" in argv for argv in mirror_commands) == 2
+    # Fetch into the builder checkout, the gate checkout, and the CAS checkout.
+    assert sum("--no-write-fetch-head" in argv and "fetch" in argv for argv in mirror_commands) == 3
+    assert any("config" in argv and "remote.origin.url" in argv and "--get-all" not in argv
+               for argv in mirror_commands)
+    assert any("--get-all" in argv for argv in mirror_commands)
+    assert any("--get-regexp" in argv for argv in mirror_commands)
+    assert any("merge-tree" in argv for argv in mirror_commands)
+    assert any("diff" in argv and "--no-renames" in argv for argv in mirror_commands)
     assert _sh(mirror, "config", "--local", "--get", "maintenance.auto") == "true"
 
 
@@ -1729,7 +1755,7 @@ def _seed_mirror_loose_objects(case, mirror, count):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("condition", ["below_threshold", "above_threshold", "contended"])
+@pytest.mark.parametrize("condition", ["below_threshold", "above_threshold", "stale_lock", "contended"])
 async def test_pr_remediation_mirror_maintenance_threshold(publish_case, monkeypatch, tmp_path, condition):
     from mimir_cultivate.worklink import pr_publish
 
@@ -1754,6 +1780,9 @@ async def test_pr_remediation_mirror_maintenance_threshold(publish_case, monkeyp
     loose = mirror / "objects" / oid[:2] / oid[2:]
     assert loose.is_file()
     assert not list(mirror.glob("objects/pack/*.pack"))
+    stale = mirror / "objects" / "maintenance.lock"
+    if condition == "stale_lock":
+        stale.touch()
     trace = tmp_path / "maintenance-trace.jsonl"
     monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
 
@@ -1781,56 +1810,170 @@ async def test_pr_remediation_mirror_maintenance_threshold(publish_case, monkeyp
         "--detach" in event["argv"] and ({"gc", "maintenance"} & set(event["argv"]))
         for event in events if event["event"] in ("start", "child_start")
     )
-    packed = condition == "above_threshold"
+    assert not stale.exists()
+    packed = condition in {"above_threshold", "stale_lock"}
     assert bool(list(mirror.glob("objects/pack/*.pack"))) == packed
     assert loose.exists() == (not packed)
     assert _sh(mirror, "cat-file", "-t", oid) == "blob"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["failed", "timed out"])
-async def test_pr_remediation_mirror_maintenance_is_best_effort(publish_case, monkeypatch, tmp_path, caplog, problem):
+@pytest.mark.parametrize("when", ["setup_lock", "use_lock_during_setup", "use_lock_during_allocation"])
+async def test_pr_remediation_defers_when_mirror_lock_cannot_open(publish_case, monkeypatch, when):
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
+    mirror = pr_publish.mirror_path(case.home, _SLUG)
+    lock = mirror.with_suffix(".setup.lock" if when == "setup_lock" else ".lock")
+    real_open = os.open
+    build = pr_publish._build
+
+    def fail_lock_open(path, *args, **kwargs):
+        if path == lock:
+            raise PermissionError("cannot open the mirror lock")
+        return real_open(path, *args, **kwargs)
+
+    async def build_with_failed_open(*args, **kwargs):
+        with monkeypatch.context() as failed:
+            failed.setattr(os, "open", fail_lock_open)
+            return await build(*args, **kwargs)
+
+    with monkeypatch.context() as failed:
+        if when == "use_lock_during_allocation":
+            failed.setattr(pr_publish, "_build", build_with_failed_open)
+        else:
+            failed.setattr(os, "open", fail_lock_open)
+        assert await case.drain() == "deferred"
+    row = case.row()
+    assert (row["phase"], row["charged"]) == ("queued", 0)
+    assert mirror.exists() == (when == "use_lock_during_allocation")
+    assert case.builds == []
+    assert await case.drain() == "parked_ci"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["git_exit", "lock_open"])
+async def test_pr_remediation_mirror_maintenance_is_best_effort(publish_case, monkeypatch, caplog, problem):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    mirror = pr_publish.mirror_path(case.home, _SLUG)
+    if problem == "git_exit":
+        real_popen = subprocess.Popen
+
+        def popen(argv, *args, **kwargs):
+            if argv[0] == "git" and "maintenance" in argv and "run" in argv:
+                argv = [sys.executable, "-c", "raise SystemExit(17)"]
+            return real_popen(argv, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+    else:
+        maintain, real_open = pr_publish._maintain_mirror, os.open
+
+        def fail_lock_open(path, *args, **kwargs):
+            if path == mirror.with_suffix(".lock"):
+                raise PermissionError("cannot open maintenance lock")
+            return real_open(path, *args, **kwargs)
+
+        def maintain_with_failed_open(path):
+            with monkeypatch.context() as failed:
+                failed.setattr(os, "open", fail_lock_open)
+                maintain(path)
+
+        monkeypatch.setattr(pr_publish, "_maintain_mirror", maintain_with_failed_open)
+
+    assert await case.drain() == "parked_ci"
+    assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+    reason = "exit 17" if problem == "git_exit" else "PermissionError"
+    assert f"PR mirror maintenance failed for {mirror.name} ({reason})" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal_error", [None, PermissionError], ids=["running_group", "macos_group_exited"])
+async def test_pr_remediation_mirror_maintenance_timeout_pauses_and_cleans_packs(
+    publish_case, monkeypatch, tmp_path, caplog, signal_error,
+):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    pack_dir = mirror / "objects" / "pack"
+    temporary = [pack_dir / "tmp_pack_interrupted", pack_dir / "tmp_index_interrupted"]
+    kept = pack_dir / "keep"
+    kept.touch()
+    cooldown = mirror.with_suffix(".maintenance-paused")
     real_popen = subprocess.Popen
+    real_killpg = os.killpg
+    real_unlink = Path.unlink
     ready = tmp_path / "gc-child-ready"
     survived = tmp_path / "gc-child-survived"
-    launches = []
+    processes = []
+    signals = []
+    cleaned = set()
 
     def popen(argv, *args, **kwargs):
-        if argv[0] == "git" and "maintenance" in argv and "run" in argv:
-            launches.append(argv)
-            if problem == "failed":
-                script = "raise SystemExit(17)"
-            else:
-                # A GC subprocess must die with its parent. It inherits the
-                # lock and would otherwise block later mirror use until it exits.
-                script = (
-                    "import os, signal, time\n"
-                    "from pathlib import Path\n"
-                    "if os.fork() == 0:\n"
-                    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                    f"    Path({str(ready)!r}).touch()\n"
-                    "    time.sleep(5)\n"
-                    f"    Path({str(survived)!r}).touch()\n"
-                    "else:\n"
-                    "    os.wait()\n"
-                )
+        if not (argv[0] == "git" and "maintenance" in argv and "run" in argv):
+            return real_popen(argv, *args, **kwargs)
+        if not processes:
+            # A GC descendant can ignore TERM. It inherits the mirror lock
+            # and must die before later repair Git can acquire that lock.
+            check_lock = _inherited_lock_check(mirror.with_suffix(".lock"), kwargs.get("pass_fds", ()))
+            script = (
+                "import os, signal, time\n"
+                "from pathlib import Path\n"
+                + check_lock
+                + f"for path in {list(map(str, temporary))!r}: Path(path).touch()\n"
+                "if os.fork() == 0:\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"    Path({str(ready)!r}).touch()\n"
+                "    time.sleep(5)\n"
+                f"    Path({str(survived)!r}).touch()\n"
+                "else:\n"
+                "    os.wait()\n"
+            )
             argv = [sys.executable, "-c", script]
-        return real_popen(argv, *args, **kwargs)
+        process = real_popen(argv, *args, **kwargs)
+        processes.append(process)
+        return process
 
-    monkeypatch.setattr(pr_publish, "_MIRROR_MAINTENANCE_TIMEOUT", 1.0)
+    def killpg(pid, sig):
+        assert pid == processes[0].pid
+        signals.append(sig)
+        real_killpg(pid, sig)
+        if signal_error:
+            raise signal_error("process group already exited")
+
+    def unlink(path, *args, **kwargs):
+        if path in temporary:
+            assert processes[0].returncode is not None  # The leader has already been reaped.
+            with pr_publish._mirror_lock(mirror, maintenance=True) as acquired:
+                assert acquired is None
+            cleaned.add(path)
+        return real_unlink(path, *args, **kwargs)
+
     monkeypatch.setattr(subprocess, "Popen", popen)
-    with caplog.at_level("WARNING", logger=pr_publish.log.name):
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with monkeypatch.context() as short_deadline:
+        short_deadline.setattr(pr_publish, "_MIRROR_MAINTENANCE_TIMEOUT", 1.0)
         assert await case.drain() == "parked_ci"
-    assert len(launches) == 1
     assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
-    assert f"PR mirror maintenance {problem}" in caplog.text
-    if problem == "timed out":
-        assert ready.is_file() and not survived.exists()
-    else:
-        assert "(exit 17)" in caplog.text
+    assert ready.is_file() and not survived.exists()
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    assert cleaned == set(temporary) and not list(pack_dir.glob("tmp_*")) and kept.is_file()
+    assert "PR mirror maintenance timed out" in caplog.text and "paused for 24 hours" in caplog.text
+    assert "PR mirror maintenance failed" not in caplog.text
+    assert cooldown.is_file()
+
+    now = time.time()
+    os.utime(cooldown, (now, now - 24 * 60 * 60 + 60))
+    pr_publish._maintain_mirror(mirror)
+    assert len(processes) == 1 and cooldown.is_file()
+
+    os.utime(cooldown, (now, now - 24 * 60 * 60 - 60))
+    pr_publish._maintain_mirror(mirror)
+    assert len(processes) == 2 and processes[1].returncode == 0
+    assert not cooldown.exists()
 
 
 @pytest.mark.asyncio
@@ -2619,7 +2762,7 @@ async def test_pr_remediation_publish_comment_is_idempotent_and_proven(publish_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("observed", ["candidate", "candidate_without_gate", "expected", "unobservable"])
-async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_state(publish_case, observed):
+async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_state(publish_case, monkeypatch, observed):
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
@@ -2646,6 +2789,8 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
     # Editable ordinary state cannot stand in for the protected record.
     (case.home / "state/worklink").mkdir(parents=True, exist_ok=True)
     (case.home / "state/worklink/pr-publish.json").write_text(json.dumps({"phase": "terminal"}))
+    mirror = pr_publish.mirror_path(case.home, _SLUG)
+    assert not mirror.parent.exists()
     recovered = await pr_publish.recover_orphaned_owners(case.runtime)
     row = case.row()
     if observed == "candidate" and gate is None:
@@ -2659,9 +2804,16 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
         assert candidate in report and gate["command"] in report and gate["tree"] in report
     elif observed == "expected":
         # The old head after the settle window resends the recorded candidate with the same
-        # lease; it is never readmitted. (This record's candidate is not in the mirror, so the
-        # resend cannot run yet, and the owner keeps it for the next cycle.)
+        # lease; it is never readmitted. Recovery defers when the mirror and even its parent
+        # are absent, without creating either or blocking an unrelated repair in the drain.
         assert not recovered and row["phase"] == "publishing" and row["cas"] == cas
+        assert not mirror.parent.exists()
+        second = _queue_second_pr(case, monkeypatch)
+        case.builder.hook = lambda *_: False
+        assert await case.drain() == "refused:builder_incomplete"
+        [build] = case.builds
+        assert build.spec.issue_id == second.pr_number
+        assert case.row()["phase"] == "publishing" and case.row()["cas"] == cas
     else:
         assert not recovered and row["phase"] == "publishing"
 
@@ -4639,8 +4791,8 @@ async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publis
     real_capture = safe_git.ControllerGitPublication.capture.__func__
     moved = []
 
-    def capture(cls, fd, mirror, branch, metadata_root):
-        publication = real_capture(cls, fd, mirror, branch, metadata_root)
+    def capture(cls, fd, mirror, branch, metadata_root, **kwargs):
+        publication = real_capture(cls, fd, mirror, branch, metadata_root, **kwargs)
         if branch == "worklink/pr-gate" and not moved:
             moved.append(_advance_base(case, "late.txt", "late\n"))
         return publication
@@ -5494,8 +5646,8 @@ async def test_pr_remediation_publish_resend_rechecks_the_base_at_its_write_boun
     if when.startswith("push"):
         real_capture = safe_git.ControllerGitPublication.capture.__func__
 
-        def capture(cls, fd, mirror, branch, metadata_root):
-            publication = real_capture(cls, fd, mirror, branch, metadata_root)
+        def capture(cls, fd, mirror, branch, metadata_root, **kwargs):
+            publication = real_capture(cls, fd, mirror, branch, metadata_root, **kwargs)
             if not moved:
                 moved.append(_advance_base(case, "late.txt", "late\n"))  # During the resend's capture.
             return publication

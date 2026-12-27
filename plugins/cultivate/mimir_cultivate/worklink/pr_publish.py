@@ -219,11 +219,13 @@ def order_from_ledger(data: dict[str, Any]):
 # process's overrides alone do not prevent maintenance in the receiving mirror.
 _MIRROR_RECEIVE_PACK = f"--receive-pack={shlex.join((*GIT_WITHOUT_AUTO_MAINTENANCE, 'receive-pack'))}"
 _MIRROR_GC_AUTO = 1024  # Approximate loose-object threshold used by Git's auto GC.
-_MIRROR_MAINTENANCE_TIMEOUT = 10.0
+_MIRROR_MAINTENANCE_TIMEOUT = 600.0
+_MIRROR_MAINTENANCE_COOLDOWN = 24 * 60 * 60
 
 
 def _git(
     repo: Path, *args: str, check: bool = True, timeout: float = 600, mirror_lock_fd: int | None = None,
+    setup_lock_fd: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
@@ -231,7 +233,7 @@ def _git(
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         # A helper (e.g. index-pack) can still be finishing after the Git
         # parent times out. It must retain the mirror lock until it exits.
-        pass_fds=() if mirror_lock_fd is None else (mirror_lock_fd,),
+        pass_fds=tuple(fd for fd in (mirror_lock_fd, setup_lock_fd) if fd is not None),
     )
     if check and result.returncode:
         raise PRPublishDeferred(f"controller git {args[0]} failed")
@@ -246,7 +248,12 @@ def mirror_path(home: Path, repo_slug: str) -> Path:
 @contextlib.contextmanager
 def _mirror_lock(mirror: Path, *, maintenance: bool = False) -> Iterator[int | None]:
     """Mirror users share a lock; maintenance takes it exclusively or skips."""
-    fd = os.open(mirror.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fd = os.open(mirror.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        if maintenance:
+            raise
+        raise PRPublishDeferred("the PR mirror use lock could not be opened") from exc
     try:
         if maintenance:
             try:
@@ -261,35 +268,56 @@ def _mirror_lock(mirror: Path, *, maintenance: bool = False) -> Iterator[int | N
         os.close(fd)
 
 
+def _run_mirror_maintenance(mirror: Path, fd: int) -> int:
+    # Ordinary Git commands use gc.auto=0. Give this explicit auto GC
+    # its own threshold, and keep both maintenance and its GC in the foreground.
+    with subprocess.Popen(
+        ["git", "-C", str(mirror), "-c", "core.hooksPath=/dev/null", "-c", f"gc.auto={_MIRROR_GC_AUTO}",
+         "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+         "maintenance", "run", "--auto", "--task=gc"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        process_group=0, pass_fds=(fd,),
+    ) as process:
+        try:
+            return process.wait(timeout=_MIRROR_MAINTENANCE_TIMEOUT)
+        except BaseException:
+            # Let Git remove its lockfiles, then kill any remaining descendants.
+            # Popen reaps the leader on exit before the caller cleans up.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGTERM)
+                time.sleep(0.5)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
 def _maintain_mirror(mirror: Path) -> None:
     try:
         with _mirror_lock(mirror, maintenance=True) as fd:
             if fd is None:
                 return
-            # Ordinary Git commands use gc.auto=0. Give this explicit auto GC
-            # its own threshold, and keep both maintenance and its GC in the foreground.
-            with subprocess.Popen(
-                ["git", "-C", str(mirror), "-c", "core.hooksPath=/dev/null", "-c", f"gc.auto={_MIRROR_GC_AUTO}",
-                 "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
-                 "maintenance", "run", "--auto", "--task=gc"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                process_group=0, pass_fds=(fd,),
-            ) as process:
+            cooldown = mirror.with_suffix(".maintenance-paused")
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - cooldown.stat().st_mtime < _MIRROR_MAINTENANCE_COOLDOWN:
+                    return
+            # Any live Worklink maintenance still holds our lock. Git does
+            # not reclaim its own maintenance.lock after a crash.
+            (mirror / "objects" / "maintenance.lock").unlink(missing_ok=True)
+            try:
+                status = _run_mirror_maintenance(mirror, fd)
+            except subprocess.TimeoutExpired:
+                log.warning("PR mirror maintenance timed out for %s (%.1fs); maintenance is paused for 24 hours",
+                            mirror.name, _MIRROR_MAINTENANCE_TIMEOUT)
                 try:
-                    status = process.wait(timeout=_MIRROR_MAINTENANCE_TIMEOUT)
-                except BaseException:
-                    # Let Git remove its lockfiles, then kill any remaining
-                    # descendants before reaping the leader and releasing the lock.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
-                        time.sleep(0.5)
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    raise
+                    cooldown.touch(mode=0o600)
+                finally:
+                    for temporary_pack in (mirror / "objects" / "pack").glob("tmp_*"):
+                        temporary_pack.unlink(missing_ok=True)
+                return
             if status:
                 log.warning("PR mirror maintenance failed for %s (exit %d)", mirror.name, status)
-    except subprocess.TimeoutExpired:
-        log.warning("PR mirror maintenance timed out for %s (%.1fs)", mirror.name, _MIRROR_MAINTENANCE_TIMEOUT)
+            else:
+                cooldown.unlink(missing_ok=True)
     except OSError as exc:
         log.warning("PR mirror maintenance failed for %s (%s)", mirror.name, type(exc).__name__)
 
@@ -317,10 +345,13 @@ def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
     os.chmod(path.parent, 0o700)
     # Serialize initialization and config writes across PRs. Take the shared
     # use lock only once setup is our turn, so queued setup doesn't prevent maintenance.
-    setup = os.open(path.with_suffix(".setup.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        setup = os.open(path.with_suffix(".setup.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise PRPublishDeferred("the PR mirror setup lock could not be opened") from exc
     try:
         fcntl.flock(setup, fcntl.LOCK_EX)
-        with _mirror_lock(path):
+        with _mirror_lock(path) as fd:
             if not (path / "HEAD").exists():
                 with tempfile.TemporaryDirectory(prefix=".mirror-", dir=path.parent) as scratch:
                     staging = Path(scratch) / "repo.git"
@@ -329,14 +360,15 @@ def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
                     os.replace(staging, path)
             if path.is_symlink() or path.stat().st_uid != os.geteuid():
                 raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
-            _git(path, "config", "remote.origin.url", runtime.origin_url)
+            _git(path, "config", "remote.origin.url", runtime.origin_url, mirror_lock_fd=fd, setup_lock_fd=setup)
             branch = order.head_ref.removeprefix("refs/heads/")
             for name in (branch, "worklink/pr-gate"):
-                _git(path, "config", f"branch.{name}.remote", "origin")
+                _git(path, "config", f"branch.{name}.remote", "origin", mirror_lock_fd=fd, setup_lock_fd=setup)
             for key in ("user.name", "user.email"):
-                value = _git(runtime.identity_repo, "config", "--get", key, check=False).stdout.strip()
+                value = _git(runtime.identity_repo, "config", "--get", key, check=False,
+                             mirror_lock_fd=fd, setup_lock_fd=setup).stdout.strip()
                 if value:
-                    _git(path, "config", key, value)
+                    _git(path, "config", key, value, mirror_lock_fd=fd, setup_lock_fd=setup)
     finally:
         os.close(setup)
     return path
@@ -817,8 +849,10 @@ def _capture_publication(gen: _Generation, checkout: ExactPRCheckout) -> Control
 
     fd = checkout.open()
     try:
-        with _mirror_lock(gen.mirror):
-            return ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, gen.runtime.metadata_root)
+        with _mirror_lock(gen.mirror) as lock_fd:
+            return ControllerGitPublication.capture(
+                fd, gen.mirror, checkout.branch, gen.runtime.metadata_root, mirror_lock_fd=lock_fd,
+            )
     finally:
         os.close(fd)
 
@@ -852,16 +886,19 @@ async def _build(
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         try:
-            with _mirror_lock(gen.mirror):
+            with _mirror_lock(gen.mirror) as fd:
                 checkout = create_pr_remediation_checkout(
                     gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
                     reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
                     extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid), owner_id=gen.owner_id,
+                    mirror_lock_fd=fd,
                 )
             prepared = prepare_pr_remediation_leaf(
                 order, checkout, backend=runtime.backend, home=runtime.home,
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
             )
+        except PRPublishDeferred:
+            raise
         except Exception as exc:
             # A preparation error is local to this order. Details can contain
             # controller configuration; report only the exception class.
@@ -887,10 +924,10 @@ async def _build(
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
-            with _mirror_lock(gen.mirror):
+            with _mirror_lock(gen.mirror) as fd:
                 pushed = publication.run("push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK,
                                          f"--force-with-lease={target}:",
-                                         str(gen.mirror), f"{candidate}:{target}")
+                                         str(gen.mirror), f"{candidate}:{target}", mirror_lock_fd=fd)
             if pushed.returncode != 0:
                 raise PRPublishDeferred("controller git push failed while retaining the builder candidate")
             gen.candidate_ref = target
@@ -1047,10 +1084,10 @@ def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
 def _gate_checkout(gen: _Generation, candidate: str, tree: str, sequence: int) -> ExactPRCheckout:
     from .checkout import create_pr_gate_checkout
 
-    with _mirror_lock(gen.mirror):
+    with _mirror_lock(gen.mirror) as fd:
         return create_pr_gate_checkout(
             gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
-            candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id,
+            candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id, mirror_lock_fd=fd,
         )
 
 
@@ -1493,8 +1530,9 @@ def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
 async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
     """Drive one armed generation to parked CI, readmission or settlement."""
     order = order_from_ledger(row["order"])
-    gen = _Generation(runtime, key, row, order, ensure_mirror(runtime, order))
+    gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
     try:
+        ensure_mirror(runtime, order)
         # The budget counts only the repair's own failures; the generation is a fence.
         if row["charged"] >= MAX_GENERATIONS:
             raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")

@@ -187,7 +187,10 @@ class ControllerGitPublication:
         trusted_repo: str | Path,
         branch: str,
         metadata_root: str | Path,
+        *,
+        mirror_lock_fd: int | None = None,
     ) -> ControllerGitPublication:
+        """Capture the checkout using trusted config, with the caller's mirror lock if needed."""
         branch_ref = _validated_branch_ref(branch)
         retained_checkout_fd = os.dup(checkout_fd)
         git_fd = -1
@@ -201,11 +204,12 @@ class ControllerGitPublication:
             object_identity = GitDirectoryIdentity.from_fd(object_fd)
             initial_head = _read_head(git_fd)
             trusted = Path(trusted_repo)
-            push_url = _capture_push_url(trusted, branch)
+            trusted_fds = () if mirror_lock_fd is None else (mirror_lock_fd,)
+            push_url = _capture_push_url(trusted, branch, pass_fds=trusted_fds)
             repo_slug = _repo_slug(push_url)
-            user_name = _git_config_value(trusted, "user.name")
-            user_email = _git_config_value(trusted, "user.email")
-            credential_settings = _git_credential_settings(trusted)
+            user_name = _git_config_value(trusted, "user.name", pass_fds=trusted_fds)
+            user_email = _git_config_value(trusted, "user.email", pass_fds=trusted_fds)
+            credential_settings = _git_credential_settings(trusted, pass_fds=trusted_fds)
             root = Path(metadata_root)
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             root_value = root.stat()
@@ -364,8 +368,9 @@ class ControllerGitPublication:
         input: str | bytes | None = None,
         text: bool = True,
         timeout: float | None = None,
+        mirror_lock_fd: int | None = None,
     ) -> subprocess.CompletedProcess:
-        return self._run(*args, check=check, input=input, text=text, timeout=timeout)
+        return self._run(*args, check=check, input=input, text=text, timeout=timeout, mirror_lock_fd=mirror_lock_fd)
 
     def _run(
         self,
@@ -375,6 +380,7 @@ class ControllerGitPublication:
         text: bool = True,
         timeout: float | None = None,
         env_overrides: dict[str, str] | None = None,
+        mirror_lock_fd: int | None = None,
     ) -> subprocess.CompletedProcess:
         if not args or any(not isinstance(value, str) or "\x00" in value for value in args):
             raise ValueError("publication Git arguments must be non-empty strings")
@@ -391,13 +397,16 @@ class ControllerGitPublication:
                 "core.pager=cat",
                 *args,
             ]
+            fds: tuple[int, ...] = (self._checkout_fd, self._git_fd, self._object_fd)
+            if mirror_lock_fd is not None:
+                fds += (mirror_lock_fd,)
             result = subprocess.run(
                 command,
                 capture_output=True,
                 check=False,
                 env=_publication_environment(self._index_path) | (env_overrides or {}),
                 input=input,
-                pass_fds=(self._checkout_fd, self._git_fd, self._object_fd),
+                pass_fds=fds,
                 text=text,
                 timeout=timeout,
             )
@@ -820,29 +829,30 @@ def _packed_ref(git_fd: int, ref: str) -> str:
     raise SafeGitError("checkout HEAD reference is unavailable")
 
 
-def _capture_push_url(repo: Path, branch: str) -> str:
-    remote = _git_config_value(repo, f"branch.{branch}.remote") or "origin"
+def _capture_push_url(repo: Path, branch: str, *, pass_fds: tuple[int, ...]) -> str:
+    remote = _git_config_value(repo, f"branch.{branch}.remote", pass_fds=pass_fds) or "origin"
     if remote == ".":
         raise SafeGitError("trusted Git branch has no publication remote")
-    values = _git_config_values(repo, f"remote.{remote}.pushurl")
+    values = _git_config_values(repo, f"remote.{remote}.pushurl", pass_fds=pass_fds)
     if not values:
-        values = _git_config_values(repo, f"remote.{remote}.url")
+        values = _git_config_values(repo, f"remote.{remote}.url", pass_fds=pass_fds)
     if not values or not values[-1]:
         raise SafeGitError("trusted Git publication URL is unavailable")
     return values[-1]
 
 
-def _git_config_value(repo: Path, key: str) -> str | None:
-    values = _git_config_values(repo, key)
+def _git_config_value(repo: Path, key: str, *, pass_fds: tuple[int, ...]) -> str | None:
+    values = _git_config_values(repo, key, pass_fds=pass_fds)
     return values[-1] if values else None
 
 
-def _git_config_values(repo: Path, key: str) -> list[str]:
+def _git_config_values(repo: Path, key: str, *, pass_fds: tuple[int, ...]) -> list[str]:
     result = subprocess.run(
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "config", "--get-all", key],
         capture_output=True,
         check=False,
         env=_capture_environment(),
+        pass_fds=pass_fds,
         text=True,
     )
     if result.returncode == 1:
@@ -852,7 +862,7 @@ def _git_config_values(repo: Path, key: str) -> list[str]:
     return result.stdout.splitlines()
 
 
-def _git_credential_settings(repo: Path) -> tuple[tuple[str, str], ...]:
+def _git_credential_settings(repo: Path, *, pass_fds: tuple[int, ...] = ()) -> tuple[tuple[str, str], ...]:
     """Capture the trusted repository's credential helper settings verbatim.
 
     ``gh auth setup-git`` — and every other per-host credential setup — writes the
@@ -875,6 +885,7 @@ def _git_credential_settings(repo: Path) -> tuple[tuple[str, str], ...]:
         capture_output=True,
         check=False,
         env=_capture_environment(),
+        pass_fds=pass_fds,
         text=True,
     )
     if result.returncode == 1:

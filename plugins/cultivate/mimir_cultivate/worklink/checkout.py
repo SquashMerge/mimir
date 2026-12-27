@@ -74,8 +74,8 @@ def _cultivate_selected() -> bool:
     return any(candidate.name == "cultivate" for candidate in enabled_plugins())
 
 
-def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, capture_output=True, text=True, check=False)
+def _default_runner(args: Sequence[str], *, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, check=False, pass_fds=pass_fds)
 
 
 def _assert_base_separate_from_controller(repo: Path) -> None:
@@ -430,7 +430,9 @@ def canonical_pr_repository(repo_slug: str) -> str:
     return slug
 
 
-def _run_exact_git(path: Path, *args: str, fd: int | None = None) -> subprocess.CompletedProcess[str]:
+def _run_exact_git(
+    path: Path, *args: str, fd: int | None = None, mirror_lock_fd: int | None = None,
+) -> subprocess.CompletedProcess[str]:
     # Do not inherit a checkout override, object alternates, hooks, or remote
     # configuration when materializing a controller-verified object.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -442,12 +444,12 @@ def _run_exact_git(path: Path, *args: str, fd: int | None = None) -> subprocess.
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "--no-pager", "-C", directory, "-c", "core.hooksPath=/dev/null",
          "-c", "core.fsmonitor=false", *args],
         env=env, capture_output=True, text=True, errors="surrogateescape", check=False,
-        pass_fds=() if fd is None else (fd,),
+        pass_fds=tuple(value for value in (fd, mirror_lock_fd) if value is not None),
     )
 
 
-def _exact_git(path: Path, *args: str, fd: int | None = None) -> str:
-    result = _run_exact_git(path, *args, fd=fd)
+def _exact_git(path: Path, *args: str, fd: int | None = None, mirror_lock_fd: int | None = None) -> str:
+    result = _run_exact_git(path, *args, fd=fd, mirror_lock_fd=mirror_lock_fd)
     if result.returncode != 0:
         detail = redact_text(result.stderr.strip())[:1024]
         raise RuntimeError(f"exact PR checkout: git {args[0]} failed: {detail}")
@@ -468,27 +470,28 @@ def _verify_exact_pr_tree(path: Path, branch: str, oid: str, tree: str, fd: int)
 
 def create_pr_gate_checkout(
     source: Path, *, repo_slug: str, pr_number: int, gate_sequence: int,
-    candidate_oid: str, candidate_tree: str, owner_id: str | None = None,
+    candidate_oid: str, candidate_tree: str, owner_id: str | None = None, mirror_lock_fd: int | None = None,
 ) -> ExactPRCheckout:
     """Materialize a finalized local candidate, without needing a remote ref.
 
     The caller owns the protected sequence, candidate verification and checkout
     retirement. ``source`` is a controller-owned local Git repository (bare is OK).
     Worklink orders pass ``owner_id`` because each owner has its own sequence.
+    For a shared PR mirror, the caller holds ``mirror_lock_fd`` during allocation.
     """
     if not isinstance(candidate_tree, str) or not _EXACT_OID.fullmatch(candidate_tree):
         raise ValueError("expected a full candidate tree ID")
     return _create_exact_pr_checkout(
         source, repo_slug=repo_slug, pr_number=pr_number, sequence=gate_sequence,
         oid=candidate_oid, expected_tree=candidate_tree, branch="worklink/pr-gate",
-        namespace="pr-gate", owner_id=owner_id,
+        namespace="pr-gate", owner_id=owner_id, mirror_lock_fd=mirror_lock_fd,
     )
 
 
 def create_pr_remediation_checkout(
     source: Path, *, repo_slug: str, pr_number: int, launch_sequence: int,
     reviewed_head: str, head_ref: str, identity_repo: Path | None = None,
-    extra_oids: tuple[str, ...] = (), owner_id: str | None = None,
+    extra_oids: tuple[str, ...] = (), owner_id: str | None = None, mirror_lock_fd: int | None = None,
 ) -> ExactPRCheckout:
     """Make a fresh builder checkout from the controller's verified reviewed object.
 
@@ -496,6 +499,7 @@ def create_pr_remediation_checkout(
     order's verified base to merge) made reachable in the self-contained
     checkout; HEAD stays at the reviewed head. ``owner_id`` scopes the checkout
     to the order when its launch sequence can be reused by another order.
+    For a shared PR mirror, the caller holds ``mirror_lock_fd`` during allocation.
     """
     if not isinstance(head_ref, str) or not head_ref.startswith("refs/heads/"):
         raise ValueError("expected a full PR head ref")
@@ -503,14 +507,14 @@ def create_pr_remediation_checkout(
         source, repo_slug=repo_slug, pr_number=pr_number, sequence=launch_sequence,
         oid=reviewed_head, expected_tree=None, branch=head_ref.removeprefix("refs/heads/"),
         namespace="pr-remediation", identity_repo=identity_repo or source, extra_oids=extra_oids,
-        owner_id=owner_id,
+        owner_id=owner_id, mirror_lock_fd=mirror_lock_fd,
     )
 
 
 def _create_exact_pr_checkout(
     source: Path, *, repo_slug: str, pr_number: int, sequence: int, oid: str,
     expected_tree: str | None, branch: str, namespace: str, identity_repo: Path | None = None,
-    extra_oids: tuple[str, ...] = (), owner_id: str | None = None,
+    extra_oids: tuple[str, ...] = (), owner_id: str | None = None, mirror_lock_fd: int | None = None,
 ) -> ExactPRCheckout:
     if any(type(value) is not int or not 0 < value < 2**63 for value in (pr_number, sequence)):
         raise ValueError("PR and checkout sequence must be positive integers")
@@ -522,7 +526,7 @@ def _create_exact_pr_checkout(
     _assert_base_separate_from_controller(source)
     if not branch or branch.startswith("-"):
         raise ValueError("invalid PR checkout branch")
-    _exact_git(source, "check-ref-format", f"refs/heads/{branch}")
+    _exact_git(source, "check-ref-format", f"refs/heads/{branch}", mirror_lock_fd=mirror_lock_fd)
     slug = canonical_pr_repository(repo_slug)
     # Include the owner without changing the executor's namespace or PR-sequence shape.
     scope = slug if owner_id is None else f"{slug}\0{owner_id}"
@@ -544,7 +548,7 @@ def _create_exact_pr_checkout(
                 _exact_git(path, "init", "--quiet", "--template=",
                            f"--object-format={'sha1' if len(oid) == 40 else 'sha256'}", fd=fd)
                 _exact_git(path, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                           "--", str(source), oid, *extra_oids, fd=fd)
+                           "--", str(source), oid, *extra_oids, fd=fd, mirror_lock_fd=mirror_lock_fd)
                 _exact_git(path, "checkout", "--quiet", "--no-track", "-b", branch, oid, fd=fd)
                 tree = _exact_git(path, "rev-parse", "--verify", "HEAD^{tree}", fd=fd).strip()
                 _verify_exact_pr_tree(path, branch, oid, expected_tree if expected_tree is not None else tree, fd)
@@ -568,7 +572,10 @@ def _create_exact_pr_checkout(
                         raise RuntimeError("reviewed ignore rules do not exclude the reserved PR evidence directory")
                     _configure_build_identity(
                         identity_repo, path,
-                        runner=lambda argv: _default_runner([*GIT_WITHOUT_AUTO_MAINTENANCE, *argv[1:]]),
+                        runner=lambda argv: _default_runner(
+                            [*GIT_WITHOUT_AUTO_MAINTENANCE, *argv[1:]],
+                            pass_fds=() if mirror_lock_fd is None else (mirror_lock_fd,),
+                        ),
                         write_config=lambda key, value: _exact_git(path, "config", "--local", "--", key, value, fd=fd),
                     )
                 value = os.fstat(fd)
