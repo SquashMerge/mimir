@@ -401,24 +401,26 @@ def _validate_ledger(state: Any) -> None:
             raise PRControlError("invalid protected PR head")
         if row["owner_kind"] == "pr":
             source = state["deliveries"].get(row["owner_id"])
+            statuses = {"consumed", "stale", "expired"} if row["phase"] == "terminal" else {"queued"}
             if (not isinstance(source, dict)
                     or source.get("mode", "code_change") != "code_change"
-                    or source.get("status") == "refused_stale"
+                    or source.get("status") not in statuses
                     or (source.get("key"), source.get("order"), source.get("head_repo"), source.get("head_ref"))
-                    != (key, row["order"], row["head_repo"], row["head_ref"])
-                    or (row["phase"] == "terminal") != (source.get("status") in {"consumed", "stale", "expired"})):
+                    != (key, row["order"], row["head_repo"], row["head_ref"])):
                 raise PRControlError("protected PR order differs from its source")
         elif state["leaf_bindings"].get(row["owner_id"], {}).get("key") != key:
             raise PRControlError("protected leaf has no exact binding")
         members = row["members"]
         if members:
-            if (row["owner_kind"] != "pr" or row["phase"] == "terminal" or source.get("status") != "queued"
+            if (row["owner_kind"] != "pr" or row["phase"] == "terminal"
+                    or source.get("standalone")
+                    or not all(isinstance(member, str) for member in members)
                     or len(set(members)) != len(members) or row["owner_id"] in members
                     or not set(members).isdisjoint(row["attachments"])):
                 raise PRControlError("invalid protected review batch")
             for delivery_id in members:
                 member = state["deliveries"].get(delivery_id)
-                if (not isinstance(member, dict) or member.get("status") != "queued"
+                if (not isinstance(member, dict) or member.get("status") != "queued" or member.get("standalone")
                         or member.get("mode", "code_change") != "code_change"
                         or (member.get("key"), member.get("head_repo"), member.get("head_ref"))
                         != (key, row["head_repo"], row["head_ref"])):
@@ -454,7 +456,13 @@ def _validate_ledger(state: Any) -> None:
                 or ("attachment" in row and (
                     mode != "attach_only" or not isinstance(row["attachment"], dict)
                 ))
-                or ("reason" in row and (mode != "no_job" or not isinstance(row["reason"], str)))
+                 or ("reason" in row and (mode != "no_job" or not isinstance(row["reason"], str)))
+                 or ("standalone" in row and (
+                     mode != "code_change" or row["standalone"] is not True or not _is_review_order(row["order"])
+                 ))
+                 or ("last_launch_generation" in row and (
+                     mode != "code_change" or not _positive(row["last_launch_generation"])
+                 ))
                 or ("submission" in row and not isinstance(row["submission"], str))):
             raise PRControlError("invalid PR delivery disposition")
     for owner, binding in state["leaf_bindings"].items():
@@ -1036,24 +1044,41 @@ def _batch_order(state: dict[str, Any], row: dict[str, Any]) -> dict[str, Any] |
     return combined if combined is not None and _review_batch_fits(combined) else None
 
 
-def _fill_review_batch(state: dict[str, Any], row: dict[str, Any], now: int) -> None:
+def _fill_review_batch(
+    state: dict[str, Any], row: dict[str, Any], now: int, *,
+    receipt_proofs: dict[str, RepairReceiptProofs] | None = None,
+) -> None:
     """Fill a queued order before a fresh build; overflow remains attached."""
     deliveries = state["deliveries"]
     first = deliveries[row["owner_id"]]
-    if _review_context(first) is None:
+    if first.get("standalone") or _review_context(first) is None:
         return
-    # A queued owner can wait long enough for a member selected at handoff to expire.
+    proofs_by_head = receipt_proofs or {}
+    # A member selected at handoff can expire or acquire receipt proof while queued.
     for delivery_id in tuple(row["members"]):
-        if deliveries[delivery_id]["expires"] <= now:
-            deliveries[delivery_id]["status"] = "expired"
+        member = deliveries[delivery_id]
+        if member["expires"] <= now:
+            member["status"] = "expired"
+            row["members"].remove(delivery_id)
+        elif _review_already_repaired(
+            state, member["key"], member["order"], proofs_by_head.get(member["order"]["head_oid"], frozenset()),
+        ):
+            member["status"] = "consumed"
             row["members"].remove(delivery_id)
     selected = [first, *(deliveries[delivery_id] for delivery_id in row["members"])]
     current = _batch_order(state, row)
     assert current is not None
     for delivery_id in tuple(row["attachments"]):
         delivery = deliveries[delivery_id]
-        if delivery["expires"] <= now:
+        if delivery["expires"] <= now or delivery.get("standalone"):
             continue
+        proofs = proofs_by_head.get(delivery["order"].get("head_oid"), frozenset())
+        if _review_already_repaired(state, delivery["key"], delivery["order"], proofs):
+            delivery["status"] = "consumed"
+            row["attachments"].remove(delivery_id)
+            continue
+        if _review_already_repaired(state, delivery["key"], delivery["order"], proofs, included_order=current):
+            continue  # It adds no evidence; wait for this candidate to actually publish.
         combined = _combine_reviews([*selected, delivery])
         if combined is None:
             continue
@@ -1123,34 +1148,41 @@ def prove_repair_receipts(
 
 def _review_already_repaired(
     state: dict[str, Any], key: str, order: dict[str, Any], proven_receipts: RepairReceiptProofs,
-    *, published_owner: dict[str, Any] | None = None,
+    *, published_owner: dict[str, Any] | None = None, included_order: dict[str, Any] | None = None,
 ) -> bool:
     required_coverage = _covered_review_versions(order)
     if not required_coverage:
         return False
 
-    publications = []
+    seen, covered = _receipt_versions(state, key, proven_receipts)
+    if published_owner is not None:
+        past = _batch_order(state, published_owner)
+        assert past is not None  # Already validated under the ledger lock.
+        seen.update(_review_versions(past.get("feedback", ())))
+        covered.update(_covered_review_versions(past, (published_owner["cas"] or {}).get("omitted_excerpts", ())))
+    if included_order is not None:
+        seen.update(_review_versions(included_order["feedback"]))
+        covered.update(_covered_review_versions(included_order))
+
+    # Even the versions without excerpts must have been seen. A later order
+    # offering an excerpt needs actual coverage, not just a recorded version.
+    return required_coverage <= covered and _review_versions(order["feedback"]) <= seen
+
+
+def _receipt_versions(
+    state: dict[str, Any], key: str, proven_receipts: RepairReceiptProofs,
+) -> tuple[set[tuple[str, int, str]], set[tuple[str, int, str]]]:
+    seen, covered = set(), set()
     for delivery_id, published in proven_receipts:
         delivery = state["deliveries"].get(delivery_id)
         if delivery is None or delivery["key"] != key or delivery["status"] != "consumed":
             continue
         receipt = delivery.get("repair_receipt", {})
         if receipt.get("published_head") == published:
-            publications.append((delivery["order"], receipt["omitted_excerpts"]))
-    if published_owner is not None:
-        past = _batch_order(state, published_owner)
-        assert past is not None  # Already validated under the ledger lock.
-        publications.append((past, (published_owner["cas"] or {}).get("omitted_excerpts", ())))
-
-    # The order records all versions, even those that did not fit in the brief.
-    # If an omitted item is offered again with an excerpt, it needs actual coverage.
-    unseen = _review_versions(order["feedback"])
-    for past, omitted in publications:
-        unseen.difference_update(_review_versions(past.get("feedback", ())))
-        required_coverage.difference_update(_covered_review_versions(past, omitted))
-        if not unseen and not required_coverage:
-            return True
-    return False
+            past = delivery["order"]
+            seen.update(_review_versions(past.get("feedback", ())))
+            covered.update(_covered_review_versions(past, receipt["omitted_excerpts"]))
+    return seen, covered
 
 
 def _consume_published_owner(state: dict[str, Any], row: dict[str, Any]) -> bool:
@@ -1189,6 +1221,12 @@ def _advance_owner(
     state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
     published: bool = False, preferred: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
 ) -> None:
+    published_head = (row["ci"] or {}).get("head") if published else None
+    if published:
+        proven_receipts = proven_receipts.union(
+            (delivery_id, published_head) for delivery_id in (row["owner_id"], *row["members"])
+            if state["deliveries"][delivery_id].get("repair_receipt", {}).get("published_head") == published_head
+        )
     remaining = []
     for delivery_id in row["attachments"]:
         delivery = state["deliveries"][delivery_id]
@@ -1211,7 +1249,9 @@ def _advance_owner(
     elif remaining:
         _queue_delivery(state, row, remaining[0], remaining[1:])
     if row["phase"] == "queued":
-        _fill_review_batch(state, row, now)
+        # These proofs are tied to the last publication, which is also where a
+        # descendant repair will start. Reprove them before building.
+        _fill_review_batch(state, row, now, receipt_proofs={published_head: proven_receipts} if published else None)
 
 
 def _queue_delivery(
@@ -1220,9 +1260,11 @@ def _queue_delivery(
     delivery = state["deliveries"][delivery_id]
     delivery["status"] = "queued"
     head_repo, head_ref = delivery["head_repo"], delivery["head_ref"]
+    generation = (row["launch_generation"] if row.get("owner_id") == delivery_id
+                  else delivery.get("last_launch_generation", 0))
     row.update(_record("pr", delivery_id, "queued", order=deepcopy(delivery["order"]),
-                       attachments=attachments, ready_sequence=_next_sequence(state),
-                       head_repo=head_repo, head_ref=head_ref))
+                        attachments=attachments, ready_sequence=_next_sequence(state),
+                        launch_generation=generation, head_repo=head_repo, head_ref=head_ref))
 
 
 def admit_or_attach(
@@ -1317,6 +1359,7 @@ def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
     yield_to_review_at: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
+    standalone_fallback: bool = False,
     **updates: Any,
 ) -> bool:
     """Checkpoint one exact protected generation, park it, or settle and transfer.
@@ -1336,7 +1379,8 @@ def update_pr_owner(
         "parked_ci": {"parked_ci", "queued", "terminal"},
     }
     if (updates.keys() - {"cas", "result", "ci", "comment", "controller_identity"}
-            or disposition not in {"consumed", "stale", "expired"}):
+            or disposition not in {"consumed", "stale", "expired"}
+            or (standalone_fallback and phase != "queued")):
         raise ValueError("invalid PR generation update")
     key = _pr_key(repository, number)
     freed = False
@@ -1357,11 +1401,20 @@ def update_pr_owner(
                 return True
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
             raise PRControlError("cannot park without a protected CI checkpoint")
+        if standalone_fallback and (not row["members"] or pr_send_pending(row)):
+            raise PRControlError("cannot split a standalone repair or a batch with an unresolved send")
         freed = row["slot"] and phase in {"parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
         row.update(updates, phase=phase, slot=phase in {"running", "publishing"})
         if charge:
             row["charged"] += 1
-        if phase == "queued":
+        if standalone_fallback:
+            for delivery_id in (owner_id, *row["members"]):
+                state["deliveries"][delivery_id]["standalone"] = True
+            for delivery_id in row["members"]:
+                state["deliveries"][delivery_id]["status"] = "attached"
+            _queue_delivery(state, row, owner_id, [*row["members"], *row["attachments"]])
+            row["result"] = updates.get("result")
+        elif phase == "queued":
             row["ready_sequence"] = _next_sequence(state)
         if phase == "terminal":
             published = False
@@ -1377,10 +1430,78 @@ def update_pr_owner(
                     state["deliveries"][delivery_id]["status"] = "consumed"
                     row["attachments"].remove(delivery_id)
     if freed:
-        from mimir.poller_triggers import notify_poller
-
-        notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+        _notify_slot_released(home)
     return False
+
+
+def _notify_slot_released(home: Path) -> None:
+    from mimir.poller_triggers import notify_poller
+
+    notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+
+
+def pr_send_pending(row: dict[str, Any]) -> bool:
+    cas = row["cas"] or {}
+    stage = cas.get("stage", "sending")
+    return bool(cas.get("expected") and (
+        stage in {"sending", "superseded"} or (stage in {"withdrawn", "rejected"} and cas.get("priors"))
+    ))
+
+
+def review_inputs_mutable(row: dict[str, Any]) -> bool:
+    """A fresh build may change membership only without a pending or landed send."""
+    cas = row["cas"]
+    return (not (row["result"] or {}).get("published")
+            and (cas is None or cas.get("stage") == "not_landed"
+                 or (cas.get("stage") in {"rejected", "withdrawn"} and not cas.get("priors"))))
+
+
+def review_can_recheck_bindings(row: dict[str, Any]) -> bool:
+    cas = row["cas"] or {}
+    return (review_inputs_mutable(row)
+            or bool((row["result"] or {}).get("published") and (
+                cas.get("stage") == "acknowledged"
+                or (cas.get("stage") in {"rejected", "withdrawn", "not_landed"} and not cas.get("priors"))
+            )))
+
+
+def isolate_review_inputs(
+    home: Path, key: str, armed: dict[str, Any], outcomes: dict[str, str],
+) -> dict[str, Any] | None:
+    """Atomically remove stale, unproven, or already covered inputs before a fresh build."""
+    with pr_ledger_transaction(home) as state:
+        row = state["prs"][key]
+        inputs = [row["owner_id"], *row["members"]]
+        if ((row["owner_id"], row["launch_generation"], row["phase"]) !=
+                (armed["owner_id"], armed["launch_generation"], "running")
+                or not review_can_recheck_bindings(row) or not outcomes.keys() <= set(inputs)
+                or not set(outcomes.values()) <= {"stale", "attached", "consumed"}):
+            raise PRControlError("review bindings can no longer be isolated")
+        remaining = []
+        for delivery_id in inputs:
+            verdict = outcomes.get(delivery_id)
+            if verdict is None:
+                remaining.append(delivery_id)
+                continue
+            state["deliveries"][delivery_id]["status"] = verdict
+            if verdict == "attached":
+                row["attachments"].append(delivery_id)
+                if delivery_id == row["owner_id"]:
+                    state["deliveries"][delivery_id]["last_launch_generation"] = row["launch_generation"]
+        if not remaining:
+            _advance_owner(state, row, covered=(), now=int(time.time()))
+        else:
+            lead, *members = remaining
+            source = state["deliveries"][lead]
+            if lead != row["owner_id"]:
+                # The new lead may already have owned a checkout before a deferral.
+                row["launch_generation"] = max(row["launch_generation"], source.get("last_launch_generation", 0) + 1)
+            row.update(owner_id=lead, members=members, order=deepcopy(source["order"]))
+            if not members and len(inputs) > 1:
+                row["charged"] = 0  # The remaining review now has its standalone budget.
+            return _armed_pr(state, row)
+    _notify_slot_released(home)
+    return None
 
 
 def charged_pr_slots(state: dict[str, Any]) -> int:
@@ -1463,7 +1584,7 @@ def arm_issue(state: dict[str, Any], issue: int, *, expires: int) -> None:
         state["issues"][key].pop("detach_token", None)
 
 
-def next_ready_owner(state: dict[str, Any]) -> tuple[str, str] | None:
+def next_ready_owner(state: dict[str, Any], *, skip_prs: Iterable[str] = ()) -> tuple[str, str] | None:
     """Select the oldest eligible waiter in each class, alternating between classes."""
     from ..repository import legacy_pr_write_in_flight
 
@@ -1476,8 +1597,10 @@ def next_ready_owner(state: dict[str, Any]) -> tuple[str, str] | None:
     queued = sorted(((key, row) for key, row in state["prs"].items() if row["phase"] == "queued"),
                     key=lambda item: item[1]["ready_sequence"])
     for key, row in queued:
+        if key in skip_prs:
+            continue
         delivery = state["deliveries"][row["owner_id"]]
-        if delivery["expires"] <= now:
+        if delivery["expires"] <= now and not pr_send_pending(row):
             delivery["status"] = "expired"
             for delivery_id in row["members"]:
                 state["deliveries"][delivery_id]["status"] = "attached"
@@ -1496,38 +1619,43 @@ def next_ready_owner(state: dict[str, Any]) -> tuple[str, str] | None:
 
 def try_arm_pr(
     home: Path, repository: str, number: int, *, claims: ChainlinkClaims, cap: int,
-    controller_identity: dict[str, Any],
+    controller_identity: dict[str, Any], skip_prs: Iterable[str] = (),
+    receipt_proofs: dict[str, RepairReceiptProofs] | None = None,
 ) -> dict[str, Any] | None:
     """Reserve one PR slot and freeze the builder's view of its admitted deliveries."""
     if not _positive(cap) or not isinstance(controller_identity, dict) or not controller_identity:
         raise ValueError("PR arming requires a positive cap and controller identity")
     key = _pr_key(repository, number)
     with pr_ledger_transaction(home) as state:
-        if (next_ready_owner(state) != ("pr", key)
+        if (next_ready_owner(state, skip_prs=skip_prs) != ("pr", key)
                 or len(local_issue_claim_ids(state, claims)) + charged_pr_slots(state) >= cap):
             return None
         row = state["prs"][key]
         # Once a send or its result is recorded, recovery can still finish it.
         # A new review must not inherit coverage from an earlier candidate.
-        if row["cas"] is None and row["result"] is None:
-            _fill_review_batch(state, row, int(time.time()))
+        if review_inputs_mutable(row):
+            _fill_review_batch(state, row, int(time.time()), receipt_proofs=receipt_proofs)
         row.update(phase="running", ready_sequence=None, slot=True,
                    controller_identity=deepcopy(controller_identity),
                    launch_generation=row["launch_generation"] + 1)
         state["last_admitted_class"] = "pr"
-        armed = deepcopy(row)
-        if row["members"]:
-            combined = _batch_order(state, row)
-            assert combined is not None
-            # Keep the typed lead order's per-delivery byte bound. The brief
-            # has its own aggregate limit in characters.
-            armed["combined_request"] = combined.pop("requested_changes")
-            armed["order"].update(deepcopy(combined))
-            sources = (state["deliveries"][delivery_id]["order"] for delivery_id in (row["owner_id"], *row["members"]))
-            armed["review_inputs"] = tuple(dict.fromkeys(
-                (order["head_oid"], order["base_oid"]) for order in sources
-            ))
-        return armed
+        return _armed_pr(state, row)
+
+
+def _armed_pr(state: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    armed = deepcopy(row)
+    if row["members"]:
+        combined = _batch_order(state, row)
+        assert combined is not None
+        # Keep the typed lead order's per-delivery byte bound. The brief
+        # has its own aggregate limit in characters.
+        armed["combined_request"] = combined.pop("requested_changes")
+        armed["order"].update(deepcopy(combined))
+        armed["review_orders"] = {
+            delivery_id: deepcopy(state["deliveries"][delivery_id]["order"])
+            for delivery_id in (row["owner_id"], *row["members"])
+        }
+    return armed
 
 
 def legacy_checkout_refusal(

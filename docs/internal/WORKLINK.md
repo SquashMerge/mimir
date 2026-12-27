@@ -1198,7 +1198,10 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 **Drain** (`worklink/pr_publish.py`). The ready-queue poller kicks `mimir worklink pr-drain` while the ledger holds a non-terminal PR owner. One drain:
 1. recovers dead owners from protected state only;
 2. observes parked CI without holding a slot;
-3. arms one owner through the shared arbiter and cap.
+3. arms owners through the shared arbiter and cap, starting each PR at most once.
+   A failed or deferred PR can retry on a later drain while other PRs get their turn.
+   If checkout retirement fails after candidate capture, its ref is recorded
+   with the failure and the candidate stays in the controller mirror.
 
 **One generation:**
 - builds in a fresh exact checkout;
@@ -1219,21 +1222,31 @@ generation, up to three; anything unproven waits for the park deadline.
 collects compatible, unexpired `code_change` deliveries under the PR ledger lock.
 One builder gets their requested changes and versioned review and comment excerpts.
 The brief identifies the commit each source reviewed (or its admitted head when
-GitHub gives no source commit). The checkout starts from the live PR head after
-verifying trusted descent from every admitted head, and incorporates the verified
-live base as needed. A batch requires the same PR, branches, ownership basis,
-handoff and test suites. CI edit-limit orders and base-update orders remain separate.
+GitHub gives no source commit). The controller verifies the live head and base
+against each delivery's admitted binding. A rewritten head or base, or movement
+by an untrusted principal, settles only the affected delivery as stale. Missing
+proof defers that delivery, and the valid subset can still build. A closed PR,
+a different live branch or a conclusive permission denial stops the batch. If
+a rewrite invalidates a running builder's candidate, the next drain rechecks
+the original bindings before building again. A batch requires the same PR,
+branches, ownership basis, handoff and test suites. CI edit-limit orders and
+base-update orders remain separate.
 
-The brief holds up to eight excerpts and 8192 characters of requested changes.
+A batch tracks up to 600 versioned feedback entries. Its brief holds up to eight
+excerpts and 8192 characters of requested changes. It includes CI evidence from
+every included delivery for the actual checkout start commit and counts evidence
+omitted for other commits.
 Repeated versions use one excerpt; an edit to the same source is eligible for its
 own repair. Deliveries beyond the limits stay attached for a subsequent order.
 When the worker request is too small for the full batch, the controller projects
 the brief as a sealed evidence file instead of shortening the selected excerpts.
-Feedback arriving during a run waits. A retry keeps the same open deliveries;
-it can take more queued reviews before a fresh build if no send has been recorded.
-A builder or gate failure and a definitive provider denial use the bounded retry
-budget. A stale authority binding still requires fresh triage. Successful settlement
-records the same published commit for each included delivery; a failed batch earns no receipts.
+Feedback arriving during a run waits. A fresh attempt can take more queued
+reviews if there is no pending or landed send, including after a definitive
+rejection with no earlier send still pending. A destination refusal is retried
+only when the update did not land and the reason can clear. After three charged
+failures of the combined repair, the ledger queues its reviews for standalone
+repair with independent retry budgets. Successful settlement records the same
+published commit for each included delivery; a failed batch earns no receipts.
 
 A `consumed` receipt can also settle a repeat without starting a builder.
 Every incoming review and comment version, including those beyond the excerpt
@@ -1245,11 +1258,19 @@ its own with an excerpt can still get a repair. Moving an inline comment's
 commit or line does not make it new, but editing its body does, even outside the
 excerpt limit. A receipt counts only if its published commit is the order head
 or a proven ancestor of it. When settling attached feedback after a publication,
-Worklink checks ancestry against the newly published commit. Receipts without a
-published commit and unreadable history leave feedback eligible for another
-repair. A rebase can cause extra repairs: feedback from each prior repair whose
-published commit was rewritten can become eligible again. A revert commit leaves
-the published commit in the branch history, so the original repair still counts.
+Worklink checks ancestry against the newly published commit. Before a new build,
+it leaves proven, already repaired feedback out of the brief. A reminder whose
+feedback is entirely covered settles without a builder. A reminder that also
+names a queued review does not add the repaired review back to that batch.
+Receipts without a published commit and unreadable history leave feedback
+eligible for another repair. A rebase can cause extra repairs: feedback from
+each prior repair whose published commit was rewritten can become eligible
+again. A revert commit leaves the published commit in the branch history, so
+the original repair still counts.
+
+The controller can read ledgers from before review batching. Older controllers
+cannot resume repairs from the new ledger state. Finish open PR repairs before
+downgrading and use a ledger compatible with the older controller.
 
 **Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
 - An offer lost before its turn starts is offered again without a charge, up to three losses. An offer that the channel queue or the poller's turn budget refuses was never queued, so it is offered again and counts nowhere.

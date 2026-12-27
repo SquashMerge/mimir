@@ -66,19 +66,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Iterator, Protocol
 
 from .pr_ownership import (
-    BUILDER_CLEANUP_UNVERIFIED, PRControlError, prove_repair_receipts, pr_control_directory, pr_ledger_transaction,
-    read_pr_ledger, try_arm_pr, update_pr_owner,
+    BUILDER_CLEANUP_UNVERIFIED, PRControlError, RepairReceiptProofs, _receipt_versions, _review_already_repaired,
+    isolate_review_inputs, prove_repair_receipts, pr_control_directory, pr_ledger_transaction, pr_send_pending,
+    read_pr_ledger, review_can_recheck_bindings, review_inputs_mutable, try_arm_pr, update_pr_owner,
 )
 
 if TYPE_CHECKING:
     from .checkout import ExactPRCheckout
+    from .compute import PRRemediationCI
     from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
 _RETRYABLE_BATCH_REFUSALS = {
     "builder_preparation_failed", "builder_incomplete", "checkout_retire_failed", "commit_failed",
-    "no_change", "evidence_tampered", "evidence_committed", "unverified_merge", "gate_failed", "destination_not_authorized",
+    "no_change", "evidence_tampered", "evidence_committed", "unverified_merge", "gate_failed", "unverifiable_lineage",
 }
+_MEMBER_BINDING_REFUSALS = {"pr_head_rewritten", "base_rewritten", "foreign_principal"}
 MAX_HEAD_RACES = 2
 CI_PARK_SECONDS = 6 * 60 * 60
 # GitHub applies update-branch asynchronously; observe the head for a bounded
@@ -114,9 +117,10 @@ class _BuilderCleanupPending(Exception):
 class PRPublishRefused(RuntimeError):
     """A conclusive safety refusal; the owner settles without publication."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = retryable
 
 
 class _CheckoutRetireFailed(PRPublishRefused):
@@ -349,6 +353,10 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                 elif row["phase"] == "publishing" and cas.get("expected"):
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
+                    if cas.get("stage") == "rejected" and cas.get("refusal") and not cas.get("priors"):
+                        _settle(gen, PRPublishRefused(**cas["refusal"]))
+                        recovered.append(key)
+                        continue
                     outcome, cas = _resolve_send(gen, cas)
                     if outcome == "resend" and runtime.clock() >= cas["deadline"]:
                         # Positively still at the expected head at the deadline: GitHub dropped the
@@ -440,16 +448,28 @@ def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = F
 
 
 def arm_next_pr(runtime: PRPublishRuntime, *, claims: Any, cap: int,
-                controller_identity: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+                 controller_identity: dict[str, Any], skip_prs: Iterable[str] = ()) -> tuple[str, dict[str, Any]] | None:
     """Take the next PR owner only through the shared arbiter and slot count."""
     from .pr_ownership import next_ready_owner
 
     with pr_ledger_transaction(runtime.home) as state:
-        selected = next_ready_owner(state)
+        selected = next_ready_owner(state, skip_prs=skip_prs)
     if selected is None or selected[0] != "pr":
         return None
     repo, number = _key_parts(selected[1])
-    row = try_arm_pr(runtime.home, repo, number, claims=claims, cap=cap, controller_identity=controller_identity)
+    row = state["prs"][selected[1]]
+    proofs = {}
+    if review_inputs_mutable(row):
+        orders_by_head = {}
+        for delivery_id in (*row["members"], *row["attachments"]):
+            order = state["deliveries"][delivery_id]["order"]
+            if order.get("feedback"):
+                orders_by_head.setdefault(order["head_oid"], []).append(order)
+        mirror = mirror_path(runtime.home, repo)
+        for head, orders in orders_by_head.items():
+            proofs[head] = _prove_receipts(state, repo, number, head, orders, mirror)
+    row = try_arm_pr(runtime.home, repo, number, claims=claims, cap=cap, controller_identity=controller_identity,
+                     skip_prs=skip_prs, receipt_proofs=proofs)
     return (selected[1], row) if row is not None else None
 
 
@@ -470,6 +490,7 @@ class _Generation:
     # base moved before a resend). Each is recognized as ours if it lands.
     priors: list[dict[str, Any]] = field(default_factory=list)
     omitted_excerpts: set[tuple[str, int]] | None = None
+    covered_excerpts: set[tuple[str, int]] = field(default_factory=set)
 
     @property
     def repo(self) -> str:
@@ -509,15 +530,8 @@ class _Generation:
                 if deliveries[delivery_id]["expires"] > now
             )
 
-            def is_ancestor(older: str, newer: str) -> bool | None:
-                # The published candidate is already in the controller mirror.
-                try:
-                    return _is_ancestor(self.mirror, older, newer)
-                except (OSError, subprocess.SubprocessError):
-                    return None
-
-            proven_receipts = prove_repair_receipts(
-                snapshot, self.repo, self.number, yield_to_review_at, attached_orders, is_ancestor=is_ancestor,
+            proven_receipts = _prove_receipts(
+                snapshot, self.repo, self.number, yield_to_review_at, attached_orders, self.mirror,
             )
         return update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
                                generation=self.generation, phase=phase, yield_to_review_at=yield_to_review_at,
@@ -532,14 +546,15 @@ def _live(gen: _Generation) -> dict[str, Any]:
         raise PRPublishRefused("pr_closed", "the PR is no longer open")
     if (str(live.get("head_repo", "")).lower(), live.get("head_ref")) != (gen.order.head_repo.lower(), gen.order.head_ref):
         raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted head branch")
-    if gen.row["members"] and live.get("base_ref") != gen.order.base_ref:
+    if gen.row["order"].get("feedback") and live.get("base_ref") != gen.order.base_ref:
         raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted base branch")
     return live
 
 
-def _trusted_move(gen: _Generation, old: str, new: str) -> None:
+def _trusted_move(gen: _Generation, old: str, new: str, *, fetched: bool = False) -> None:
     """Accept a moved head only with ancestry and an authenticated trusted updater."""
-    fetch_pr_head(gen.mirror, gen.number, new)
+    if not fetched:
+        fetch_pr_head(gen.mirror, gen.number, new)
     if not _is_ancestor(gen.mirror, old, new):
         raise PRPublishRefused("pr_head_rewritten", "the PR head was rewritten; refusing to merge it")
     # The provider returns every actor on the authenticated activity chain
@@ -642,9 +657,18 @@ def _final_base_check(gen: _Generation, base: str | None) -> None:
         raise _BaseRace(tip)  # PR repair merges it and re-gates (#2414).
 
 
-def _destination(gen: _Generation, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
+def _destination(
+    gen: _Generation, live: dict[str, Any], expected: str, *, for_resend: bool = False,
+) -> tuple[Any, Any] | None:
     """The verified push destination of the admitted PR branch at ``expected``; None when unverifiable."""
-    target = gen.runtime.provider.push_target(gen.order, live, expected)
+    from .safe_git import ExistingPRPushRefusal
+
+    try:
+        target = gen.runtime.provider.push_target(gen.order, live, expected)
+    except ExistingPRPushRefusal as exc:
+        if for_resend:
+            return None  # A fresh denial cannot resolve an earlier send.
+        raise PRPublishRefused(exc.code.value, str(exc)) from exc
     if target is not None and (target[0].head_ref != gen.order.head_ref or target[0].expected_oid != expected):
         raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
     return target
@@ -663,18 +687,23 @@ def _require_base(gen: _Generation) -> None:
         raise PRPublishRefused("base_moved", "the base branch moved after the order was verified")
 
 
-def _verified_base_tip(gen: _Generation, verified: str, *, other_bases: Iterable[str] = ()) -> str:
+def _fetched_base_tip(gen: _Generation) -> str:
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
+    return tip
+
+
+def _verified_base_tip(gen: _Generation, verified: str) -> str:
     """PR repair's live base (#2414): the exact base-ref tip, descending from ``verified``.
 
     The tip is read from the provider's exact base ref of the PR repository and
     fetched into the mirror as observed. Base history that no longer descends
     from the last verified tip (rewritten or force-moved) is never merged.
     """
-    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
-    if not isinstance(tip, str) or not _OID.fullmatch(tip):
-        raise PRPublishDeferred("the live base tip could not be observed")
-    fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
-    if not all(_is_ancestor(gen.mirror, base, tip) for base in dict.fromkeys((verified, *other_bases))):
+    tip = _fetched_base_tip(gen)
+    if not _is_ancestor(gen.mirror, verified, tip):
         raise PRPublishRefused("base_rewritten", "the base branch no longer descends from its verified tip")
     return tip
 
@@ -743,6 +772,26 @@ async def _update_branch(gen: _Generation, trusted_head: str) -> dict[str, Any]:
     return _record_stage(gen, cas, "acknowledged", published=published)
 
 
+def _review_ci_for_start(gen: _Generation, start: str) -> tuple[tuple[PRRemediationCI, ...], int]:
+    sources = gen.row.get("review_orders")
+    evidence = gen.order.ci if not sources else (
+        item for source in sources.values() for item in order_from_ledger(source).ci
+    )
+    availability = {"unavailable": 0, "reference_only": 1, "available": 2}
+
+    def completeness(item: PRRemediationCI) -> tuple[int, bool, int]:
+        return availability[item.availability], not item.truncated, len(item.log_text or item.excerpt)
+
+    applicable, omitted = {}, set()
+    for item in evidence:
+        key = (item.head_oid, item.run_id, item.job_id)
+        if item.head_oid != start:
+            omitted.add(key)
+        elif key not in applicable or completeness(item) > completeness(applicable[key]):
+            applicable[key] = item
+    return tuple(applicable.values()), len(omitted)
+
+
 async def _build(
     gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
     base_tip: str | None = None,
@@ -771,8 +820,10 @@ async def _build(
         # merge instruction differ between generations.
         limit = gen.order.ci_limit
         ci = gen.order.ci
-        if (gen.order.feedback or gen.order.reviews) and limit is None and gen.order.base_update is None:
-            ci = tuple(item for item in ci if item.head_oid == start)
+        review_ci, omitted_ci = None, 0
+        if (gen.row["order"].get("feedback") or gen.order.reviews) and limit is None and gen.order.base_update is None:
+            review_ci, omitted_ci = _review_ci_for_start(gen, start)
+            ci = ()
         order = replace(gen.order, head_oid=start, ci=ci,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         try:
@@ -785,6 +836,7 @@ async def _build(
                 order, checkout, backend=runtime.backend, home=runtime.home,
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
                 admitted_head=gen.order.head_oid, combined_request=gen.row.get("combined_request"),
+                review_ci=review_ci, omitted_ci=omitted_ci,
             )
         except Exception as exc:
             # A preparation error is local to this order. Details can contain
@@ -853,10 +905,11 @@ async def _build(
         _no_conflict_markers(gen.mirror, parent, candidate)
     # A conflict builder starts from the earlier candidate, so either brief
     # can supply an excerpt. Preserve that coverage if the send must resume.
+    omitted = gen.covered_excerpts.union(prepared.omitted_excerpts)
     if gen.omitted_excerpts is None:
-        gen.omitted_excerpts = set(prepared.omitted_excerpts)
+        gen.omitted_excerpts = omitted
     else:
-        gen.omitted_excerpts.intersection_update(prepared.omitted_excerpts)
+        gen.omitted_excerpts.intersection_update(omitted)
     return candidate
 
 
@@ -1102,10 +1155,12 @@ def _publish(
                 if exc.code is ExistingPRPushCode.PUSH_FAILED:
                     outcome = "unknown"  # Timed out or unrecognized: the effect is unresolved.
                 else:
-                    cas = _record_stage(gen, cas, "rejected")
                     if exc.code in {ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
                                     ExistingPRPushCode.UNVERIFIABLE_LINEAGE}:
-                        raise PRPublishRefused(exc.code.value, str(exc)) from exc
+                        refusal = {"code": exc.code.value, "message": str(exc), "retryable": exc.retryable}
+                        _record_stage(gen, cas, "rejected", refusal=refusal)
+                        raise PRPublishRefused(**refusal) from exc
+                    cas = _record_stage(gen, cas, "rejected")
                     outcome = exc.code.value
             else:
                 return _record_stage(gen, cas, "acknowledged")
@@ -1320,7 +1375,7 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
         attested = runtime.provider.handoff_attested(order, cas["expected"])
         if attested is False:
             raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
-        if attested is not True or _destination(gen, live, cas["expected"]) is None:
+        if attested is not True or _destination(gen, live, cas["expected"], for_resend=True) is None:
             return "pending", cas
         earlier, cas = cas, resending()
         # The last read before the request: GitHub merges the base it holds when it applies it.
@@ -1329,7 +1384,7 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
         if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is True:
             cas = _record_stage(gen, cas, "sending", accepted=True)
         return "pending", cas
-    target = _destination(gen, live, cas["expected"])
+    target = _destination(gen, live, cas["expected"], for_resend=True)
     if target is None:
         return "pending", cas
     candidate = _resolve(gen.mirror, cas["candidate"])
@@ -1420,10 +1475,93 @@ def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
     return _finish(gen, _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged"))
 
 
+def _prove_receipts(
+    snapshot: dict[str, Any], repo: str, number: int, head: str, orders: Iterable[dict[str, Any]], mirror: Path,
+) -> RepairReceiptProofs:
+    def is_ancestor(older: str, newer: str) -> bool | None:
+        try:
+            return _is_ancestor(mirror, older, newer)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    return prove_repair_receipts(snapshot, repo, number, head, orders, is_ancestor=is_ancestor)
+
+
+def _check_review_inputs(gen: _Generation, live: dict[str, Any], *, lagged: bool) -> tuple[str, str | None]:
+    """Verify a fresh batch against one observed head/base, then freeze its usable subset."""
+    head = live["head_oid"]
+    _have_head(gen, head, lagged=lagged)
+    inputs = gen.row.get("review_orders", {gen.owner_id: gen.row["order"]})
+    published = (gen.row["result"] or {}).get("published")
+    base = None
+    if gen.row["members"]:
+        if _destination(gen, live, head) is None:
+            raise PRPublishDeferred("the PR push destination could not be verified")
+        base = _fetched_base_tip(gen)
+    if published is not None and published != head:
+        _trusted_move(gen, published, head, fetched=True)  # All members share this publication.
+
+    snapshot = read_pr_ledger(gen.runtime.home)
+    proofs = _prove_receipts(snapshot, gen.repo, gen.number, head, inputs.values(), gen.mirror)
+    outcomes, refusals = {}, {}
+    for delivery_id, order in inputs.items():
+        try:
+            # A conclusive base refusal still applies when the head move alone
+            # is unproven. The two conditions are independent.
+            if base is not None and not _is_ancestor(gen.mirror, order["base_oid"], base):
+                raise PRPublishRefused("base_rewritten", "the base branch no longer descends from its verified tip")
+            if published is None and order["head_oid"] != head:
+                _trusted_move(gen, order["head_oid"], head, fetched=True)
+        except PRPublishRefused as exc:
+            refusals[delivery_id] = exc
+            outcomes[delivery_id] = "stale"
+        except (PRPublishDeferred, subprocess.SubprocessError):
+            outcomes[delivery_id] = "attached"
+        else:
+            if _review_already_repaired(snapshot, gen.key, order, proofs):
+                outcomes[delivery_id] = "consumed"
+
+    if not gen.row["members"]:
+        if refusals:
+            raise refusals[gen.owner_id]
+        if outcomes.get(gen.owner_id) == "attached" and not any(
+            snapshot["deliveries"][delivery_id].get("mode", "code_change") == "code_change"
+            for delivery_id in snapshot["prs"][gen.key]["attachments"]
+        ):
+            raise PRPublishDeferred("the review's head binding could not be verified")
+    for delivery_id, refusal in refusals.items():
+        _stopped_comment(gen, refusal, (delivery_id,), marker=f"member-{delivery_id}")
+    if outcomes:
+        armed = isolate_review_inputs(gen.runtime.home, gen.key, gen.row, outcomes)
+        if armed is None:
+            if "attached" in outcomes.values():
+                return "deferred", base
+            if refusals:
+                return f"refused:{next(iter(refusals.values())).code}", base
+            return "consumed", base
+        gen.row = armed
+        gen.order = order_from_ledger(armed["order"])
+
+    # Keep the admitted orders intact. The brief omits feedback from receipts
+    # proven at this exact head; this candidate does not get new credit for it.
+    _, covered = _receipt_versions(snapshot, gen.key, proofs)
+    if covered:
+        feedback = tuple(item for item in gen.order.feedback
+                         if (item.source_type, item.provider_id, item.version) not in covered)
+        removed = {(item.source_type, item.provider_id) for item in gen.order.feedback} - {
+            (item.source_type, item.provider_id) for item in feedback
+        }
+        reviews = tuple(item for item in gen.order.reviews if (item.source_type, item.provider_id) not in removed)
+        gen.covered_excerpts = {(item.source_type, item.provider_id) for item in gen.order.reviews} & removed
+        gen.order = replace(gen.order, feedback=feedback, reviews=reviews)
+    return "ready", base
+
+
 async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
     """Drive one armed generation to parked CI, readmission or settlement."""
     order = order_from_ledger(row["order"])
     gen = _Generation(runtime, key, row, order, ensure_mirror(runtime, order))
+    checked_reviews = False
     try:
         # The budget counts only the repair's own failures; the generation is a fence.
         if row["charged"] >= MAX_GENERATIONS:
@@ -1442,22 +1580,21 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         # reconciles a base that moves again before publication (#2414).
         repair = order.base_update is None
         review = repair and order.ci_limit is None and bool(order.feedback or order.reviews)
-        review_inputs = row.get("review_inputs", ())
         base = order.base_oid if order.base_update == "merge" else None
         resume, gen.priors = _resume_point(row) if repair else (None, [])
         if gen.priors and (landed := _landed_prior(gen)) is not None:
             return _finish_prior(gen, landed)
         live, lagged = _current_head(gen, trusted_head, for_review_start=review and resume is None)
-        if live["head_oid"] == trusted_head:
+        if review and (review_inputs_mutable(row) or (row["members"] and review_can_recheck_bindings(row))):
+            status, base = _check_review_inputs(gen, live, lagged=lagged)
+            if status != "ready":
+                return status
+            row, order = gen.row, gen.order
+            checked_reviews = True
+        elif live["head_oid"] == trusted_head:
             _have_head(gen, trusted_head, lagged=lagged)
         else:
             _trusted_move(gen, trusted_head, live["head_oid"])
-        # Each member's original binding remains a precondition, even when a
-        # single builder can begin at today's verified head.
-        if review_inputs and not (row.get("result") or {}).get("published"):
-            for head in dict.fromkeys(head for head, _ in review_inputs):
-                if head not in {trusted_head, live["head_oid"]}:
-                    _trusted_move(gen, head, live["head_oid"])
         expected = live["head_oid"] if review else trusted_head
         start, base_tip = expected, None
         if resume is not None:
@@ -1467,11 +1604,12 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             expected = trusted_head
             gen.omitted_excerpts = {tuple(item) for item in resume.get("omitted_excerpts", ())}
         else:
-            if base is not None:
+            if not repair:
                 _require_base(gen)  # Spend no builder on an order whose base already moved.
                 fetch_base(gen.mirror, gen.number, order.base_ref, base)
-            elif repair:
-                base = _verified_base_tip(gen, order.base_oid, other_bases=(base for _, base in review_inputs))
+            else:
+                if base is None:
+                    base = _verified_base_tip(gen, order.base_oid)
                 if not _is_ancestor(gen.mirror, base, start):
                     merged = _controller_merge(gen, start, base)
                     if merged is None:
@@ -1512,6 +1650,17 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
                 return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
             # Preserve the earlier publication and the new retirement refusal.
             _finish_prior(gen, {**landed, "checkout_retirement": exc.result})
+        elif gen.priors and (gen.row["members"] or exc.code == "destination_not_authorized") and exc.code not in {
+            "pr_closed", "pr_branch_changed",
+        }:
+            # A rejection of this attempt does not release any earlier send.
+            _readmit(runtime, key, gen.row)
+            return "deferred"
+        elif (checked_reviews and gen.row["members"] and exc.code in _MEMBER_BINDING_REFUSALS
+              and review_can_recheck_bindings(read_pr_ledger(runtime.home)["prs"][key])):
+            # The shared candidate was built before the rewrite. Recheck the
+            # original inputs individually on the next drain, never publish it.
+            _readmit(runtime, key, gen.row)
         else:
             _settle(gen, exc)
         return f"refused:{exc.code}"
@@ -1533,16 +1682,50 @@ def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
     return "parked_ci"
 
 
-def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
-    if (gen.row["members"] and refusal.code in _RETRYABLE_BATCH_REFUSALS
-            and gen.row["charged"] + 1 < MAX_GENERATIONS):
-        with contextlib.suppress(PRPublishDeferred):
-            _comment(gen, f"retry-{refusal.code}", f"Worklink will retry all reviews in this repair: {refusal}.")
-        gen.update("queued", charge=True)
-        return
+def _review_labels(gen: _Generation, delivery_ids: Iterable[str]) -> str:
+    deliveries = read_pr_ledger(gen.runtime.home)["deliveries"]
+    sources = dict.fromkeys(
+        (item["source_type"], item["provider_id"])
+        for delivery_id in delivery_ids for item in deliveries[delivery_id]["order"].get("feedback", ())
+    )
+    return ", ".join(f"{source_type} #{provider_id}" for source_type, provider_id in sources)
+
+
+def _stopped_comment(
+    gen: _Generation, refusal: PRPublishRefused, delivery_ids: Iterable[str], *, marker: str,
+) -> None:
+    reviews = _review_labels(gen, delivery_ids)
     with contextlib.suppress(PRPublishDeferred):
-        _comment(gen, f"refused-{refusal.code}", f"Worklink stopped this PR remediation without publishing: {refusal}.")
+        detail = f"\n\nReviews stopped: {reviews}." if reviews else ""
+        _comment(gen, marker, f"Worklink stopped this PR remediation without publishing: {refusal}.{detail}")
+
+
+def _batch_retry_comment(gen: _Generation, reason: str, *, fallback: bool) -> None:
+    action = ("will repair the reviews individually" if fallback else "will retry the combined review repair")
+    with contextlib.suppress(PRPublishDeferred):
+        _comment(gen, f"retry-{gen.generation}", f"Worklink {action}: {reason}.")
+
+
+def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     result = refusal.result if isinstance(refusal, _CheckoutRetireFailed) else {"refused": refusal.code}
+    row = read_pr_ledger(gen.runtime.home)["prs"][gen.key]
+    cas = row["cas"] or {}
+    retryable_destination = (
+        refusal.code == "destination_not_authorized" and refusal.retryable
+        and cas.get("stage") == "rejected" and not cas.get("priors")
+    )
+    retryable = refusal.code in _RETRYABLE_BATCH_REFUSALS or retryable_destination
+    if row["members"] and (retryable or refusal.code == "generations_exhausted") and not pr_send_pending(row):
+        fallback = row["charged"] + 1 >= MAX_GENERATIONS
+        _batch_retry_comment(gen, str(refusal), fallback=fallback)
+        # Keep a retained checkout candidate and any confirmed publication.
+        prior = row["result"] or {}
+        if not fallback and prior.get("published"):
+            result = {**prior, **result}
+        gen.update("queued", charge=True, standalone_fallback=fallback, result=result)
+        return
+    delivery_ids = [gen.owner_id, *row["members"]]
+    _stopped_comment(gen, refusal, delivery_ids, marker=f"refused-{refusal.code}")
     gen.update("terminal", disposition="stale", result=result)
 
 
@@ -1617,10 +1800,17 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
 def _readmit_parked(gen: _Generation, *, charge: bool = False, yield_to_review_at: str | None = None) -> str:
     """Readmit a parked owner; only a charged failure can exhaust the retry budget."""
     exhausted = charge and gen.row["charged"] + 1 >= MAX_GENERATIONS
+    fallback = exhausted and bool(gen.row["members"])
+    if charge and gen.row["members"]:
+        _batch_retry_comment(gen, "hosted CI failed", fallback=fallback)
+    elif exhausted:
+        _stopped_comment(gen, PRPublishRefused("generations_exhausted", "hosted CI failed after the last attempt"),
+                         (gen.owner_id,), marker=f"refused-ci-{gen.generation}")
     try:
         if gen.update(
-            "terminal" if exhausted else "queued", disposition="stale" if exhausted else "consumed",
-            charge=charge, yield_to_review_at=yield_to_review_at,
+            "terminal" if exhausted and not fallback else "queued",
+            disposition="stale" if exhausted and not fallback else "consumed",
+            charge=charge, yield_to_review_at=yield_to_review_at, standalone_fallback=fallback,
         ):
             return "review_requested"
     except PRControlError:
@@ -1687,20 +1877,17 @@ def drain_needed(home: Path) -> bool:
 
 
 async def drain(runtime: PRPublishRuntime, *, claims: Any, cap: int, controller_identity: dict[str, Any]) -> str | None:
-    """One ready-queue kick: recover, observe parked CI, and skip isolated builder failures."""
+    """One ready-queue kick: recover, observe CI, then start each eligible PR at most once."""
     await recover_orphaned_owners(runtime)
     observe_parked_ci(runtime)
     outcome = None
-    while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity)) is not None:
+    started = set()
+    while (armed := arm_next_pr(runtime, claims=claims, cap=cap, controller_identity=controller_identity,
+                                skip_prs=started)) is not None:
         key, row = armed
+        started.add(key)
         with owner_lock(runtime.home, key) as held:
             if not held:
-                break
+                continue
             outcome = await run_generation(runtime, key, row)
-        if outcome not in {
-            "refused:builder_preparation_failed",
-            "refused:checkout_retire_failed",
-            BUILDER_CLEANUP_UNVERIFIED,
-        }:
-            break
     return outcome
