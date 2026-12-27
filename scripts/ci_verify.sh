@@ -161,34 +161,50 @@ REPO = match.group(1)
 command("git", "push", "origin", f"{sha}:refs/heads/qualify/factory-{sha}")
 seen_required = False
 
+
+def rows(path, key):
+    """Every row of a paginated GitHub list; a malformed answer never passes."""
+    # Explicit pagination avoids dropping superseded or late-page rows.
+    raw = command(
+        "gh", "api", f"repos/{REPO}/{path}", "--paginate", "--slurp",
+        until=None if seen_required else start_deadline,
+    )
+    remaining()
+    pages = json.loads(raw)
+    if not isinstance(pages, list) or not pages:
+        raise ValueError(f"expected paginated {key} objects")
+    if not all(isinstance(page, dict) and isinstance(page.get(key), list) for page in pages):
+        raise ValueError(f"expected {key} list")
+    return [row for page in pages for row in page[key]]
+
+
 while True:
     remaining()
     if not seen_required and time.monotonic() >= start_deadline:
         unavailable("no required checks started")
-    # Explicit all + pagination avoids dropping superseded or late-page checks.
-    # Never consult branch runs, whose head could have changed since the push.
-    raw = command(
-        "gh", "api", f"repos/{REPO}/commits/{sha}/check-runs?per_page=100&filter=all",
-        "--paginate", "--slurp",
-        until=None if seen_required else start_deadline,
-    )
-    remaining()
     try:
-        pages = json.loads(raw)
-        if not isinstance(pages, list) or not pages:
-            raise ValueError("expected paginated check-runs objects")
+        # Other events can test the same commit. A pull request even reports
+        # pytest-macos (3.11) and (3.12) without running them. Only count the runs
+        # that a push to this commit's own ref started; a rerun keeps its check suite.
+        branch = f"qualify/factory-{sha}"
+        suites = {
+            run["check_suite_id"]
+            for run in rows(
+                f"actions/runs?event=push&branch={branch}&head_sha={sha}&per_page=100", "workflow_runs",
+            )
+            if (run["event"], run["head_branch"], run["head_sha"]) == ("push", branch, sha)
+        }
         newest = {}
-        for page in pages:
-            if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
-                raise ValueError("expected check_runs list")
-            for check in page["check_runs"]:
-                if check["head_sha"] != sha or check["name"] not in REQUIRED_CHECKS:
-                    continue
-                # GitHub check-run IDs increase on reruns. API ordering is not
-                # authoritative, including when a rerun crosses a page boundary.
-                name = check["name"]
-                if name not in newest or check["id"] > newest[name]["id"]:
-                    newest[name] = check
+        for check in rows(f"commits/{sha}/check-runs?per_page=100&filter=all", "check_runs"):
+            if check["head_sha"] != sha or check["name"] not in REQUIRED_CHECKS:
+                continue
+            if check["check_suite"]["id"] not in suites:
+                continue
+            # GitHub check-run IDs increase on reruns. API ordering is not
+            # authoritative, including when a rerun crosses a page boundary.
+            name = check["name"]
+            if name not in newest or check["id"] > newest[name]["id"]:
+                newest[name] = check
         completed = {
             name: check["conclusion"]
             for name, check in newest.items() if check["status"] == "completed"

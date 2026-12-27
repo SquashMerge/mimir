@@ -28,9 +28,19 @@ REQUIRED = [
 ]
 
 
+QUALIFY_SUITE, PULL_REQUEST_SUITE = 7, 8
+
+
+def workflow_run(suite: int = QUALIFY_SUITE, **changes) -> dict:
+    return {
+        "event": "push", "head_branch": f"qualify/factory-{SHA}", "head_sha": SHA,
+        "check_suite_id": suite, **changes,
+    }
+
+
 def green_checks() -> list[dict]:
     return [
-        {"id": i + 1, "name": name, "head_sha": SHA,
+        {"id": i + 1, "name": name, "head_sha": SHA, "check_suite": {"id": QUALIFY_SUITE},
          "status": "completed", "conclusion": "success"}
         for i, name in enumerate(REQUIRED)
     ]
@@ -85,11 +95,18 @@ if tool == "git":
     else:
         sys.exit("unexpected git arguments: " + repr(args))
 elif tool == "gh":
-    expected = [
-        "api", "repos/push-owner/push-repo/commits/" + sha
-        + "/check-runs?per_page=100&filter=all", "--paginate", "--slurp",
-    ]
-    if args != expected:
+    repo = "repos/push-owner/push-repo/"
+    if args == [
+        "api", repo + "actions/runs?event=push&branch=qualify/factory-" + sha
+        + "&head_sha=" + sha + "&per_page=100", "--paginate", "--slurp",
+    ]:
+        # Failures and delays are injected into the check-runs request below.
+        print((root / "runs.json").read_text())
+        sys.exit(0)
+    if args != [
+        "api", repo + "commits/" + sha + "/check-runs?per_page=100&filter=all",
+        "--paginate", "--slurp",
+    ]:
         sys.exit("unexpected gh arguments: " + repr(args))
     sequence_error("gh")
     time.sleep(float(os.environ.get("FAKE_CI_GH_DELAY", "0")))
@@ -124,11 +141,14 @@ elif tool == "gh":
 
     def run(
         self, checks: list[dict] | None = None, *, responses: list | None = None,
-        script: Path = SCRIPT,
+        runs: object = None, script: Path = SCRIPT,
     ) -> subprocess.CompletedProcess:
         if responses is None:
             responses = [[{"check_runs": green_checks() if checks is None else checks}]]
         (self.path / "responses.json").write_text(json.dumps(responses))
+        (self.path / "runs.json").write_text(json.dumps(
+            [{"workflow_runs": [workflow_run()]}] if runs is None else runs
+        ))
         proc = subprocess.Popen(
             ["sh", str(script)], env=self.env, cwd=ROOT,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -234,12 +254,59 @@ def test_all_required_green_and_exact_sha_push_and_poll(ci: FakeCI) -> None:
     assert calls[2] == [
         "git", "push", "origin", f"{SHA}:refs/heads/qualify/factory-{SHA}",
     ]
-    assert calls[3] == [
-        "gh", "api",
-        f"repos/push-owner/push-repo/commits/{SHA}/check-runs?per_page=100&filter=all",
-        "--paginate", "--slurp",
+    assert calls[3:5] == [
+        ["gh", "api", f"repos/push-owner/push-repo/{path}", "--paginate", "--slurp"]
+        for path in (
+            f"actions/runs?event=push&branch=qualify/factory-{SHA}&head_sha={SHA}&per_page=100",
+            f"commits/{SHA}/check-runs?per_page=100&filter=all",
+        )
     ]
     ci.assert_cleanup()
+
+
+def pull_request_checks() -> list[dict]:
+    """Newer checks of a pull request on the same commit, all green."""
+    return [
+        {**check, "id": check["id"] + 1000, "check_suite": {"id": PULL_REQUEST_SUITE}}
+        for check in green_checks()
+    ]
+
+
+@pytest.mark.parametrize("state,expected", [
+    ({"status": "queued", "conclusion": None}, 75),
+    ({"conclusion": "failure"}, 1),
+])
+def test_pull_request_checks_never_replace_qualification_checks(
+    ci: FakeCI, state: dict, expected: int,
+) -> None:
+    """A pull request reports pytest-macos (3.11) green without running it."""
+    checks = green_checks()
+    next(check for check in checks if check["name"] == "pytest-macos (3.11)").update(state)
+    ci.env["CI_VERIFY_TIMEOUT_SECONDS"] = "3"
+    proc = ci.run(checks + pull_request_checks())
+    assert proc.returncode == expected, proc.stderr
+    assert "pytest-macos (3.11)" in proc.stderr
+    ci.assert_cleanup()
+
+
+@pytest.mark.parametrize("runs", [
+    [],
+    [workflow_run(PULL_REQUEST_SUITE, event="pull_request")],
+    [workflow_run(PULL_REQUEST_SUITE, head_branch="main")],
+    [workflow_run(PULL_REQUEST_SUITE, head_sha="a" * 40)],
+], ids=["not-listed-yet", "pull-request", "other-branch", "other-commit"])
+def test_green_checks_of_other_runs_never_start_qualification(ci: FakeCI, runs: list) -> None:
+    ci.env["CI_VERIFY_START_TIMEOUT_SECONDS"] = "1"
+    proc = ci.run(pull_request_checks(), runs=[{"workflow_runs": runs}])
+    assert proc.returncode == 75, proc.stderr
+    assert "no required checks started" in proc.stderr
+    ci.assert_cleanup()
+
+
+def test_qualification_run_is_found_on_a_later_page(ci: FakeCI) -> None:
+    pages = [{"workflow_runs": []}, {"workflow_runs": [workflow_run()]}]
+    proc = ci.run(green_checks() + pull_request_checks(), runs=pages)
+    assert proc.returncode == 0, proc.stderr
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
@@ -276,7 +343,7 @@ def test_missing_success_reaches_own_deadline(ci: FakeCI, variant: str) -> None:
     ci.assert_cleanup()
 
 
-@pytest.mark.parametrize("budget", range(130, 310, 10))
+@pytest.mark.parametrize("budget", range(170, 410, 10))
 def test_deadline_after_a_check_was_seen_is_always_named(ci: FakeCI, budget: int) -> None:
     """The clock moves ten seconds per read, so that time runs out between any two reads."""
     checks = green_checks()
@@ -327,7 +394,8 @@ TRANSIENT_MESSAGES = [
 
 def network_calls(ci: FakeCI, kind: str) -> int:
     if kind == "gh":
-        return sum(call[0] == "gh" for call in ci.calls())
+        # The request into which the fake injects failures; the run list precedes it.
+        return sum("/check-runs?" in arg for call in ci.calls() for arg in call)
     return sum(call == [
         "git", "push", "origin", f"{SHA}:refs/heads/qualify/factory-{SHA}",
     ] for call in ci.calls())
@@ -353,7 +421,7 @@ def test_ten_consecutive_transient_errors_hit_bound(ci: FakeCI, kind: str) -> No
     assert "consecutive transient failure limit reached" in proc.stderr
     assert network_calls(ci, kind) == 10
     if kind == "push":
-        assert network_calls(ci, "gh") == 0
+        assert not any(call[0] == "gh" for call in ci.calls())
     ci.assert_cleanup()
 
 
@@ -470,12 +538,14 @@ def test_waits_for_pending_required_checks_then_passes(ci: FakeCI) -> None:
         [{"check_runs": []}], [{"check_runs": pending}], [{"check_runs": green_checks()}],
     ])
     assert proc.returncode == 0, proc.stderr
-    assert sum(call[0] == "gh" for call in ci.calls()) == 3
+    assert network_calls(ci, "gh") == 3
 
 
 def test_unrelated_failure_is_not_a_required_check(ci: FakeCI) -> None:
     checks = green_checks()
     checks.append({**checks[0], "name": "optional-check", "id": 1000, "conclusion": "failure"})
+    # Checks of other apps may have no check suite.
+    checks.append({**checks[0], "name": "external-check", "id": 1001, "check_suite": None})
     assert ci.run(checks).returncode == 0
 
 
@@ -524,6 +594,14 @@ def test_cleanup_failure_preserves_result(ci: FakeCI, expected: int) -> None:
 @pytest.mark.parametrize("response", [None, {}, [{"check_runs": None}], [{"check_runs": [{}]}]])
 def test_malformed_api_response_never_passes(ci: FakeCI, response) -> None:
     assert ci.run(responses=[response]).returncode == 75
+    ci.assert_cleanup()
+
+
+@pytest.mark.parametrize("runs", [{}, [], [{"workflow_runs": None}], [{"workflow_runs": [{}]}]])
+def test_malformed_run_list_never_passes(ci: FakeCI, runs) -> None:
+    proc = ci.run(runs=runs)
+    assert proc.returncode == 75
+    assert "invalid check-runs response" in proc.stderr
     ci.assert_cleanup()
 
 
