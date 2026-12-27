@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -27,10 +27,15 @@ if TYPE_CHECKING:
 LEDGER = "pr-remediation-v1.json"
 _LOCK = "pr-control.lock"
 _REPO = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
+_COMMIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 BUILDER_CLEANUP_UNVERIFIED = "builder_cleanup_unverified"
 _PHASES = {"queued", "running", "publishing", "parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
 _CLASSES = {"issue", "pr"}
 _MAX_STATE_BYTES = 32 * 1024 * 1024
+
+# Pair the delivery ID with its published commit so a receipt added after
+# the history read cannot inherit another receipt's proof.
+RepairReceiptProofs = frozenset[tuple[str, str]]
 
 
 class PRControlError(RuntimeError):
@@ -289,6 +294,22 @@ def _positive(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
+def _valid_repair_receipt(receipt: Any) -> bool:
+    if not isinstance(receipt, dict) or receipt.keys() not in (
+        {"published_head", "omitted_excerpts"}, {"input_head", "omitted_excerpts"},
+    ):
+        return False
+    # Old receipts still load, but an input SHA cannot prove a publication.
+    head, omissions = receipt.get("published_head", receipt.get("input_head")), receipt["omitted_excerpts"]
+    return (
+        isinstance(head, str) and _COMMIT_OID.fullmatch(head) is not None
+        and isinstance(omissions, (list, tuple))
+        and all(isinstance(item, (list, tuple)) and len(item) == 2
+                and isinstance(item[0], str) and item[0].strip() and _positive(item[1])
+                for item in omissions)
+    )
+
+
 def _validate_ledger(state: Any) -> None:
     if (not isinstance(state, dict) or state.keys() != _new_ledger().keys()
             or type(state["version"]) is not int or state["version"] != 1
@@ -408,6 +429,9 @@ def _validate_ledger(state: Any) -> None:
                 or (status not in {"no_job", "refused_stale", "unsettled"} and key not in state["prs"])
                 or (mode != "code_change" and row["order"])
                 or (mode == "code_change" and status == "refused_stale" and row["order"])
+                or ("repair_receipt" in row and (
+                    mode != "code_change" or status != "consumed" or not _valid_repair_receipt(row["repair_receipt"])
+                ))
                 or ("attachment" in row and (
                     mode != "attach_only" or not isinstance(row["attachment"], dict)
                 ))
@@ -921,8 +945,125 @@ def commit_publication_release(
         del state["pending_leaves"][owner]
 
 
+def _review_versions(feedback: Iterable[dict[str, Any]]) -> set[tuple[str, int, str]]:
+    return {(item["source_type"], item["provider_id"], item["version"]) for item in feedback}
+
+
+def _covered_review_versions(
+    order: dict[str, Any], omitted_excerpts: Iterable[Iterable[str | int]] = (),
+) -> set[tuple[str, int, str]]:
+    omitted = {tuple(item) for item in omitted_excerpts}
+    included = {
+        (item["source_type"], item["provider_id"]) for item in order.get("reviews", ()) if item["excerpt"].strip()
+    } - omitted
+    # A legacy row with neither an excerpt nor an explicit empty body cannot prove coverage.
+    return _review_versions(
+        item for item in order.get("feedback", ())
+        if item.get("has_text") is False or (item["source_type"], item["provider_id"]) in included
+    )
+
+
+def prove_repair_receipts(
+    snapshot: dict[str, Any], repository: str, number: int, head: str,
+    orders: Iterable[dict[str, Any]], *, is_ancestor: Callable[[str, str], bool | None],
+) -> RepairReceiptProofs:
+    """Check relevant receipts against an exact head, outside the ledger lock."""
+    required_coverage = set()
+    seen_only = set()
+    for order in orders:
+        covered = _covered_review_versions(order)
+        if covered:
+            required_coverage.update(covered)
+            seen_only.update(_review_versions(order["feedback"]) - covered)
+    if not required_coverage:
+        return frozenset()
+
+    key = _pr_key(repository, number)
+    verdicts = {head: True}
+    proven = set()
+    for delivery_id, delivery in snapshot["deliveries"].items():
+        if delivery["key"] != key or delivery["status"] != "consumed":
+            continue
+        receipt = delivery.get("repair_receipt", {})
+        published = receipt.get("published_head")
+        if published is None:
+            continue  # Includes duplicates and legacy receipts.
+        past = delivery["order"]
+        if (required_coverage.isdisjoint(_covered_review_versions(past, receipt["omitted_excerpts"]))
+                and seen_only.isdisjoint(_review_versions(past.get("feedback", ())))):
+            continue
+        if published not in verdicts:
+            verdicts[published] = is_ancestor(published, head) is True
+        if verdicts[published]:
+            proven.add((delivery_id, published))
+    return frozenset(proven)
+
+
+def _review_already_repaired(
+    state: dict[str, Any], key: str, order: dict[str, Any], proven_receipts: RepairReceiptProofs,
+    *, published_owner: dict[str, Any] | None = None,
+) -> bool:
+    required_coverage = _covered_review_versions(order)
+    if not required_coverage:
+        return False
+
+    publications = []
+    for delivery_id, published in proven_receipts:
+        delivery = state["deliveries"].get(delivery_id)
+        if delivery is None or delivery["key"] != key or delivery["status"] != "consumed":
+            continue
+        receipt = delivery.get("repair_receipt", {})
+        if receipt.get("published_head") == published:
+            publications.append((delivery["order"], receipt["omitted_excerpts"]))
+    if published_owner is not None:
+        publications.append((published_owner["order"], (published_owner["cas"] or {}).get("omitted_excerpts", ())))
+
+    # The order records all versions, even those that did not fit in the brief.
+    # If an omitted item is offered again with an excerpt, it needs actual coverage.
+    unseen = _review_versions(order["feedback"])
+    for past, omitted in publications:
+        unseen.difference_update(_review_versions(past.get("feedback", ())))
+        required_coverage.difference_update(_covered_review_versions(past, omitted))
+        if not unseen and not required_coverage:
+            return True
+    return False
+
+
+def _consume_published_owner(state: dict[str, Any], row: dict[str, Any]) -> bool:
+    delivery = state["deliveries"][row["owner_id"]]
+    delivery["status"] = "consumed"
+    # CI is parked on the exact commit from the confirmed publication record.
+    published = (row["ci"] or {}).get("head")
+    if not isinstance(published, str) or not _COMMIT_OID.fullmatch(published):
+        return False
+    if row["order"].get("feedback"):
+        # Only the owner that actually published earns a receipt.
+        delivery["repair_receipt"] = {
+            "published_head": published,
+            "omitted_excerpts": (row["cas"] or {}).get("omitted_excerpts", ()),
+        }
+    return True
+
+
+def _attached_review_at_head(
+    state: dict[str, Any], row: dict[str, Any], head: str, now: int, proven_receipts: RepairReceiptProofs,
+) -> str | None:
+    """Pick the oldest new change request bound to this published commit."""
+    for delivery_id in row["attachments"]:
+        delivery = state["deliveries"][delivery_id]
+        # The ledger allows an order only for an admitted code change.
+        order = delivery["order"]
+        if delivery["expires"] <= now or order.get("head_oid") != head:
+            continue
+        if (any(item.get("changes_requested_at") == head for item in order.get("feedback", ()))
+                and not _review_already_repaired(state, delivery["key"], order, proven_receipts, published_owner=row)):
+            return delivery_id
+    return None
+
+
 def _advance_owner(
     state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
+    published: bool = False, preferred: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
 ) -> None:
     remaining = []
     for delivery_id in row["attachments"]:
@@ -933,10 +1074,17 @@ def _advance_owner(
             delivery["status"] = "expired"
         elif delivery.get("mode") == "attach_only":
             delivery["status"] = "owner_finished"
+        elif published and _review_already_repaired(
+            state, delivery["key"], delivery["order"], proven_receipts, published_owner=row,
+        ):
+            delivery["status"] = "consumed"
         else:
             remaining.append(delivery_id)
     row.update(phase="terminal", slot=False, ready_sequence=None, attachments=[])
-    if remaining:
+    if preferred is not None:
+        remaining.remove(preferred)
+        _queue_delivery(state, row, preferred, remaining)
+    elif remaining:
         _queue_delivery(state, row, remaining[0], remaining[1:])
 
 
@@ -956,6 +1104,7 @@ def admit_or_attach(
     delivery_id: str, order: dict[str, Any], expires: int,
     mode: str = "code_change", submission: str | None = None, stale: bool = False,
     attachment: dict[str, Any] | None = None, reason: str | None = None, allow_new_arm: bool = True,
+    proven_receipts: RepairReceiptProofs = frozenset(),
 ) -> str:
     """Settle an authenticated decision atomically, without charging a slot."""
     key = _pr_key(repository, number)
@@ -986,6 +1135,8 @@ def admit_or_attach(
         row = state["prs"].get(key)
         if stale or mode == "no_job":
             status = "refused_stale" if stale else "no_job"
+        elif mode == "code_change" and _review_already_repaired(state, key, order, proven_receipts):
+            status = "consumed"
         elif row is None or row["phase"] == "terminal":
             if _unbound_pr_defers_admission(
                 home, repository, number, state, head_repo=head_repo, head_ref=head_ref, check_legacy=row is None,
@@ -1039,12 +1190,15 @@ def retire_pending_pr_delivery(
 def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
+    yield_to_review_at: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
     **updates: Any,
-) -> None:
+) -> bool:
     """Checkpoint one exact protected generation, park it, or settle and transfer.
 
     ``charge`` spends one unit of the retry budget: only for the repair's own
     failures, never for a provider outage or other system failure.
+    Return true when a review takes over a parked publication instead of the
+    requested transition. Inspect the current attachments under the same lock.
     """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
@@ -1065,6 +1219,16 @@ def update_pr_owner(
         if (row is None or (row["owner_kind"], row["owner_id"], row["launch_generation"]) !=
                 ("pr", owner_id, generation) or phase not in transitions.get(row["phase"], set())):
             raise PRControlError("PR generation is no longer owned")
+        now = int(time.time())
+        if yield_to_review_at is not None:
+            if row["phase"] != "parked_ci" or row["ci"]["head"] != yield_to_review_at:
+                raise PRControlError("review handoff must match the parked publication")
+            preferred = _attached_review_at_head(state, row, yield_to_review_at, now, proven_receipts)
+            if preferred is not None:
+                published = _consume_published_owner(state, row)
+                _advance_owner(state, row, covered=(), now=now, published=published, preferred=preferred,
+                               proven_receipts=proven_receipts)
+                return True
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
             raise PRControlError("cannot park without a protected CI checkpoint")
         freed = row["slot"] and phase in {"parked_ci", "terminal", BUILDER_CLEANUP_UNVERIFIED}
@@ -1074,8 +1238,12 @@ def update_pr_owner(
         if phase == "queued":
             row["ready_sequence"] = _next_sequence(state)
         if phase == "terminal":
-            state["deliveries"][owner_id]["status"] = disposition
-            _advance_owner(state, row, covered=covered, now=int(time.time()))
+            published = False
+            if disposition == "consumed":
+                published = _consume_published_owner(state, row)
+            else:
+                state["deliveries"][owner_id]["status"] = disposition
+            _advance_owner(state, row, covered=covered, now=now, published=published, proven_receipts=proven_receipts)
         elif covered:
             for delivery_id in tuple(row["attachments"]):
                 if delivery_id in covered:
@@ -1085,6 +1253,7 @@ def update_pr_owner(
         from mimir.poller_triggers import notify_poller
 
         notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+    return False
 
 
 def charged_pr_slots(state: dict[str, Any]) -> int:

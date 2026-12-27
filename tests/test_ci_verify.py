@@ -28,9 +28,19 @@ REQUIRED = [
 ]
 
 
+QUALIFY_SUITE, PULL_REQUEST_SUITE = 7, 8
+
+
+def workflow_run(suite: int = QUALIFY_SUITE, **changes) -> dict:
+    return {
+        "event": "push", "head_branch": f"qualify/factory-{SHA}", "head_sha": SHA,
+        "check_suite_id": suite, **changes,
+    }
+
+
 def green_checks() -> list[dict]:
     return [
-        {"id": i + 1, "name": name, "head_sha": SHA,
+        {"id": i + 1, "name": name, "head_sha": SHA, "check_suite": {"id": QUALIFY_SUITE},
          "status": "completed", "conclusion": "success"}
         for i, name in enumerate(REQUIRED)
     ]
@@ -70,6 +80,15 @@ def sequence_error(kind):
         sys.exit(1)
 
 
+def next_response(kind):
+    """One response per successful request; the last one repeats."""
+    count_file = root / (kind + "-count")
+    count = int(count_file.read_text()) if count_file.exists() else 0
+    count_file.write_text(str(count + 1))
+    responses = json.loads((root / (kind + ".json")).read_text())
+    print(json.dumps(responses[min(count, len(responses) - 1)]))
+
+
 if tool == "git":
     if args == ["rev-parse", "HEAD"]:
         print(sha)
@@ -85,21 +104,24 @@ if tool == "git":
     else:
         sys.exit("unexpected git arguments: " + repr(args))
 elif tool == "gh":
-    expected = [
-        "api", "repos/push-owner/push-repo/commits/" + sha
-        + "/check-runs?per_page=100&filter=all", "--paginate", "--slurp",
-    ]
-    if args != expected:
+    repo = "repos/push-owner/push-repo/"
+    if args == [
+        "api", repo + "actions/runs?event=push&branch=qualify/factory-" + sha
+        + "&head_sha=" + sha + "&per_page=100", "--paginate", "--slurp",
+    ]:
+        sequence_error("runs")
+        next_response("runs")
+        sys.exit(0)
+    if args != [
+        "api", repo + "commits/" + sha + "/check-runs?per_page=100&filter=all",
+        "--paginate", "--slurp",
+    ]:
         sys.exit("unexpected gh arguments: " + repr(args))
     sequence_error("gh")
     time.sleep(float(os.environ.get("FAKE_CI_GH_DELAY", "0")))
     if os.environ.get("FAKE_CI_GH_RC"):
         sys.exit(int(os.environ["FAKE_CI_GH_RC"]))
-    count_file = root / "count"
-    count = int(count_file.read_text()) if count_file.exists() else 0
-    count_file.write_text(str(count + 1))
-    responses = json.loads((root / "responses.json").read_text())
-    print(json.dumps(responses[min(count, len(responses) - 1)]))
+    next_response("checks")
 '''
         for name in ("git", "gh"):
             stub = bindir / name
@@ -124,11 +146,14 @@ elif tool == "gh":
 
     def run(
         self, checks: list[dict] | None = None, *, responses: list | None = None,
-        script: Path = SCRIPT,
+        run_responses: list | None = None, script: Path = SCRIPT,
     ) -> subprocess.CompletedProcess:
         if responses is None:
             responses = [[{"check_runs": green_checks() if checks is None else checks}]]
-        (self.path / "responses.json").write_text(json.dumps(responses))
+        if run_responses is None:
+            run_responses = [[{"workflow_runs": [workflow_run()]}]]
+        (self.path / "checks.json").write_text(json.dumps(responses))
+        (self.path / "runs.json").write_text(json.dumps(run_responses))
         proc = subprocess.Popen(
             ["sh", str(script)], env=self.env, cwd=ROOT,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -234,12 +259,66 @@ def test_all_required_green_and_exact_sha_push_and_poll(ci: FakeCI) -> None:
     assert calls[2] == [
         "git", "push", "origin", f"{SHA}:refs/heads/qualify/factory-{SHA}",
     ]
-    assert calls[3] == [
-        "gh", "api",
-        f"repos/push-owner/push-repo/commits/{SHA}/check-runs?per_page=100&filter=all",
-        "--paginate", "--slurp",
+    assert calls[3:5] == [
+        ["gh", "api", f"repos/push-owner/push-repo/{path}", "--paginate", "--slurp"]
+        for path in (
+            f"actions/runs?event=push&branch=qualify/factory-{SHA}&head_sha={SHA}&per_page=100",
+            f"commits/{SHA}/check-runs?per_page=100&filter=all",
+        )
     ]
     ci.assert_cleanup()
+
+
+def pull_request_checks() -> list[dict]:
+    """Newer checks of a pull request on the same commit, all green."""
+    return [
+        {**check, "id": check["id"] + 1000, "check_suite": {"id": PULL_REQUEST_SUITE}}
+        for check in green_checks()
+    ]
+
+
+@pytest.mark.parametrize("conclusion,expected", [("success", 0), ("failure", 1)])
+def test_pull_request_checks_never_replace_qualification_checks(
+    ci: FakeCI, conclusion: str, expected: int,
+) -> None:
+    """A pull request reports pytest-macos (3.11) green without running it."""
+    polls = []
+    for state in ({"status": "queued", "conclusion": None}, {"conclusion": conclusion}):
+        checks = green_checks()
+        next(check for check in checks if check["name"] == "pytest-macos (3.11)").update(state)
+        polls.append([{"check_runs": checks + pull_request_checks()}])
+    proc = ci.run(responses=polls)
+    assert proc.returncode == expected, proc.stderr
+    assert "Waiting for: pytest-macos (3.11)\n" in proc.stderr
+    assert network_calls(ci, "gh") == 2
+    ci.assert_cleanup()
+
+
+@pytest.mark.parametrize("runs", [
+    [],
+    [workflow_run(PULL_REQUEST_SUITE, event="pull_request")],
+    [workflow_run(PULL_REQUEST_SUITE, head_branch="main")],
+    [workflow_run(PULL_REQUEST_SUITE, head_sha="a" * 40)],
+], ids=["not-listed-yet", "pull-request", "other-branch", "other-commit"])
+def test_green_checks_of_other_runs_never_start_qualification(ci: FakeCI, runs: list) -> None:
+    ci.env["CI_VERIFY_START_TIMEOUT_SECONDS"] = "1"
+    proc = ci.run(pull_request_checks(), run_responses=[[{"workflow_runs": runs}]])
+    assert proc.returncode == 75, proc.stderr
+    assert "no required checks started" in proc.stderr
+    ci.assert_cleanup()
+
+
+def test_qualification_run_is_found_on_a_later_page(ci: FakeCI) -> None:
+    pages = [{"workflow_runs": []}, {"workflow_runs": [workflow_run()]}]
+    proc = ci.run(green_checks() + pull_request_checks(), run_responses=[pages])
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_qualification_run_is_found_when_listed_late(ci: FakeCI) -> None:
+    listed = [[{"workflow_runs": []}], [{"workflow_runs": [workflow_run()]}]]
+    proc = ci.run(green_checks() + pull_request_checks(), run_responses=listed)
+    assert proc.returncode == 0, proc.stderr
+    assert network_calls(ci, "runs") == 2
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
@@ -276,7 +355,7 @@ def test_missing_success_reaches_own_deadline(ci: FakeCI, variant: str) -> None:
     ci.assert_cleanup()
 
 
-@pytest.mark.parametrize("budget", range(130, 310, 10))
+@pytest.mark.parametrize("budget", range(170, 410, 10))
 def test_deadline_after_a_check_was_seen_is_always_named(ci: FakeCI, budget: int) -> None:
     """The clock moves ten seconds per read, so that time runs out between any two reads."""
     checks = green_checks()
@@ -326,8 +405,9 @@ TRANSIENT_MESSAGES = [
 
 
 def network_calls(ci: FakeCI, kind: str) -> int:
-    if kind == "gh":
-        return sum(call[0] == "gh" for call in ci.calls())
+    paths = {"gh": "/check-runs?", "runs": "/actions/runs?"}
+    if kind in paths:
+        return sum(paths[kind] in arg for call in ci.calls() for arg in call)
     return sum(call == [
         "git", "push", "origin", f"{SHA}:refs/heads/qualify/factory-{SHA}",
     ] for call in ci.calls())
@@ -343,7 +423,7 @@ def test_transient_error_then_success_recovers(ci: FakeCI, kind: str, message: s
     ci.assert_cleanup()
 
 
-@pytest.mark.parametrize("kind", ["gh", "push"])
+@pytest.mark.parametrize("kind", ["gh", "runs", "push"])
 def test_ten_consecutive_transient_errors_hit_bound(ci: FakeCI, kind: str) -> None:
     # A green response is available on call 11: removing only the retry bound
     # would return 0, rather than failing for an unrelated process timeout.
@@ -353,7 +433,7 @@ def test_ten_consecutive_transient_errors_hit_bound(ci: FakeCI, kind: str) -> No
     assert "consecutive transient failure limit reached" in proc.stderr
     assert network_calls(ci, kind) == 10
     if kind == "push":
-        assert network_calls(ci, "gh") == 0
+        assert not any(call[0] == "gh" for call in ci.calls())
     ci.assert_cleanup()
 
 
@@ -394,14 +474,15 @@ def test_transient_retries_obey_overall_deadline(ci: FakeCI, kind: str) -> None:
     ci.assert_cleanup()
 
 
-def test_transient_polls_obey_start_deadline(ci: FakeCI) -> None:
-    ci.env["FAKE_CI_GH_ERRORS"] = json.dumps([TRANSIENT_MESSAGES[0]] * 10)
+@pytest.mark.parametrize("kind", ["gh", "runs"])
+def test_transient_polls_obey_start_deadline(ci: FakeCI, kind: str) -> None:
+    ci.env[f"FAKE_CI_{kind.upper()}_ERRORS"] = json.dumps([TRANSIENT_MESSAGES[0]] * 10)
     ci.env["CI_VERIFY_START_TIMEOUT_SECONDS"] = "0.6"
     ci.env["CI_VERIFY_POLL_SECONDS"] = "1"
     proc = ci.run()
     assert proc.returncode == 75
     assert "no required checks started" in proc.stderr
-    assert network_calls(ci, "gh") < 10
+    assert network_calls(ci, kind) < 10
     ci.assert_cleanup()
 
 
@@ -470,12 +551,14 @@ def test_waits_for_pending_required_checks_then_passes(ci: FakeCI) -> None:
         [{"check_runs": []}], [{"check_runs": pending}], [{"check_runs": green_checks()}],
     ])
     assert proc.returncode == 0, proc.stderr
-    assert sum(call[0] == "gh" for call in ci.calls()) == 3
+    assert network_calls(ci, "gh") == 3
 
 
 def test_unrelated_failure_is_not_a_required_check(ci: FakeCI) -> None:
     checks = green_checks()
     checks.append({**checks[0], "name": "optional-check", "id": 1000, "conclusion": "failure"})
+    # Checks of other apps may have no check suite.
+    checks.append({**checks[0], "name": "external-check", "id": 1001, "check_suite": None})
     assert ci.run(checks).returncode == 0
 
 
@@ -527,6 +610,14 @@ def test_malformed_api_response_never_passes(ci: FakeCI, response) -> None:
     ci.assert_cleanup()
 
 
+@pytest.mark.parametrize("runs", [{}, [], [{"workflow_runs": None}], [{"workflow_runs": [{}]}]])
+def test_malformed_run_list_never_passes(ci: FakeCI, runs) -> None:
+    proc = ci.run(run_responses=[runs])
+    assert proc.returncode == 75
+    assert "invalid workflow-runs or check-runs response" in proc.stderr
+    ci.assert_cleanup()
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid", "10800"])
 def test_invalid_deadline_is_unavailable(ci: FakeCI, value: str) -> None:
     ci.env["CI_VERIFY_TIMEOUT_SECONDS"] = value
@@ -534,7 +625,20 @@ def test_invalid_deadline_is_unavailable(ci: FakeCI, value: str) -> None:
     ci.assert_cleanup()
 
 
-def test_fixed_required_names_match_workflow_check_runs() -> None:
+PER_EVENT = r"github[.]event_name == 'pull_request' && '([^']+)' \|\| '([^']+)'"
+
+
+def matrix_values(values: list | str, event: str) -> list:
+    """The matrix entries for an event. Only pull requests may run a shorter list."""
+    if isinstance(values, list):
+        return values
+    match = re.fullmatch(r"\$\{\{ fromJSON\(" + PER_EVENT + r"\) \}\}", values)
+    assert match, "extend expansion for new matrix expressions"
+    return json.loads(match[1 if event == "pull_request" else 2])
+
+
+@pytest.mark.parametrize("event", ["pull_request", "merge_group", "push", "workflow_dispatch"])
+def test_fixed_required_names_match_workflow_check_runs(event: str) -> None:
     source = SCRIPT.read_text().split("<<'PY_VERIFY'\n", 1)[1].split("\nPY_VERIFY", 1)[0]
     assignment = next(
         node for node in ast.parse(source).body
@@ -547,11 +651,16 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     names = []
     for job_id, job in workflow["jobs"].items():
+        # A parked Worklink PR repair doesn't count CI as green when a job was skipped.
+        assert job.get("if") in (None, "${{ always() }}"), "a job that can be skipped"
         matrix = job.get("strategy", {}).get("matrix", {})
         assert not {"include", "exclude"} & matrix.keys(), "extend expansion for new matrix rules"
-        for values in itertools.product(*matrix.values()):
+        for values in itertools.product(*(matrix_values(values, event) for values in matrix.values())):
             if "name" in job:
-                name = job["name"]
+                name = re.sub(
+                    r"\$\{\{ " + PER_EVENT + r" \}\}",
+                    lambda match: match[1 if event == "pull_request" else 2], job["name"],
+                )
                 for key, value in zip(matrix, values):
                     name = re.sub(
                         r"\$\{\{\s*matrix[.]" + re.escape(key) + r"\s*\}\}",
@@ -569,6 +678,9 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
         *(f"pytest-cultivate-{leg} ({shard})"
           for leg in ("shadow", "enforced") for shard in range(1, 5)),
     }
+    if event != "pull_request":
+        # These two only announce that pull requests skip them; pytest-macos runs them.
+        internal |= {f"pytest-macos-queue-only ({version})" for version in ("3.11", "3.12")}
     assert set(required).isdisjoint(internal)
     assert set(names) == set(required) | internal
     assert workflow["jobs"]["pytest-312"]["needs"] == ["pytest-core", "pytest-cultivate-shadow"]

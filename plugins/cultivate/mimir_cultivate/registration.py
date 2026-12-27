@@ -63,6 +63,10 @@ _NO_LIVE_PR_REMEDIATION_OWNER = (
     'no Worklink remediation job owns this PR; settle this candidate with decision "code_change" to start one'
 )
 
+# Admission can also return a prior disposition from the ledger. Attest only
+# successful settlements, never arbitrary admission output or model input.
+_PR_REMEDIATION_RECEIPT_OUTCOMES = frozenset({"queued", "attached", "no_job", "consumed"})
+
 # PRRemediationDeferred and _StaleRemediationSource accept arbitrary text.
 # Only these fixed diagnostics from PR evidence and admission can be attested.
 _CONTENT_FREE_PR_REMEDIATION_REASONS = frozenset({
@@ -142,7 +146,7 @@ def _pr_remediation_reason_error(disposition: str, reason: str) -> ToolException
 def _submit_pr_remediation(
     home: Path, context: AuthContext, decision: PRRemediationDecision, *, allow_new_arm: bool,
 ) -> str | GithubPRReviewBinding:
-    from mimir.access_control import _canonical_repo_binding_resolution
+    from mimir.access_control import _canonical_repo_binding_resolution, publish_protected_result
 
     from .forge import (
         ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof,
@@ -188,7 +192,7 @@ def _submit_pr_remediation(
             if result.code != "ci_failure_unrelated":
                 raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
-        order, base_oid = prepare_pr_remediation_delivery(
+        order, base_oid, proven_receipts = prepare_pr_remediation_delivery(
             context, state, requested_changes=decision.requested_changes,
             code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
             reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
@@ -220,6 +224,7 @@ def _submit_pr_remediation(
             delivery_id=binding.delivery_id, expires=binding.expires_at,
             order=asdict(order) if order else {}, mode=decision.decision, submission=submission,
             attachment=attachment, reason=decision.reason, allow_new_arm=allow_new_arm,
+            proven_receipts=proven_receipts,
         )
     except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
         if state is not None:
@@ -239,7 +244,10 @@ def _submit_pr_remediation(
         )
     if status == "pressure_check":
         return binding
-    return f"worklink_run PR {state.repo}#{state.pr_number} at {scope.observed_head_sha}: {status}"
+    receipt = f"worklink_run PR {scope.canonical_repo}#{scope.pr_number} at {scope.observed_head_sha}: {status}"
+    if status in _PR_REMEDIATION_RECEIPT_OUTCOMES:
+        publish_protected_result((), pr_remediation_receipt=receipt)
+    return receipt
 
 
 async def _worklink_pressure_refusal(tool_name: str) -> FireDecision | None:

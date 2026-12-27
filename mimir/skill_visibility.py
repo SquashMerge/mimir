@@ -22,6 +22,7 @@ from deepagents.backends.protocol import LsResult
 from deepagents.middleware.skills import SkillsMiddleware
 
 from .plugins.defaults import selected_plugin_owners, unselected_seeded_skills
+from .readonly_backend import _skill_catalog_listing
 from .skill_defs import home_skills_dir, is_builtin_skill_staging
 
 if TYPE_CHECKING:
@@ -75,13 +76,17 @@ class _StagingFilteredSkillBackend:
             return result
         kept = [entry for entry in entries
                 if not is_builtin_skill_staging(PurePosixPath(entry["path"]))]
+        # DeepAgents loads the supplied entries even when ls reports an error.
+        # Preserve that error so it logs the incomplete catalog and warns the model.
         return replace(result, entries=kept) if isinstance(result, LsResult) else kept
 
     def ls(self, path: str) -> Any:
-        return self._filter(self._backend.ls(path))
+        with _skill_catalog_listing():
+            return self._filter(self._backend.ls(path))
 
     async def als(self, path: str) -> Any:
-        return self._filter(await self._backend.als(path))
+        with _skill_catalog_listing():
+            return self._filter(await self._backend.als(path))
 
 
 class SeedFilteredSkillsMiddleware(SkillsMiddleware):

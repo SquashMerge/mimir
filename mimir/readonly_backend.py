@@ -23,22 +23,27 @@ mutator methods added by deepagents (``delete_file``, ``rename``,
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import errno
+import itertools
 import json
 import logging
 import os
-import re
 import stat
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
-from contextvars import ContextVar
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, wait
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from weakref import WeakValueDictionary
 
 from deepagents.backends import FilesystemBackend
 from deepagents.backends.composite import CompositeBackend
@@ -48,10 +53,13 @@ try:
 except ImportError:
     _get_backend_read_file_type = None
 from deepagents.backends.protocol import (
+    BackendProtocol,
     EditResult,
     FileDownloadResponse,
+    FileInfo,
     FileUploadResponse,
     GlobResult,
+    GrepMatch,
     GrepResult,
     LsResult,
     ReadResult,
@@ -65,6 +73,12 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from .models import AuthContext
+from .read_policy import reserved_log_read_scope
+
+if TYPE_CHECKING:
+    from .access_control import ProtectedResultProvenance
+    from .models import SourceLabel
+    from .tools.refusals import ToolPolicyRefusal
 
 log = logging.getLogger(__name__)
 
@@ -87,12 +101,55 @@ _DEFAULT_MAX_GREP_MATCHES = 2_000
 _DEFAULT_MAX_GLOB_MATCHES = 2_000
 _DEFAULT_MAX_SCAN_FILES = 20_000
 _DEFAULT_GREP_TIMEOUT_SECONDS = 10
+_DEFAULT_LS_TIMEOUT_SECONDS = 10
+_GREP_READ_CHUNK_BYTES = 64 * 1024
+_MAX_TRAVERSAL_WORKERS_PER_ROOT = 8
+_traversal_workers_by_root: WeakValueDictionary[Path, threading.BoundedSemaphore] = WeakValueDictionary()
+_traversal_workers_lock = threading.Lock()
+_GREP_TIMEOUT_NOTICE = "Grep timed out; results are incomplete. Narrow the path or pattern."
+_GREP_BUSY_NOTICE = "Grep could not continue because file workers are busy; results are incomplete. Retry later."
+_GREP_UNVERIFIED_SOURCE = "could not verify a match source"
+_GREP_UNVERIFIED_NOTICE = "Grep could not verify a match source; results are incomplete."
+_GREP_UNREADABLE = "could not read all files"
+_GREP_UNREADABLE_NOTICE = "Grep could not read all files; results are incomplete."
+_GREP_MISSING_CONTEXT = "could not recover all requested context"
+_GREP_MISSING_CONTEXT_NOTICE = "Grep could not recover all requested context; results are incomplete."
+_GREP_REFUSED_PATH = "Read denied: grep path is not allowed"
+_LS_UNVERIFIED_NOTICE = "ls could not verify all entries; listing is incomplete."
 MAX_GREP_CONTEXT_LINES = 200
 _grep_context: ContextVar[tuple[int, int]] = ContextVar(
     "mimir_grep_context", default=(0, 0),
 )
 _read_withheld_notices: ContextVar[list[str] | None] = ContextVar(
     "mimir_read_withheld_notices", default=None,
+)
+_traversal_deadline: ContextVar[float | None] = ContextVar("mimir_traversal_deadline", default=None)
+_listing_skill_catalog: ContextVar[bool] = ContextVar("mimir_listing_skill_catalog", default=False)
+
+
+@contextmanager
+def _skill_catalog_listing() -> Iterator[None]:
+    """Exempt internal skill discovery from the tool deadline and worker pool.
+
+    The middleware needs the full allowed catalog from its configured sources,
+    even when all tool workers for a source's root are stalled.
+    """
+    token = _listing_skill_catalog.set(True)
+    try:
+        yield
+    finally:
+        _listing_skill_catalog.reset(token)
+
+
+@dataclass
+class _GrepState:
+    # Python traversal shares its budget across routed backends; rg has a per-root limit.
+    python_deadline: float | None = None
+    incomplete_notice: str | None = None
+
+
+_grep_state: ContextVar[_GrepState | None] = ContextVar(
+    "mimir_grep_state", default=None,
 )
 _FILESYSTEM_TOOLS = [
     "ls",
@@ -230,6 +287,142 @@ class _WriteFailure(str):
 
 class _TraversalDeadlineExceeded(Exception):
     pass
+
+
+class _TraversalWorkersBusy(_TraversalDeadlineExceeded):
+    pass
+
+
+class _ReadBoundaryViolation(ValueError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Read denied: {reason}")
+        self.reason = reason
+
+
+@dataclass
+class _IncompleteLsResult(LsResult):
+    """A bounded listing with an explicit notice and only verified entries."""
+
+    incomplete_notice: str | None = None
+
+
+class _LsPolicyRefusal(LsResult):
+    """An explicit policy denial of the requested directory."""
+
+
+_ls_incomplete: ContextVar[list[_IncompleteLsResult] | None] = ContextVar("mimir_ls_incomplete", default=None)
+
+
+def _note_ls_incomplete(result: LsResult) -> LsResult:
+    # The router can replace a partial home result with one that also has
+    # configured entries. The middleware uses the last result it receives.
+    channel = _ls_incomplete.get()
+    if channel is not None and isinstance(result, _IncompleteLsResult):
+        channel.append(result)
+    return result
+
+
+@dataclass
+class _LsProgress:
+    directory_sources: tuple[SourceLabel, ...] = ()
+    # Keep entries together with any additional provenance they require.
+    verified: list[tuple[FileInfo, tuple[SourceLabel, ...]]] = field(default_factory=list)
+    withheld: dict[str, int] = field(default_factory=dict)
+
+
+def _check_traversal_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _TraversalDeadlineExceeded
+
+
+_T = TypeVar("_T")
+
+
+def _iter_before_traversal_deadline(items: Iterable[_T], deadline: float | None) -> Iterator[_T]:
+    iterator = iter(items)
+    while True:
+        _check_traversal_deadline(deadline)
+        try:
+            item = next(iterator)
+        except StopIteration:
+            _check_traversal_deadline(deadline)
+            return
+        _check_traversal_deadline(deadline)
+        yield item
+
+
+def _traversal_worker_slots(root: Path) -> threading.BoundedSemaphore:
+    # Backends for the same configured root share capacity, even if rebuilt.
+    # A running worker keeps the pool alive until it releases its slot.
+    with _traversal_workers_lock:
+        slots = _traversal_workers_by_root.get(root)
+        if slots is None:
+            slots = threading.BoundedSemaphore(_MAX_TRAVERSAL_WORKERS_PER_ROOT)
+            _traversal_workers_by_root[root] = slots
+        return slots
+
+
+def _run_before_traversal_deadline(
+    root: Path, deadline: float | None, work: Callable[[], _T],
+) -> tuple[_T, ProtectedResultProvenance | None, ToolPolicyRefusal | None]:
+    """When a deadline is set, bound the caller even if a filesystem syscall stalls."""
+    from .access_control import begin_protected_result_capture, end_protected_result_capture
+    from .read_policy import begin_read_policy_refusal_capture, end_read_policy_refusal_capture
+
+    def run_isolated() -> tuple[_T, ProtectedResultProvenance | None, ToolPolicyRefusal | None]:
+        # Internal reads may attest results. Keep those attestations private to
+        # the worker until it completes; a late worker cannot change the caller's capture.
+        capture = begin_protected_result_capture()
+        refusal_capture = begin_read_policy_refusal_capture()
+        token = _traversal_deadline.set(deadline)
+        try:
+            value = work()
+        finally:
+            _traversal_deadline.reset(token)
+            refusal = end_read_policy_refusal_capture(refusal_capture)
+            provenance = end_protected_result_capture(capture)
+        return value, provenance, refusal
+
+    if deadline is None:
+        return run_isolated()
+
+    from .pollers import _github_author_trust_cause
+
+    def run() -> None:
+        try:
+            _check_traversal_deadline(deadline)
+            try:
+                value = context.run(run_isolated)
+            finally:
+                _check_traversal_deadline(deadline)
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+        finally:
+            # A syscall may remain blocked after the caller gets its result.
+            # Keep its slot until it exits so retries cannot pile up workers.
+            slots.release()
+
+    _check_traversal_deadline(deadline)
+    slots = _traversal_worker_slots(root)
+    if not slots.acquire(timeout=max(0, deadline - time.monotonic())):
+        raise _TraversalWorkersBusy
+    try:
+        context = copy_context()
+        result: Future[tuple[_T, ProtectedResultProvenance | None, ToolPolicyRefusal | None]] = Future()
+        _check_traversal_deadline(deadline)
+        threading.Thread(target=run, name="mimir-filesystem-traversal", daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
+    if not wait((result,), timeout=max(0, deadline - time.monotonic())).done:
+        raise _TraversalDeadlineExceeded
+    # Copy the diagnostic on exceptional completion too, but never from work
+    # that exceeded the deadline.
+    if not isinstance(result.exception(), _TraversalDeadlineExceeded):
+        _github_author_trust_cause.set(context.get(_github_author_trust_cause))
+    return result.result()
 
 
 def _exclusive_write(
@@ -599,6 +792,19 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
     def _create_grep_tool(self) -> BaseTool:
         stock_tool = super()._create_grep_tool()
 
+        def with_incomplete_notice(message: ToolMessage, state: _GrepState) -> ToolMessage:
+            if message.status != "success" or not isinstance(message.content, str):
+                return message
+            truncation = deepagents_filesystem.GREP_TRUNCATION_NOTE
+            body = message.content.removesuffix(f"\n\n{truncation}")
+            notice = state.incomplete_notice
+            if notice is None:
+                if body == "No matches found" and body != message.content:
+                    return message.model_copy(update={"content": truncation})
+                return message
+            content = notice if body == "No matches found" else f"{body}\n\n{notice}"
+            return message.model_copy(update={"content": content})
+
         def sync_grep(
             pattern: Annotated[str, "Literal text to search for."],
             runtime: ToolRuntime[AuthContext],
@@ -611,8 +817,10 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
             token = _grep_context.set(
                 (before_context, after_context) if output_mode == "content" else (0, 0),
             )
+            state = _GrepState()
+            state_token = _grep_state.set(state)
             try:
-                return stock_tool.func(
+                message = stock_tool.func(
                     pattern=pattern,
                     runtime=runtime,
                     path=path,
@@ -620,7 +828,9 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
                     output_mode=output_mode,
                 )
             finally:
+                _grep_state.reset(state_token)
                 _grep_context.reset(token)
+            return with_incomplete_notice(message, state)
 
         async def async_grep(
             pattern: Annotated[str, "Literal text to search for."],
@@ -634,8 +844,10 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
             token = _grep_context.set(
                 (before_context, after_context) if output_mode == "content" else (0, 0),
             )
+            state = _GrepState()
+            state_token = _grep_state.set(state)
             try:
-                return await stock_tool.coroutine(
+                message = await stock_tool.coroutine(
                     pattern=pattern,
                     runtime=runtime,
                     path=path,
@@ -643,7 +855,9 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
                     output_mode=output_mode,
                 )
             finally:
+                _grep_state.reset(state_token)
                 _grep_context.reset(token)
+            return with_incomplete_notice(message, state)
 
         # This module uses ``from __future__ import annotations``, so every
         # annotation above is a string at runtime. LangChain decides which
@@ -681,23 +895,46 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
     def _create_ls_tool(self) -> BaseTool:
         stock_tool = super()._create_ls_tool()
 
+        # Let DeepAgents own validation, permissions and formatting across
+        # versions. The backend supplies the notice for the effective listing.
+        def with_incomplete_notice(
+            message: ToolMessage, incomplete: list[_IncompleteLsResult], notices: list[str],
+        ) -> ToolMessage:
+            if message.status == "success" and incomplete:
+                result = incomplete[-1]
+                notice = result.incomplete_notice
+                if notice and not result.entries:
+                    _publish_content_free_error(notice)
+                    return message.model_copy(update={"content": f"Error: {notice}", "status": "error"})
+                if notice:
+                    body = message.content
+                    content = notice if body == "No files found" else f"{body}\n\n{notice}"
+                    message = message.model_copy(update={"content": content})
+            return self._append_withheld_notices(message, notices)
+
         def sync_ls(runtime: ToolRuntime[AuthContext], path: str) -> ToolMessage:
             notices: list[str] = []
+            incomplete: list[_IncompleteLsResult] = []
             token = _read_withheld_notices.set(notices)
+            incomplete_token = _ls_incomplete.set(incomplete)
             try:
                 message = stock_tool.func(runtime=runtime, path=path)
             finally:
+                _ls_incomplete.reset(incomplete_token)
                 _read_withheld_notices.reset(token)
-            return self._append_withheld_notices(message, notices)
+            return with_incomplete_notice(message, incomplete, notices)
 
         async def async_ls(runtime: ToolRuntime[AuthContext], path: str) -> ToolMessage:
             notices: list[str] = []
+            incomplete: list[_IncompleteLsResult] = []
             token = _read_withheld_notices.set(notices)
+            incomplete_token = _ls_incomplete.set(incomplete)
             try:
                 message = await stock_tool.coroutine(runtime=runtime, path=path)
             finally:
+                _ls_incomplete.reset(incomplete_token)
                 _read_withheld_notices.reset(token)
-            return self._append_withheld_notices(message, notices)
+            return with_incomplete_notice(message, incomplete, notices)
 
         for wrapper in (sync_ls, async_ls):
             wrapper.__annotations__["runtime"] = ToolRuntime[AuthContext]
@@ -812,23 +1049,26 @@ def _publish_withheld_notice(reason_counts: dict[str, int]) -> str | None:
 
 
 def _contextualize_grep_matches(
-    matches: list[dict[str, Any]],
+    matches: list[GrepMatch],
     *,
-    reader: Callable[..., ReadResult],
+    reader: Callable[[str, list[tuple[int, int]], int], list[tuple[int, str | None]] | None],
     before_context: int,
     after_context: int,
     max_lines: int,
-) -> tuple[list[dict[str, Any]], str | None]:
+) -> tuple[list[GrepMatch], str | None]:
     """Read merged line windows around matches without crossing files."""
-    by_path: dict[str, list[int]] = {}
+    if max_lines <= 0:
+        return [], f"returned more than {max_lines} match/context lines"
+    by_path: dict[str, dict[int, str]] = {}
     for match in matches:
-        by_path.setdefault(str(match["path"]), []).append(int(match["line"]))
+        by_path.setdefault(match["path"], {})[match["line"]] = match["text"]
 
-    contextual: list[dict[str, Any]] = []
-    for file_path, line_numbers in by_path.items():
+    contextual: list[GrepMatch] = []
+    truncated = None
+    for file_path, file_matches in by_path.items():
         ranges = sorted(
             (max(1, line - before_context), line + after_context)
-            for line in line_numbers
+            for line in file_matches
         )
         merged: list[tuple[int, int]] = []
         for start, end in ranges:
@@ -837,20 +1077,36 @@ def _contextualize_grep_matches(
             else:
                 merged.append((start, end))
 
-        for start, end in merged:
-            read_result = reader(file_path, offset=start - 1, limit=end - start + 1)
-            if read_result.error or not read_result.file_data:
-                continue
-            content = str(read_result.file_data.get("content", ""))
-            for line_number, text in enumerate(content.splitlines(), start):
-                contextual.append({
-                    "path": file_path,
-                    "line": line_number,
-                    "text": text,
-                })
-                if len(contextual) >= max_lines:
-                    return contextual, f"returned more than {max_lines} match/context lines"
-    return contextual, None
+        limit = max_lines - len(contextual)
+        lines = reader(file_path, merged, limit)
+        if lines is None:
+            truncated = _GREP_UNVERIFIED_SOURCE
+            continue
+        recovered = {number: text for number, text in lines if text is not None}
+        # Matches beyond a full window were cut by the normal result cap.
+        # Otherwise, keep the verified text if its line is gone or has changed.
+        reached_cap = len(recovered) == limit
+        last_line = lines[-1][0] if reached_cap else max(file_matches)
+        missing = {}
+        for number, text in file_matches.items():
+            text = text.removesuffix("\r")
+            if number <= last_line and recovered.get(number) != text:
+                missing[number] = text
+        if (missing or len(recovered) < len(lines)) and truncated is None:
+            truncated = _GREP_MISSING_CONTEXT
+        if missing:
+            # Give verified matches priority over surrounding lines if an
+            # unreadable window would otherwise use up the output budget.
+            recovered.update(missing)
+            if len(recovered) > limit:
+                numbers = sorted(recovered, key=lambda number: (number not in file_matches, number))
+                recovered = {number: recovered[number] for number in numbers[:limit]}
+        contextual.extend(
+            {"path": file_path, "line": number, "text": text} for number, text in sorted(recovered.items())
+        )
+        if len(contextual) >= max_lines:
+            return contextual, truncated or f"returned more than {max_lines} match/context lines"
+    return contextual, truncated
 
 
 def _real_path_outside_root(key: str, cwd: Path) -> Path | None:
@@ -865,7 +1121,12 @@ def _real_path_outside_root(key: str, cwd: Path) -> Path | None:
         root = Path(cwd).resolve()  # resolve both sides so a symlinked home
                                     # (e.g. macOS /var -> /private/var) can't
                                     # false-flag a path that is really under it
-        virtual = (Path(cwd) / key.lstrip("/")).resolve()
+        try:
+            virtual = (Path(cwd) / key.lstrip("/")).resolve()
+        except RuntimeError:
+            # Through Python 3.12, resolve() raises on a virtual symlink loop. Let the caller's
+            # normal read-path resolution report it as unresolved.
+            return None
         if virtual.exists():
             try:
                 virtual.relative_to(root)
@@ -876,10 +1137,15 @@ def _real_path_outside_root(key: str, cwd: Path) -> Path | None:
         literal = Path(key)
         if not literal.is_absolute():
             return None
-        if not literal.exists() and (root / literal.parts[1]).exists():
+        # A broken or looping symlink still claims its name in the virtual home.
+        if not literal.exists() and os.path.lexists(root / literal.parts[1]):
             return None
         real = literal.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
+        return None
+    # Let the backend's confinement check handle links spelled inside home,
+    # even if the resolved target itself is outside.
+    if literal.is_relative_to(root):
         return None
     try:
         real.relative_to(root)
@@ -900,7 +1166,7 @@ def _publish_content_free_error(error: str) -> None:
 
 
 class _BoundedFilesystemBackend(FilesystemBackend):
-    """FilesystemBackend with bounded recursive grep/glob traversal.
+    """FilesystemBackend with bounded search and directory listing.
 
     DeepAgents' stock backend already runs async grep/glob through
     ``asyncio.to_thread`` and gives ripgrep a 30s timeout, but the synchronous
@@ -925,8 +1191,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         max_grep_matches: int = _DEFAULT_MAX_GREP_MATCHES,
         max_glob_matches: int = _DEFAULT_MAX_GLOB_MATCHES,
         max_scan_files: int = _DEFAULT_MAX_SCAN_FILES,
-        grep_timeout_seconds: int = _DEFAULT_GREP_TIMEOUT_SECONDS,
+        grep_timeout_seconds: float = _DEFAULT_GREP_TIMEOUT_SECONDS,
         glob_timeout_seconds: float | None = None,
+        ls_timeout_seconds: float = _DEFAULT_LS_TIMEOUT_SECONDS,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -936,27 +1203,68 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         self._max_scan_files = max_scan_files
         self._grep_timeout_seconds = grep_timeout_seconds
         self._glob_timeout_seconds = glob_timeout_seconds
+        self._ls_timeout_seconds = ls_timeout_seconds
+
+    def _resolve_path(self, key: str) -> Path:
+        # DeepAgents' backend also rejects a literal ".." inside a component.
+        # Keep its normal resolver except for those valid virtual names.
+        if not self.virtual_mode or ".." not in key or ".." in Path(key).parts or key.startswith("~"):
+            return super()._resolve_path(key)
+        lexical = self.cwd / key.lstrip("/")
+        try:
+            resolved = lexical.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            resolved = lexical.resolve()
+        if not resolved.is_relative_to(self.cwd):
+            raise ValueError("Path is outside root directory")
+        return resolved
 
     def _resolve_read_path(self, key: str) -> Path:
-        from ._context import get_current_turn
-        from .read_policy import is_current_service_scoped_read_path, non_admin_read_filter_enabled
-
-        resolved = self._resolve_path(key)
         from .memory_proposals import is_protected_model_path
 
+        resolved = self._resolve_path(key)
         if is_protected_model_path(resolved):
             raise ValueError("Read denied: protected_memory_proposal_path")
+        lexical = Path(key)
+        if self.virtual_mode and not lexical.is_relative_to(self.cwd):
+            lexical = self.cwd / key.lstrip("/")
+        self._check_lexical_read_boundary(lexical, resolved)
+        return resolved
+
+    @staticmethod
+    def _check_lexical_read_boundary(lexical: Path, resolved: Path) -> None:
+        from ._context import get_current_turn
+        from .read_policy import (
+            is_current_service_protected_read_path,
+            is_current_service_scoped_read_path,
+            non_admin_read_filter_enabled,
+        )
+
+        if not non_admin_read_filter_enabled() or lexical == resolved:
+            return
         auth = getattr(get_current_turn(), "auth_context", None)
         authority = getattr(auth, "service_authority", None)
-        if non_admin_read_filter_enabled() and getattr(authority, "authority_profile", None) == "github":
-            # Composite routes strip the shared lease parent, not the caller's
-            # selected lease. Check that spelling before resolution loses it.
-            lexical = Path(key)
-            if self.virtual_mode and not lexical.is_relative_to(self.cwd):
-                lexical = self.cwd / key.lstrip("/")
-            if lexical != resolved and not is_current_service_scoped_read_path(lexical):
-                raise ValueError("Read denied: service_scoped_read_boundary")
+        # Composite routes strip the shared lease parent, not the caller's
+        # selected lease. Check that spelling before resolution loses it.
+        if (
+            getattr(authority, "authority_profile", None) == "github"
+            and not is_current_service_scoped_read_path(lexical)
+        ):
+            raise _ReadBoundaryViolation("service_scoped_read_boundary")
+        if is_current_service_protected_read_path(lexical):
+            raise _ReadBoundaryViolation("protected_name_match")
+
+    def _resolve_discovered_path(self, path: Path) -> Path:
+        """Resolve a filesystem entry without treating its name as a tool argument."""
+        resolved = path.resolve(strict=True)
+        if self.virtual_mode and not (
+            path.is_relative_to(self.cwd) and resolved.is_relative_to(self.cwd)
+        ):
+            raise _ReadBoundaryViolation("outside_file_tool_roots")
         return resolved
+
+    def _display_discovered_path(self, path: Path) -> str:
+        return "/" + path.relative_to(self.cwd).as_posix() if self.virtual_mode else str(path)
 
     def _is_excluded(
         self,
@@ -982,7 +1290,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         )
 
         reason = (
-            protected_read_denial_reason(path)
+            protected_read_denial_reason(path, allow_log_file=tool == "grep")
             if non_admin_read_filter_enabled() and not is_mimir_home_root(path)
             else None
         )
@@ -995,8 +1303,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         return reason is not None
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        resolved = self._resolve_read_path(file_path)
         try:
+            resolved = self._resolve_read_path(file_path)
             if not resolved.is_file():
                 error = f"File '{file_path}' not found"
                 _publish_content_free_error(error)
@@ -1040,18 +1348,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         on_visit: Callable[[], None] | None = None,
         descend: Callable[[Path], bool] | None = None,
         on_withheld: Callable[[str], None] | None = None,
+        on_unreadable: Callable[[], None] | None = None,
         visited: list[bool] | None = None,
     ) -> Iterator[Path]:
         """Walk incrementally so callers can bound and observe every entry.
 
-        ``visited`` is the recursion-shared "has one entry been reached yet"
-        flag. The deadline is not honoured until it has, so the walk always
-        makes one entry of forward progress. Without that, a tight budget can
-        expire between the caller's ``time.monotonic()`` and the first check
-        here, and the caller reports truncation having visited nothing —
-        ``"search of '<path>' was cut short after 0 entries"``, which says
-        nothing about how far the scan reached. It also made the bound race
-        against process scheduling rather than against the size of the tree.
+        Glob shares ``visited`` across recursion to report at least one visited
+        entry even if its budget has already expired. Grep uses a strict deadline.
         """
         if deadline is None and on_visit is None and descend is None:
             for dirpath, dirnames, filenames in os.walk(root):
@@ -1074,30 +1377,50 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if visited is None:
             visited = [False]
 
-        if visited[0] and deadline is not None and time.monotonic() >= deadline:
+        strict_deadline = tool == "grep" and deadline is not None
+        if (strict_deadline or visited[0]) and deadline is not None and time.monotonic() >= deadline:
             raise _TraversalDeadlineExceeded
         directories: list[Path] = []
         files: list[Path] = []
-        with os.scandir(root) as entries:
-            for entry in entries:
-                if visited[0] and deadline is not None and time.monotonic() >= deadline:
-                    raise _TraversalDeadlineExceeded
-                if on_visit is not None:
-                    on_visit()
-                # Set unconditionally, not only when ``on_visit`` is supplied:
-                # a deadline with no observer must still be enforced from the
-                # second entry on, or the walk would never stop.
-                visited[0] = True
-                candidate = Path(entry.path)
-                if self._is_excluded(
-                    candidate, tool=tool, on_withheld=on_withheld,
-                ):
-                    continue
-                try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-                (directories if is_dir else files).append(candidate)
+        try:
+            with os.scandir(root) as entries:
+                candidates = (
+                    _iter_before_traversal_deadline(entries, deadline)
+                    if tool == "grep" and deadline is not None else entries
+                )
+                for entry in candidates:
+                    if visited[0] and deadline is not None and time.monotonic() >= deadline:
+                        raise _TraversalDeadlineExceeded
+                    if on_visit is not None:
+                        on_visit()
+                    # Set unconditionally, not only when ``on_visit`` is supplied:
+                    # a deadline with no observer must still be enforced from the
+                    # second entry on, or the walk would never stop.
+                    visited[0] = True
+                    candidate = Path(entry.path)
+                    if self._is_excluded(
+                        candidate, tool=tool, on_withheld=on_withheld,
+                    ):
+                        continue
+                    if tool == "grep" and deadline is not None:
+                        _check_traversal_deadline(deadline)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError as exc:
+                        if on_unreadable is not None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                            on_unreadable()
+                        if strict_deadline:
+                            _check_traversal_deadline(deadline)
+                        continue
+                    (directories if is_dir else files).append(candidate)
+        except OSError as exc:
+            if tool != "grep":
+                raise
+            if on_unreadable is not None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                on_unreadable()
+            if deadline is not None:
+                _check_traversal_deadline(deadline)
+            # A scan can fail after yielding entries. Keep those we can verify.
 
         # Match the deterministic ordering of the os.walk fast path: files in
         # the current directory first, then each child directory recursively.
@@ -1113,6 +1436,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     on_visit=on_visit,
                     descend=descend,
                     on_withheld=on_withheld,
+                    on_unreadable=on_unreadable,
                     visited=visited,
                 )
 
@@ -1157,7 +1481,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
     def _ripgrep_search(
         self, pattern: str, base_full: Path, include_glob: str | None,
         max_count: int | None = None,
-    ) -> tuple[dict[str, list[tuple[int, str]]], str | None] | None:
+    ) -> tuple[dict[tuple[Path, Path], list[tuple[int, str]]], str | None] | None:
         """Search with ripgrep while excluding expensive dirs and bounding time."""
         from .read_policy import non_admin_read_filter_enabled
 
@@ -1165,6 +1489,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         # match. Ripgrep cannot provide that guarantee for secret-bearing files.
         if non_admin_read_filter_enabled():
             return None
+        deadline = _traversal_deadline.get()
+        # Physical searches can be rooted at a symlink. Allow that spelling of
+        # the search base, but no redirection below it when verifying a match.
+        try:
+            resolved_base = base_full if self.virtual_mode else base_full.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return {}, _GREP_UNVERIFIED_SOURCE
         cmd = ["rg", "--json", "-F"]
         for name in sorted(self._traversal_excludes):
             cmd.extend(["--glob", f"!{name}/**"])
@@ -1182,7 +1513,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         except (FileNotFoundError, PermissionError):
             return None
 
-        results: dict[str, list[tuple[int, str]]] = {}
+        results: dict[tuple[Path, Path], list[tuple[int, str]]] = {}
         match_count = 0
         truncated: str | None = None
         timed_out = threading.Event()
@@ -1192,132 +1523,432 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             proc.kill()
 
         # A blocking stdout read must also be bounded when rg finds no matches.
-        timer = threading.Timer(self._grep_timeout_seconds, kill_on_timeout)
-        timer.start()
+        timeout = self._grep_timeout_seconds if deadline is None else max(0, deadline - time.monotonic())
+        timer = None
+        timer_started = False
+        returncode = None
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
+            timer = threading.Timer(timeout, kill_on_timeout)
+            timer.start()
+            timer_started = True
+            output = proc.stdout
+            assert output is not None
+            # A record can contain a long source line and thousands of submatches.
+            # The formatter needs the full line to locate the match and count
+            # the characters clipped from either side.
+            for line in output:
+                _check_traversal_deadline(deadline)
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
                 if data.get("type") != "match":
                     continue
                 pdata = data.get("data", {})
                 ftext = pdata.get("path", {}).get("text")
-                if not ftext:
+                if not isinstance(ftext, str) or not ftext:
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
                 p = Path(ftext)
-                if self._is_excluded(p, tool="grep"):
+                if ".." in p.parts or not p.is_relative_to(base_full):
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
-                if self.virtual_mode:
+                expected = resolved_base / p.relative_to(base_full)
+                file_matches = results.get((p, expected))
+                if file_matches is None:
                     try:
-                        virt = self._to_virtual_path(p)
-                    except ValueError:
-                        log.debug("Skipping grep result outside root: %s", p)
+                        if self._is_excluded(p, tool="grep"):
+                            continue
+                        _check_traversal_deadline(deadline)
+                        target = self._resolve_discovered_path(p)
+                        _check_traversal_deadline(deadline)
+                        self._check_lexical_read_boundary(p, target)
+                        verified = target == expected and target.is_file()
+                    except (OSError, RuntimeError, ValueError):
+                        verified = False
+                    if not verified:
+                        truncated = truncated or _GREP_UNVERIFIED_SOURCE
                         continue
-                    except (OSError, RuntimeError):
-                        log.warning("Could not resolve grep result path: %s", p, exc_info=True)
-                        continue
-                else:
-                    virt = str(p)
-                ln = pdata.get("line_number")
-                lt = pdata.get("lines", {}).get("text", "").rstrip("\n")
-                if ln is None:
+                    file_matches = []
+                number = pdata.get("line_number")
+                payload = pdata.get("lines", {})
+                if not isinstance(number, int) or number < 1:
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
+                    continue
+                try:
+                    raw = (
+                        payload["text"].encode("utf-8") if isinstance(payload.get("text"), str)
+                        else base64.b64decode(payload["bytes"], validate=True)
+                    )
+                except (KeyError, TypeError, ValueError):
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
                 if max_count is not None and match_count >= max_count:
-                    truncated = f"matched more than {max_count} lines"
+                    truncated = truncated or f"matched more than {max_count} lines"
                     break
-                results.setdefault(virt, []).append((int(ln), lt))
+                # Ripgrep has already stripped the file's initial BOM.
+                text = raw.decode("utf-8", errors="replace").removesuffix("\n")
+                _check_traversal_deadline(deadline)
+                results[p, expected] = file_matches
+                file_matches.append((number, text))
                 match_count += 1
                 if match_count >= self._max_grep_matches:
-                    truncated = f"matched more than {self._max_grep_matches} lines"
+                    truncated = truncated or f"matched more than {self._max_grep_matches} lines"
                     break
+            else:
+                returncode = proc.wait()
         finally:
-            timer.cancel()
-            timer.join()
-            proc.kill()
-            proc.wait()
+            if timer is not None:
+                timer.cancel()
+                if timer_started:
+                    timer.join()
+            if returncode is None:
+                proc.kill()
+                proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
         if timed_out.is_set():
-            return {}, f"ran longer than {self._grep_timeout_seconds}s"
+            raise _TraversalDeadlineExceeded
+        # rg reports read errors even when it found matches in other files.
+        if returncode == 2:
+            truncated = truncated or _GREP_UNREADABLE
         return results, truncated
 
-    def _python_search(
-        self, pattern: str, base_full: Path, include_glob: str | None,
-        max_count: int | None = None,
-    ) -> tuple[dict[str, list[tuple[int, str]]], str | None]:  # noqa: C901, PLR0912
-        """Fallback search with excluded dirs and file/match caps."""
-        regex = re.compile(pattern)
-        results: dict[str, list[tuple[int, str]]] = {}
-        root = base_full if base_full.is_dir() else base_full.parent
-        candidates: Iterator[Path]
-        if base_full.is_file():
-            candidates = iter([base_full])
-        else:
-            candidates = self._walk_files(root, tool="grep")
-        scanned = 0
-        matches = 0
-        truncated: str | None = None
-        for fp in candidates:
+    @staticmethod
+    @contextmanager
+    def _open_grep_file(path: Path, deadline: float | None):
+        """Open a resolved path without following replacement links."""
+        if (
+            not path.is_absolute() or ".." in path.parts
+            or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
+            or _OS_OPEN not in os.supports_dir_fd
+        ):
+            raise OSError("No safe grep read available for this path")
+        _check_traversal_deadline(deadline)
+        dir_flags = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(path.anchor, dir_flags)
+        try:
+            for part in path.parts[1:-1]:
+                _check_traversal_deadline(deadline)
+                child = os.open(part, dir_flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            _check_traversal_deadline(deadline)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if self._is_excluded(fp, tool="grep") or not fp.is_file():
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    yield handle
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent)
+
+    def _read_grep_file(self, path: Path, deadline: float | None) -> str | None:
+        # The worker bounds the wait on an individual syscall. Chunking also
+        # stops reads in progress and enforces the size cap if the file grows.
+        with self._open_grep_file(path, deadline) as handle:
+            _check_traversal_deadline(deadline)
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > self.max_file_size_bytes:
+                return None
+            _check_traversal_deadline(deadline)
+            probe = handle.read(min(_TEXT_PROBE_BYTES, self.max_file_size_bytes + 1))
+            _check_traversal_deadline(deadline)
+            if _probe_text_file(probe, path.suffix.lower(), metadata.st_size):
+                return None
+            raw = bytearray(probe)
+            while len(raw) <= self.max_file_size_bytes:
+                _check_traversal_deadline(deadline)
+                chunk = handle.read1(min(_GREP_READ_CHUNK_BYTES, self.max_file_size_bytes + 1 - len(raw)))
+                _check_traversal_deadline(deadline)
+                if not chunk:
+                    return raw.decode("utf-8-sig", errors="replace")
+                raw.extend(chunk)
+        return None
+
+    def _read_ripgrep_context_lines(
+        self, path: Path, wanted: Iterator[int], deadline: float | None,
+    ) -> list[tuple[int, str | None]] | None:
+        """Read selected lines in bounded chunks for the grep formatter."""
+        with self._open_grep_file(path, deadline) as handle:
+            _check_traversal_deadline(deadline)
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                return None
+            _check_traversal_deadline(deadline)
+            probe = handle.read(min(_TEXT_PROBE_BYTES, metadata.st_size))
+            _check_traversal_deadline(deadline)
+            if _probe_text_file(probe, path.suffix.lower(), metadata.st_size):
+                return []
+            handle.seek(0)
+
+            lines: list[tuple[int, str | None]] = []
+            number = 1
+            # Don't chase a growing log. Stop at the last requested line or
+            # the size observed at open, whichever comes first.
+            remaining = metadata.st_size
+            for selected in wanted:
+                raw = bytearray()
+                contains_nul = False
+                while number <= selected and remaining > 0:
+                    _check_traversal_deadline(deadline)
+                    chunk = handle.readline(min(remaining, _GREP_READ_CHUNK_BYTES + 1))
+                    _check_traversal_deadline(deadline)
+                    if not chunk:
+                        # EOF before the observed size: the file was shortened.
+                        lines.append((selected, None))
+                        return lines
+                    remaining -= len(chunk)
+                    if number == selected:
+                        raw.extend(chunk)
+                        contains_nul |= b"\x00" in chunk
+                    if chunk.endswith(b"\n") or remaining == 0:
+                        if number == selected:
+                            encoding = "utf-8-sig" if number == 1 else "utf-8"
+                            text = None if contains_nul else raw.decode(
+                                encoding, errors="replace",
+                            ).removesuffix("\n").removesuffix("\r")
+                            lines.append((number, text))
+                        number += 1
+                if remaining == 0:
+                    break
+            return lines
+
+    def _scan_python_grep(
+        self, pattern: str, base_full: Path, include_glob: str | None,
+        max_count: int | None, deadline: float, matches: list[GrepMatch],
+        targets: dict[str, Path],
+        path_sources: dict[str, tuple[SourceLabel, ...]],
+    ) -> str | None:  # noqa: C901, PLR0912
+        from .read_policy import (
+            emit_hard_read_denial,
+            non_admin_read_filter_enabled,
+            protected_read_result_reason,
+        )
+
+        truncated = None
+
+        def mark_unreadable() -> None:
+            nonlocal truncated
+            truncated = truncated or _GREP_UNREADABLE
+            _check_traversal_deadline(deadline)
+
+        try:
+            mode = base_full.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            _check_traversal_deadline(deadline)
+            return None
+        except OSError:
+            mark_unreadable()
+            return truncated
+        if stat.S_ISDIR(mode):
+            candidates = self._walk_files(
+                base_full, tool="grep", deadline=deadline, on_unreadable=mark_unreadable,
+            )
+        elif stat.S_ISREG(mode):
+            candidates = iter((base_full,))
+        else:
+            return None
+        filtering = non_admin_read_filter_enabled()
+        scanned = 0
+        for fp in candidates:
+            _check_traversal_deadline(deadline)
+            try:
+                if self._is_excluded(fp, tool="grep"):
                     continue
-            except (PermissionError, OSError, RuntimeError):
+                _check_traversal_deadline(deadline)
+                try:
+                    target = self._resolve_discovered_path(fp)
+                except RuntimeError:
+                    # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        continue
+                    raise
+                _check_traversal_deadline(deadline)
+                self._check_lexical_read_boundary(fp, target)
+                if target != fp and self._is_excluded(target, tool="grep"):
+                    continue
+                _check_traversal_deadline(deadline)
+                if not stat.S_ISREG(target.stat().st_mode):
+                    continue
+            except _ReadBoundaryViolation as exc:
+                if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                    emit_hard_read_denial("grep", str(fp), exc.reason)
+                continue
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                # Disappeared entries and policy refusals are not read errors.
+                continue
+            except (OSError, RuntimeError):
+                mark_unreadable()
                 continue
             if include_glob and not fp.match(include_glob):
                 continue
             scanned += 1
             if scanned > self._max_scan_files:
-                truncated = f"scanned more than {self._max_scan_files} files"
-                break
+                return truncated or f"scanned more than {self._max_scan_files} files"
+            _check_traversal_deadline(deadline)
             try:
-                if fp.stat().st_size > self.max_file_size_bytes:
-                    continue
+                content = self._read_grep_file(target, deadline)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except (OSError, RuntimeError):
+                mark_unreadable()
                 continue
-            try:
-                with fp.open("rb") as handle:
-                    error, raw = _read_probed_text(handle, fp.suffix.lower())
-                    if error:
-                        continue
-                    content = raw.decode("utf-8-sig", errors="replace")
-            except (UnicodeDecodeError, PermissionError, OSError, RuntimeError):
+            if content is None:
                 continue
-            from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
-
-            reason = (
-                protected_read_result_reason(fp, text=content)
-                if non_admin_read_filter_enabled()
-                else None
-            )
+            _check_traversal_deadline(deadline)
+            reason = protected_read_result_reason(target, text=content) if filtering else None
+            _check_traversal_deadline(deadline)
             if reason is not None:
-                from .read_policy import emit_hard_read_denial
-
-                emit_hard_read_denial("grep", str(fp), reason)
+                emit_hard_read_denial("grep", str(target), reason)
                 continue
+            out_path = None
             for line_num, line in enumerate(content.splitlines(), 1):
-                if regex.search(line):
-                    if self.virtual_mode:
-                        try:
-                            virt_path = self._to_virtual_path(fp)
-                        except ValueError:
-                            log.debug("Skipping grep result outside root: %s", fp)
-                            continue
-                        except (OSError, RuntimeError):
-                            log.warning("Could not resolve grep result path: %s", fp, exc_info=True)
-                            continue
-                    else:
-                        virt_path = str(fp)
-                    if max_count is not None and matches >= max_count:
-                        return results, f"matched more than {max_count} lines"
-                    results.setdefault(virt_path, []).append((line_num, line))
-                    matches += 1
-                    if matches >= self._max_grep_matches:
-                        return results, f"matched more than {self._max_grep_matches} lines"
-        return results, truncated
+                _check_traversal_deadline(deadline)
+                if pattern not in line:
+                    continue
+                if max_count is not None and len(matches) >= max_count:
+                    return truncated or f"matched more than {max_count} lines"
+                if out_path is None:
+                    out_path = self._display_discovered_path(fp)
+                    sources = self._read_path_sources([target], deadline=deadline)
+                    if sources is None:
+                        truncated = truncated or _GREP_UNVERIFIED_SOURCE
+                        break
+                    path_sources[out_path] = sources
+                    targets[out_path] = target
+                _check_traversal_deadline(deadline)
+                matches.append({"path": out_path, "line": line_num, "text": line})
+                if len(matches) >= self._max_grep_matches:
+                    return truncated or f"matched more than {self._max_grep_matches} lines"
+        _check_traversal_deadline(deadline)
+        return truncated
 
+    def _grep_search_path(self, path: str | None) -> Path | GrepResult:
+        try:
+            base_full = self._resolve_read_path(path or ".")
+            try:
+                mode = base_full.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                return GrepResult(matches=[])
+        except ValueError:
+            _publish_content_free_error(_GREP_REFUSED_PATH)
+            return GrepResult(error=_GREP_REFUSED_PATH, matches=[])
+        except (OSError, RuntimeError) as exc:
+            return GrepResult(error=f"Error searching path '{path or '.'}': {exc}", matches=[])
+        return base_full if stat.S_ISREG(mode) or stat.S_ISDIR(mode) else GrepResult(matches=[])
+
+    def _grep_search(
+        self, pattern: str, path: str | None, include_glob: str | None, max_count: int | None,
+        *, before_context: int, after_context: int,
+    ) -> GrepResult:
+        from .access_control import publish_protected_result
+        from .read_policy import non_admin_read_filter_enabled
+
+        state = _grep_state.get() or _GrepState()
+        deadline = state.python_deadline
+        if deadline is None:
+            deadline = time.monotonic() + self._grep_timeout_seconds
+            if non_admin_read_filter_enabled():
+                state.python_deadline = deadline
+        matches: list[GrepMatch] = []
+        targets: dict[str, Path] = {}
+        path_sources: dict[str, tuple[SourceLabel, ...]] = {}
+        refused_context: set[str] = set()
+
+        def search() -> tuple[GrepResult, str | None]:
+            base = self._grep_search_path(path)
+            _check_traversal_deadline(deadline)
+            if isinstance(base, GrepResult):
+                return base, None
+            rg_results = None
+            if state.python_deadline is None:
+                rg_results = self._ripgrep_search(pattern, base, include_glob, max_count)
+            if rg_results is None:
+                _check_traversal_deadline(deadline)
+                # rg is unavailable. Use the same deadline if another root
+                # needs the fallback during this grep call.
+                state.python_deadline = deadline
+                truncated = self._scan_python_grep(
+                    pattern, base, include_glob, max_count, deadline, matches, targets, path_sources,
+                )
+            else:
+                results, truncated = rg_results
+                for (path_found, target), items in results.items():
+                    sources = self._read_path_sources([target], deadline=deadline)
+                    if sources is None:
+                        truncated = _GREP_UNVERIFIED_SOURCE
+                        continue
+                    out_path = self._display_discovered_path(path_found)
+                    targets[out_path] = target
+                    path_sources[out_path] = sources
+                    _check_traversal_deadline(deadline)
+                    matches.extend({"path": out_path, "line": number, "text": text} for number, text in items)
+
+            found = matches
+            if matches and (before_context or after_context):
+                # Distinguish a valid empty context capture from an invalid one.
+                publish_protected_result(())
+                found, context_truncated = self._add_grep_context(
+                    matches, targets, refused_context, before_context=before_context, after_context=after_context,
+                    max_count=max_count, deadline=deadline, ripgrep=rg_results is not None,
+                )
+                unreadable_python_scan = rg_results is None and truncated == _GREP_UNREADABLE
+                if truncated is None or (
+                    not unreadable_python_scan
+                    and (
+                        context_truncated == _GREP_UNVERIFIED_SOURCE
+                        or (context_truncated == _GREP_MISSING_CONTEXT and truncated != _GREP_UNVERIFIED_SOURCE)
+                    )
+                ):
+                    truncated = context_truncated
+            if truncated:
+                _log_truncation("Grep", truncated)
+            return GrepResult(matches=found, truncated=truncated is not None), truncated
+
+        def verified_matches() -> list[GrepMatch]:
+            refused = refused_context.copy()
+            return [match for match in matches.copy() if match["path"] not in refused]
+
+        try:
+            (result, truncated), context_provenance, _ = _run_before_traversal_deadline(self.cwd, deadline, search)
+        except _TraversalDeadlineExceeded as exc:
+            if isinstance(exc, _TraversalWorkersBusy):
+                log.warning("Grep truncated: file workers are busy")
+                stop_notice = _GREP_BUSY_NOTICE
+            else:
+                _log_truncation("Grep", f"ran longer than {self._grep_timeout_seconds:g}s")
+                stop_notice = _GREP_TIMEOUT_NOTICE
+            # A stop takes precedence over read/context failures. Keep its advice
+            # if another root is skipped because the same Python deadline expired.
+            if state.incomplete_notice not in (_GREP_BUSY_NOTICE, _GREP_TIMEOUT_NOTICE):
+                state.incomplete_notice = stop_notice
+            # Take only the prefix whose file checks and sources finished.
+            result = GrepResult(matches=verified_matches(), truncated=True)
+            context_provenance = None
+        else:
+            if truncated == _GREP_UNVERIFIED_SOURCE:
+                state.incomplete_notice = state.incomplete_notice or _GREP_UNVERIFIED_NOTICE
+            elif truncated == _GREP_UNREADABLE:
+                state.incomplete_notice = state.incomplete_notice or _GREP_UNREADABLE_NOTICE
+            elif truncated == _GREP_MISSING_CONTEXT:
+                state.incomplete_notice = state.incomplete_notice or _GREP_MISSING_CONTEXT_NOTICE
+            if context_provenance is None and matches and (before_context or after_context):
+                _log_truncation("Grep", "could not verify a context source")
+                state.incomplete_notice = state.incomplete_notice or _GREP_UNVERIFIED_NOTICE
+                result = GrepResult(matches=verified_matches(), truncated=True)
+        if result.error is None:
+            paths = dict.fromkeys(match["path"] for match in result.matches or ())
+            sources = tuple(source for path in paths for source in path_sources[path])
+            publish_protected_result(sources + (context_provenance.sources if context_provenance else ()))
+        elif context_provenance is not None and context_provenance.content_free_error == result.error:
+            _publish_content_free_error(result.error)
+        return result
+
+    @reserved_log_read_scope()
     def grep(
         self,
         pattern: str,
@@ -1346,66 +1977,126 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 ),
                 matches=[],
             )
-        try:
-            base_full = self._resolve_read_path(path or ".")
-        except ValueError:
-            return GrepResult(matches=[])
-        except (OSError, RuntimeError) as e:
-            search_path = path or "."
-            return GrepResult(error=f"Error searching path '{search_path}': {e}", matches=[])
-
-        try:
-            if not base_full.exists():
-                return GrepResult(matches=[])
-        except OSError as e:
-            search_path = path or "."
-            return GrepResult(error=f"Error searching path '{search_path}': {e}", matches=[])
-
-        rg_results = self._ripgrep_search(pattern, base_full, glob, max_count)
-        if rg_results is None:
-            results, truncated = self._python_search(re.escape(pattern), base_full, glob, max_count)
-        else:
-            results, truncated = rg_results
-
-        matches = []
-        for fpath, items in results.items():
-            for line_num, line_text in items:
-                matches.append({"path": fpath, "line": int(line_num), "text": line_text})
-        if before_context or after_context:
-            matches, context_truncated = self._add_grep_context(
-                matches,
-                before_context=before_context,
-                after_context=after_context,
-                max_count=max_count,
-            )
-            truncated = truncated or context_truncated
-        if truncated:
-            _log_truncation("Grep", truncated)
-        return GrepResult(matches=matches, truncated=truncated is not None)
+        return self._grep_search(
+            pattern, path, glob, max_count, before_context=before_context, after_context=after_context,
+        )
 
     def _add_grep_context(
         self,
-        matches: list[dict[str, Any]],
+        matches: list[GrepMatch],
+        targets: dict[str, Path],
+        refused_context: set[str],
         *,
         before_context: int,
         after_context: int,
         max_count: int | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None]:
+        deadline: float | None = None,
+        ripgrep: bool = False,
+    ) -> tuple[list[GrepMatch], str | None]:
+        from .read_policy import emit_hard_read_denial
+
         max_lines = self._max_grep_matches
         if max_count is not None:
             max_lines = min(max_lines, max_count)
+
+        def read_context(
+            file_path: str, windows: list[tuple[int, int]], limit: int,
+        ) -> list[tuple[int, str | None]] | None:
+            target = targets[file_path]
+            lexical = self.cwd / file_path.lstrip("/") if self.virtual_mode else Path(file_path)
+            _check_traversal_deadline(deadline)
+            try:
+                self._check_lexical_read_boundary(lexical, target)
+            except _ReadBoundaryViolation as exc:
+                refused_context.add(file_path)
+                emit_hard_read_denial("grep", str(lexical), exc.reason)
+                return None
+            result = self._read_discovered_grep_context(target, windows, limit, deadline, ripgrep)
+            if result is None:
+                refused_context.add(file_path)
+            _check_traversal_deadline(deadline)
+            return result
+
         return _contextualize_grep_matches(
             matches,
-            reader=self.read,
+            reader=read_context,
             before_context=before_context,
             after_context=after_context,
             max_lines=max_lines,
         )
 
+    def _read_discovered_grep_context(
+        self, path: Path, windows: list[tuple[int, int]], limit: int,
+        deadline: float | None, ripgrep: bool,
+    ) -> list[tuple[int, str | None]] | None:
+        from .access_control import publish_protected_result
+        from .memory_proposals import is_protected_model_path
+        from .read_policy import (
+            emit_hard_read_denial,
+            non_admin_read_filter_enabled,
+            protected_read_result_reason,
+        )
+
+        wanted = itertools.islice(
+            itertools.chain.from_iterable(range(start, end + 1) for start, end in windows), limit,
+        )
+        filtering = non_admin_read_filter_enabled()
+        _check_traversal_deadline(deadline)
+        try:
+            if path.resolve(strict=True) != path or not path.is_file():
+                return None
+            _check_traversal_deadline(deadline)
+            if is_protected_model_path(path):
+                return None
+            _check_traversal_deadline(deadline)
+        except (OSError, RuntimeError):
+            return None
+        lines: list[tuple[int, str | None]] | None
+        if ripgrep and not filtering:
+            try:
+                lines = self._read_ripgrep_context_lines(path, wanted, deadline)
+            except (OSError, RuntimeError):
+                lines = []
+        else:
+            try:
+                content = self._read_grep_file(path, deadline)
+            except (OSError, RuntimeError):
+                content = None
+            _check_traversal_deadline(deadline)
+            if content is not None and filtering:
+                try:
+                    reason = protected_read_result_reason(path, text=content)
+                except (OSError, RuntimeError):
+                    return None
+                _check_traversal_deadline(deadline)
+                if reason is not None:
+                    emit_hard_read_denial("grep", str(path), reason)
+                    return None
+            text_lines = content.splitlines() if content is not None else []
+            lines = [(number, text_lines[number - 1]) for number in wanted if number <= len(text_lines)]
+        _check_traversal_deadline(deadline)
+        if lines is None:
+            return None
+        sources = self._read_path_sources([path], deadline=deadline)
+        if sources is None:
+            return None
+        if lines:
+            publish_protected_result(sources)
+        return lines
+
+    @reserved_log_read_scope()
     def glob(
         self, pattern: str, path: str | None = None,
     ) -> GlobResult:  # noqa: C901, PLR0912
         """Find files matching a glob pattern without walking excluded trees forever."""
+        from .read_policy import (
+            emit_hard_read_denial,
+            is_mimir_home_root,
+            non_admin_read_filter_enabled,
+            protected_read_result_reason,
+            record_read_policy_refusal,
+        )
+
         if not isinstance(pattern, str):
             return GlobResult(
                 error=(
@@ -1450,17 +2141,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     prefix.append(part)
                 if prefix:
                     search_path = self._resolve_read_path("/" + "/".join(prefix))
-            from .read_policy import (
-                is_mimir_home_root,
-                non_admin_read_filter_enabled,
-                protected_read_result_reason,
-            )
-
             if non_admin_read_filter_enabled() and not is_mimir_home_root(search_path):
-                reason = protected_read_result_reason(search_path)
+                reason = protected_read_result_reason(search_path, allow_log_file=False)
                 if reason is not None:
-                    from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
                     emit_hard_read_denial("glob", str(search_path), reason)
                     message = _read_denied_message(reason, search_path)
                     record_read_policy_refusal(message)
@@ -1506,43 +2189,35 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     break
                 if self._is_excluded(candidate, tool="glob") or not candidate.match(pattern):
                     continue
-                matched_path = candidate
-                from .read_policy import non_admin_read_filter_enabled, protected_read_result_reason
+                try:
+                    target = self._resolve_discovered_path(candidate)
+                    self._check_lexical_read_boundary(candidate, target)
+                except _ReadBoundaryViolation as exc:
+                    if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                        emit_hard_read_denial("glob", str(candidate), exc.reason)
+                        record_withheld(exc.reason)
+                    continue
+                except (OSError, RuntimeError):
+                    continue
 
                 reason = (
-                    protected_read_result_reason(matched_path)
+                    protected_read_result_reason(candidate, allow_log_file=False)
                     if non_admin_read_filter_enabled()
                     else None
                 )
                 if reason is not None:
-                    from .read_policy import emit_hard_read_denial
-
-                    emit_hard_read_denial("glob", str(matched_path), reason)
+                    emit_hard_read_denial("glob", str(candidate), reason)
                     record_withheld(reason)
                     continue
                 try:
-                    is_file = matched_path.is_file()
+                    is_file = target.is_file()
                 except (PermissionError, OSError, RuntimeError):
                     continue
                 if not is_file:
                     continue
-                if self.virtual_mode:
-                    try:
-                        matched_path.resolve().relative_to(self.cwd)
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    try:
-                        out_path = self._to_virtual_path(matched_path)
-                    except ValueError:
-                        log.debug("Skipping glob result outside root: %s", matched_path)
-                        continue
-                    except (OSError, RuntimeError):
-                        log.warning("Could not resolve glob result path: %s", matched_path, exc_info=True)
-                        continue
-                else:
-                    out_path = str(matched_path)
+                out_path = self._display_discovered_path(candidate)
                 try:
-                    st = matched_path.stat()
+                    st = target.stat()
                     results.append({
                         "path": out_path,
                         "is_dir": False,
@@ -1589,85 +2264,299 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             return GlobResult(error=error, matches=[], truncated=True)
         return GlobResult(matches=results, truncated=truncated is not None)
 
+    @reserved_log_read_scope()
     def ls(self, path: str) -> LsResult:
         """List direct children, omitting excluded traversal roots by default."""
+        from .access_control import publish_protected_result
+        from .read_policy import record_read_policy_refusal
+
+        deadline = None if _listing_skill_catalog.get() else time.monotonic() + self._ls_timeout_seconds
+        progress = _LsProgress()
+        try:
+            result, provenance, refusal = _run_before_traversal_deadline(
+                self.cwd, deadline, lambda: self._ls(path, deadline, progress),
+            )
+        except _TraversalDeadlineExceeded as exc:
+            if isinstance(exc, _TraversalWorkersBusy):
+                notice = "ls could not start because file workers are busy; listing is incomplete. Retry later."
+            else:
+                notice = (
+                    f"ls timed out after {self._ls_timeout_seconds:g}s; listing is incomplete. "
+                    "Try reading a known file directly, or retry when the filesystem responds."
+                )
+            result = _IncompleteLsResult(incomplete_notice=notice)
+            provenance = None
+            refusal = None
+
+        verified = progress.verified.copy()
+        if result.error is not None and not verified:
+            if provenance is not None and provenance.content_free_error == result.error:
+                _publish_content_free_error(result.error)
+            if refusal is not None and str(refusal) == result.error:
+                record_read_policy_refusal(result.error)
+            return result
+
+        # An empty partial listing discloses nothing about the directory.
+        sources = dict.fromkeys(
+            () if isinstance(result, _IncompleteLsResult) and not verified else progress.directory_sources,
+        )
+        for _, entry_sources in verified:
+            sources.update(dict.fromkeys(entry_sources))
+        publish_protected_result(tuple(sources))
+        if result.error is None:
+            _publish_withheld_notice(progress.withheld)
+        entries = sorted((entry for entry, _ in verified), key=lambda entry: entry["path"])
+        return _note_ls_incomplete(replace(result, entries=entries))
+
+    @staticmethod
+    def _unresolved_ls(path: str, deadline: float | None) -> LsResult:
+        from .read_policy import emit_hard_read_denial, record_read_policy_refusal
+
+        _check_traversal_deadline(deadline)
+        emit_hard_read_denial("ls", path, "unresolved_read_target")
+        message = "Read denied: unresolved path"
+        record_read_policy_refusal(message)
+        _publish_content_free_error(message)
+        return LsResult(error=message)
+
+    def _ls(self, path: str, deadline: float | None, progress: _LsProgress) -> LsResult:
+        from .memory_proposals import is_protected_model_path
         from .read_policy import (
+            emit_hard_read_denial,
             is_mimir_home_root,
             non_admin_read_filter_enabled,
             protected_read_result_reason,
+            record_read_policy_refusal,
         )
 
-        requested = self._resolve_read_path(path)
-        from .memory_proposals import is_protected_model_path
-
         filtering = non_admin_read_filter_enabled()
+        try:
+            requested = self._resolve_read_path(path)
+        except (OSError, RuntimeError):
+            return self._unresolved_ls(path, deadline)
+        except ValueError as exc:
+            if filtering and "outside root directory" in str(exc):
+                return self._unresolved_ls(path, deadline)
+            raise
+        _check_traversal_deadline(deadline)
+        try:
+            is_directory = stat.S_ISDIR(requested.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            is_directory = False
+        except (OSError, RuntimeError):
+            return self._unresolved_ls(path, deadline)
+        _check_traversal_deadline(deadline)
         if filtering:
             try:
-                requested = self._resolve_read_path(path)
                 reason = (
                     None
                     if is_mimir_home_root(requested)
-                    else protected_read_result_reason(requested)
+                    else protected_read_result_reason(requested, allow_log_file=False)
                 )
             except (OSError, RuntimeError, ValueError):
-                from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
-                emit_hard_read_denial("ls", path, "unresolved_read_target")
-                message = "Read denied: unresolved path"
-                record_read_policy_refusal(message)
-                _publish_content_free_error(message)
-                return LsResult(error=message)
+                return self._unresolved_ls(path, deadline)
+            _check_traversal_deadline(deadline)
             if reason is not None:
-                from .read_policy import emit_hard_read_denial, record_read_policy_refusal
-
                 emit_hard_read_denial(
                     "ls", path, reason, remapped_candidate=str(requested),
                 )
                 message = _read_denied_message(reason, requested)
                 record_read_policy_refusal(message)
                 _publish_content_free_error(message)
-                return LsResult(error=message)
+                return _LsPolicyRefusal(error=message)
 
-        if not requested.is_dir():
+        if not is_directory:
             error = f"Directory '{path}' not found or not a directory"
             _publish_content_free_error(error)
             return LsResult(error=error)
-        result = super().ls(path)
-        entries = result.entries or []
-        filtered = [
-            entry for entry in entries
-            if Path(str(entry.get("path", "")).rstrip("/")).name not in self._traversal_excludes
-            and not is_protected_model_path(
-                self._resolve_path(str(entry.get("path", "")).rstrip("/")),
-            )
-        ]
-        withheld: dict[str, int] = {}
-        if filtering:
-            safe = []
-            for entry in filtered:
-                try:
-                    resolved = self._resolve_read_path(str(entry.get("path", "")).rstrip("/"))
-                except (OSError, RuntimeError, ValueError):
-                    from .read_policy import emit_hard_read_denial
-
-                    emit_hard_read_denial(
-                        "ls", str(entry.get("path", "")), "unresolved_read_target",
+        try:
+            listed_directory = self._resolve_discovered_path(requested)
+        except (OSError, RuntimeError, ValueError):
+            return self._unresolved_ls(path, deadline)
+        if self.virtual_mode and listed_directory != requested:
+            return self._unresolved_ls(path, deadline)
+        directory_sources = self._read_path_sources(
+            [listed_directory], listed_directory=path, deadline=deadline,
+        )
+        _check_traversal_deadline(deadline)
+        if directory_sources is None:
+            return self._unresolved_ls(path, deadline)
+        progress.directory_sources = directory_sources
+        incomplete = False
+        try:
+            with os.scandir(requested) as children:
+                for child in _iter_before_traversal_deadline(children, deadline):
+                    if child.name in self._traversal_excludes:
+                        continue
+                    child_path = Path(child.path)
+                    try:
+                        if is_protected_model_path(child_path):
+                            continue
+                        _check_traversal_deadline(deadline)
+                        resolved = self._resolve_discovered_path(child_path)
+                        _check_traversal_deadline(deadline)
+                        if resolved != child_path and is_protected_model_path(resolved):
+                            continue
+                        _check_traversal_deadline(deadline)
+                        self._check_lexical_read_boundary(child_path, resolved)
+                        _check_traversal_deadline(deadline)
+                        if filtering:
+                            reason = protected_read_result_reason(resolved, allow_log_file=False)
+                            _check_traversal_deadline(deadline)
+                            if reason is not None:
+                                emit_hard_read_denial("ls", str(resolved), reason)
+                                progress.withheld[reason] = progress.withheld.get(reason, 0) + 1
+                                continue
+                        # Only inspect metadata once the target has passed the policy.
+                        entry = self._ls_entry_info(child_path, resolved)
+                        _check_traversal_deadline(deadline)
+                        if entry is None:
+                            continue
+                        if child_path.resolve(strict=True) != resolved:
+                            raise ValueError("Listing entry changed during verification")
+                    except _ReadBoundaryViolation as exc:
+                        _check_traversal_deadline(deadline)
+                        if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                            emit_hard_read_denial("ls", str(child_path), exc.reason)
+                        incomplete = True
+                        continue
+                    except (OSError, RuntimeError, ValueError):
+                        _check_traversal_deadline(deadline)
+                        incomplete = True
+                        continue
+                    # Ordinary names belong to the listed directory. A symlink
+                    # that resolves elsewhere needs its own source as well.
+                    entry_sources = (
+                        () if resolved.parent == listed_directory
+                        else self._read_path_sources([resolved], deadline=deadline)
                     )
-                    withheld["unresolved_read_target"] = (
-                        withheld.get("unresolved_read_target", 0) + 1
-                    )
-                    continue
-                reason = protected_read_result_reason(resolved)
-                if reason is None:
-                    safe.append(entry)
-                else:
-                    from .read_policy import emit_hard_read_denial
+                    _check_traversal_deadline(deadline)
+                    if entry_sources is None:
+                        incomplete = True
+                        continue
+                    progress.verified.append((entry, entry_sources))
+        except (OSError, RuntimeError) as exc:
+            _check_traversal_deadline(deadline)
+            return LsResult(error=f"Listing of '{path}' aborted: {exc}")
+        _check_traversal_deadline(deadline)
+        return _IncompleteLsResult(incomplete_notice=_LS_UNVERIFIED_NOTICE) if incomplete else LsResult()
 
-                    emit_hard_read_denial("ls", str(resolved), reason)
-                    withheld[reason] = withheld.get(reason, 0) + 1
-            filtered = safe
-        _publish_withheld_notice(withheld)
-        return LsResult(error=result.error, entries=filtered)
+    def _ls_entry_info(self, path: Path, resolved: Path) -> FileInfo | None:
+        metadata = resolved.stat()
+        is_dir = stat.S_ISDIR(metadata.st_mode)
+        if not is_dir and not stat.S_ISREG(metadata.st_mode):
+            return None
+        out_path = self._display_discovered_path(path)
+        info = FileInfo(path=out_path + "/" if is_dir else out_path, is_dir=is_dir)
+        info["size"] = 0 if is_dir else metadata.st_size
+        info["modified_at"] = datetime.fromtimestamp(metadata.st_mtime).isoformat()
+        return info
+
+    def _read_path_sources(
+        self, file_paths: Sequence[str | Path], *, listed_directory: str | None = None,
+        deadline: float | None = None,
+    ) -> tuple[SourceLabel, ...] | None:
+        """Prepare provenance without modifying the current tool's capture.
+
+        Strings are backend keys; Path values are targets already resolved and
+        checked by the caller.
+        """
+        from ._context import get_current_turn
+        from .access_control import protected_result_source
+        from .read_policy import framework_large_tool_results_root
+        from ._deepagents_summarization import read_offload_labels
+
+        if deadline is not None:
+            _check_traversal_deadline(deadline)
+        if not file_paths:
+            return ()
+        turn = get_current_turn()
+        auth_context = getattr(turn, "auth_context", None)
+        resolved_paths = []
+        artifact_root = framework_large_tool_results_root()
+        evicted_ids = getattr(turn, "evicted_tool_result_ids", ()) if turn is not None else ()
+        for file_path in dict.fromkeys(file_paths):
+            if deadline is not None:
+                _check_traversal_deadline(deadline)
+            try:
+                requested = self._resolve_path(file_path) if isinstance(file_path, str) else file_path
+                if deadline is not None:
+                    _check_traversal_deadline(deadline)
+                resolved = requested.resolve(strict=True)
+                if isinstance(file_path, Path) and resolved != file_path:
+                    return None
+                # A listing of this turn's own offload directory discloses only
+                # its own result names if *all* on-disk entries are known spills.
+                # Check the directory itself, not just the returned (filtered)
+                # entries, and never exempt a symlinked listing.
+                if (
+                    listed_directory is not None and artifact_root is not None
+                    and evicted_ids and turn is not None
+                    and resolved.parent == artifact_root and resolved.name == turn.turn_id
+                ):
+                    raw_path = Path(listed_directory)
+                    lexical_path = (
+                        raw_path if raw_path.is_relative_to(self.cwd)
+                        else self.cwd / listed_directory.lstrip("/")
+                    )
+                    if deadline is not None:
+                        _check_traversal_deadline(deadline)
+                    if (
+                        not lexical_path.is_symlink()
+                        and self._only_evicted_results(resolved, evicted_ids, deadline)
+                    ):
+                        continue
+            except (OSError, RuntimeError, ValueError):
+                return None
+            # Reading back this turn's own offload is not a new IFC input.
+            if (
+                turn is not None and artifact_root is not None
+                and resolved.parent == artifact_root / str(getattr(turn, "turn_id", ""))
+                and resolved.name in evicted_ids
+            ):
+                continue
+            resolved_paths.append(str(resolved))
+        sources = []
+        for resolved in resolved_paths:
+            if deadline is not None:
+                _check_traversal_deadline(deadline)
+            sources.append(protected_result_source(
+                auth_context,
+                principal="filesystem",
+                domain="filesystem",
+                resource_id=resolved,
+                bridge_instance="filesystem",
+            ))
+            # Exact, content-bound offload inputs accompany the filesystem
+            # label. A missing record leaves the ordinary untrusted path label.
+            if deadline is not None:
+                _check_traversal_deadline(deadline)
+            sources.extend(read_offload_labels(resolved) or ())
+        if deadline is not None:
+            _check_traversal_deadline(deadline)
+        return tuple(sources)
+
+    @staticmethod
+    def _only_evicted_results(
+        directory: Path, evicted_ids: Iterable[str], deadline: float | None,
+    ) -> bool:
+        children = directory.iterdir()
+        if deadline is not None:
+            children = _iter_before_traversal_deadline(children, deadline)
+        return all(
+            entry.name in evicted_ids and entry.is_file() and not entry.is_symlink()
+            for entry in children
+        )
+
+    def _publish_read_paths(self, file_paths: list[str]) -> None:
+        from .access_control import invalidate_protected_result_capture, publish_protected_result
+
+        deadline = _traversal_deadline.get()
+        sources = self._read_path_sources(file_paths, deadline=deadline)
+        if sources is None:
+            invalidate_protected_result_capture()
+        else:
+            publish_protected_result(sources)
 
 
 class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
@@ -1696,14 +2585,17 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         # prefix-stripped keys, so the guard never misfires on them.
         self._guard_outside_root = guard_outside_root
 
-    def _resolve_path(self, key: str) -> Path:
+    def _virtual_key(self, key: str) -> str:
         if self.virtual_mode and key.startswith("/"):
             root_str = str(self.cwd).rstrip("/")
             if key == root_str:
-                key = "/"
-            elif key.startswith(root_str + "/"):
-                key = "/" + key[len(root_str) + 1:]
-        return super()._resolve_path(key)
+                return "/"
+            if key.startswith(root_str + "/"):
+                return "/" + key[len(root_str) + 1:]
+        return key
+
+    def _resolve_path(self, key: str) -> Path:
+        return super()._resolve_path(self._virtual_key(key))
 
     # --- out-of-root guard (chainlink #650) ---------------------------------
     # When ``guard_outside_root`` is set (the home/default backend), an absolute
@@ -1739,6 +2631,17 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         if "outside root directory" in str(exc):
             return self._outside_root_msg(key)
         return str(exc)
+
+    def _read_path_value_error(self, key: str, exc: ValueError, *, tool: str) -> str:
+        if self.virtual_mode and "outside root directory" in str(exc):
+            try:
+                (self.cwd / self._virtual_key(key).lstrip("/")).stat()
+            except OSError:
+                # An unverified target cannot be described as existing on disk.
+                error = self._outside_root_msg(key, tool=tool)
+                _publish_content_free_error(error)
+                return error
+        return self._path_value_error_msg(key, exc)
 
     def _is_outside_root(self, key: str) -> bool:
         return self._guard_outside_root and _real_path_outside_root(key, self.cwd) is not None
@@ -1785,8 +2688,7 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         try:
             result = super().read(file_path, offset, limit)
         except ValueError as e:
-            error = self._path_value_error_msg(file_path, e)
-            return ReadResult(error=error)
+            return ReadResult(error=self._read_path_value_error(file_path, e, tool="read_file"))
         if result.error is None:
             self._publish_read_provenance(file_path)
         return result
@@ -1804,113 +2706,25 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         """Publish the path only after backend resolution and a successful read."""
         self._publish_read_paths([file_path])
 
-    def _publish_read_paths(
-        self, file_paths: list[str], *, listed_directory: str | None = None,
-    ) -> None:
-        """Publish every exact resource in a successful backend collection result."""
-        from ._context import get_current_turn
-        from .access_control import (
-            invalidate_protected_result_capture,
-            protected_result_source,
-            publish_protected_result,
-        )
-        from .read_policy import framework_large_tool_results_root
-        from ._deepagents_summarization import read_offload_labels
-
-        turn = get_current_turn()
-        auth_context = getattr(turn, "auth_context", None)
-        resolved_paths = []
-        artifact_root = framework_large_tool_results_root()
-        evicted_ids = getattr(turn, "evicted_tool_result_ids", ()) if turn is not None else ()
-        for file_path in dict.fromkeys(file_paths):
-            try:
-                requested = self._resolve_path(file_path)
-                resolved = requested.resolve(strict=True)
-                raw_path = Path(file_path)
-                lexical_path = (
-                    raw_path if raw_path.is_relative_to(self.cwd)
-                    else self.cwd / file_path.lstrip("/")
-                )
-                # A listing of this turn's own offload directory discloses only
-                # its own result names if *all* on-disk entries are known spills.
-                # Check the directory itself, not just the returned (filtered)
-                # entries, and never exempt a symlinked listing.
-                if (
-                    file_path == listed_directory and artifact_root is not None
-                    and evicted_ids and turn is not None
-                    and resolved.parent == artifact_root
-                    and resolved.name == turn.turn_id
-                    and not lexical_path.is_symlink()
-                    and all(
-                        entry.name in evicted_ids and entry.is_file()
-                        and not entry.is_symlink()
-                        for entry in resolved.iterdir()
-                    )
-                ):
-                    continue
-            except (OSError, RuntimeError, ValueError):
-                invalidate_protected_result_capture()
-                return
-            # Reading back this turn's own offload is not a new IFC input.
-            if (
-                turn is not None and artifact_root is not None
-                and resolved.parent == artifact_root / str(getattr(turn, "turn_id", ""))
-                and resolved.name in evicted_ids
-            ):
-                continue
-            resolved_paths.append(str(resolved))
-        sources = []
-        for resolved in resolved_paths:
-            sources.append(protected_result_source(
-                auth_context,
-                principal="filesystem",
-                domain="filesystem",
-                resource_id=resolved,
-                bridge_instance="filesystem",
-            ))
-            # Exact, content-bound offload inputs accompany the filesystem
-            # label. A missing record leaves the ordinary untrusted path label.
-            sources.extend(read_offload_labels(resolved) or ())
-        publish_protected_result(tuple(sources))
-
-    def ls(self, path: str) -> LsResult:
-        if self._is_outside_root(path):
+    def _ls(self, path: str, deadline: float | None, progress: _LsProgress) -> LsResult:
+        try:
+            outside_root = self._is_outside_root(path)
+        except (OSError, RuntimeError):
+            return self._unresolved_ls(path, deadline)
+        _check_traversal_deadline(deadline)
+        if outside_root:
             error = self._outside_root_msg(path, tool="ls")
             _publish_content_free_error(error)
-            return LsResult(error=error)
+            return _LsPolicyRefusal(error=error)
         try:
-            result = super().ls(path)
+            return super()._ls(path, deadline, progress)
         except ValueError as e:
-            error = self._path_value_error_msg(path, e)
-            return LsResult(error=error)
-        if result.error is None:
-            # Ordinary names belong to the listed directory. Resolved symlink
-            # targets can disclose names from elsewhere and need their own source.
-            read_paths = [path]
-            try:
-                listed_directory = self._resolve_path(path).resolve(strict=True)
-                for entry in result.entries or ():
-                    entry_path = entry.get("path")
-                    if not entry_path:
-                        continue
-                    resolved_entry = self._resolve_path(str(entry_path)).resolve(strict=True)
-                    if resolved_entry.parent != listed_directory:
-                        read_paths.append(str(entry_path))
-            except (OSError, RuntimeError, ValueError):
-                from .access_control import invalidate_protected_result_capture
-
-                invalidate_protected_result_capture()
-            else:
-                self._publish_read_paths(read_paths, listed_directory=path)
-        return result
+            _check_traversal_deadline(deadline)
+            return LsResult(error=self._read_path_value_error(path, e, tool="ls"))
 
     async def als(self, path: str) -> LsResult:
         from .access_control import run_pr_trust_check
 
-        if self._is_outside_root(path):
-            error = self._outside_root_msg(path, tool="ls")
-            _publish_content_free_error(error)
-            return LsResult(error=error)
         return await run_pr_trust_check(self.ls, path)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
@@ -1929,27 +2743,6 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         result = await run_pr_trust_check(self.glob, pattern, path)
         if result.error is None:
             await run_pr_trust_check(self._publish_read_paths, [
-                str(match.get("path"))
-                for match in result.matches or ()
-                if match.get("path")
-            ])
-        return result
-
-    def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-        before_context: int = 0,
-        after_context: int = 0,
-        *,
-        max_count: int | None = None,
-    ) -> GrepResult:
-        result = super().grep(
-            pattern, path, glob, before_context, after_context, max_count=max_count,
-        )
-        if result.error is None:
-            self._publish_read_paths([
                 str(match.get("path"))
                 for match in result.matches or ()
                 if match.get("path")
@@ -1979,14 +2772,38 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         symlink cannot make lease integrity records model-writable. This also
         protects .git pointer files and routes rooted inside a Git directory.
         """
+        from .memory_proposals import same_model_target
+
+        def contains_git_metadata(path: Path) -> bool:
+            for component in (path, *path.parents):
+                if not component.name:
+                    continue
+                if component.name == ".git":
+                    return True
+                git_entry = component.with_name(".git")
+                case_variant = component.name.casefold() == ".git"
+                try:
+                    matches = (
+                        same_model_target(component, git_entry)
+                        if case_variant else component.samefile(git_entry)
+                    )
+                except (FileNotFoundError, NotADirectoryError, ValueError):
+                    continue
+                except OSError:
+                    # An unverified case alias must not allow a metadata write.
+                    matches = case_variant
+                if matches:
+                    return True
+            return False
+
         root = str(self.cwd).rstrip("/")
         key = file_path
         if key == root or key.startswith(root + "/"):
             key = key[len(root):]
         lexical = self.cwd / key.lstrip("/")
-        denied = ".git" in lexical.parts
+        denied = contains_git_metadata(lexical)
         try:
-            denied = denied or ".git" in lexical.resolve(strict=False).parts
+            denied = denied or contains_git_metadata(lexical.resolve(strict=False))
         except (OSError, RuntimeError, ValueError):
             # Existing path-confinement guards own unresolved/outside paths.
             # Do not mislabel their refusals as Git metadata violations.
@@ -2473,11 +3290,25 @@ class WriteGuardBackend(_ReadForwardingBackend):
 
     def _is_scheduler_write(self, file_path: str) -> bool:
         configured_home = os.environ.get("MIMIR_HOME", "").strip()
-        if not configured_home or self._root != Path(configured_home).resolve():
+        if not configured_home:
             return False
-        candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+        from .read_policy import _relative_to_same_target
+
         try:
-            return candidate.resolve(strict=False) == (self._root / "scheduler.yaml").resolve(strict=False)
+            if not self._same_write_target(self._root, Path(configured_home).resolve()):
+                return False
+            candidate = self._root / self._canonicalize_path(file_path).lstrip("/")
+            scheduler = (self._root / "scheduler.yaml").resolve()
+            if self._same_write_target(candidate.resolve(), scheduler):
+                return True
+            # Also screen an absolute spelling of HOME by identity. The write
+            # router and its writable-root check still use their original keys.
+            requested = Path(file_path)
+            if requested == candidate or _relative_to_same_target(
+                requested, self._root, lexical_route=True,
+            ) is None:
+                return False
+            return self._same_write_target(requested.resolve(), scheduler)
         except (OSError, RuntimeError):
             return True
 
@@ -2859,6 +3690,52 @@ class FileToolRouter(CompositeBackend):
             return drain(turn_id=turn_id)
         return []
 
+    def _routed_listing(self, result: LsResult | list[FileInfo], path: str, prefix: str | None) -> LsResult:
+        if not isinstance(result, LsResult):
+            result = LsResult(entries=result)
+        if prefix is not None:
+            if result.error:
+                return result
+            entries = [
+                FileInfo(**{**entry, "path": f"{prefix.rstrip('/')}{entry['path']}"})
+                for entry in result.entries or ()
+            ]
+            return _note_ls_incomplete(replace(result, entries=entries))
+        if path == "/":
+            if result.error:
+                if not self.sorted_routes or isinstance(result, _LsPolicyRefusal):
+                    return result
+                from .access_control import publish_protected_result
+
+                # The configured names are available independently of home.
+                # Do not put the home error (which can contain source text)
+                # into the successful listing.
+                publish_protected_result(())
+                result = _IncompleteLsResult(entries=result.entries, incomplete_notice=_LS_UNVERIFIED_NOTICE)
+            entries = list(result.entries or ())
+            entries.extend(
+                FileInfo(path=route, is_dir=True, size=0, modified_at="") for route, _ in self.sorted_routes
+            )
+            return _note_ls_incomplete(replace(result, entries=sorted(entries, key=lambda entry: entry["path"])))
+        return result
+
+    def _listing_route(self, path: str) -> tuple[BackendProtocol, str, str | None]:
+        # Follow CompositeBackend's longest-prefix and route-root rules without
+        # importing private helpers that are absent in older DeepAgents releases.
+        for prefix, backend in self.sorted_routes:
+            root = prefix.rstrip("/")
+            if path == root or path.startswith(root + "/"):
+                return backend, path[len(root):] or "/", prefix
+        return self.default, path, None
+
+    def ls(self, path: str) -> LsResult:
+        backend, key, prefix = self._listing_route(path)
+        return self._routed_listing(backend.ls(key), path, prefix)
+
+    async def als(self, path: str) -> LsResult:
+        backend, key, prefix = self._listing_route(path)
+        return self._routed_listing(await backend.als(key), path, prefix)
+
     def write(self, file_path: str, content: str) -> WriteResult:
         result = super().write(file_path, content)
         if result.error is _WRITE_COLLISION:
@@ -2913,9 +3790,11 @@ class FileToolRouter(CompositeBackend):
                 matches=[],
             )
         token = _grep_context.set((before_context, after_context))
+        state_token = _grep_state.set(_grep_state.get() or _GrepState())
         try:
             return super().grep(pattern, path, glob, max_count=max_count)
         finally:
+            _grep_state.reset(state_token)
             _grep_context.reset(token)
 
     async def agrep(
@@ -2931,7 +3810,9 @@ class FileToolRouter(CompositeBackend):
         if before_context == 0 and after_context == 0:
             before_context, after_context = _grep_context.get()
         token = _grep_context.set((before_context, after_context))
+        state_token = _grep_state.set(_grep_state.get() or _GrepState())
         try:
             return await super().agrep(pattern, path, glob, max_count=max_count)
         finally:
+            _grep_state.reset(state_token)
             _grep_context.reset(token)

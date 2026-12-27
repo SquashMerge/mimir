@@ -135,6 +135,20 @@ def test_safe_shell_operands_execute(command, tmp_path):
     assert "exit=0" in shell_exec.invoke({"command": command, "cwd": str(tmp_path)})
 
 
+@pytest.mark.parametrize("secret_exists", [False, True])
+def test_shell_exec_allows_long_literal_with_configured_secret(tmp_path, monkeypatch, secret_exists):
+    secret = tmp_path / "operator.json"
+    if secret_exists:
+        secret.write_text("operator fixture", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+    literal = "x" * 300
+
+    result = shell_exec.invoke({"command": f"echo {literal}", "cwd": str(tmp_path)})
+
+    assert "exit=0" in result
+    assert literal in result
+
+
 def test_shell_exec_does_not_emit_rejection_message_for_unfamiliar_command():
     """The previous allowlist gate would return a 'rejected: ... does not
     match any allowlist prefix' string. After chainlink #226, no gate

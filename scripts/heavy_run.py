@@ -13,6 +13,10 @@ The main pool (v2, 2026-11-21) has two slots.
   new small job queues in the main FIFO as medium instead, so it never runs beside
   the large job. It keeps the small execution profile (nice +10, tool limits, the
   Linux CPU quota where available) and loses only the small lane and its cap.
+  Worklink's controller-owned holders stay in the small FIFO during a large job
+  and register every memory-eligible waiter's priority against later large
+  arrivals. The job service enforces the payload cap, and the relay limits the
+  holder's lifetime.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -75,7 +79,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Iterator, Mapping
 import uuid
 
 
@@ -84,6 +88,7 @@ _pending_signal: int | None = None
 TIERS = ("medium", "large")
 EXCLUSIVE_CLASS_ENV = "MIMIR_HEAVY_EXCLUSIVE_CLASS"
 SMALL_CAP_EXIT = 125
+SMALL_NICE = 10
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _HOST_MEMORY_SOURCE = "macos-memory-pressure"
 _HOST_MEMORY_MAX_AGE = 60
@@ -109,11 +114,46 @@ def _check_signal() -> None:
         raise Interrupted(_pending_signal)
 
 
-def _seconds(name: str, default: str) -> float:
-    value = float(os.environ.get(name, default))
+def _positive_seconds(name: str, raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be finite and positive") from None
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return value
+
+
+def _seconds(name: str, default: str) -> float:
+    return _positive_seconds(name, os.environ.get(name, default))
+
+
+def small_run_limit(environ: Mapping[str, str] | None = None) -> float:
+    environ = os.environ if environ is None else environ
+    name = "MIMIR_HEAVY_SMALL_MAX_S"
+    return _positive_seconds(name, environ.get(name, "") or "900")
+
+
+def small_slots(environ: Mapping[str, str]) -> int:
+    name = "MIMIR_HEAVY_SMALL_SLOTS"
+    try:
+        slots = int(environ.get(name, "") or "2")
+    except ValueError:
+        slots = 0
+    if slots < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return slots
+
+
+def small_memory_minimum(environ: Mapping[str, str]) -> int:
+    name = "MIMIR_HEAVY_SMALL_MIN_FREE_GIB"
+    try:
+        minimum = int(environ.get(name, "0") or "0")
+    except ValueError:
+        minimum = -1
+    if minimum < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return minimum
 
 
 def validate_exclusive_class(value: str) -> str:
@@ -178,6 +218,17 @@ def _read(fd: int, name: str) -> str | None:
             return source.read()
     except FileNotFoundError:
         return None
+
+
+def _read_regular_file(path: str | Path, limit: int, *, dir_fd: int | None = None) -> bytes | None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            return source.read(limit)
+    finally:
+        os.close(fd)
 
 
 def _observation(fd: int, owner: dict) -> tuple[str, str | None]:
@@ -376,6 +427,19 @@ class Lease:
         finally:
             os.close(fd)
 
+    def waiting_for_memory(self) -> bool:
+        # Accept exactly the marker, optionally followed by one newline.
+        marker = _MEMORY_WAIT_REASON.encode()
+        try:
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
+            try:
+                reason = _read_regular_file("wait_reason", len(marker) + 2, dir_fd=fd)
+                return reason in (marker, marker + b"\n")
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+
     def holder_tier(self) -> str | None:
         """None if free; the holder's tier if held. Unknown counts as large."""
         owner = self.owner()
@@ -497,7 +561,8 @@ def _command_summary(command: list[str]) -> str | None:
 
 
 def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
-          exclusive_class: str | None = None, main_slots: int | None = None) -> None:
+          exclusive_class: str | None = None, main_slots: int | None = None,
+          small_memory_min_gib: int | None = None) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
@@ -512,6 +577,8 @@ def _hold(fd: int, tier: str, role: str, interval: float = 1, *,
         owner["exclusive_class"] = exclusive_class
     if main_slots is not None:
         owner["main_slots"] = main_slots
+    if small_memory_min_gib is not None:
+        owner["small_memory_min_gib"] = small_memory_min_gib
     _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
 
@@ -530,7 +597,7 @@ def _ticket_wait_reason(fd: int, reason: str | None) -> None:
         else:
             _write(fd, "wait_reason", reason + "\n")
     except OSError:
-        pass  # Display-only; a failed update must not abort admission.
+        pass  # Advisory; a failed update must not abort admission.
 
 
 class Heartbeat:
@@ -605,22 +672,59 @@ class Queue:
         """True when no live ticket is ahead of ours. Breaks stale ones."""
         return self.turn(mine) is not None
 
-    def turn(self, mine: Path, can_bypass: Callable[[dict, bool], bool] | None = None) -> list[str] | None:
-        """Return the ticket numbers passed, or None if an earlier ticket has priority."""
+    def _preceding(self, mine: Path) -> Iterator[Lease]:
         previous, self._ahead = self._ahead, {}
-        bypassed = []
         for name in self._waiting():
             if name >= mine.name:
                 break
             path = self.dir / name
             ahead = self._ahead[path] = previous.get(path) or Lease(path, self.stale)
             ahead.probe_stale()
+            yield ahead
+
+    def turn(self, mine: Path, can_bypass: Callable[[dict, bool], bool] | None = None) -> list[str] | None:
+        """Return the ticket numbers passed, or None if an earlier ticket has priority."""
+        bypassed = []
+        for ahead in self._preceding(mine):
+            if can_bypass is None:
+                return None
+            owner = ahead.owner() or {}
+            if owner.get("tier") == "small":
+                # Only large jobs honor focused priority tickets. A medium must
+                # still see the first medium or large as the head of its queue.
+                continue
             # If the record is missing, wait for the name to leave the queue.
             # An initializing ticket can belong to any tier or class.
-            if can_bypass is None or not can_bypass(ahead.owner() or {}, not bypassed):
+            if not can_bypass(owner, not bypassed):
                 return None
-            bypassed.append(name)
+            bypassed.append(ahead.path.name)
         return bypassed
+
+    def focused_small_turn(self, mine: Path, snapshot: Path) -> tuple[bool, bool]:
+        """Return whether we're first in the small FIFO and whether it is blocked by memory ahead."""
+        at_head = True
+        highest_floor = 0
+        marked_waiting = False
+        # A published wait still counts if our snapshot is missing or skewed.
+        # For unmarked waiters, check their floors even before they reach the head.
+        for lease in self._preceding(mine):
+            owner = lease.owner()
+            if owner is None:
+                continue
+            at_head = False
+            if lease.waiting_for_memory():
+                marked_waiting = True
+                continue
+            floor = owner.get("small_memory_min_gib")
+            if type(floor) is int and floor >= 0:
+                highest_floor = max(highest_floor, floor)
+        if marked_waiting:
+            return False, True
+        if highest_floor:
+            free, _ = _read_host_memory(snapshot)
+            if free is not None and free < highest_floor:
+                return False, True
+        return at_head, False
 
 
 def _main_slot_number(base: str, name: str) -> int | None:
@@ -828,7 +932,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         time.sleep(min(interval, 0.1))
 
 
-def _large_active(base: str, stale: float) -> bool:
+def _large_active(base: str, stale: float, probes: dict[Path, Lease] | None = None) -> bool:
     """True while a large job holds a main slot: running, or reserving the machine.
 
     Only a published owner record counts. A main slot still being initialized is not
@@ -842,8 +946,25 @@ def _large_active(base: str, stale: float) -> bool:
         names = os.listdir(folder)
     except FileNotFoundError:
         return False
-    return any(Lease(_main_slot_path(base, n), stale).published_tier() == "large"
-               for n in (_main_slot_number(base, name) for name in names) if n is not None)
+    active = False
+    previous = dict(probes) if probes is not None else {}
+    if probes is not None:
+        probes.clear()
+    for name in names:
+        number = _main_slot_number(base, name)
+        if number is None:
+            continue
+        path = _main_slot_path(base, number)
+        lease = previous.get(path) or Lease(path, stale)
+        if lease.published_tier() == "large":
+            if probes is None:
+                return True
+            # A later large cannot probe these slots while our ticket is ahead
+            # of it, so the focused waiter also observes stale holders.
+            probes[path] = lease
+            lease.probe_stale()
+            active = active or lease.path.exists()
+    return active
 
 
 def _small_leases(base: str, stale: float) -> list[Lease]:
@@ -860,9 +981,9 @@ def _small_leases(base: str, stale: float) -> list[Lease]:
 def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> None:
     """A large job holds both main slots; wait for running small jobs to finish.
 
-    New small jobs run as medium while a large job is active (see ``run``), so the
-    small lane only drains: by the small cap at worst. Stale holders are broken
-    exactly like main-pool leases, so a crashed small job cannot hold this up.
+    Standalone small jobs promote to medium and focused steps stay queued while
+    the large job holds the slots. Neither replenishes the running small jobs.
+    Stale holders are broken exactly like main-pool leases.
     """
     stale = max(stale, 3 * interval)
     next_beat = time.monotonic() + interval
@@ -936,13 +1057,8 @@ def _publish_host_memory() -> None:
 
 def _read_host_memory(path: Path) -> tuple[float | None, str]:
     try:
-        # An unreadable snapshot must not hang the queue (e.g. a FIFO).
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as snapshot:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return None, "unreadable"
-            data = snapshot.read(_HOST_MEMORY_MAX_BYTES + 1)
-        if len(data) > _HOST_MEMORY_MAX_BYTES:
+        data = _read_regular_file(path, _HOST_MEMORY_MAX_BYTES + 1)
+        if data is None or len(data) > _HOST_MEMORY_MAX_BYTES:
             return None, "unreadable"
         record = json.loads(data)
         sample_time, free = record["time"], record["free_gib"]
@@ -983,8 +1099,8 @@ class SmallMemoryGate:
 
 
 def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat,
-                   memory_gate: SmallMemoryGate | None = None) -> bool:
-    """Take a small-lane slot; False (holding nothing) when a large job became active."""
+                   memory_gate: SmallMemoryGate | None = None, *, wait_for_large: bool = False) -> bool:
+    """Take a small slot; return False to promote unless asked to stay in this lane."""
     stale = max(stale, 3 * interval)
     main = base
     base += ".small"
@@ -995,10 +1111,15 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, "small", "ticket", interval)
+    _hold(tfd, "small", "ticket", interval,
+          small_memory_min_gib=memory_gate.minimum if memory_gate is not None else None)
     _report("queued")
     next_beat = time.monotonic() + interval
     memory_blocked = False
+    main_queue = Queue(main, stale) if wait_for_large else None
+    snapshot = Path(main + ".hostmem")
+    priority_ticket = None
+    large_probes: dict[Path, Lease] = {}
 
     def drop(path: Path) -> None:
         fd = hb.held.pop(path)
@@ -1012,40 +1133,135 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         if time.monotonic() >= next_beat:
             hb.beat()
             next_beat = time.monotonic() + interval
-        if _large_active(main, stale):
+        if not wait_for_large and _large_active(main, stale):
             drop(ticket)
             return False
-        at_head = queue.at_head(ticket)
-        blocked = at_head and memory_gate is not None and memory_gate.blocked()
+        if main_queue is None:
+            at_head, blocked_ahead = queue.at_head(ticket), False
+        else:
+            at_head, blocked_ahead = queue.focused_small_turn(ticket, snapshot)
+        blocked = (at_head or wait_for_large) and memory_gate is not None and memory_gate.blocked()
         if blocked != memory_blocked:
             memory_blocked = blocked
             _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
-        if at_head and not blocked:
+        ready = at_head and not blocked
+        if main_queue is not None:
+            # Don't block the main queue if the small FIFO can't reach us while
+            # memory is low. Rejoin it as soon as those memory gates clear.
+            eligible = not (blocked or blocked_ahead)
+            if eligible and priority_ticket is None:
+                priority_ticket, fd = main_queue.enqueue()
+                hb.held[priority_ticket] = fd
+                _hold(fd, "small", "ticket", interval)
+            elif not eligible and priority_ticket is not None:
+                drop(priority_ticket)
+                priority_ticket = None
+            ready = ready and not _large_active(main, stale, large_probes)
+        if ready:
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
                 if fd is None:
                     continue
                 hb.held[lease.path] = fd
                 _hold(fd, "small", f"slot{number}", interval)
-                drop(ticket)
                 # Re-check after taking the slot: a large job that arrived meanwhile
                 # either sees this slot and waits for it, or is seen here.
                 if _large_active(main, stale):
                     drop(lease.path)
+                    if wait_for_large:
+                        break
+                    drop(ticket)
                     return False
+                drop(ticket)
+                if priority_ticket is not None:
+                    drop(priority_ticket)
                 return True
         time.sleep(min(interval, 0.1))
 
 
-def _uses_xdist(args: list[str]) -> bool:
-    xdist_options = {
-        "-d", "-f", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir",
-        "--rsyncignore", "--maxprocesses", "--max-worker-restart", "--maxschedchunk",
-        "--loadscopes-reorder", "--no-loadscopes-reorder", "--testrunuid", "--looponfail",
-    }
-    return any(arg.startswith(("-n", "-pxdist")) or arg.split("=", 1)[0] in xdist_options
-               or (arg == "-p" and value.split(".", 1)[0] == "xdist")
-               for arg, value in zip(args, args[1:] + [""]))
+PYTEST_OPTIONS_WITH_VALUE = {
+    "-c", "-k", "-m", "-o", "-p", "-r", "-W", "--override-ini", "--rootdir", "--tb",
+    "--maxfail", "--import-mode", "--ignore", "--ignore-glob", "--confcutdir",
+    "--basetemp", "--junitxml", "--junit-xml", "--color", "--capture",
+    "--log-format", "--log-cli-format", "--log-file-format",
+}
+_XDIST_OPTIONS_WITH_VALUE = {
+    "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir", "--rsyncignore",
+    "--maxprocesses", "--max-worker-restart", "--maxschedchunk", "--testrunuid", "--ramp",
+}
+_XDIST_SWITCHES = {
+    "-d", "-f", "--loadscope-reorder", "--no-loadscope-reorder", "--looponfail",
+}
+
+
+def pytest_command_index(argv: list[str]) -> int | None:
+    """Find the pytest executable or module in a supported configured command."""
+    if not argv:
+        return None
+    pytest = {"pytest", "py.test"}
+    runner = Path(argv[0]).name
+    if runner in pytest:
+        return 0
+    if runner == "uv" and argv[1:2] == ["run"]:
+        return next((i for i, arg in enumerate(argv[2:], 2) if Path(arg).name in pytest), None)
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", runner):
+        module_flag = 1
+        while module_flag < len(argv) and re.fullmatch(r"-[bBdEiIOPqRsSuvx]+", argv[module_flag]):
+            module_flag += 1
+        if argv[module_flag:module_flag + 2] == ["-m", "pytest"]:
+            return module_flag + 1
+    return None
+
+
+def _split_pytest_options(args: list[str], *, disable_xdist: bool) -> tuple[list[str], list[str]]:
+    """Strip xdist execution options, and plugin loads when xdist is disabled."""
+    kept = []
+    options = iter(args)
+    for arg in options:
+        if arg == "--":
+            return kept, [arg, *options]
+        name, equals, _ = arg.partition("=")
+        if name in _XDIST_OPTIONS_WITH_VALUE:
+            if not equals:
+                next(options, None)
+        elif name in _XDIST_SWITCHES:
+            continue
+        elif combined := re.fullmatch(r"-([dfhlqsvx]+|[dfhlqsvx]*n.*)", arg):
+            # Only no-operand switches can precede -n in a cluster. For
+            # example, -kn2 is -k with an operand and must be kept as-is.
+            switches, worker_option, workers = combined[1].partition("n")
+            switches = switches.replace("d", "").replace("f", "")
+            if switches:
+                kept.append(f"-{switches}")
+            if worker_option and not workers:
+                next(options, None)
+        elif disable_xdist and arg == "-p":
+            plugin = next(options, None)
+            if plugin is None:
+                kept.append(arg)
+            elif plugin.split(".", 1)[0] != "xdist":
+                kept.extend((arg, plugin))
+        elif disable_xdist and arg.startswith("-p") and arg[2:].lstrip("=").split(".", 1)[0] == "xdist":
+            continue
+        else:
+            kept.append(arg)
+            if arg in PYTEST_OPTIONS_WITH_VALUE and (value := next(options, None)) is not None:
+                kept.append(value)
+    return kept, []
+
+
+def without_pytest_xdist(args: list[str], *, disable_xdist: bool = False) -> list[str]:
+    """Remove xdist execution options, keeping explicit plugin loads by default."""
+    options, tail = _split_pytest_options(args, disable_xdist=disable_xdist)
+    return options + tail
+
+
+def serial_pytest_addopts(addopts: str, *, disable_xdist: bool = False) -> str:
+    options, tail = _split_pytest_options(shlex.split(addopts), disable_xdist=disable_xdist)
+    options.extend(("-o", "addopts="))
+    if disable_xdist:
+        options.extend(("-p", "no:xdist"))
+    return shlex.join(options + tail)
 
 
 def _medium_cargo_jobs() -> int:
@@ -1079,25 +1295,33 @@ def _medium_environment() -> dict[str, str]:
     return env
 
 
-def _small_environment(command: list[str]) -> dict[str, str]:
-    addopts = os.environ.get("PYTEST_ADDOPTS", "")
-    inherited_xdist = _uses_xdist(shlex.split(addopts))
-    for index, token in enumerate(command):
-        if Path(token).name in ("pytest", "py.test"):
-            if inherited_xdist or _uses_xdist(command[index + 1:]):
+def small_execution_environment(
+    command: list[str], environ: Mapping[str, str], *, configured_step: bool = False,
+) -> dict[str, str]:
+    addopts = environ.get("PYTEST_ADDOPTS", "")
+    if not configured_step:
+        options = shlex.split(addopts)
+        for index, token in enumerate(command):
+            if Path(token).name not in ("pytest", "py.test"):
+                continue
+            args = command[index + 1:]
+            if (without_pytest_xdist(options, disable_xdist=True) != options
+                    or without_pytest_xdist(args, disable_xdist=True) != args):
                 raise ValueError("small lane refuses pytest -n/xdist arguments; rerun as medium")
             break
-    if inherited_xdist:
-        # A non-pytest payload (e.g. lint) can still run. Its subprocesses
-        # must not inherit the parallel defaults.
-        addopts = ""
-    return {
-        **os.environ, "MIMIR_HEAVY_LOCK_HELD": "1",
-        "CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4", "UV_CONCURRENT_BUILDS": "4",
-        # The repository's pytest config defaults to -n auto. Clear config
-        # addopts and disable xdist for pytest subprocesses as well.
-        "PYTEST_ADDOPTS": f"{addopts} -o addopts= -p no:xdist",
+    env = {
+        **environ, "MIMIR_HEAVY_LOCK_HELD": "1",
+        # Clear config addopts (e.g. -n auto). Configured steps can still use
+        # xdist fixtures or invoke pytest through a wrapper with its own flags.
+        "PYTEST_ADDOPTS": serial_pytest_addopts(addopts, disable_xdist=not configured_step),
     }
+    for name in ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "UV_CONCURRENT_BUILDS"):
+        try:
+            requested = int(env.get(name, ""))
+        except ValueError:
+            requested = 0
+        env[name] = str(requested if 0 < requested < 4 else 4)
+    return env
 
 
 def _small_cgroup() -> Path | None:
@@ -1148,7 +1372,7 @@ def _write_cgroup(path: Path, value: str) -> None:
 def _small_child(cgroup: Path | None) -> None:
     # Popen invokes this in the single-threaded helper's child, before exec
     # and before the command can spawn descendants outside the quota.
-    os.nice(10)
+    os.nice(SMALL_NICE)
     if cgroup is not None:
         try:
             _write_cgroup(cgroup / "cgroup.procs", str(os.getpid()))
@@ -1282,7 +1506,7 @@ def _relay_run(command: list[str], tier: str, exclusive_class: str | None) -> in
             # Closing the connection releases only after the command is reaped.
 
 
-def run(command: list[str]) -> int:
+def run(command: list[str], *, hold_small_lease: bool = False) -> int:
     tier = os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium"
     small = tier == "small"
     relay = os.environ.get("WORKLINK_LEASE_SOCKET")
@@ -1291,31 +1515,26 @@ def run(command: list[str]) -> int:
         validate_exclusive_class(exclusive_class)
     if relay:
         if small:
-            raise ValueError("Worklink lease relay does not support the small lane")
+            raise ValueError("relayed small-lane jobs require a controller-configured test step")
         return _relay_run(command, tier, exclusive_class)
     main_class = (exclusive_class or None) if tier == "medium" else None
     base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
             else os.environ["MIMIR_HEAVY_LOCK_FILE"])
     memory_gate = None
     if small:
-        cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
-        grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
         # Two small slots by default (the shared host runs two). A participant with a
         # lower count only uses the lower slots, so a mismatch never over-admits.
-        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "2"))
-        if slots < 1:
-            raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
+        slots = small_slots(os.environ)
         if base:
-            name = "MIMIR_HEAVY_SMALL_MIN_FREE_GIB"
-            try:
-                minimum = int(os.environ.get(name, "0") or "0")
-            except ValueError:
-                minimum = -1
-            if minimum < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
+            minimum = small_memory_minimum(os.environ)
             if minimum:
                 memory_gate = SmallMemoryGate(base, minimum)
-        env = _small_environment(command)
+        if hold_small_lease:
+            env = dict(os.environ)
+        else:
+            cap = small_run_limit()
+            grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
+            env = small_execution_environment(command, os.environ)
     elif tier == "medium":
         env = _medium_environment()
     elif tier in TIERS:
@@ -1349,11 +1568,14 @@ def run(command: list[str]) -> int:
     acquired = started = None
     cap_killed = False
     promoted = False
-    small_profile = small  # nice +10 and the CPU quota, independent of queue placement
+    # A relay's dummy child holds admission only. Worklink owns the payload's
+    # clock and cleanup, and the relay bounds how long the holder can live.
+    small_profile = small and not hold_small_lease
     cgroup = None
     try:
         if base or not small:
-            if small and not _acquire_small(base, slots, stale, interval, hb, memory_gate):
+            if small and not _acquire_small(base, slots, stale, interval, hb, memory_gate,
+                                            wait_for_large=hold_small_lease):
                 # A large job holds the machine: wait for it in the main queue as
                 # medium, uncapped, instead of running beside it (Jason, 2026-12-15).
                 print("heavy_run: a large job holds the machine; this small-lane job "
@@ -1381,7 +1603,7 @@ def run(command: list[str]) -> int:
         while True:
             _check_signal()
             wait = min(interval, 0.1)
-            if small:
+            if small and small_profile:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     cap_killed = True
@@ -1442,6 +1664,8 @@ if __name__ == "__main__":
                 _publish_host_memory()
             except KeyboardInterrupt:
                 sys.exit(130)
+        elif sys.argv[1:] == ["--hold-small-lease"]:
+            sys.exit(run([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"], hold_small_lease=True))
         else:
             sys.exit(run(sys.argv[1:]))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
