@@ -5452,41 +5452,160 @@ def test_ci_job_log_scoped_backend_guard_mutations(repo_tools, tmp_path, monkeyp
         _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch)
 
 
-def _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch):
-    from mimir import access_control as ac, ci_job_logs as logs
-    from mimir._context import set_current_turn, reset_current_turn
+def _live_log_service_auth(home, state, monkeypatch, profile):
+    from mimir import access_control as ac
     from mimir.plugins.core import selected_policy_registry
-    from mimir.readonly_backend import WriteGuardBackend
     from mimir_cultivate.policy import RepoPRScopeRegistry
 
-    state = repo_tools[-2]
-    scope = state.action_scope
-    home = tmp_path / "home"
-    _configure_worklink_test(home)
-    monkeypatch.setenv("MIMIR_HOME", str(home))
-    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
     policy = selected_policy_registry()
-    service = ac.build_trigger_service_principal(
-        canonical="poller:github-activity", trigger="poller", profile="github",
-        tier=ac.CapabilityTier.CODE_EXECUTION,
-        capabilities=("read_file", "grep", "execute"), creation_path="test",
-    )
+    if profile == "heartbeat":
+        service = ac.builtin_trigger_service_principal(profile, home)
+    else:
+        service = ac.build_trigger_service_principal(
+            canonical="poller:github-activity" if profile == "github" else "poller:custom",
+            trigger="poller", profile=profile,
+            tier=ac.CapabilityTier.CODE_EXECUTION,
+            capabilities=("read_file", "grep", "ls", "glob", "execute", "repo_test", "pr_job_log"),
+            creation_path="test",
+        )
+    scope = state.action_scope
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
     auth = replace(
-        _lineage_turn(scope, state), principal="service:poller:github-activity",
+        _lineage_turn(scope, state), principal=f"service:{service.canonical}",
         canonical_principal=service.canonical, roles=("service",), is_service=True,
-        service_authority=service, channel_id=service.canonical,
+        service_authority=service, channel_id=service.canonical, trigger=service.trigger,
         repo_pr_scope_registry=RepoPRScopeRegistry((state,)), _plugin_slot_policy=policy,
         scoped_pr_grants=ac.ScopedPRGrants(
             service.canonical, (scope,), protocols=policy.scoped_actions,
             _issuer=ac._SCOPED_PR_ISSUER,
         ),
     )
-    # Only author lookup is isolated; actual Git lease and grant checks remain.
+    # Only provider author lookup is isolated from the real checkout and grant.
     monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: True)
     checkout = ac.consume_scoped_pr_checkout(auth, scope, "cultivate")
     assert checkout is not None
-    assert ac.observe_scoped_pr_checkout(auth, scope, state, checkout, "cultivate",
-                                        policy.scoped_actions["cultivate"])
+    diagnostics = []
+    assert ac.observe_scoped_pr_checkout(
+        auth, scope, state, checkout, "cultivate", policy.scoped_actions["cultivate"],
+        diagnostics=diagnostics,
+    ), diagnostics
+    return auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["heartbeat", "custom", "github"])
+async def test_live_service_turn_reads_tool_returned_logs(repo_tools, tmp_path, monkeypatch, profile):
+    from mimir import access_control as ac, ci_job_logs, repo_test_jobs
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.readonly_backend import WriteGuardBackend
+    from mimir_cultivate import forge, repository
+
+    state = repo_tools[-2]
+    scope = state.action_scope
+    home = tmp_path.resolve() / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = _live_log_service_auth(home, state, monkeypatch, profile)
+    runtime = SimpleNamespace(context=auth)
+    target = (scope.canonical_repo, scope.pr_number)
+    repo_text = "needle: retained test failure"
+    ci_text = "needle: retained CI failure"
+
+    async def runner(*_args, **_kwargs):
+        return CollectedExecutionResult(1, repo_text.encode(), b"", False, False, 0, 0)
+
+    # Use a local test runner and the already observed provider state.
+    monkeypatch.setattr(repository, "heavy_lock_environment", lambda: False)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    if profile == "heartbeat":
+        monkeypatch.setattr(forge, "_resolve_heartbeat_git_state", lambda *_args: state)
+    test_result = await repository.repo_test.coroutine(*target, runtime=runtime)
+    assert test_result["code"] == "tests_failed"
+    logs = [(test_result["stdout_path"], repo_text, repo_test_jobs.repo_test_output_lease)]
+    if profile != "heartbeat":
+        client = SimpleNamespace(get_job_log=lambda *_args: forge.CIJobLog("excerpt", ci_text.encode()))
+        monkeypatch.setattr(forge, "_client", lambda _scope: client)
+        monkeypatch.setattr(forge, "_github_origin_matches", lambda _scope: True)
+        monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_args: True)
+        monkeypatch.setattr(forge, "_live_pr_head", lambda *_args: scope.observed_head_sha)
+        ci_result = forge.pr_job_log.func(*target, 123, runtime=runtime)
+        logs.append((ci_result["log_path"].lstrip("/"), ci_text, ci_job_logs.ci_job_log_lease))
+
+    if profile == "github":
+        from tests.test_read_policy import _simulate_case_aliases
+
+        # Physically open the alternate spelling even on a case-sensitive host.
+        # Moving only the directories leaves each published file's identity intact.
+        state_root = home / "state"
+        state_alias = home / "STATE"
+        if not state_alias.exists():
+            for relative, _, _ in logs:
+                directory = (home / relative).parent
+                directory.rename(directory.with_name(directory.name.upper()))
+            state_root.rename(state_alias)
+            _simulate_case_aliases(
+                monkeypatch, state_alias, *(
+                    state_alias / Path(relative).parent.name.upper() for relative, _, _ in logs
+                ), resolve_aliases=True, stat_aliases=True,
+            )
+
+    registry = ac.ToolRegistry()
+    backend = WriteGuardBackend(home, writable_dirs=["state"], guard_outside_root=True)
+    token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="live-log-reads"))
+    try:
+        for relative, text, lease_lookup in logs:
+            assert lease_lookup(home / relative, auth) is state.checkout_lease
+            parts = Path(relative).parts
+            virtual = "/" + relative
+            if profile == "github":
+                virtual = f"/{parts[0].upper()}/{parts[1].upper()}/{parts[2]}"
+            for tool, args, run in (
+                ("read_file", {"file_path": virtual}, lambda: backend.read(virtual)),
+                ("grep", {"path": virtual, "pattern": "needle"}, lambda: backend.grep("needle", path=virtual)),
+            ):
+                decision = registry.authorize_tool(tool, auth, enforce=True, arguments=args)
+                assert decision.allowed, decision.reason
+                result = run()
+                assert result.error is None, result.error
+                if tool == "grep":
+                    assert [match["text"] for match in result.matches] == [text]
+                else:
+                    assert text in result.file_data["content"]
+            if profile == "github":
+                physical = home / virtual.lstrip("/")
+                assert lease_lookup(physical, auth) is state.checkout_lease
+                collection = str(Path(virtual).parent)
+                assert backend.ls(collection).error
+                assert not backend.glob("*.log", path=collection).matches
+                assert not backend.glob("*.log", path=virtual).matches
+                assert ac._service_shell_read_operand_refusal(
+                    auth.service_authority, ["cat", str(physical)], auth_context=auth,
+                ) == "a filesystem operand is outside the read roots or withheld"
+                link = physical.parent.parent / (parts[1] + "-link.log")
+                link.symlink_to(physical)
+                assert backend.read("/" + link.relative_to(home).as_posix()).error
+                assert not backend.grep("needle", path="/" + link.relative_to(home).as_posix()).matches
+                physical.write_text("needle: changed since publication\n")
+                assert backend.read(virtual).error
+                assert not backend.grep("needle", path=virtual).matches
+    finally:
+        reset_current_turn(token)
+
+
+def _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch):
+    from mimir import access_control as ac, ci_job_logs as logs
+    from mimir._context import set_current_turn, reset_current_turn
+    from mimir.readonly_backend import WriteGuardBackend
+
+    state = repo_tools[-2]
+    scope = state.action_scope
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = _live_log_service_auth(home, state, monkeypatch, "github")
+    service = auth.service_authority
     virtual = logs.publish_ci_job_log(home, scope, b"setup context\nFAIL [ test_name\n")
     physical = home / virtual.lstrip("/")
     backend = WriteGuardBackend(home, writable_dirs=["state"], guard_outside_root=True)
@@ -5708,8 +5827,10 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
                     scope, state, tool_name="read_file",
                 )
             elif read_boundary == "shell_roots":
+                from mimir.read_policy import service_reserved_log_access
+
                 args = {"path": str(physical)}
-                assert repo_test_jobs.service_repo_test_log_access(physical, auth) is True
+                assert service_reserved_log_access(physical, auth) is True
                 assert ac._trigger_service_read_target_is_allowed(
                     service, "read_file", args, auth_context=auth,
                 )

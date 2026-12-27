@@ -58,9 +58,11 @@ from .models import (
 from .poller_tracker import safe_adapter, safe_ref, safe_url
 from .read_policy import (
     READ_RESOURCE_OPERATIONS,
+    _relative_to_same_target,
     framework_large_tool_results_root,
     read_target_from_arguments,
     requested_read_target_from_arguments,
+    reserved_log_read_scope,
     resolved_read_target_from_arguments,
     resolve_large_tool_results_target,
 )
@@ -1569,11 +1571,10 @@ def _is_static_service_protected_write_path(
     allow_git_metadata: bool = False,
 ) -> bool:
     """Keep live scheduler/system writes away from operator-controlled data."""
-    if under_memory_root and (
-        path == Path("core") or path.is_relative_to(Path("core"))
-    ):
+    parts = tuple(part.casefold() for part in path.parts)
+    if under_memory_root and parts[:1] == ("core",):
         return True
-    for part in (part.lower() for part in path.parts):
+    for part in parts:
         stem = Path(part).stem
         is_git_metadata = part == ".git" or part.rstrip(".") == ".git"
         if (
@@ -1632,8 +1633,8 @@ def _target_within_static_service_write_roots(
             for part in lexical_relative.parts
         )
         if (
-            (candidate == home_root or candidate.is_relative_to(home_root))
-            and lexical_root not in home_write_roots
+            lexical_root not in home_write_roots
+            and _relative_to_same_target(candidate, home_root) is not None
         ):
             return False
         if lexical_root == scratch_root and not allow_shared_scratch:
@@ -1668,8 +1669,8 @@ def _target_within_static_service_write_roots(
             key=lambda item: len(item[0].parts),
         )
         if (
-            (resolved == home_root or resolved.is_relative_to(home_root))
-            and root not in home_write_roots
+            root not in home_write_roots
+            and _relative_to_same_target(resolved, home_root) is not None
         ):
             return False
         if root == scratch_root and not allow_shared_scratch:
@@ -4853,6 +4854,7 @@ _SHELL_RECURSIVE_READ_ENTRY_LIMIT = 256
 _SHELL_RECURSIVE_READ_BYTE_LIMIT = 8 * 1024 * 1024
 
 
+@reserved_log_read_scope()
 def _service_shell_read_operand_refusal(
     service: "ServicePrincipal",
     argv: list[str],
@@ -4862,6 +4864,8 @@ def _service_shell_read_operand_refusal(
     review_state: Any = None,
 ) -> str | None:
     """Apply the typed-read boundary, returning a bounded refusal reason."""
+    from .read_policy import _memory_read_path_denied
+
     operands = _shell_read_path_operands(argv)
     if operands is None:
         return None
@@ -4902,6 +4906,10 @@ def _service_shell_read_operand_refusal(
             candidate = base / candidate
         try:
             resolved = candidate.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            if _memory_read_path_denied(candidate, auth_context):
+                return "a filesystem operand is outside the read roots or withheld"
+            return "a filesystem operand could not be resolved"
         except (OSError, RuntimeError):
             return "a filesystem operand could not be resolved"
         tool_name = "ls" if resolved.is_dir() else "read_file" if reads_content else "ls"
@@ -5340,7 +5348,7 @@ def _target_within_trigger_service_write_roots(
         if candidate is None:
             return False
         scratch_root = (home_root / "scratch").resolve()
-        if (candidate == scratch_root or candidate.is_relative_to(scratch_root)) and (
+        if _relative_to_same_target(candidate, scratch_root) is not None and (
             not any(candidate == root or candidate.is_relative_to(root)
                     for root in (turn_scratch, proposal_root) if root is not None)
         ):
@@ -5618,7 +5626,7 @@ _TRIGGER_SERVICE_PROTECTED_READ_NAMES = frozenset({
 
 
 def _is_trigger_service_protected_read_path(path: Path) -> bool:
-    return any(part.lower() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES for part in path.parts)
+    return any(part.casefold() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES for part in path.parts)
 
 
 def _is_service_protected_read_path(
@@ -5628,10 +5636,9 @@ def _is_service_protected_read_path(
     target = root / relative
     if is_protected_model_path(target):
         return True
-    protected = {
-        part.lower() for part in target.parts
-        if part.lower() in _TRIGGER_SERVICE_PROTECTED_READ_NAMES
-    }
+    protected = _TRIGGER_SERVICE_PROTECTED_READ_NAMES.intersection(
+        part.casefold() for part in target.parts
+    )
     return bool(protected) and not (
         service is not None
         and getattr(service, "canonical", None) == "system"
@@ -5664,12 +5671,14 @@ def _trigger_service_read_target_is_allowed(
     shell_roots: bool = False,
 ) -> bool:
     """Authorize a service read against frozen roots and verified ownership."""
+    from .ci_job_logs import service_ci_job_log_access
     from .read_policy import (
         _has_protected_read_name,
         file_contains_secret,
         is_memory_read_path,
         is_memory_read_path_allowed,
         is_operator_secret_read_path,
+        service_reserved_log_access,
     )
 
     args = arguments if isinstance(arguments, dict) else {}
@@ -5688,24 +5697,28 @@ def _trigger_service_read_target_is_allowed(
     )
     home = os.environ.get("MIMIR_HOME", "").strip()
     if home:
-        home_root = Path(home).resolve()
-        memory_candidate = candidate
-        if not candidate.is_absolute() or not (
-            candidate == home_root or candidate.is_relative_to(home_root)
-        ):
-            memory_candidate = home_root / raw.lstrip("/")
+        try:
+            home_root = Path(home).resolve()
+            home_candidate = candidate
+            # Only the typed backend has a virtual path namespace under HOME.
+            if not shell_roots and _relative_to_same_target(
+                candidate, home_root, lexical_route=True,
+            ) is None:
+                home_candidate = home_root / raw.lstrip("/")
+        except (OSError, RuntimeError):
+            return False
         missing = False
         try:
-            resolved_memory_candidate = memory_candidate.resolve(strict=True)
+            resolved_memory_candidate = home_candidate.resolve(strict=True)
         except (FileNotFoundError, NotADirectoryError):
             # The checks below judge a missing target like an existing one, so the
             # backend can answer "not found". That holds only if the tool will open
             # this path: the file tools may route it to an external root, and to a
             # shell /memory is not the home's memory.
             used = candidate if shell_roots else _routed_file_tool_target(raw)
-            missing = used == memory_candidate
+            missing = used == home_candidate
             resolved_memory_candidate = (
-                Path(os.path.realpath(memory_candidate)) if missing else None
+                Path(os.path.realpath(home_candidate)) if missing else None
             )
         except (OSError, RuntimeError):
             resolved_memory_candidate = None
@@ -5713,13 +5726,26 @@ def _trigger_service_read_target_is_allowed(
             resolved_memory_candidate is not None
             and is_memory_read_path(resolved_memory_candidate)
         ):
-            if not is_memory_read_path_allowed(
-                memory_candidate, auth_context,
+            # A link in a reserved log directory cannot borrow the memory grant.
+            if (
+                service_reserved_log_access(home_candidate, auth_context) is not None
+                or not is_memory_read_path_allowed(home_candidate, auth_context)
             ):
                 return False
-            if _is_trigger_service_protected_read_path(
-                resolved_memory_candidate.relative_to(home_root / "memory")
-            ) or is_operator_secret_read_path(resolved_memory_candidate):
+            try:
+                memory_root = home_root / "memory"
+                lexical = _relative_to_same_target(home_candidate, memory_root)
+                relative = _relative_to_same_target(
+                    resolved_memory_candidate, memory_root.resolve(),
+                )
+            except (OSError, RuntimeError):
+                return False
+            if (
+                relative is None
+                or _is_trigger_service_protected_read_path(relative)
+                or (lexical is not None and _is_trigger_service_protected_read_path(lexical))
+                or is_operator_secret_read_path(resolved_memory_candidate)
+            ):
                 return False
             return missing or not (
                 tool_name in {"read_file", "aread"}
@@ -5728,29 +5754,31 @@ def _trigger_service_read_target_is_allowed(
                     or file_contains_secret(resolved_memory_candidate)
                 )
             )
-    if home:
-        home_candidate = Path(home) / raw.lstrip("/")
-        if any(
-            home_candidate == root or home_candidate.is_relative_to(root)
-            for root in roots
-        ):
-            candidate = home_candidate
+        try:
+            if home_candidate != candidate and any(
+                _relative_to_same_target(home_candidate, root, lexical_route=True) is not None
+                for root in roots
+            ):
+                candidate = home_candidate
+        except (OSError, RuntimeError):
+            return False
     if not candidate.is_absolute():
         return False
-    from .repo_test_jobs import service_repo_test_log_access
-    from .ci_job_logs import service_ci_job_log_access
-
-    log_access = service_ci_job_log_access(candidate, auth_context)
-    if log_access is None:
-        log_access = service_repo_test_log_access(candidate, auth_context)
+    log_access = (
+        service_reserved_log_access(candidate, auth_context)
+        if service.authority_profile == "github"
+        else service_ci_job_log_access(candidate, auth_context)
+    )
     if log_access is not None:
         return log_access and not shell_roots and tool_name in {"read_file", "aread", "grep", "agrep"}
     try:
         lexical_root, lexical_relative = max(
             (
-                (root, candidate.relative_to(root))
+                (root, relative)
                 for root in roots
-                if candidate == root or candidate.is_relative_to(root)
+                if (
+                    relative := _relative_to_same_target(candidate, root, lexical_route=True)
+                ) is not None
             ),
             key=lambda item: len(item[0].parts),
         )
@@ -5782,7 +5810,7 @@ def _trigger_service_read_target_is_allowed(
                     if ancestor == ancestor.parent:
                         return False
                     ancestor = ancestor.parent
-            if not resolved_ancestor.is_relative_to(resolved_root):
+            if _relative_to_same_target(resolved_ancestor, resolved_root) is None:
                 return False
             resolved = candidate.resolve(strict=False)
             # The common checks below enforce resolved-root containment and
@@ -5790,25 +5818,27 @@ def _trigger_service_read_target_is_allowed(
             if is_memory_read_path(resolved):
                 return False
             missing_target = True
-        if service.authority_profile == "github":
-            resolved.relative_to(lexical_root.resolve(strict=True))
+        if service.authority_profile == "github" and _relative_to_same_target(
+            resolved, lexical_root.resolve(strict=True),
+        ) is None:
+            return False
         # Infrastructure roots are created lazily on first use. A missing
         # sibling root must not invalidate an otherwise valid existing scope.
         resolved_roots = tuple(root.resolve(strict=False) for root in roots)
-        root = max(
+        root, relative = max(
             (
-                root for root in resolved_roots
-                if resolved == root or resolved.is_relative_to(root)
+                (root, relative)
+                for root in resolved_roots
+                if (relative := _relative_to_same_target(resolved, root)) is not None
             ),
-            key=lambda item: len(item.parts),
+            key=lambda item: len(item[0].parts),
         )
-        relative = resolved.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return False
     resolved_is_artifact = artifact_root is not None and root == artifact_root
     if resolved_is_artifact:
-        return True
-    # _has_protected_read_name includes exact operator-configured secret
+        return not is_operator_secret_read_path(resolved)
+    # _has_protected_read_name includes operator-configured secret
     # paths, even when absent; do not duplicate that policy check here.
     if (
         _is_service_protected_read_path(service, root, relative)
@@ -5816,7 +5846,6 @@ def _trigger_service_read_target_is_allowed(
     ):
         return False
     if home:
-        home_root = Path(home).resolve()
         shared_skill_roots = {
             home_root / "skills",
             home_root / ".mimir_builtin_skills",
@@ -5826,7 +5855,13 @@ def _trigger_service_read_target_is_allowed(
         is_owned_skill_path = owned_root is not None and (
             resolved == owned_root or resolved.is_relative_to(owned_root)
         )
-        if root in shared_skill_roots and not is_owned_skill_path:
+        try:
+            shared_root = any(
+                _relative_to_same_target(root, shared) == Path(".") for shared in shared_skill_roots
+            )
+        except (OSError, RuntimeError):
+            return False
+        if shared_root and not is_owned_skill_path:
             if tool_name in {"read_file", "aread"} and resolved.name != "SKILL.md":
                 return False
             if tool_name not in {"read_file", "aread"} and not resolved.is_dir():
@@ -9299,7 +9334,7 @@ class WriteResourceAdapter:
 
     @classmethod
     def _is_protected_path(cls, path: Path) -> bool:
-        parts = tuple(part.lower() for part in path.parts)
+        parts = tuple(part.casefold() for part in path.parts)
         if any(parts[i:i + 2] == ("state", "social-outbox") for i in range(len(parts) - 1)):
             return True
         for part in parts:
@@ -11986,7 +12021,11 @@ _SELF_AUTHORED_FILE_ROOTS = frozenset({
     "state",
 })
 _UNTRUSTED_REFERENCE_SUBTREES = frozenset({
-    ("state", "pollers"), ("state", "repo-test-logs"), ("state", "ci-job-logs"),
+    ("state", "pollers"),
+    ("state", "repo-test-logs"),
+    ("state", "ci-job-logs"),
+    # Download approval and cache metadata never attest returned bytes.
+    ("attachments", "fetch-cache"),
 })
 _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 
@@ -12824,12 +12863,16 @@ def protected_result_source(
     )
 
 
+def _is_untrusted_reference_subtree(relative: Path) -> bool:
+    return tuple(part.casefold() for part in relative.parts[:2]) in _UNTRUSTED_REFERENCE_SUBTREES
+
+
 def _home_reference_integrity(home: Path, relative: Path) -> str:
     """Classify a resolved HOME-relative path using reference-root policy."""
     if (
         not relative.parts
         or relative.parts[0] not in _SELF_AUTHORED_FILE_ROOTS
-        or relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
+        or _is_untrusted_reference_subtree(relative)
     ):
         return "untrusted"
     # Reference roots rely on the protected write gate, not writer records.
@@ -12905,19 +12948,20 @@ def _filesystem_read_trust_anchor(
     try:
         home = Path(home_value).resolve(strict=True) if home_value else None
         resource = Path(resource_id).resolve(strict=True)
+        home_relative = _relative_to_same_target(resource, home) if home is not None else None
     except (OSError, RuntimeError):
         pass
     else:
-        if home is not None and resource.is_relative_to(home):
-            relative = resource.relative_to(home)
+        if home is not None and home_relative is not None:
             applicable.add(FilesystemReadTrust.HOME_UNANCHORED)
-            # Download approval and cache metadata never attest returned bytes.
-            if (
-                relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
-                or relative.parts[:2] == ("attachments", "fetch-cache")
-            ):
+            if _is_untrusted_reference_subtree(home_relative):
                 applicable.add(FilesystemReadTrust.HOME_CARVE_OUT)
-            if _home_reference_integrity(home, relative) == "trusted":
+            # Alias identity applies HOME restrictions without granting the
+            # positive self-authored reference exemption.
+            if (
+                resource.is_relative_to(home)
+                and _home_reference_integrity(home, home_relative) == "trusted"
+            ):
                 applicable.add(FilesystemReadTrust.WRITE_SIDE_GATING)
         if source_repo_value:
             try:
@@ -12959,7 +13003,7 @@ def publish_framework_files(
         if (
             len(relative.parts) < 2
             or relative.parts[0] not in _SELF_AUTHORED_FILE_ROOTS - {"skills"}
-            or relative.parts[:2] in _UNTRUSTED_REFERENCE_SUBTREES
+            or _is_untrusted_reference_subtree(relative)
         ):
             raise ValueError(f"not a framework scaffold destination: {path}")
         expected[relative.as_posix()] = (resolved, content)
@@ -13347,7 +13391,8 @@ def _forge_pr_result_labels_itself(registered: Any) -> bool:
 _SHELL_CONTENT_NAME = re.compile(
     r"(?<![\w.-])(?:turns\.jsonl|events\.jsonl|chat_history\.jsonl|triage-dropped\.jsonl|worklink-ready-queue|conversation_history)(?![\w.-])"
     r"|(?<![\w.-])(?:logs|messages)(?=/|\\)"
-    r"|/(?:logs|messages)(?=['\"\s/\\]|$)"
+    r"|/(?:logs|messages)(?=['\"\s/\\]|$)",
+    re.IGNORECASE,
 )
 
 
@@ -13405,7 +13450,7 @@ def _shell_search_operands(words: list[str]) -> list[str]:
 def _shell_recursive_segment(words: list[str]) -> bool:
     if not words:
         return False
-    name = Path(words[0]).name
+    name = Path(words[0]).name.casefold()
     if name in {"rg", "ag"}:
         return True
     if name not in {"grep", "egrep", "fgrep"}:
@@ -13432,21 +13477,26 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
     home_raw = os.environ.get("MIMIR_HOME", "").strip()
     if not home_raw:
         return False
-    home = Path(home_raw).resolve()
-    cwd_raw = arguments.get("cwd")
-    if isinstance(cwd_raw, str) and cwd_raw:
-        cwd = _shell_search_path(cwd_raw, home, home)
-    else:
-        from ._context import get_current_turn
-        from .tools.extra import _effective_shell_cwd
-        turn = get_current_turn()
-        cwd = (_effective_shell_cwd() if turn is None or hasattr(turn, "session_id") else home) or home
-    cwd = cwd.resolve()
-    # Nonrecursive reads from a remembered content-store cwd remain protected.
-    if cwd.is_relative_to(home):
-        relative = cwd.relative_to(home)
+    try:
+        home = Path(home_raw).resolve()
+        cwd_raw = arguments.get("cwd")
+        if isinstance(cwd_raw, str) and cwd_raw:
+            cwd = _shell_search_path(cwd_raw, home, home)
+        else:
+            from ._context import get_current_turn
+            from .tools.extra import _effective_shell_cwd
+            turn = get_current_turn()
+            cwd = (_effective_shell_cwd()
+                   if turn is None or hasattr(turn, "session_id") else home) or home
+            cwd = cwd.resolve()
+        # Nonrecursive reads from a remembered content-store cwd remain protected.
+        relative = _relative_to_same_target(cwd, home)
+    except OSError:
+        return True
+    if relative is not None:
+        parts = tuple(part.casefold() for part in relative.parts)
         if any(part in {"logs", "messages", "conversation_history", "large_tool_results"}
-               for part in relative.parts) or relative.parts[:2] in {
+               for part in parts) or parts[:2] in {
                    ("state", "pollers"), ("attachments", "fetch-cache"),
                }:
             return True
@@ -13458,7 +13508,7 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
         tokens = list(lexer)
     except ValueError:
         # Malformed quoting must not downgrade a possible HOME search.
-        return bool(re.search(r"\b(?:rg|ag|grep|egrep|fgrep)\b", command))
+        return bool(re.search(r"\b(?:rg|ag|grep|egrep|fgrep)\b", command, re.IGNORECASE))
     segments: list[list[str]] = [[]]
     redirect = False
     for token in tokens:
@@ -13475,15 +13525,28 @@ def _shell_reads_home_content(arguments: dict[str, Any], *, tool_name: str = "sh
             segments[-1].append(token)
     for words in segments:
         if words[:1] == ["cd"] and len(words) >= 2:
-            cwd = _shell_search_path(words[1], cwd, home)
+            try:
+                cwd = _shell_search_path(words[1], cwd, home)
+            except OSError:
+                return True
         elif _shell_recursive_segment(words):
-            paths = [_shell_search_path(word, cwd, home)
-                     for word in _shell_search_operands(words[1:])] or [cwd]
-            if all(_shell_search_self_authored(path, home) for path in paths):
-                continue
-            if ((cwd.is_relative_to(home) and not _shell_search_self_authored(cwd, home))
-                    or home.is_relative_to(cwd)
-                    or any(path.is_relative_to(home) or home.is_relative_to(path) for path in paths)):
+            try:
+                paths = [_shell_search_path(word, cwd, home)
+                         for word in _shell_search_operands(words[1:])] or [cwd]
+                if all(_shell_search_self_authored(path, home) for path in paths):
+                    continue
+                if (
+                    (_relative_to_same_target(cwd, home) is not None
+                     and not _shell_search_self_authored(cwd, home))
+                    or _relative_to_same_target(home, cwd) is not None
+                    or any(
+                        _relative_to_same_target(path, home) is not None
+                        or _relative_to_same_target(home, path) is not None
+                        for path in paths
+                    )
+                ):
+                    return True
+            except OSError:
                 return True
     return False
 
