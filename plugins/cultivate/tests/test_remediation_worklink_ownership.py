@@ -2887,6 +2887,98 @@ def _second_review(case):
 
 
 @pytest.mark.asyncio
+async def test_parked_ci_queues_combined_reminder_when_receipt_history_times_out(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    first_publication = await _publish_and_settle_review(case)
+    second = _second_review(case)
+    second_order = case.make_order("second", second, head=first_publication)
+    assert _admit_review_order(case, second_order) == "queued"
+    case.builder.hook = _repair_notes
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert case.row()["owner_id"] == second_order.order_id
+    second_publication = case.provider.head()
+
+    reminder = case.make_order("combined", case.first_review, second, head=second_publication)
+    assert _admit_review_order(case, reminder) == "attached"
+
+    comparisons = []
+
+    def unreadable_history(_mirror, older, newer):
+        comparisons.append((older, newer))
+        raise subprocess.TimeoutExpired(["git", "merge-base", "--is-ancestor", older, newer], 1)
+
+    case.provider.ci = "green"
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_publish, "_is_ancestor", unreadable_history)
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "green"}
+    assert set(comparisons) == {(first_publication, second_publication)}
+    assert ownership.pr_delivery_disposition(case.home, _SLUG, 31, reminder.order_id) == "queued"
+    assert (case.row()["owner_id"], case.row()["phase"]) == (reminder.order_id, "queued")
+
+    # The builder may find no edit to make, but it must get the reminder.
+    case.builder.hook = lambda *_: True
+    assert await case.drain() == "refused:no_change"
+    assert len(case.builds) == 3
+    assert case.first_review["body"] in case.builds[-1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_worklink_run_settles_reminder_with_proven_ancestor_without_builder(review_case, monkeypatch):
+    from mimir import access_control
+    from mimir.pollers import GithubPRHead, GithubPRReviewBinding
+    from mimir.tools import registry
+    from mimir_cultivate import policy
+    from mimir_cultivate.registration import worklink_run
+
+    case = review_case
+    published = await _publish_and_settle_review(case)
+    head = _collaborator_push(case)
+    review = case.first_review
+    base = case.order.base_oid
+    scope = policy.RepoPRActionScope(
+        provenance="poller_payload", canonical_repo=_SLUG, canonical_root=str(case.source),
+        canonical_origin=f"https://github.com/{_SLUG}.git", principal="mimir-bot",
+        event_type="pr_changes_requested_stale", allowed_operations=frozenset(),
+        pr_number=31, head_repo=_SLUG, head_remote="origin", destination_ref=_HEAD_REF,
+        observed_head_sha=head, base_ref="main", observed_base_sha=base,
+    )
+    binding = GithubPRReviewBinding(
+        scope.event_type, GithubPRHead(_SLUG, 31, "mimir-bot", _SLUG, scope.head_ref, head),
+        "main", base, "mimir-bot", review["user"]["login"], str(case.home),
+        candidate_id="a" * 32, delivery_id="repeat", expires_at=int(time.time()) + 3600,
+    )
+    state = policy.RepoReviewState(scope, dispatch_binding=binding)
+    # Supply the authority and live review at the tool boundary; run real order
+    # preparation, ancestry comparison, admission, and queue draining.
+    monkeypatch.setitem(registry._STATE, "arbiter", None)
+    monkeypatch.setattr(policy, "pr_remediation_dispatch_state", lambda *_: state)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: SimpleNamespace(
+        binding=(scope.canonical_root, scope.canonical_origin),
+    ))
+    monkeypatch.setattr(forge, "_client", lambda _: SimpleNamespace(_token="token"))
+    monkeypatch.setattr(forge, "_dispatch_live_review", lambda *_, **__: ("bot_author", [("pr_review", review)], base))
+    monkeypatch.setattr(forge, "_require_started_remediation_offer", lambda _: None)
+    monkeypatch.setattr(forge, "_remediation_pr_rows", lambda *_: [])
+
+    result = await worklink_run.ainvoke({
+        "name": "worklink_run", "type": "tool_call", "id": "repeat",
+        "args": {"pr_remediation": {
+            "candidate_id": binding.candidate_id, "decision": "code_change", "requested_changes": review["body"],
+        }},
+    })
+
+    assert case.comparisons == [(published, head)]
+    assert result.status == "success" and result.content == f"worklink_run PR {_SLUG}#31 at {head}: consumed"
+    delivery = ownership.read_pr_ledger(case.home)["deliveries"][binding.delivery_id]
+    assert (delivery["status"], delivery["order"]["head_oid"]) == ("consumed", head)
+    assert await case.drain() is None
+    assert len(case.builds) == len(case.pushes) == 1
+
+
+@pytest.mark.asyncio
 async def test_attached_combined_reminder_rebuilds_review_lost_before_other_repair(review_case):
     case = review_case
     first = case.first_review

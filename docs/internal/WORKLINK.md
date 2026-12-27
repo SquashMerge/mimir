@@ -1227,9 +1227,9 @@ excerpt limit. A receipt counts only if its published commit is the order head
 or a proven ancestor of it. When settling attached feedback after a publication,
 Worklink checks ancestry against the newly published commit. Receipts without a
 published commit and unreadable history leave feedback eligible for another
-repair. A rebase can cause an extra repair by rewriting the original commit;
-a revert commit leaves that commit in the branch history, so the original
-repair still counts.
+repair. A rebase can cause extra repairs: feedback from each prior repair whose
+published commit was rewritten can become eligible again. A revert commit leaves
+the published commit in the branch history, so the original repair still counts.
 
 **Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
 - An offer lost before its turn starts is offered again without a charge, up to three losses. An offer that the channel queue or the poller's turn budget refuses was never queued, so it is offered again and counts nowhere.

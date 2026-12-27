@@ -145,8 +145,8 @@ disposition returned by Worklink. A `consumed` receipt means Worklink has
 settled the feedback; it does not confirm another builder or green hosted CI.
 Repeat detection checks every feedback version, including comments beyond the
 builder brief's excerpt limit. An omitted comment offered on its own with text
-can still get a repair, and a branch reset to a prior repair's order head or
-publication input can make a repeat eligible again.
+can still get a repair. A repeat becomes eligible again if the earlier repair's
+published commit is no longer in the branch history or the history cannot be read.
 An unsettled candidate can be delivered again after the server rechecks its
 original feedback and head. Without a candidate, continue read-only triage
 or ask for fresh feedback; do not guess a target.
