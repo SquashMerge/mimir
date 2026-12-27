@@ -2155,7 +2155,7 @@ def test_first_setup_build_failure_keeps_generated_files(setup_environment):
 
 @pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
 @pytest.mark.parametrize("step", ["root-build", "toolchain-build", "init", "provision"])
-def test_upgrade_interrupt_before_up_restores_files(upgrade_setup, force, step):
+def test_upgrade_interrupt_before_up_restores_files(upgrade_setup, capsys, force, step):
     deploy, args, state, calls, invoke = upgrade_setup
     args.mimir_version = "1.0.1"
     args.force = force
@@ -2183,8 +2183,141 @@ def test_upgrade_interrupt_before_up_restores_files(upgrade_setup, force, step):
     stop = ["docker", "compose", "stop", "agent"]
     if step == "provision":
         assert calls.index(stop) < calls.index(["docker", "compose", "start", "agent"])
+        output = capsys.readouterr().out
+        assert "Setup interrupted; agent restarted on its previous image." in output
+        assert "Provisioning failed" not in output
     else:
         assert stop not in calls
+
+
+@pytest.mark.parametrize("filename", ["build.sh", "manifest.json"])
+def test_upgrade_second_interrupt_during_rollback_finishes_restore(upgrade_setup, monkeypatch, filename):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    args.force = True
+    before = _deployment_snapshot(deploy)
+    real_copy = installer.shutil.copy2
+    interrupted = False
+
+    def copy(source, destination, *args, **kwargs):
+        nonlocal interrupted
+        if Path(destination) == deploy / filename and not interrupted:
+            interrupted = True
+            Path(destination).write_bytes(b"partially restored")
+            raise KeyboardInterrupt("interrupted during restore")
+        return real_copy(source, destination, *args, **kwargs)
+
+    def fail(argv):
+        if argv[-2:] == ["--rm", "init"]:
+            raise KeyboardInterrupt("interrupted during init")
+
+    monkeypatch.setattr(installer.shutil, "copy2", copy)
+    state["fail"] = fail
+    with pytest.raises(KeyboardInterrupt):
+        invoke()
+    assert interrupted
+    assert _deployment_snapshot(deploy) == before
+    assert state["running"]
+
+    del state["fail"]
+    invoke()
+    assert json.loads((deploy / "manifest.json").read_text())["mimir_version"] == "1.0.1"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "interrupt"])
+def test_setup_recovers_previous_agent_after_stop_failure(upgrade_setup, monkeypatch, capsys, failure):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    before = _deployment_snapshot(deploy)
+    stop = ["docker", "compose", "stop", "agent"]
+    start = ["docker", "compose", "start", "agent"]
+    capsys.readouterr()
+
+    def docker_stop(argv, **kwargs):
+        assert argv == stop
+        assert kwargs["timeout"] == 1200
+        if calls.count(stop) == 1:
+            # The client is gone, but the daemon has yet to finish stopping.
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"private-stop-output")
+            if failure == "interrupt":
+                raise KeyboardInterrupt()
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="private-stop-output")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def stop_or_check_start(argv):
+        if argv == stop:
+            installer._run(argv, cwd=deploy)
+        if argv == start:
+            assert not state["running"], "the daemon must finish stopping before start"
+
+    monkeypatch.setattr(installer.subprocess, "run", docker_stop)
+    state["fail"] = stop_or_check_start
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            invoke()
+        reason = "Setup interrupted"
+    else:
+        message = "Docker stop timed out after 20 minutes" if failure == "timeout" else "Docker stop failed"
+        with pytest.raises(installer.SetupError, match=message) as caught:
+            invoke()
+        assert "private-stop-output" not in str(caught.value)
+        reason = "Stopping the agent failed"
+    assert calls[-3:] == [stop, stop, start]
+    assert not any("compose.provision.yml" in argv or argv[2:3] == ["up"] for argv in calls)
+    assert state["running"]
+    assert _deployment_snapshot(deploy) == before
+    output = capsys.readouterr().out
+    assert f"{reason}; agent restarted on its previous image." in output
+    assert "Provisioning failed" not in output
+    assert "private-stop-output" not in output
+
+
+def test_setup_failed_stop_retry_reports_manual_recovery(upgrade_setup, capsys):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    before = _deployment_snapshot(deploy)
+    stop = ["docker", "compose", "stop", "agent"]
+
+    def fail(argv):
+        if argv == stop:
+            if calls.count(stop) == 1:
+                raise subprocess.TimeoutExpired(argv, 1200)
+            raise installer.SetupError("deliberate stop error")
+
+    state["fail"] = fail
+    with pytest.raises(installer.SetupError, match="Docker stop timed out"):
+        invoke()
+    assert calls[-2:] == [stop, stop]
+    assert ["docker", "compose", "start", "agent"] not in calls
+    assert _deployment_snapshot(deploy) == before
+    output = capsys.readouterr().out
+    assert "the previous agent could not be restarted" in output
+    assert "run docker compose start agent" in output
+
+
+def test_setup_second_interrupt_during_restart_reports_manual_recovery(upgrade_setup, capsys):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    before = _deployment_snapshot(deploy)
+    start = ["docker", "compose", "start", "agent"]
+
+    def fail(argv):
+        if "compose.provision.yml" in argv:
+            raise KeyboardInterrupt("interrupted during provision")
+        if argv == start:
+            raise KeyboardInterrupt("interrupted during start")
+
+    state["fail"] = fail
+    with pytest.raises(KeyboardInterrupt, match="interrupted during start"):
+        invoke()
+    assert calls[-1] == start
+    assert not state["running"]
+    assert _deployment_snapshot(deploy) == before
+    output = capsys.readouterr().out
+    assert "Setup interrupted; the previous agent could not be restarted" in output
+    assert "run docker compose start agent" in output
+    assert "Provisioning failed" not in output
 
 
 @pytest.mark.parametrize("failure", [
@@ -3598,8 +3731,10 @@ def test_subscription_upgrade_drops_stale_openai_key(upgrade_setup, monkeypatch)
     assert 'OPENAI_API_KEY=' not in (deploy / 'compose.env').read_text()
 
 
-@pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
-def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, force):
+@pytest.mark.parametrize("force,was_running", [
+    (False, True), (True, True), (False, False),
+], ids=["ordinary", "force", "already-stopped"])
+def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, force, was_running):
     deploy, args, state, calls, invoke = upgrade_setup
     compose_path = deploy / "compose.yml"
     assert "./codex:" not in compose_path.read_text()
@@ -3610,6 +3745,7 @@ def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, for
     args.saga_model_spec = "codex-plus:gpt-5.6-luna:low"
     args.embedding = "local"
     args.force = force
+    state["running"] = was_running
     capsys.readouterr()
 
     with pytest.raises(installer.SetupError, match="Codex subscription login missing or invalid") as caught:
@@ -3618,7 +3754,7 @@ def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, for
     assert command in str(caught.value)
     output = capsys.readouterr().out
     assert command in output
-    assert "Agent remains running on its previous image." in output
+    assert ("Agent remains running on its previous image." in output) is was_running
     builds = [argv for argv in calls if argv[:2] == ["docker", "build"]]
     assert len(builds) == 2 and "Dockerfile.toolchain" in builds[1]
     assert calls[-1][-1] == installer._CODEX_LOGIN_PROBE
@@ -3626,7 +3762,8 @@ def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, for
     up = ["docker", "compose", "up", "-d", "agent"]
     assert stop not in calls and up not in calls
     assert not any("compose.provision.yml" in argv for argv in calls)
-    assert state["running"] and len(state["verified"]) == verified_before
+    assert state["running"] is was_running
+    assert len(state["verified"]) == verified_before
     assert "MIMIR_MODEL_SPEC=codex-plus:gpt-5.6-luna" in (deploy / "compose.env").read_text()
 
     # Simulate the printed login command writing through the persisted bind mount.
@@ -3640,13 +3777,17 @@ def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, for
     invoke()
     probe = next(i for i, argv in enumerate(calls) if argv[-1] == installer._CODEX_LOGIN_PROBE)
     provision = next(i for i, argv in enumerate(calls) if "compose.provision.yml" in argv)
-    assert probe < calls.index(stop) < provision < calls.index(up)
+    assert probe < provision < calls.index(up)
+    if was_running:
+        assert probe < calls.index(stop) < provision
+    else:
+        assert stop not in calls
     assert state["running"] and len(state["verified"]) == verified_before + 1
 
 
 @pytest.mark.parametrize("failure,expected", [
     ("unexpected", "Codex subscription login check returned an unexpected result"),
-    ("exit", "Codex subscription login check failed"),
+    ("exit", "Codex subscription login check failed; check that codex/auth.json is readable"),
     ("io", "I/O timed out or failed; check deployment permissions"),
 ])
 def test_codex_login_probe_failure_restores_upgrade(upgrade_setup, monkeypatch, capsys, failure, expected):
@@ -3663,7 +3804,7 @@ def test_codex_login_probe_failure_restores_upgrade(upgrade_setup, monkeypatch, 
         if failure == "io":
             raise PermissionError("private-probe-path")
         return subprocess.CompletedProcess(argv, int(failure == "exit"),
-                                           stdout="private-probe-stdout", stderr="private-probe-stderr")
+                                            stdout="private-probe-stdout", stderr="private-probe-stderr: not-a-login")
 
     monkeypatch.setattr(installer.subprocess, "run", probe)
     monkeypatch.setattr(installer, "setup", lambda _: invoke())
@@ -3671,6 +3812,7 @@ def test_codex_login_probe_failure_restores_upgrade(upgrade_setup, monkeypatch, 
     output = capsys.readouterr()
     assert expected in output.err
     assert "private-probe-" not in output.out + output.err
+    assert "not-a-login" not in output.out + output.err
     assert _deployment_snapshot(deploy) == before
     assert not (deploy / "codex").exists()
     assert state["running"]

@@ -1217,26 +1217,37 @@ def _deployment_update(deploy: Path, paths: list[Path], directories: list[Path])
         try:
             yield
         except (Exception, KeyboardInterrupt) as exc:
-            unrestored = []
-            for path, backup in backups.items():
+            failure = exc
+            while True:
                 try:
-                    if backup is not None:
-                        shutil.copy2(backup, path)
-                    elif path.exists():
-                        path.unlink()
-                except OSError:
-                    unrestored.append(str(path))
-            for path in reversed(directories):
-                try:
-                    if path in modes:
-                        path.chmod(modes[path])
-                    elif path.exists():
-                        path.rmdir()
-                except OSError:
-                    unrestored.append(str(path))
+                    unrestored = []
+                    for path, backup in backups.items():
+                        try:
+                            if backup is not None:
+                                shutil.copy2(backup, path)
+                            elif path.exists():
+                                path.unlink()
+                        except OSError:
+                            unrestored.append(str(path))
+                    for path in reversed(directories):
+                        try:
+                            if path in modes:
+                                path.chmod(modes[path])
+                            elif path.exists():
+                                path.rmdir()
+                        except OSError:
+                            unrestored.append(str(path))
+                except KeyboardInterrupt as interrupted:
+                    # A copy may have been interrupted midway. Reapply the
+                    # restore while the backups are still available.
+                    failure = interrupted
+                else:
+                    break
             if unrestored:
-                exc.args = (str(exc) + " File rollback incomplete; could not restore: "
-                            + ", ".join(unrestored), *exc.args[1:])
+                failure.args = (str(failure) + " File rollback incomplete; could not restore: "
+                                + ", ".join(unrestored), *failure.args[1:])
+            if failure is not exc:
+                raise failure
             raise
 
 
@@ -1735,7 +1746,8 @@ def _require_codex_login(deploy: Path, run) -> None:
                            ["docker", "compose", "run", "--rm", "--no-deps", "--user", "1001:1001",
                             "--entrypoint", "python", "agent", "-c", _CODEX_LOGIN_PROBE], cwd=deploy)
     except _CommandFailed:
-        raise SetupError("Codex subscription login check failed; inspect the deployment and retry.") from None
+        raise SetupError("Codex subscription login check failed; check that codex/auth.json is readable "
+                         "by the agent and retry.") from None
     if result == "missing":
         raise _CodexLoginRequired("Codex subscription login missing or invalid. " + _codex_login_command(deploy))
     if result != "ok":
@@ -2901,22 +2913,35 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
             if was_running:
                 print("Agent remains running on its previous image.")
             raise
-    if was_running:
-        docker_step("stop", ["docker", "compose", "stop", "agent"])
+    stop_agent = ["docker", "compose", "stop", "agent"]
+    stopped = False
     try:
+        if was_running:
+            docker_step("stop", stop_agent)
+            stopped = True
         provisioned = docker_step("provision", ["docker", "compose", "-f", "compose.yml", "-f", "compose.provision.yml", "run", "--rm", "--no-deps",
                                            "--user", "1001:1001", "--entrypoint", "python", "agent", "/opt/cultivate-provision.py"])
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as exc:
         if was_running:
-            # Start the existing container, not the newly configured image.
-            # A refused upgrade must not leave a healthy deployment stopped.
+            failure = "Provisioning failed" if stopped else "Stopping the agent failed"
+            if isinstance(exc, KeyboardInterrupt):
+                failure = "Setup interrupted"
             try:
+                if not stopped:
+                    # Docker can keep stopping after the client exits. Wait
+                    # for a bounded stop to complete before starting again.
+                    docker_step("stop", stop_agent)
+                # Start the existing container on its previous image.
                 docker_step("start", ["docker", "compose", "start", "agent"])
-            except Exception:
-                print("Provisioning failed and the previous agent could not be restarted; "
+            except (Exception, KeyboardInterrupt) as recovery_error:
+                if isinstance(recovery_error, KeyboardInterrupt):
+                    failure = "Setup interrupted"
+                print(f"{failure}; the previous agent could not be restarted. Once it has stopped, "
                       "run docker compose start agent from the deployment directory.")
+                if isinstance(recovery_error, KeyboardInterrupt):
+                    raise
             else:
-                print("Provisioning failed; agent restarted on its previous image.")
+                print(f"{failure}; agent restarted on its previous image.")
         raise
     for line in provisioned.splitlines():
         if line.startswith("Upgraded skill cultivate:"):
