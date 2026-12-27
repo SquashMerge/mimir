@@ -23,6 +23,7 @@ import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -5978,6 +5979,45 @@ class TestBuildFileToolRoutes:
         assert paths == ["/src/a.py"]
         assert result.error is None
         assert "Glob truncated" in caplog.text
+
+    def test_glob_skips_dangling_and_looping_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        (tmp_path / "dangling.txt").symlink_to("missing.txt")
+        (tmp_path / "loop.txt").symlink_to("loop.txt")
+        (tmp_path / "ordinary.txt").write_text("ordinary\n", encoding="utf-8")
+        monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: False)
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+        result = backend.glob("*.txt", path="/")
+
+        assert result.error is None
+        assert [match["path"] for match in result.matches] == ["/ordinary.txt"]
+
+    def test_virtual_glob_omits_outside_symlink_and_its_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        ordinary = root / "ordinary.txt"
+        ordinary.write_text("ordinary\n", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside content\n", encoding="utf-8")
+        os.utime(outside, (1_000_000_000, 1_000_000_000))
+        (root / "outside-link.txt").symlink_to(outside)
+        monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: False)
+        backend = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True)
+
+        result = backend.glob("*.txt", path="/")
+
+        assert result.error is None
+        metadata = ordinary.stat()
+        assert result.matches == [{
+            "path": "/ordinary.txt",
+            "is_dir": False,
+            "size": metadata.st_size,
+            "modified_at": datetime.fromtimestamp(metadata.st_mtime).isoformat(),
+        }]
 
     def test_glob_tool_omitted_path_searches_root_without_exception(
         self, tmp_path: Path,

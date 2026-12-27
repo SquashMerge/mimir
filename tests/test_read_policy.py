@@ -432,21 +432,47 @@ def test_service_ls_omits_reserved_log_even_when_its_contents_are_readable(tmp_p
     denials.assert_called_once_with("ls", str(log), "service_scoped_read_boundary")
 
 
-@pytest.mark.parametrize("tool", ["ls", "grep", "glob"])
-def test_discovered_protected_name_link_is_withheld_before_reading(tmp_path, monkeypatch, tool):
+def test_service_glob_withholds_secret_bearing_file(tmp_path, monkeypatch, middleware_event_logger):
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    memory = home / "memory"
+    memory.mkdir()
+    (memory / "note.md").write_text("ordinary note\n", encoding="utf-8")
+    (memory / "draft.md").write_text("ghp_" + "a" * 30 + "\n", encoding="utf-8")
+    call = _file_tools(home, _heartbeat(home), enforce=True)
+
+    result = call("glob", pattern="*.md", path="/memory")
+
+    assert "/memory/note.md" in result
+    assert "draft.md" not in result
+
+
+@pytest.mark.parametrize(("tool", "denial_reason"), [
+    pytest.param("ls", "protected_name_match", id="ls"),
+    pytest.param("grep", "protected_name_match", id="grep"),
+    pytest.param("glob", "protected_name_match", id="glob"),
+    pytest.param("glob", "service_scoped_read_boundary", id="glob-service-scope"),
+])
+def test_discovered_protected_name_link_is_withheld_before_reading(
+    tmp_path, monkeypatch, tool, denial_reason,
+):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from mimir import read_policy
     from mimir._context import reset_current_turn, set_current_turn
     from mimir.access_control import create_auth_context
-    from mimir.readonly_backend import _RootAwareFilesystemBackend
+    from mimir.readonly_backend import MimirFilesystemMiddleware, _RootAwareFilesystemBackend
 
     home = tmp_path.resolve()
     monkeypatch.setenv("MIMIR_HOME", str(home))
     folder = home / "memory" / "folder"
     folder.mkdir(parents=True)
-    target = folder.parent / "note.md"
+    # A link crossing the GitHub turn's lexical memory root gets a scope notice.
+    # A name-only denial is intentionally silent.
+    scoped = denial_reason == "service_scoped_read_boundary"
+    target = home / "state" / "note.md" if scoped else folder.parent / "note.md"
+    target.parent.mkdir(exist_ok=True)
     target.write_text("needle\ncontext\n", encoding="utf-8")
     alias = folder / "secrets"
     alias.symlink_to(target)
@@ -460,26 +486,37 @@ def test_discovered_protected_name_link_is_withheld_before_reading(tmp_path, mon
     monkeypatch.setattr(backend, "_read_grep_file", read_grep)
     denials = Mock()
     monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
-    auth = create_auth_context(_heartbeat(home), enforce=True)
+    event = _github_poller(home) if scoped else _heartbeat(home)
+    auth = create_auth_context(event, enforce=True)
     path = "/memory/folder"
     token = set_current_turn(SimpleNamespace(turn_id="protected-name-link", auth_context=auth))
     try:
         if tool == "ls":
             result = backend.ls(path)
+            assert result.error is None
             assert not result.entries
         elif tool == "grep":
             result = backend.grep("needle", path, after_context=1)
+            assert result.error is None
             assert not result.matches
         else:
-            result = backend.glob("*", path)
-            assert not result.matches
+            glob = MimirFilesystemMiddleware(backend=backend)._create_glob_tool()
+            message = glob.func(
+                pattern="*", path=path, runtime=SimpleNamespace(tool_call_id="protected-name-glob"),
+            )
+            assert message.status == "success"
+            assert alias.name not in message.content
+            if scoped:
+                assert message.content.startswith("No files found")
+                assert "read policy withheld 1 entry (service_scoped_read_boundary)" in message.content
+            else:
+                assert message.content == "No files found"
     finally:
         reset_current_turn(token)
 
-    assert result.error is None
     assert all(call.args[0] == folder for call in read_result.call_args_list)
     read_grep.assert_not_called()
-    denials.assert_called_once_with(tool, str(alias), "protected_name_match")
+    denials.assert_called_once_with(tool, str(alias), denial_reason)
 
 
 @pytest.mark.parametrize("turn", [_scheduled_tick, _heartbeat, _upgrade])
