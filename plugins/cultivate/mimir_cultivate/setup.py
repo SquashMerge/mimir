@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,10 @@ _PYTHON_BASE_IMAGE = DEFAULT_BASE_IMAGE
 
 class SetupError(Exception):
     """Actionable error; never include an untrusted response body or a secret."""
+
+
+class _CodexLoginRequired(SetupError):
+    """The probe ran successfully and found missing or invalid subscription auth."""
 
 
 class _CommandFailed(SetupError):
@@ -1199,8 +1204,7 @@ def _deployment_update(deploy: Path, paths: list[Path], directories: list[Path])
     """Restore only setup-owned files on failure, never Docker volumes or state.
 
     Backups live outside the deployment and retain secret-file permissions.
-    Keep this active through build and provisioning, but close it once the new
-    container replaces the old one: later failures must retain the new files.
+    Keep this active until setup decides to retain the new files.
     """
     with tempfile.TemporaryDirectory(prefix="cultivate-rollback-") as temporary:
         backups = {}
@@ -1212,7 +1216,7 @@ def _deployment_update(deploy: Path, paths: list[Path], directories: list[Path])
         modes = {path: path.stat().st_mode & 0o777 for path in directories if path.exists()}
         try:
             yield
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             unrestored = []
             for path, backup in backups.items():
                 try:
@@ -1709,13 +1713,13 @@ def _codex_auth_valid(path: Path) -> bool:
     from .opencode import _jwt_exp
 
     try:
-        if path.is_symlink() or not path.is_file():
+        if not stat.S_ISREG(path.lstat().st_mode):
             return False
         auth = load_codex_auth(path)
         if (auth is None or auth.auth_mode != "chatgpt" or not auth.refresh_token
                 or _jwt_exp(auth.access_token) <= 0):
             return False
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (FileNotFoundError, ValueError, TypeError, AttributeError):
         return False
     return True
 
@@ -1730,12 +1734,12 @@ def _require_codex_login(deploy: Path, run) -> None:
         result = _run_step("Codex subscription login check", run,
                            ["docker", "compose", "run", "--rm", "--no-deps", "--user", "1001:1001",
                             "--entrypoint", "python", "agent", "-c", _CODEX_LOGIN_PROBE], cwd=deploy)
-    except _CommandTimedOut:
-        raise
-    except (SetupError, OSError):
-        result = "missing"
+    except _CommandFailed:
+        raise SetupError("Codex subscription login check failed; inspect the deployment and retry.") from None
+    if result == "missing":
+        raise _CodexLoginRequired("Codex subscription login missing or invalid. " + _codex_login_command(deploy))
     if result != "ok":
-        raise SetupError("Codex subscription login missing or invalid. " + _codex_login_command(deploy))
+        raise SetupError("Codex subscription login check returned an unexpected result; inspect the deployment and retry.")
 
 
 def _saga_settings(spec: str, embedding: str) -> dict[str, dict[str, object]]:
@@ -1869,7 +1873,7 @@ def _run_image_build(
     args: list[str], *, cwd: Path | None, env: dict[str, str] | None,
 ) -> subprocess.CompletedProcess[str]:
     # BuildKit can run through a Docker CLI plugin. Kill the whole local build
-    # group on timeout, then let Popen close the pipes and reap the Docker CLI.
+    # group on timeout or Ctrl-C, then let Popen close the pipes and reap the Docker CLI.
     with subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, start_new_session=True) as build:
         try:
@@ -1877,7 +1881,9 @@ def _run_image_build(
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
                 os.killpg(build.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # On macOS the group leader can already be gone while a child
+                # still holds a pipe, and killpg can report PermissionError.
                 pass
             raise
     return subprocess.CompletedProcess(args, build.returncode, stdout, stderr)
@@ -2390,6 +2396,9 @@ def dispatch(args: argparse.Namespace) -> int:
         return 2
     try:
         setup(args)
+    except subprocess.TimeoutExpired as exc:
+        print(f"setup: {_CommandTimedOut('Setup command', exc.timeout)}", file=sys.stderr)
+        return 1
     except (SetupError, ReleaseError, OSError) as exc:
         # Never interpolate arbitrary third-party exception text: it may contain secrets.
         message = str(exc) if isinstance(exc, (SetupError, ReleaseError)) else "I/O timed out or failed; check deployment permissions and retry."
@@ -2883,13 +2892,21 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     docker_step("init", ["docker", "compose", "run", "--rm", "init"])
     if codex and not no_start:
         # Before anything stops or changes in the agent's home.
-        _require_codex_login(deploy, run)
+        try:
+            _require_codex_login(deploy, run)
+        except _CodexLoginRequired:
+            # Both images are built. The login command needs the new Compose
+            # file and its Codex bind mount before the operator can retry setup.
+            rollback_stack.close()
+            if was_running:
+                print("Agent remains running on its previous image.")
+            raise
     if was_running:
         docker_step("stop", ["docker", "compose", "stop", "agent"])
     try:
         provisioned = docker_step("provision", ["docker", "compose", "-f", "compose.yml", "-f", "compose.provision.yml", "run", "--rm", "--no-deps",
                                            "--user", "1001:1001", "--entrypoint", "python", "agent", "/opt/cultivate-provision.py"])
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         if was_running:
             # Start the existing container, not the newly configured image.
             # A refused upgrade must not leave a healthy deployment stopped.
@@ -2909,13 +2926,12 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         # workloads seed/reconcile the agent's login before checking readiness.
         try:
             docker_step("up", ["docker", "compose", "up", "-d", "agent"])
-        except _CommandTimedOut:
-            # Docker may have started the new container before the CLI timed out.
+            # The new container is running; the old files would describe the wrong image.
+            rollback_stack.close()
+        except (_CommandTimedOut, KeyboardInterrupt):
+            # Docker may have started the new container before the CLI stopped waiting.
             rollback_stack.close()
             raise
-        # New code has provisioned the volume and replaced the old container.
-        # Restoring only host files now would describe the wrong running image.
-        rollback_stack.close()
     if old_image and old_image[1] != layer_tag:
         print("Previous agent image retained: " + old_image[1])
         if ("agent_toolchain" in previous) != (agent_toolchain is not None):

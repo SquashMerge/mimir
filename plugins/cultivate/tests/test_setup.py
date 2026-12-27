@@ -16,6 +16,7 @@ import re
 import shutil
 import shlex
 import signal
+import socket
 import tomllib
 from pathlib import Path
 import subprocess
@@ -28,7 +29,7 @@ import pytest
 import yaml
 
 from mimir_cultivate import setup as installer
-from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
+from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS
 
 
 SHA = "a" * 40
@@ -650,11 +651,12 @@ def test_switch_refuses_a_release_that_cannot_build_it_before_any_change(codex_d
 def test_switch_without_a_codex_login_leaves_the_old_agent_running(codex_deployment, setup_environment):
     deploy, token, calls, switch = codex_deployment
     (deploy / "codex/auth.json").unlink()
-    before = _generated(deploy)
     with pytest.raises(installer.SetupError, match="Codex subscription login missing"):
         switch("claude-code:sonnet", token=str(token))
-    assert _generated(deploy) == before and setup_environment[2]["running"]
-    # Neither the agent nor its home was touched, so both ways stay open.
+    env = _runtime_env(deploy)
+    assert env["MIMIR_MODEL_SPEC"] == "claude-code:sonnet"
+    assert env["MIMIR_WORKLINK_MODEL_SPEC"] == "codex-plus:gpt-builders"
+    assert setup_environment[2]["running"]
     assert not any(argv[-2:] == ["stop", "agent"] or "compose.provision.yml" in argv for argv in calls)
 
 
@@ -1672,6 +1674,8 @@ def setup_environment(tmp_path, monkeypatch):
         if argv[-1] == installer._OPENCODE_DAEMON_PROBE:
             return json.dumps(state.get('daemon_health', {'ok': True, 'daemon_enabled': True}))
         if argv[-1] == installer._CODEX_LOGIN_PROBE:
+            if 'codex_login_probe' in state:
+                return state['codex_login_probe'](argv, cwd=cwd)
             return 'ok' if installer._codex_auth_valid(deploy / 'codex' / 'auth.json') else 'missing'
         if argv[-3:] == ['ps', '-q', 'agent']:
             return 'b' * 64 if state['running'] else ''
@@ -1701,9 +1705,11 @@ def setup_environment(tmp_path, monkeypatch):
 
     args = argparse.Namespace(rotate_web_key=False, reembed=False, force=False, system_packages=None)
     state['verified'] = []
+    run_setup = installer.setup
+
     def invoke():
-        installer.setup(args, request=request, run=run,
-                        verify=lambda *a, **kw: state['verified'].append(a + ((kw,) if kw else ())))
+        verify = state.get('verify', lambda *a, **kw: state['verified'].append(a + ((kw,) if kw else ())))
+        run_setup(args, request=request, run=run, verify=verify)
 
     return deploy, args, state, calls, invoke
 
@@ -2130,13 +2136,66 @@ def test_setup_force_build_failure_rolls_back_all_generated_files(upgrade_setup,
     assert state["running"]
 
 
-@pytest.mark.parametrize("failure", ["up-timeout", "daemon", "daemon-timeout", "container", "key", "verification"])
+def test_first_setup_build_failure_keeps_generated_files(setup_environment):
+    deploy, _, state, calls, invoke = setup_environment
+    at_failure = {}
+
+    def fail(argv):
+        if argv[:2] == ["docker", "build"]:
+            at_failure.update(_deployment_snapshot(deploy))
+            raise installer._CommandFailed("build exited", "fixture build error")
+
+    state["fail"] = fail
+    with pytest.raises(installer.SetupError, match="Docker build failed"):
+        invoke()
+    assert {"compose.yml", "compose.env", "manifest.json", "build.sh", "Dockerfile.toolchain"} <= at_failure.keys()
+    assert _deployment_snapshot(deploy) == at_failure
+    assert len(calls) == 1 and calls[0][:2] == ["docker", "build"]
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
+@pytest.mark.parametrize("step", ["root-build", "toolchain-build", "init", "provision"])
+def test_upgrade_interrupt_before_up_restores_files(upgrade_setup, force, step):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    args.force = force
+    before = _deployment_snapshot(deploy)
+    interrupt = KeyboardInterrupt()
+
+    def fail(argv):
+        build = argv[:2] == ["docker", "build"]
+        if {
+            "root-build": build and "Dockerfile.toolchain" not in argv,
+            "toolchain-build": build and "Dockerfile.toolchain" in argv,
+            "init": argv[-2:] == ["--rm", "init"],
+            "provision": "compose.provision.yml" in argv,
+        }[step]:
+            assert json.loads((deploy / "manifest.json").read_text())["mimir_version"] == "1.0.1"
+            raise interrupt
+
+    state["fail"] = fail
+    with pytest.raises(KeyboardInterrupt) as caught:
+        invoke()
+    assert caught.value is interrupt
+    assert _deployment_snapshot(deploy) == before
+    assert state["running"]
+    assert ["docker", "compose", "up", "-d", "agent"] not in calls
+    stop = ["docker", "compose", "stop", "agent"]
+    if step == "provision":
+        assert calls.index(stop) < calls.index(["docker", "compose", "start", "agent"])
+    else:
+        assert stop not in calls
+
+
+@pytest.mark.parametrize("failure", [
+    "up-timeout", "up-interrupt", "daemon", "daemon-timeout", "container", "key", "verification",
+])
 def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypatch, capsys, failure):
     deploy, args, state, calls, invoke = upgrade_setup
     old_manifest = json.loads((deploy / "manifest.json").read_text())
     verified_before = len(state["verified"])
     args.mimir_version = "1.0.1"
-    args.force = failure in {"up-timeout", "daemon-timeout"}
+    args.force = failure in {"up-timeout", "up-interrupt", "daemon-timeout"}
     args.rotate_web_key = failure in {"container", "key"}
     capsys.readouterr()
     original_setup = installer._setup
@@ -2155,9 +2214,11 @@ def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypat
     def failing_setup(args, **kw):
         run = kw["run"]
         def fail_after_up(argv, **options):
-            if failure == "up-timeout" and argv[-3:] == ["up", "-d", "agent"]:
-                run(argv, **options)  # Docker starts the new container before the CLI times out.
+            if failure in {"up-timeout", "up-interrupt"} and argv[-3:] == ["up", "-d", "agent"]:
+                run(argv, **options)  # Docker already started the new container.
                 at_failure.update(_deployment_snapshot(deploy))
+                if failure == "up-interrupt":
+                    raise KeyboardInterrupt("interrupted at Docker up")
                 raise subprocess.TimeoutExpired(argv, 1200)
             if failure == "daemon-timeout" and argv[-1] == installer._OPENCODE_DAEMON_PROBE:
                 at_failure.update(_deployment_snapshot(deploy))
@@ -2185,8 +2246,10 @@ def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypat
         guarded.setattr(installer.shutil, "copy2", copy)
         if failure == "key":
             guarded.setattr(installer.subprocess, "run", fail_key)
-        with pytest.raises(installer.SetupError, match={
+        expected = KeyboardInterrupt if failure == "up-interrupt" else installer.SetupError
+        with pytest.raises(expected, match={
             "up-timeout": "Docker up timed out after 20 minutes",
+            "up-interrupt": "interrupted at Docker up",
             "daemon": "deliberate daemon failure", "daemon-timeout": "OpenCode daemon verification timed out after 20 minutes",
             "container": "Cannot locate running agent",
             "key": "Could not retrieve owner web key", "verification": "deliberate verification failure",
@@ -2210,38 +2273,96 @@ def test_setup_post_replacement_failure_keeps_new_files(upgrade_setup, monkeypat
     assert len(state["verified"]) == verified_before
 
 
-def test_setup_build_timeout_terminates_docker_process(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error_type", [subprocess.TimeoutExpired, KeyboardInterrupt])
+def test_setup_build_timeout_or_interrupt_terminates_process_group(tmp_path, monkeypatch, error_type):
     processes = []
+    # The child signals readiness, then blocks until killed or released by test
+    # teardown. EOF on the test's socket proves the child lost its open endpoint,
+    # even on systems where a dead orphan's PID can still be a zombie.
+    child = "import os, sys; fd = int(sys.argv[1]); os.write(fd, b'R'); os.read(fd, 1)"
+    leader = """
+import os, subprocess, sys
+child, fd = sys.argv[1:]
+process = subprocess.Popen([sys.executable, "-c", child, fd], pass_fds=(int(fd),))
+os.close(int(fd))
+process.wait()
+"""
+    observer, build_socket = socket.socketpair()
+    timeout_error = subprocess.TimeoutExpired(["docker", "build", "private-argument"], 7200,
+                                              output=b"private-build-output", stderr=b"private-token")
+    failure = timeout_error if error_type is subprocess.TimeoutExpired else KeyboardInterrupt()
 
     class StandInBuild(subprocess.Popen):
         def __init__(self, argv, **kwargs):
             assert argv[:2] == ["docker", "build"]
             assert kwargs["start_new_session"]
-            super().__init__([sys.executable, "-c", "import signal; signal.pause()"], **kwargs)
+            fd = build_socket.fileno()
+            super().__init__([sys.executable, "-c", leader, child, str(fd)], pass_fds=(fd,), **kwargs)
             processes.append(self)
+            build_socket.close()
 
         def communicate(self, *, timeout):
             assert timeout == 7200
-            raise subprocess.TimeoutExpired(["docker", "build", "private-argument"], timeout,
-                                            output=b"private-build-output", stderr=b"private-token")
+            observer.settimeout(SUBPROCESS_HANG_GUARD_SECONDS)
+            assert observer.recv(1) == b"R", "build child never became ready"
+            raise failure
 
         def wait(self, timeout=None):
-            # Fail promptly and clean up if timeout handling stops killing the build.
-            try:
-                return super().wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
-            except subprocess.TimeoutExpired:
-                self.kill()
-                super().wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
-                pytest.fail("Setup left the build process running")
+            # Bound Popen.__exit__ even if setup fails to kill the group.
+            return super().wait(timeout=HANG_GUARD_SECONDS if timeout is None else timeout)
 
     monkeypatch.setattr(installer.subprocess, "Popen", StandInBuild)
-    with pytest.raises(installer.SetupError) as caught:
-        installer._run_step("Docker build (Mimir root image)", installer._run, ["docker", "build", "."], cwd=tmp_path)
-    assert [process.returncode for process in processes] == [-signal.SIGKILL]
-    assert str(caught.value) == (
-        "Docker build (Mimir root image) timed out after 2 hours. "
-        "Finished image layers are cached, so retrying setup will continue from there."
-    )
+    try:
+        expected = installer.SetupError if error_type is subprocess.TimeoutExpired else KeyboardInterrupt
+        with pytest.raises(expected) as caught:
+            installer._run_step("Docker build (Mimir root image)", installer._run, ["docker", "build", "."], cwd=tmp_path)
+        assert [process.wait() for process in processes] == [-signal.SIGKILL]
+        observer.settimeout(HANG_GUARD_SECONDS)
+        try:
+            assert observer.recv(1) == b"", "setup left the build child running"
+        except TimeoutError:
+            pytest.fail("setup left the build child running")
+        if error_type is subprocess.TimeoutExpired:
+            assert str(caught.value) == (
+                "Docker build (Mimir root image) timed out after 2 hours. "
+                "Finished image layers are cached, so retrying setup will continue from there."
+            )
+        else:
+            assert caught.value is failure
+    finally:
+        # Releasing the socket also unblocks the child if only its leader died.
+        observer.close()
+        build_socket.close()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("kill_error", [ProcessLookupError, PermissionError])
+@pytest.mark.parametrize("error_type", [subprocess.TimeoutExpired, KeyboardInterrupt])
+def test_setup_build_cleanup_preserves_original_timeout_or_interrupt(monkeypatch, kill_error, error_type):
+    argv = ["docker", "build", "."]
+    failure = subprocess.TimeoutExpired(argv, 7200) if error_type is subprocess.TimeoutExpired else KeyboardInterrupt()
+
+    def communicate(*, timeout):
+        assert timeout == 7200
+        # The leader exited, but a child could still be holding the output open.
+        raise failure
+
+    leader = SimpleNamespace(pid=101, returncode=0, communicate=communicate)
+    signals = []
+
+    def killpg(pid, sig):
+        signals.append((pid, sig))
+        raise kill_error()
+
+    monkeypatch.setattr(installer.subprocess, "Popen", lambda *a, **kw: contextlib.nullcontext(leader))
+    monkeypatch.setattr(installer.os, "killpg", killpg)
+    with pytest.raises(error_type) as caught:
+        installer._run_image_build(argv, cwd=None, env=None)
+    assert caught.value is failure
+    assert signals == [(leader.pid, signal.SIGKILL)]
 
 
 def test_setup_provision_timeout_uses_default_limit_without_output(upgrade_setup, monkeypatch):
@@ -2267,16 +2388,77 @@ def test_setup_provision_timeout_uses_default_limit_without_output(upgrade_setup
     assert state["running"]
 
 
-def test_setup_io_error_keeps_permissions_message(setup_environment, monkeypatch, capsys):
+@pytest.mark.parametrize("step,marker", [
+    ("Codex subscription login check", installer._CODEX_LOGIN_PROBE),
+    ("System package verification", "dpkg-query"),
+    ("Project tool image verification", "--network"),
+    ("Worklink status check", "--json"),
+    ("Existing agent status check", "ps"),
+], ids=["codex", "system-package", "project-tools", "worklink", "existing-agent"])
+def test_setup_step_timeout_reports_step_and_limit_without_output(upgrade_setup, monkeypatch, capsys, step, marker):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = "1.0.1"
+    args.cultivate_action = "setup"
+    before = _deployment_snapshot(deploy)
+    capsys.readouterr()
+    if step == "Codex subscription login check":
+        args.model_spec = "codex-plus:gpt-5.6-luna"
+        args.force = True
+    elif step == "System package verification":
+        args.system_packages = "jq"
+
+        def verify(deploy, _port, _repo, _key, _kind, _version, packages, _alert):
+            installer._verify_system_packages(deploy, packages)
+
+        state["verify"] = verify
+    elif step == "Project tool image verification":
+        from test_project_tools import NPM, declaration
+
+        state["repository_files"][".mimir/tools.toml"] = declaration(NPM).decode()
+
+    def expire(argv, **kwargs):
+        assert marker in argv
+        assert kwargs["timeout"] == 1200
+        raise subprocess.TimeoutExpired([*argv, "private-argument"], kwargs["timeout"],
+                                        output=b"private-stdout", stderr=b"private-stderr")
+
+    def fail(argv):
+        if marker in argv:
+            installer._run(argv, cwd=deploy)
+
+    state["fail"] = fail
+    monkeypatch.setattr(installer.subprocess, "run", expire)
+    monkeypatch.setattr(installer, "setup", lambda _: invoke())
+    assert installer.dispatch(args) == 1
+    output = capsys.readouterr()
+    assert output.err == (
+        f"setup: {step} timed out after 20 minutes. "
+        "Finished image layers are cached, so retrying setup will continue from there.\n"
+    )
+    assert "private-" not in output.out
+    assert state["running"]
+    if step != "System package verification":
+        assert _deployment_snapshot(deploy) == before
+        assert not (deploy / "codex").exists()
+        assert ["docker", "compose", "stop", "agent"] not in calls
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (subprocess.TimeoutExpired(["docker", "compose", "private-argument"], 90,
+                               output=b"private-stdout", stderr=b"private-stderr"),
+     "Setup command timed out after 90 seconds. Finished image layers are cached, so retrying setup will continue from there."),
+    (PermissionError("private-path"), "I/O timed out or failed; check deployment permissions and retry."),
+], ids=["unwrapped-timeout", "io-error"])
+def test_setup_dispatch_timeout_fallback_and_io_error(setup_environment, monkeypatch, capsys, failure, expected):
     _, args, *_ = setup_environment
     args.cultivate_action = "setup"
 
     def fail(args):
-        raise PermissionError("private-path")
+        raise failure
 
     monkeypatch.setattr(installer, "_license_gate", fail)
     assert installer.dispatch(args) == 1
-    assert capsys.readouterr().err == "setup: I/O timed out or failed; check deployment permissions and retry.\n"
+    assert capsys.readouterr().err == f"setup: {expected}\n"
 
 
 @pytest.mark.parametrize("failure", ["copy", "unlink", "chmod", "rmdir"])
@@ -3414,6 +3596,102 @@ def test_subscription_upgrade_drops_stale_openai_key(upgrade_setup, monkeypatch)
     args.no_start = False
     invoke()
     assert 'OPENAI_API_KEY=' not in (deploy / 'compose.env').read_text()
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["ordinary", "force"])
+def test_upgrade_to_codex_login_keeps_mount_for_retry(upgrade_setup, capsys, force):
+    deploy, args, state, calls, invoke = upgrade_setup
+    compose_path = deploy / "compose.yml"
+    assert "./codex:" not in compose_path.read_text()
+    assert "MIMIR_MODEL_SPEC=openai:model" in (deploy / "compose.env").read_text()
+    assert not (deploy / "codex").exists()
+    verified_before = len(state["verified"])
+    args.model_spec = "codex-plus:gpt-5.6-luna"
+    args.saga_model_spec = "codex-plus:gpt-5.6-luna:low"
+    args.embedding = "local"
+    args.force = force
+    capsys.readouterr()
+
+    with pytest.raises(installer.SetupError, match="Codex subscription login missing or invalid") as caught:
+        invoke()
+    command = installer._codex_login_command(deploy)
+    assert command in str(caught.value)
+    output = capsys.readouterr().out
+    assert command in output
+    assert "Agent remains running on its previous image." in output
+    builds = [argv for argv in calls if argv[:2] == ["docker", "build"]]
+    assert len(builds) == 2 and "Dockerfile.toolchain" in builds[1]
+    assert calls[-1][-1] == installer._CODEX_LOGIN_PROBE
+    stop = ["docker", "compose", "stop", "agent"]
+    up = ["docker", "compose", "up", "-d", "agent"]
+    assert stop not in calls and up not in calls
+    assert not any("compose.provision.yml" in argv for argv in calls)
+    assert state["running"] and len(state["verified"]) == verified_before
+    assert "MIMIR_MODEL_SPEC=codex-plus:gpt-5.6-luna" in (deploy / "compose.env").read_text()
+
+    # Simulate the printed login command writing through the persisted bind mount.
+    agent = yaml.safe_load(compose_path.read_text())["services"]["agent"]
+    assert agent["environment"]["CODEX_HOME"] == "/home/mimir/.codex"
+    assert "./codex:/home/mimir/.codex" in agent["volumes"]
+    assert (deploy / "codex").stat().st_mode & 0o777 == 0o700
+    _fixture_codex_login(deploy)
+
+    calls.clear()
+    invoke()
+    probe = next(i for i, argv in enumerate(calls) if argv[-1] == installer._CODEX_LOGIN_PROBE)
+    provision = next(i for i, argv in enumerate(calls) if "compose.provision.yml" in argv)
+    assert probe < calls.index(stop) < provision < calls.index(up)
+    assert state["running"] and len(state["verified"]) == verified_before + 1
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("unexpected", "Codex subscription login check returned an unexpected result"),
+    ("exit", "Codex subscription login check failed"),
+    ("io", "I/O timed out or failed; check deployment permissions"),
+])
+def test_codex_login_probe_failure_restores_upgrade(upgrade_setup, monkeypatch, capsys, failure, expected):
+    deploy, args, state, calls, invoke = upgrade_setup
+    before = _deployment_snapshot(deploy)
+    args.model_spec = "codex-plus:gpt-5.6-luna"
+    args.mimir_version = "1.0.1"
+    args.force = True
+    args.cultivate_action = "setup"
+    state["codex_login_probe"] = installer._run
+
+    def probe(argv, **kwargs):
+        assert argv[-1] == installer._CODEX_LOGIN_PROBE
+        if failure == "io":
+            raise PermissionError("private-probe-path")
+        return subprocess.CompletedProcess(argv, int(failure == "exit"),
+                                           stdout="private-probe-stdout", stderr="private-probe-stderr")
+
+    monkeypatch.setattr(installer.subprocess, "run", probe)
+    monkeypatch.setattr(installer, "setup", lambda _: invoke())
+    assert installer.dispatch(args) == 1
+    output = capsys.readouterr()
+    assert expected in output.err
+    assert "private-probe-" not in output.out + output.err
+    assert _deployment_snapshot(deploy) == before
+    assert not (deploy / "codex").exists()
+    assert state["running"]
+    assert calls[-1][-1] == installer._CODEX_LOGIN_PROBE
+
+
+def test_codex_login_probe_does_not_treat_unreadable_auth_as_missing(tmp_path, monkeypatch):
+    deploy = tmp_path / "deploy"
+    (deploy / "codex").mkdir(parents=True)
+    _fixture_codex_login(deploy)
+    auth = deploy / "codex" / "auth.json"
+    read = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == auth:
+            raise PermissionError()
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(PermissionError):
+        installer._codex_auth_valid(auth)
 
 
 @pytest.mark.parametrize('document', [
