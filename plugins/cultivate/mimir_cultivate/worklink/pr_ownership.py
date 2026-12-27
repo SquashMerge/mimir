@@ -1441,25 +1441,29 @@ def _notify_slot_released(home: Path) -> None:
 
 
 def pr_send_pending(row: dict[str, Any]) -> bool:
+    """Keep the publication fence until recovery records a conclusive outcome."""
     cas = row["cas"] or {}
     stage = cas.get("stage", "sending")
     return bool(cas.get("expected") and (
-        stage in {"sending", "superseded"} or (stage in {"withdrawn", "rejected"} and cas.get("priors"))
+        stage in {"sending", "superseded"}
+        or (stage in {"withdrawn", "rejected", "not_landed"} and cas.get("priors"))
     ))
 
 
 def review_inputs_mutable(row: dict[str, Any]) -> bool:
-    """A fresh build may change membership only without a pending or landed send."""
+    """A fresh build may change membership only without a send or settlement to finish."""
     cas = row["cas"]
-    return (not (row["result"] or {}).get("published")
-            and (cas is None or cas.get("stage") == "not_landed"
-                 or (cas.get("stage") in {"rejected", "withdrawn"} and not cas.get("priors"))))
+    result = row["result"] or {}
+    return (not (result.get("published") or result.get("pending_refusal"))
+            and (cas is None or (cas.get("stage") in {"rejected", "withdrawn", "not_landed"}
+                                 and not cas.get("priors"))))
 
 
 def review_can_recheck_bindings(row: dict[str, Any]) -> bool:
     cas = row["cas"] or {}
+    result = row["result"] or {}
     return (review_inputs_mutable(row)
-            or bool((row["result"] or {}).get("published") and (
+            or bool(result.get("published") and not result.get("pending_refusal") and (
                 cas.get("stage") == "acknowledged"
                 or (cas.get("stage") in {"rejected", "withdrawn", "not_landed"} and not cas.get("priors"))
             )))
@@ -1489,7 +1493,11 @@ def isolate_review_inputs(
                 if delivery_id == row["owner_id"]:
                     state["deliveries"][delivery_id]["last_launch_generation"] = row["launch_generation"]
         if not remaining:
+            retained = {key: row[key] for key in ("charged", "result", "cas")}
             _advance_owner(state, row, covered=(), now=int(time.time()))
+            notify = row["phase"] == "terminal" or outcomes.get(row["owner_id"]) != "attached"
+            if not notify and set(inputs) == {row["owner_id"], *row["members"]}:
+                row.update(retained)  # The same inputs are waiting for proof, not starting a new repair.
         else:
             lead, *members = remaining
             source = state["deliveries"][lead]
@@ -1500,7 +1508,8 @@ def isolate_review_inputs(
             if not members and len(inputs) > 1:
                 row["charged"] = 0  # The remaining review now has its standalone budget.
             return _armed_pr(state, row)
-    _notify_slot_released(home)
+    if notify:
+        _notify_slot_released(home)
     return None
 
 
