@@ -1715,6 +1715,28 @@ def test_job_wait_with_only_shell_reserve_left_reports_current_state(cli_shell_w
     assert "fresh shell call" in result["wait_notice"]
 
 
+@pytest.mark.parametrize("value, expected_limit, expected_remaining, expected_wait", [
+    pytest.param("", 60, None, 15, id="empty"),
+    pytest.param("abc", 60, None, 15, id="malformed"),
+    pytest.param("-1", 60, 0, 0, id="negative"),
+    pytest.param("0", 60, 0, 0, id="zero"),
+    pytest.param("9" * 400, 600, 600, 15, id="oversized"),
+])
+def test_job_wait_shell_budget_edge_values(
+    cli_shell_wait, monkeypatch, capsys, value, expected_limit, expected_remaining, expected_wait,
+):
+    _, wait = cli_shell_wait
+    assert jobs.shell_wait_limit(value) == expected_limit
+    assert jobs.shell_wait_remaining(value) == expected_remaining
+
+    # A 40-second shell timeout leaves 15 seconds after the reply margin.
+    monkeypatch.setenv(jobs.SHELL_TIMEOUT_ENV, "40000")
+    monkeypatch.setenv(jobs.SHELL_DEADLINE_ENV, value)
+    assert wait("queued", "--timeout", "99999") == expected_wait
+    result = json.loads(capsys.readouterr().out)
+    assert ("wait_notice" in result) == (expected_wait == 0)
+
+
 @pytest.mark.parametrize("native_timeout, expected", [("40000", 15), ("120000", 60), ("625000", 600)])
 def test_job_wait_clock_mismatch_cannot_extend_native_cap(cli_shell_wait, monkeypatch, native_timeout, expected):
     clock, wait = cli_shell_wait
