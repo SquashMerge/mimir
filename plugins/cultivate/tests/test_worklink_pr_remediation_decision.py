@@ -180,8 +180,14 @@ async def test_pr_remediation_attests_only_fixed_receipt_outcomes(tmp_path, monk
     monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: SimpleNamespace(
         binding=(scope.canonical_root, scope.canonical_origin),
     ))
-    monkeypatch.setattr(forge, "prepare_pr_remediation_delivery", lambda *_, **__: (None, "b" * 40))
-    monkeypatch.setattr(pr_ownership, "admit_or_attach", lambda *_, **__: outcome)
+    proofs = frozenset({("earlier-delivery", "c" * 40)})
+    monkeypatch.setattr(forge, "prepare_pr_remediation_delivery", lambda *_, **__: (None, "b" * 40, proofs))
+
+    def admit(*_, proven_receipts, **__):
+        assert proven_receipts == proofs
+        return outcome
+
+    monkeypatch.setattr(pr_ownership, "admit_or_attach", admit)
     capture = begin_protected_result_capture()
     try:
         result = await worklink_run.ainvoke({
