@@ -1584,6 +1584,8 @@ def test_focused_waiter_yields_main_priority_to_an_earlier_small_memory_gate(tmp
         assert _tickets(small_queue) == [small_ticket, focused_ticket]
 
         module._write_host_memory(snapshot, 30)
+        # Publish recovery on behalf of the paused standalone helper.
+        (small_ticket / "wait_reason").unlink()
         _wait(lambda: any(_published_tier(ticket) == "small" for ticket in _tickets(main_queue)))
         later, later_in, later_go = _hold_job(start, tmp_path, "later-large", MIMIR_HEAVY_TIER="large")
         _wait(lambda: any(_published_tier(ticket) == "large" for ticket in _tickets(main_queue)))
@@ -1607,48 +1609,64 @@ def test_focused_waiter_yields_main_priority_to_an_earlier_small_memory_gate(tmp
     assert small.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0 and small_in.exists()
 
 
-def test_legacy_small_memory_marker_releases_and_restores_focused_priority(tmp_path: Path, start) -> None:
+@pytest.mark.parametrize("snapshot_state", ["legacy", "missing", "clock-skewed"])
+def test_first_small_memory_marker_releases_and_restores_focused_priority(
+        tmp_path: Path, start, snapshot_state: str) -> None:
     module = _helper()
     snapshot = _slot(tmp_path, "hostmem")
     main_queue, small_queue = (_slot(tmp_path, name) for name in ("queue", "small.queue"))
     small_queue.mkdir()
-    legacy = small_queue / "000000000001"
-    _legacy_lease(legacy, "small", "ticket")  # No small_memory_min_gib on older helpers.
+    first, second = (small_queue / f"{number:012d}" for number in (1, 2))
+    if snapshot_state == "legacy":
+        _legacy_lease(first, "small", "ticket")  # Older helpers publish no floor.
+    else:
+        _legacy_lease(first, "small", "ticket", small_memory_min_gib=30)
+    _legacy_lease(second, "small", "ticket", small_memory_min_gib=10)
     module._write_host_memory(snapshot, 30)
 
     focused = start(hold_small_lease=True, MIMIR_HEAVY_SMALL_MIN_FREE_GIB="0")
     _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
     focused_priority, = _tickets(main_queue)
-    legacy_ticket, focused_ticket = _tickets(small_queue)
-    assert legacy_ticket == legacy
+    first_ticket, second_ticket, focused_ticket = _tickets(small_queue)
+    assert (first_ticket, second_ticket) == (first, second)
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")
     _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large"])
     medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium")
     _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small", "large", "medium"])
     assert not large_in.exists() and not medium_in.exists()
 
-    module._write_host_memory(snapshot, 20)
-    marker = legacy / "wait_reason"
+    if snapshot_state == "missing":
+        snapshot.unlink()
+    elif snapshot_state == "clock-skewed":
+        record = json.loads(snapshot.read_text())
+        record.update(time=time.time() + 3600, free_gib=20)
+        snapshot.write_text(json.dumps(record))
+        assert module._read_host_memory(snapshot) == (None, "stale or clock-skewed")
+    else:
+        module._write_host_memory(snapshot, 20)
+    marker = first / "wait_reason"
     marker.write_text("host_memory\n")
     _wait(large_in.exists)
     assert not focused_priority.exists()
     assert [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["medium"]
-    assert _tickets(small_queue) == [legacy, focused_ticket]
+    assert _tickets(small_queue) == [first, second, focused_ticket]
     assert not medium_in.exists() and not _slot(tmp_path, "small.lease").exists()
-
-    module._write_host_memory(snapshot, 30)
-    marker.unlink()
-    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["medium", "small"])
-    assert _tickets(small_queue) == [legacy, focused_ticket]
-
-    shutil.rmtree(legacy)
     large_go.touch()
     assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
-    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
-    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid
     _wait(medium_in.exists)
     medium_go.touch()
     assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert _tickets(small_queue) == [first, second, focused_ticket]
+    assert not _tickets(main_queue)
+
+    module._write_host_memory(snapshot, 30)
+    marker.unlink()
+    _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
+    assert _tickets(small_queue) == [first, second, focused_ticket]
+    shutil.rmtree(first)
+    shutil.rmtree(second)
+    _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
+    assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid
     _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
     assert focused.returncode == 0, stderr
 
@@ -1907,35 +1925,96 @@ def test_host_memory_snapshot_caps_even_valid_json(tmp_path: Path, size: int, ex
     assert module._read_host_memory(snapshot) == expected
 
 
-def test_host_memory_snapshot_does_not_follow_a_symlink(tmp_path: Path) -> None:
-    module = _helper()
-    target = tmp_path / "other"
-    module._write_host_memory(target, 1)
-    snapshot = _slot(tmp_path, "hostmem")
-    snapshot.symlink_to(target)
-    assert module._read_host_memory(snapshot) == (None, "unreadable")
+@pytest.mark.parametrize("content, expected", [
+    (b"host_memory", True),
+    (b"host_memory\n", True),
+    (b"host_memory\n\n", False),
+    (b"host_memory\nextra", False),
+    (b"host_memory_later", False),
+    (b" host_memory", False),
+    (b"host_memory ", False),
+    (b"host_memory\r\n", False),
+])
+def test_waiting_for_memory_requires_an_exact_marker(tmp_path: Path, content: bytes, expected: bool) -> None:
+    (tmp_path / "wait_reason").write_bytes(content)
+    assert _helper().Lease(tmp_path, 600).waiting_for_memory() is expected
 
 
-def test_host_memory_snapshot_never_waits_on_or_reads_a_fifo(tmp_path: Path, monkeypatch) -> None:
+@pytest.fixture(params=["marker", "snapshot"])
+def memory_input(tmp_path: Path, request):
     module = _helper()
+    if request.param == "marker":
+        lease = module.Lease(tmp_path, 600)
+        return tmp_path / "wait_reason", b"host_memory\n", lease.waiting_for_memory, False
     snapshot = _slot(tmp_path, "hostmem")
     record = tmp_path / "record"
     module._write_host_memory(record, 1)
-    os.mkfifo(snapshot)
-    # Leave a valid reading buffered so accepting a non-regular file is visible.
-    reader = os.open(snapshot, os.O_RDONLY | os.O_NONBLOCK)
+    return snapshot, record.read_bytes(), lambda: module._read_host_memory(snapshot), (None, "unreadable")
+
+
+def test_memory_input_does_not_follow_a_symlink(tmp_path: Path, memory_input) -> None:
+    path, content, read, rejected = memory_input
+    target = tmp_path / "other"
+    target.write_bytes(content)
+    path.symlink_to(target)
+    assert read() == rejected
+
+
+def test_memory_input_never_waits_on_or_reads_a_fifo(memory_input, monkeypatch) -> None:
+    path, content, read, rejected = memory_input
+    os.mkfifo(path)
+    # Buffer an otherwise valid input so accepting a nonregular file is visible.
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        snapshot.write_bytes(record.read_bytes())
+        path.write_bytes(content)
         real_open = os.open
 
-        def nonblocking_open(path, flags):
-            assert flags & os.O_NONBLOCK
-            return real_open(path, flags)
+        def nonblocking_open(name, flags, *, dir_fd=None):
+            if name in (path, path.name):
+                assert flags & os.O_NONBLOCK
+            return real_open(name, flags, dir_fd=dir_fd)
 
-        monkeypatch.setattr(module.os, "open", nonblocking_open)
-        assert module._read_host_memory(snapshot) == (None, "unreadable")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", nonblocking_open)
+            assert read() == rejected
     finally:
         os.close(reader)
+
+
+@pytest.mark.parametrize("failure", ["directory", "fdopen"])
+def test_rejected_memory_input_closes_all_descriptors(memory_input, monkeypatch, failure: str) -> None:
+    path, content, read, rejected = memory_input
+    if failure == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(content)
+    real_open = os.open
+    opened = []
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError(errno.EIO, "fdopen failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track_open)
+        if failure == "fdopen":
+            patch.setattr(os, "fdopen", fail_fdopen)
+        result = read()
+
+    leaked = []
+    for fd in opened:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+        else:
+            leaked.append(fd)
+    assert opened and not leaked, f"leaked descriptors: {leaked}"
+    assert result == rejected
 
 
 @pytest.mark.parametrize("replace_fails", [False, True])
@@ -2298,6 +2377,7 @@ def test_unleased_small_still_enforces_cap(tmp_path: Path) -> None:
 @pytest.mark.parametrize("args,addopts", [
     (["-n", "2"], ""), (["-nauto"], ""), (["--numprocesses=2"], ""),
     (["--dist", "load"], ""), (["--tx=popen"], ""), ([], "-n auto"),
+    (["-xf"], ""), (["-xd"], ""),
     (["-p", "xdist.plugin"], ""), (["-pxdist"], ""), (["-p=xdist.plugin"], ""),
     ([], "-p xdist.plugin"), ([], "-pxdist.plugin"), ([], "-p=xdist.plugin"),
 ])
@@ -2347,6 +2427,8 @@ def test_focused_pytest_normalization_keeps_the_end_of_options_marker() -> None:
     (["/venv/bin/python3.12", "-IB", "-u", "-m", "pytest"], 4),
     (["python", "-c", "print(1)", "-m", "pytest"], None),
     (["python", "-W", "ignore", "-m", "pytest"], None),
+    (["python", "-X", "dev", "-m", "pytest"], None),
+    (["python", "-Im", "pytest"], None),
     (["python", "test_runner.py", "-m", "pytest"], None),
 ])
 def test_focused_pytest_recognizes_value_free_interpreter_flags(prefix, index) -> None:

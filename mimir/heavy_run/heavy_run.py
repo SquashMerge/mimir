@@ -220,6 +220,17 @@ def _read(fd: int, name: str) -> str | None:
         return None
 
 
+def _read_regular_file(path: str | Path, limit: int, *, dir_fd: int | None = None) -> bytes | None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            return source.read(limit)
+    finally:
+        os.close(fd)
+
+
 def _observation(fd: int, owner: dict) -> tuple[str, str | None]:
     return _identity(fd, owner), _read(fd, "heartbeat")
 
@@ -417,15 +428,13 @@ class Lease:
             os.close(fd)
 
     def waiting_for_memory(self) -> bool:
-        # The legacy marker is advisory; don't follow links or block on a FIFO.
+        # Accept exactly the marker, optionally followed by one newline.
         marker = _MEMORY_WAIT_REASON.encode()
         try:
             fd = os.open(self.path, _DIRECTORY_FLAGS)
             try:
-                reason_fd = os.open("wait_reason", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                with os.fdopen(reason_fd, "rb") as reason:
-                    return (stat.S_ISREG(os.fstat(reason_fd).st_mode)
-                            and reason.read(len(marker) + 2) in (marker, marker + b"\n"))
+                reason = _read_regular_file("wait_reason", len(marker) + 2, dir_fd=fd)
+                return reason in (marker, marker + b"\n")
             finally:
                 os.close(fd)
         except OSError:
@@ -696,18 +705,19 @@ class Queue:
         at_head = True
         highest_floor = 0
         marked_waiting = False
-        # Use the earlier waiters' own floors, including ones that have yet to
-        # reach the head. Legacy helpers only publish a marker when they check.
+        # A published wait still counts if our snapshot is missing or skewed.
+        # For unmarked waiters, check their floors even before they reach the head.
         for lease in self._preceding(mine):
             owner = lease.owner()
             if owner is None:
                 continue
             at_head = False
+            if lease.waiting_for_memory():
+                marked_waiting = True
+                continue
             floor = owner.get("small_memory_min_gib")
             if type(floor) is int and floor >= 0:
                 highest_floor = max(highest_floor, floor)
-            else:
-                marked_waiting = marked_waiting or lease.waiting_for_memory()
         if marked_waiting:
             return False, True
         if highest_floor:
@@ -1047,13 +1057,8 @@ def _publish_host_memory() -> None:
 
 def _read_host_memory(path: Path) -> tuple[float | None, str]:
     try:
-        # An unreadable snapshot must not hang the queue (e.g. a FIFO).
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as snapshot:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return None, "unreadable"
-            data = snapshot.read(_HOST_MEMORY_MAX_BYTES + 1)
-        if len(data) > _HOST_MEMORY_MAX_BYTES:
+        data = _read_regular_file(path, _HOST_MEMORY_MAX_BYTES + 1)
+        if data is None or len(data) > _HOST_MEMORY_MAX_BYTES:
             return None, "unreadable"
         record = json.loads(data)
         sample_time, free = record["time"], record["free_gib"]

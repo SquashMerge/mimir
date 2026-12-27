@@ -976,6 +976,19 @@ async def test_configured_focused_pytest_strips_xdist_and_keeps_other_options(
         assert result["exit_code"] == 0 and "1 passed" in result["log"], result
 
 
+async def test_unleased_configured_pytest_preserves_xdist_plugin_from_addopts(repair_jobs, tmp_path):
+    test_env = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "-p xdist.plugin -n 2"}
+    async with repair_jobs({}, pytest_args=("-q",), test_env=test_env) as (repair, _):
+        (tmp_path / "test_repair.py").write_text(textwrap.dedent("""\
+            def test_serial(worker_id):
+                assert worker_id == "master"
+        """))
+        job = await repair.focused()
+        result = await done(repair.reference, job["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        assert result["tier"] == "medium"
+        assert result["exit_code"] == 0 and "1 passed" in result["log"], result
+
+
 @pytest.mark.parametrize("shared_lease", [True, False])
 async def test_configured_focused_pytest_wrapper_can_use_xdist(repair_jobs, lease_env, tmp_path, shared_lease):
     wrapper = textwrap.dedent("""\

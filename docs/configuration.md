@@ -495,7 +495,13 @@ step queues directly with the shared scheduler, where its lease wait is
 credited to the builder deadline. Its payload gets `nice +10` and
 `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, and
 `UV_CONCURRENT_BUILDS` capped at four. With or without a shared lease,
-recognized focused pytest commands run serially: Worklink removes xdist
+focused pytest commands run serially when invoked as `pytest` or `py.test`,
+as `uv run pytest` or `uv run py.test` (including with `uv run` options or a
+`--` separator before the executable), or as `python`, `python3`, or
+`python3.<minor>` with optional supported no-operand flags (such as `-I`, `-u`, `-B`,
+or `-IB`) followed by separate `-m pytest` arguments. Worklink does not
+recognize `python -W ignore -m pytest`, `python -X dev -m pytest`, or the
+compact `python -Im pytest` form. For recognized commands, Worklink removes xdist
 execution options from their arguments and `PYTEST_ADDOPTS`, clears ini
 addopts, and preserves explicit xdist plugin loads for fixtures. Leased
 wrappers also get the cleaned `PYTEST_ADDOPTS` and cleared ini addopts; a
