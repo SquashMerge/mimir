@@ -844,9 +844,10 @@ jobs:
   pytest-macos-queue-only:
     # Branch protection requires the same check names on a pull request and in the merge
     # queue, so a pull request reports these versions here without testing them. Every
-    # merge goes through the queue, where pytest-macos runs them for real.
-    name: pytest-macos (${{ matrix.python-version }})
-    if: ${{ github.event_name == 'pull_request' }}
+    # merge goes through the queue, where pytest-macos runs them for real. For other
+    # events this job keeps its own name and still runs: Worklink doesn't count CI as
+    # green when a job on the commit was skipped.
+    name: ${{ github.event_name == 'pull_request' && 'pytest-macos' || 'pytest-macos-queue-only' }} (${{ matrix.python-version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     strategy:
@@ -854,7 +855,7 @@ jobs:
         python-version: ["3.11", "3.12"]
     steps:
       - name: Defer to the merge queue
-        run: echo "::notice::macOS tests on Python ${{ matrix.python-version }} run in the merge queue, not on pull requests."
+        run: echo "::notice::Pull requests don't run the macOS tests on Python ${{ matrix.python-version }}. The merge queue does."
 
   pytest-macos:
     # Keep this separate from the required pytest matrix so its existing

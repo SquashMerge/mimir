@@ -534,13 +534,14 @@ def test_invalid_deadline_is_unavailable(ci: FakeCI, value: str) -> None:
     ci.assert_cleanup()
 
 
+PER_EVENT = r"github[.]event_name == 'pull_request' && '([^']+)' \|\| '([^']+)'"
+
+
 def matrix_values(values: list | str, event: str) -> list:
     """The matrix entries for an event. Only pull requests may run a shorter list."""
     if isinstance(values, list):
         return values
-    match = re.fullmatch(
-        r"\$\{\{ fromJSON\(github[.]event_name == 'pull_request' && '(.+?)' \|\| '(.+?)'\) \}\}", values,
-    )
+    match = re.fullmatch(r"\$\{\{ fromJSON\(" + PER_EVENT + r"\) \}\}", values)
     assert match, "extend expansion for new matrix expressions"
     return json.loads(match[1 if event == "pull_request" else 2])
 
@@ -559,13 +560,16 @@ def test_fixed_required_names_match_workflow_check_runs(event: str) -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     names = []
     for job_id, job in workflow["jobs"].items():
-        if job.get("if") == "${{ github.event_name == 'pull_request' }}" and event != "pull_request":
-            continue
+        # Worklink doesn't count CI as green when a job on the commit was skipped.
+        assert job.get("if") in (None, "${{ always() }}"), "a job that can be skipped"
         matrix = job.get("strategy", {}).get("matrix", {})
         assert not {"include", "exclude"} & matrix.keys(), "extend expansion for new matrix rules"
         for values in itertools.product(*(matrix_values(values, event) for values in matrix.values())):
             if "name" in job:
-                name = job["name"]
+                name = re.sub(
+                    r"\$\{\{ " + PER_EVENT + r" \}\}",
+                    lambda match: match[1 if event == "pull_request" else 2], job["name"],
+                )
                 for key, value in zip(matrix, values):
                     name = re.sub(
                         r"\$\{\{\s*matrix[.]" + re.escape(key) + r"\s*\}\}",
@@ -583,6 +587,9 @@ def test_fixed_required_names_match_workflow_check_runs(event: str) -> None:
         *(f"pytest-cultivate-{leg} ({shard})"
           for leg in ("shadow", "enforced") for shard in range(1, 5)),
     }
+    if event != "pull_request":
+        # These two only announce that pull requests skip them; pytest-macos runs them.
+        internal |= {f"pytest-macos-queue-only ({version})" for version in ("3.11", "3.12")}
     assert set(required).isdisjoint(internal)
     assert set(names) == set(required) | internal
     assert workflow["jobs"]["pytest-312"]["needs"] == ["pytest-core", "pytest-cultivate-shadow"]

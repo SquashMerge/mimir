@@ -198,21 +198,16 @@ def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -
 
 
 def test_pull_requests_defer_other_macos_versions_to_the_merge_queue() -> None:
-    """A pull request reports every required macOS check but occupies one macOS runner."""
+    """A pull request occupies one macOS runner; test_ci_verify.py checks the reported names."""
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
     macos, deferred = jobs["pytest-macos"], jobs["pytest-macos-queue-only"]
     versions = macos["strategy"]["matrix"]["python-version"]
-    tested = matrix_values(versions, "pull_request")
-    assert tested == ["3.13"]
-    # Together they report exactly the names that the merge queue proves, each once.
-    # An unreported required name would keep every pull request out of the queue.
-    reported = tested + deferred["strategy"]["matrix"]["python-version"]
-    assert sorted(reported) == sorted(matrix_values(versions, "merge_group"))
-    assert "name" not in macos
-    assert deferred["name"] == "pytest-macos (${{ matrix.python-version }})"
-    # Outside a pull request this job must not report success for an untested version.
-    assert deferred["if"] == "${{ github.event_name == 'pull_request' }}"
+    assert matrix_values(versions, "pull_request") == ["3.13"]
+    assert matrix_values(versions, "merge_group") == ["3.11", "3.12", "3.13"]
+    # The short job must not wait for a macOS runner or another job.
     assert deferred["runs-on"].startswith("ubuntu-")
+    assert deferred["timeout-minutes"] == 5
+    assert "needs" not in deferred
 
 
 def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> None:
