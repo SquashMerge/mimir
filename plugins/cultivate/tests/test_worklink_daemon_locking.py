@@ -25,6 +25,9 @@ from mimir_cultivate.worklink.worker_client import WorkerClient
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 
 
+HANG_GUARD_SECONDS = 60
+
+
 @pytest.fixture
 async def locked_helper(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import daemon_config, daemon_health, daemon_service, daemon_sessions, identities
@@ -97,7 +100,7 @@ async def locked_helper(tmp_path, monkeypatch):
 
             def recv(self, size):
                 result = asyncio.run_coroutine_threadsafe(
-                    dispatch(self.request, self.output_fd), loop).result(timeout=5)
+                    dispatch(self.request, self.output_fd), loop).result(timeout=HANG_GUARD_SECONDS)
                 return json.dumps(result).encode()
 
             def close(self):
@@ -123,7 +126,7 @@ async def test_overlapping_session_operations_wait_and_both_complete(locked_help
 
     state = locked_helper
     # The first operation is deliberately held until the second hits the real lock.
-    monkeypatch.setattr(daemon_sessions, "CONTROLLER_LOCK_TIMEOUT_S", 5)
+    monkeypatch.setattr(daemon_sessions, "CONTROLLER_LOCK_TIMEOUT_S", HANG_GUARD_SECONDS)
     entered, release = asyncio.Event(), asyncio.Event()
     operation = getattr(SessionController, first)
 
@@ -136,11 +139,11 @@ async def test_overlapping_session_operations_wait_and_both_complete(locked_help
     tasks = []
     try:
         tasks.append(asyncio.create_task(getattr(state.worker, f"session_{first}")(state.handle)))
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), HANG_GUARD_SECONDS)
         tasks.append(asyncio.create_task(getattr(state.worker, f"session_{second}")(state.handle)))
-        await asyncio.wait_for(state.contended.wait(), 2)
+        await asyncio.wait_for(state.contended.wait(), HANG_GUARD_SECONDS)
         release.set()
-        results = await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        results = await asyncio.wait_for(asyncio.gather(*tasks), HANG_GUARD_SECONDS)
         assert len(results) == 2
         assert not state.busy.is_set()
     finally:
@@ -174,7 +177,7 @@ async def test_controller_lock_deadline_below_helper_timeout_is_transient(locked
         assert state.collisions > 1  # short non-busy retries, not an immediate failure
         assert len(state.daemon.requests) == before
     state.daemon.finish(state.handle.identifier)
-    result = await state.compute.wait(state.handle, 5)
+    result = await state.compute.wait(state.handle, HANG_GUARD_SECONDS)
     assert result.exit_code == 0 and result.session_error is None
 
 
@@ -183,7 +186,7 @@ async def test_other_attempt_lock_is_not_waited_on(locked_helper):
     other = hashlib.sha256(f"{state.checkout}:2172:2".encode()).hexdigest()
     with (state.lock.parent / f"{other}.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        await asyncio.wait_for(state.worker.session_tree_activity(state.handle), 2)
+        await asyncio.wait_for(state.worker.session_tree_activity(state.handle), HANG_GUARD_SECONDS)
     assert state.collisions == 0
 
 
@@ -216,7 +219,7 @@ async def test_helper_releases_controller_lock_on_every_exit(locked_helper, monk
     monkeypatch.setattr(SessionController, "tree_activity", fail)
     task = asyncio.create_task(daemon_sessions._executor_operation({
         **state.request, "op": "session_tree_activity"}))
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), HANG_GUARD_SECONDS)
     if exit_path == "cancelled":
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -236,7 +239,7 @@ async def test_helper_releases_controller_lock_on_every_exit(locked_helper, monk
 async def test_only_exact_controller_busy_response_is_transient(locked_helper, response):
     state = locked_helper
     state.override = response
-    result = await state.compute.wait(state.handle, 2)
+    result = await state.compute.wait(state.handle, HANG_GUARD_SECONDS)
     assert result.session_error.type == "backend_error"
     assert not result.timed_out
 
@@ -282,13 +285,13 @@ async def test_controller_busy_is_a_missed_poll_not_factory_epic_failure(locked_
                 claims=SimpleNamespace(heartbeat_issue=lambda *a, **kw: None),
                 backend=Factory(), compute=state.compute, factory_record=record,
                 test_cmd="pytest", runner=lambda *a, **kw: None, started_at=datetime.now(UTC)))
-            await asyncio.wait_for(state.busy.wait(), 2)
+            await asyncio.wait_for(state.busy.wait(), HANG_GUARD_SECONDS)
             assert not task.done()
             assert not state.observed.is_set()
             assert not any(method == "POST" and route.endswith("/interrupt")
                            for method, route, _, _ in state.daemon.requests)
         state.daemon.finish(state.handle.identifier)
-        result = await asyncio.wait_for(task, 5)
+        result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         assert result.status == "review_ready"
         assert state.observed.is_set()
         retained = load_factory_record(tmp_path, record.run_id)

@@ -16,6 +16,9 @@ from mimir.models import (
 )
 
 
+HANG_GUARD_SECONDS = 60
+
+
 def _job_source(labels, job_id):
     return next((
         source for source in labels.sources
@@ -216,7 +219,7 @@ async def test_five_completions_coalesce_into_one_turn(harness):
     leftovers, _, _ = mti.deactivate("scheduler:briefing")
     for event in leftovers:
         await Agent._queue_shell_followup(owner, event)
-    await asyncio.wait_for(done.wait(), 2)
+    await asyncio.wait_for(done.wait(), HANG_GUARD_SECONDS)
     assert len(queued) == 1
     assert len(queued[0].extra["completion_job_ids"]) == 5
     assert all(f"job-{i}" in queued[0].content for i in range(5))
@@ -247,7 +250,7 @@ async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, 
     [leftover], _, _ = mti.deactivate("scheduler:briefing")
     await Agent._queue_shell_followup(owner, leftover)
     [task] = owner._bg_tasks  # held strongly until it finishes
-    await asyncio.wait_for(task, 2)
+    await asyncio.wait_for(task, HANG_GUARD_SECONDS)
     assert owner._bg_tasks == set()
     assert len(queued) == 1
 
@@ -266,7 +269,7 @@ async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, 
     calls.clear()
     await Agent._queue_shell_followup(owner, leftover)
     [task] = owner._bg_tasks
-    assert await asyncio.wait_for(task, 2) is False
+    assert await asyncio.wait_for(task, HANG_GUARD_SECONDS) is False
     assert ("shell_job_complete_enqueue_failed", {
         "job_id": "job-b", "error": "registry gone",
     }) in logged

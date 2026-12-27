@@ -20,6 +20,9 @@ from mimir.models import (
 )
 
 
+HANG_GUARD_SECONDS = 60
+
+
 @pytest.fixture
 def operator(tmp_path):
     state = tmp_path / "state"
@@ -83,7 +86,7 @@ async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
     request_id = trust_approval.register_chat_request(ctx, auth)
     assert request_id and request_id.startswith("trust-")
     assert trust_approval.register_chat_request(ctx, auth) == request_id
-    await asyncio.wait_for(delivered, 2)
+    await asyncio.wait_for(delivered, HANG_GUARD_SECONDS)
     assert len(notices) == 1
     assert "ATTACK" not in notices[0][1] and "hostile.example" not in notices[0][1]
     assert auth.ifc_state.has_untrusted_active_ingest()

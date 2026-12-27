@@ -7,9 +7,11 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from tests.timing import HANG_GUARD_SECONDS
 
 from mimir.saga import _llm
+
+
+HANG_GUARD_SECONDS = 60
 
 
 @pytest.mark.asyncio
@@ -272,7 +274,7 @@ def claude(monkeypatch):
     return state
 
 
-async def call(timeout=0.02):
+async def call(timeout=HANG_GUARD_SECONDS):
     return await _llm.call_llm(
         {"provider": "claude_code", "timeout": timeout}, prompt="hello",
     )
@@ -284,7 +286,7 @@ async def test_hung_sdk_times_out_and_restores_capacity(claude, stage):
     claude.stage = stage
     # Timeout behaviour is the contract: 2s is below both the 30s default
     # and a 1000x regression of the configured 0.02s budget.
-    assert await asyncio.wait_for(call(), 2.0) == ""
+    assert await asyncio.wait_for(call(timeout=0.02), 2.0) == ""
     assert claude.entered.is_set()
     assert claude.clients[0].closed
     assert claude.pool.size == 0
@@ -302,7 +304,7 @@ async def test_acquire_deadline_does_not_discard_borrowed_runner(claude):
     borrowed = await claude.pool.acquire()
     # Timeout behaviour is the contract: 2s is below both the 30s default
     # and a 1000x regression of the configured 0.02s budget.
-    assert await asyncio.wait_for(call(), 2.0) == ""
+    assert await asyncio.wait_for(call(timeout=0.02), 2.0) == ""
     assert claude.pool.size == 1
     assert claude.clients == []
     await claude.pool.release(borrowed)

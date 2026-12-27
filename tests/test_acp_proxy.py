@@ -13,7 +13,6 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.timing import HANG_GUARD_SECONDS
 import yaml
 
 from mimir.acp.daemon import AcpDaemon
@@ -26,6 +25,9 @@ from mimir.channel_registry import ChannelRegistry
 from mimir.identities import IdentityResolver, hash_web_key
 from mimir.tools.client_provider import MIMIR_HANDS_V1, PermissionDecision, PermissionEligibility, get_turn_capability_context
 from mimir.turn_event_bus import TurnEventBus
+
+
+HANG_GUARD_SECONDS = 60
 
 
 class Writer:
@@ -220,7 +222,7 @@ async def connect_hosted(
 
 
 async def owned_process_reaped(pid: int) -> bool:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
         while True:
             try:
                 (Path("/proc") / str(pid) / "stat").read_text()
@@ -1377,7 +1379,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     },
                 },
             })
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 while not (tmp_path / "disconnect-entered").exists():
                     await asyncio.sleep(0.01)
             worker = next(iter(router._provider._python_kernels._processes))
@@ -1398,7 +1400,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
             await asyncio.wait_for(router.route_daemon({
                 "jsonrpc": "2.0", "id": 120, "method": "mcp/disconnect",
                 "params": {"connectionId": connection_id},
-            }), 2)
+            }), 2)  # short-timeout: Disconnect must interrupt the active call before its 30s sleep ends.
             assert router._provider._python_kernels._processes == {}
             assert await owned_process_reaped(worker.pid)
             assert not any(
@@ -1456,7 +1458,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     },
                 },
             })
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 while not (tmp_path / "cancel-entered").exists():
                     await asyncio.sleep(0.01)
             await router.route_daemon({
@@ -1467,7 +1469,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     "params": {"requestId": 115},
                 },
             })
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(5):  # short-timeout: Cancellation must stop the call before its 30s sleep ends.
                 while router._provider._python_kernels._processes:
                     await asyncio.sleep(0.01)
             fresh = await call_hosted_python(router, daemon, second_connection, 116, "value = 8")
@@ -1881,7 +1883,7 @@ async def test_local_proxy_start_and_protocol_failures_close_connection(monkeypa
     try:
         with pytest.raises(expected):
             await run_local_proxy(Profile("default", home), "secret", io.BytesIO())
-        await asyncio.wait_for(closed.wait(), 5)
+        await asyncio.wait_for(closed.wait(), HANG_GUARD_SECONDS)
     finally:
         server.close()
         await server.wait_closed()
@@ -2289,7 +2291,7 @@ async def test_scope_permission_timeout_and_late_answer_fail_closed(
         request, = messages(client)
         # The configured 0.01s permission expiry must beat a 10s regression
         # and the unpatched default, not merely expire eventually.
-        await asyncio.wait_for(task, 2.0)
+        await asyncio.wait_for(task, 2.0)  # short-timeout: Must beat the unpatched permission expiry.
         assert messages(daemon)[-1]["result"] == {"approved": False}
         await router.route_client({
             "jsonrpc": "2.0", "id": request["id"],
@@ -2464,7 +2466,7 @@ async def test_hosted_scope_tool_round_trip_queries_grants_and_final_rejection(
         assert messages(client) == []
         assert messages(daemon)[-1]["result"]["structuredContent"]["paths"] == [str(cwd.resolve())]
         task = await start(31, str(allowed))
-        await asyncio.wait_for(written.wait(), 5)
+        await asyncio.wait_for(written.wait(), HANG_GUARD_SECONDS)
         written.clear()
         request, = messages(client)
         await router.route_client({
@@ -2479,7 +2481,7 @@ async def test_hosted_scope_tool_round_trip_queries_grants_and_final_rejection(
         assert "restart" in result["message"]
         client.data.clear()
         task = await start(32, str(rejected))
-        await asyncio.wait_for(written.wait(), 5)
+        await asyncio.wait_for(written.wait(), HANG_GUARD_SECONDS)
         request, = messages(client)
         await router.route_client({
             "jsonrpc": "2.0", "id": request["id"],
@@ -2669,7 +2671,7 @@ async def test_unconfined_execution_real_operator_round_trip_and_final_state(
             assert messages(daemon)[-1]["error"]["code"] == -32602
             assert messages(client) == []
             execution = await start(52, "shell", {"command": "printf safe-output"})
-            await asyncio.wait_for(written.wait(), 5)
+            await asyncio.wait_for(written.wait(), HANG_GUARD_SECONDS)
             request, = messages(client)
             assert request["params"]["_meta"] == {"mimir.unconfined_execution": True}
             assert request["params"]["toolCall"]["rawInput"] == {}

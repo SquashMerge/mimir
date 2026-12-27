@@ -33,7 +33,10 @@ from mimir.tools.client_provider import MIMIR_HANDS_V1, PermissionDecision, Perm
 from mimir.channel_registry import ChannelRegistry
 from mimir.identities import IdentityResolver, hash_web_key
 from mimir.turn_event_bus import TurnEventBus
-from tests.timing import HANG_GUARD_SECONDS, wait_until
+from tests.timing import wait_until
+
+
+HANG_GUARD_SECONDS = 60
 
 
 def _resolver(home: Path, *, canonical: str = "operator", key: str = "secret") -> IdentityResolver:
@@ -776,7 +779,7 @@ async def test_admin_hands_permissions_precede_execution_and_preserve_raw_argume
             )
             result = asyncio.run_coroutine_threadsafe(
                 invocation, owner_loop,
-            ).result(timeout=1)
+            ).result(timeout=HANG_GUARD_SECONDS)
             return ToolMessage(
                 content=json.dumps(result), tool_call_id="admin-1", name=tool_name,
             )
@@ -1489,10 +1492,12 @@ async def test_transport_death_releases_prompt_blocked_on_update_delivery(
     await blocked.wait()
     active = agent._active_prompts[session_id]
 
-    # Honour the patched 0.01s close bound, not the unpatched 2s default.
-    await asyncio.wait_for(agent.on_transport_closed(generation), 1.0)
+    await asyncio.wait_for(
+        agent.on_transport_closed(generation),
+        1.0,  # short-timeout: The patched 0.01s close must beat the 2s default.
+    )
     with pytest.raises(sdk.RequestError, match="Internal error"):
-        await asyncio.wait_for(prompting, 1.0)
+        await asyncio.wait_for(prompting, HANG_GUARD_SECONDS)
 
     assert active.completed.is_set()
     assert active.dispatcher._worker is None
@@ -1738,7 +1743,7 @@ async def test_detach_waits_for_prompt_before_reloading(
             release.set()
         # Even after the model is released, a regressed 20s cancel-grace
         # sleep must not pass. The configured grace here is zero (2s default).
-        await asyncio.wait_for(loading, 1.0)
+        await asyncio.wait_for(loading, 1.0)  # short-timeout: Must beat the 2s default cancel grace.
         second = await agent.prompt(session_id, [sdk.TextContentBlock(type="text", text="second")])
         assert maximum == 1, "two turns ran concurrently on the same session"
         assert active.completed.is_set()
@@ -1786,7 +1791,6 @@ async def test_stalled_turn_detach_refuses_within_bound(
     # Response delivery includes scheduling, replay and provider cleanup: it is
     # not the detach latency boundary. Observe that boundary independently of
     # these loose hang guards, without racing the host's wall clock.
-    hang_guard = 60
     detach_observations: dict[asyncio.Task[Any], tuple[list[float], list[str]]] = {}
     refused_detaches: list[list[str]] = []
     real_wait_for = asyncio.wait_for
@@ -1887,11 +1891,11 @@ async def test_stalled_turn_detach_refuses_within_bound(
     runner = asyncio.create_task(connection.main_loop())
     revalidating = None
     try:
-        await asyncio.wait_for(entered.wait(), hang_guard)
+        await asyncio.wait_for(entered.wait(), HANG_GUARD_SECONDS)
         active = state.active_prompt
         assert active is not None
         if already_cancelling:
-            await asyncio.wait_for(agent.cancel(session_id), hang_guard)
+            await asyncio.wait_for(agent.cancel(session_id), HANG_GUARD_SECONDS)
         if route == "revalidate":
             async def invalid_tools(candidate: SessionState) -> None:
                 raise agent_module.ProviderSchemaError("missing")
@@ -1905,7 +1909,7 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 if task.get_coro().__name__ == "_revalidate_provider"
             )
             with pytest.raises(sdk.RequestError, match="retry session/load"):
-                await asyncio.wait_for(asyncio.shield(revalidating), hang_guard)
+                await asyncio.wait_for(asyncio.shield(revalidating), HANG_GUARD_SECONDS)
             assert len(refused_detaches) == 1
 
         # Repeated wire requests must receive the specific refusal and return
@@ -1921,12 +1925,12 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 "jsonrpc": "2.0", "id": request_id, "method": "session/load",
                 "params": {"sessionId": session_id, "cwd": "/two"},
             })
-            response = await asyncio.wait_for(transport.outgoing.get(), hang_guard)
+            response = await asyncio.wait_for(transport.outgoing.get(), HANG_GUARD_SECONDS)
             assert response["id"] == request_id
             assert response["error"]["code"] == -32003
             assert "retry session/load" in response["error"]["message"]
             assert len(refused_detaches) == request_id + 1 + (route == "revalidate")
-            async with asyncio.timeout(hang_guard):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 while dispatcher._runner_tasks:
                     await asyncio.sleep(0)
             assert dispatcher._runner_slots._value == capacity
@@ -1938,7 +1942,7 @@ async def test_stalled_turn_detach_refuses_within_bound(
             assert agent._journals._sessions[session_id] is prior_journal
             assert prior_journal.current_client is prior_client
             assert state.provider is None and provider.closed
-            async with asyncio.timeout(hang_guard):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 while "connection-1" not in client.disconnects:
                     await asyncio.sleep(0)
             if load_server:
@@ -1958,17 +1962,17 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 await agent.prompt(session_id, [sdk.TextContentBlock(type="text", text="blocked")])
 
         release.set()
-        assert (await asyncio.wait_for(prompting, hang_guard)).stop_reason == "cancelled"
+        assert (await asyncio.wait_for(prompting, HANG_GUARD_SECONDS)).stop_reason == "cancelled"
         monkeypatch.undo()
         await agent.load_session("/retry", session_id)
         assert agent._sessions[session_id] is not state
     finally:
         release.set()
-        await asyncio.wait_for(asyncio.gather(prompting, return_exceptions=True), hang_guard)
+        await asyncio.wait_for(asyncio.gather(prompting, return_exceptions=True), HANG_GUARD_SECONDS)
         if revalidating is not None:
-            await asyncio.wait_for(asyncio.gather(revalidating, return_exceptions=True), hang_guard)
+            await asyncio.wait_for(asyncio.gather(revalidating, return_exceptions=True), HANG_GUARD_SECONDS)
         await transport.incoming.put(None)
-        await asyncio.wait_for(runner, hang_guard)
+        await asyncio.wait_for(runner, HANG_GUARD_SECONDS)
         await connection.close()
 
 
@@ -2039,10 +2043,15 @@ async def test_stalled_read_peer_prompt_then_load_is_bounded(
         # Shield so a missing production bound fails here by TimeoutError,
         # rather than test cancellation accidentally rescuing the handler.
         with pytest.raises(sdk.RequestError):
-            # Delivery's configured 0.1s budget must beat its 2s default.
-            await asyncio.wait_for(asyncio.shield(loading), 1.0)
+            await asyncio.wait_for(
+                asyncio.shield(loading),
+                1.0,  # short-timeout: Delivery's configured 0.1s budget must beat its 2s default.
+            )
         with pytest.raises(sdk.RequestError):
-            await asyncio.wait_for(asyncio.shield(prompting), 1.0)
+            await asyncio.wait_for(
+                asyncio.shield(prompting),
+                1.0,  # short-timeout: The prompt must also fail before the default delivery deadline.
+            )
         await asyncio.wait_for(asyncio.gather(*agent._retirement_tasks), HANG_GUARD_SECONDS)
         assert connection.transport_dead and active.transport_dead
         assert active.completed.is_set()
@@ -3391,7 +3400,7 @@ async def test_human_ingest_trust_persists_for_acp_session_until_new_source(
 
             refused = await BudgetGateMiddleware().awrap_tool_call(tool_call, must_not_execute)
             assert refused.status == "error"
-            await asyncio.wait_for(client.requested.wait(), 3)
+            await asyncio.wait_for(client.requested.wait(), HANG_GUARD_SECONDS)
         await active.offer_ingest_trust(auth)
         after = SinkGate.check_sink_flow(
             "write_file", target, state.current(), auth, enforce=enforced,
@@ -3781,7 +3790,10 @@ async def test_cancel_timeout_dirties_execution_and_requires_fresh_load(
     try:
         # The 0.01s grace must fire before the unpatched 2s default (or a
         # 20s regression); subsequent released-model cleanup is not timed.
-        await asyncio.wait_for(agent._cancel_active(active, transport=False), 1.0)
+        await asyncio.wait_for(
+            agent._cancel_active(active, transport=False),
+            1.0,  # short-timeout: Must beat the default 2s cancellation grace.
+        )
         await resisted.wait()
         assert state.dirty is True
         assert not active.completed.is_set()
@@ -3797,7 +3809,10 @@ async def test_cancel_timeout_dirties_execution_and_requires_fresh_load(
             # A permanently resistant model would stay blocked (#1671); this
             # fixture explicitly releases it only after proving that boundary.
             with pytest.raises(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(transition), 0.05)
+                await asyncio.wait_for(
+                    asyncio.shield(transition),
+                    0.05,  # short-timeout: The transition must stay blocked past cancellation grace.
+                )
             assert agent._sessions[session_id] is state
             assert not active.completed.is_set()
         release.set()
