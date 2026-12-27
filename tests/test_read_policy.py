@@ -468,6 +468,37 @@ def test_non_github_reserved_log_collections_and_shell_keep_existing_policy(
     assert shell_refusal("cat", str(outbound)) == refused
 
 
+def test_heartbeat_shell_refuses_ci_log_on_identity_lookup_error(tmp_path, monkeypatch):
+    from mimir.access_control import _service_shell_read_operand_refusal, create_auth_context
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    reserved = home / "state" / "ci-job-logs"
+    alias = reserved.with_name("CI-JOB-LOGS")
+    # Keep the operand resolvable so shell preflight reaches the identity lookup.
+    alias.mkdir(parents=True)
+    log = alias / "diagnostic.log"
+    log.write_text("CI diagnostic\n", encoding="utf-8")
+    event = _heartbeat(home)
+    auth = create_auth_context(event, enforce=True)
+    samefile = Path.samefile
+    lookup_failed = False
+
+    def broken_lookup(path, other):
+        nonlocal lookup_failed
+        if path == alias and other == reserved:
+            lookup_failed = True
+            raise OSError(errno.EIO, "cannot verify CI-log directory identity")
+        return samefile(path, other)
+
+    monkeypatch.setattr(Path, "samefile", broken_lookup)
+    assert _service_shell_read_operand_refusal(
+        event.service_authority, ["cat", str(log.relative_to(home))],
+        auth_context=auth, read_cwd=home,
+    ) == "a filesystem operand is outside the read roots or withheld"
+    assert lookup_failed
+
+
 @pytest.mark.parametrize("names", [
     ("repo-test-logs", "REPO-TEST-LOGS"),
     ("caf\u00e9-logs", "CAFE\u0301-LOGS"),
@@ -514,7 +545,8 @@ def test_github_reservation_precedes_general_roots_on_both_routes(
     home = tmp_path.resolve() / "home"
     link = home / link_path
     link.parent.mkdir(parents=True)
-    target = home.parent / "configured-root" / "diagnostics"
+    # A same-depth target could match by prefix identity even without resolving state.
+    target = home.parent / "configured-root" / "a" / "b" / "c" / "d" / "diagnostics"
     log = target / log_subdir / "withheld.log"
     log.parent.mkdir(parents=True)
     link.symlink_to(target, target_is_directory=True)
