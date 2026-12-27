@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain.agents.middleware import ToolCallRequest
+from langchain_core.messages import ToolMessage
 from langgraph.runtime import Runtime
 
 from mimir._context import reset_current_turn, set_current_turn
@@ -36,6 +37,7 @@ from mimir.identities import IdentityResolver
 from mimir.models import AuthContext, InformationFlowLabels, SourceLabel, TurnContext, TurnInteractivity
 from mimir.tools import registry
 from mimir.tools.budget_gate import (
+    BudgetGateMiddleware,
     _authorize_tool_call,
     _extract_channel_from_args,
 )
@@ -602,54 +604,162 @@ def test_slack_forge_routing_allowance_requires_clean_interactive_admin(
     assert result.forge_scope_mismatch is None
 
 
-@pytest.mark.asyncio
-async def test_discord_admin_after_default_channel_listing(tmp_path, monkeypatch):
+@pytest.fixture
+def channel_listing(tmp_path, monkeypatch):
     resolver = _resolver(tmp_path, """
         channels:
+          - canonical: slack-C456
+            kind: public
+          - canonical: slack-G456
+            kind: private
           - canonical: discord-456
             kind: public
+        people:
+          - canonical: alice
+            dm_channels: {slack: dm-slack-D123}
+          - canonical: bob
+            dm_channels: {slack: dm-slack-D456}
     """)
     monkeypatch.setitem(registry._STATE, "identity_resolver", resolver)
     monkeypatch.setitem(registry._STATE, "channel_registry", None)
-    origin = "discord-123"
+
+    async def list_channels(auth: AuthContext) -> None:
+        request = ToolCallRequest(
+            tool_call={"name": "list_channels", "args": {}, "id": "list", "type": "tool_call"},
+            tool=registry.list_channels,
+            state=None,
+            runtime=Runtime(context=auth),
+        )
+
+        async def run_listing(call: ToolCallRequest) -> ToolMessage:
+            return await registry.list_channels.ainvoke(call.tool_call)
+
+        turn_token = set_current_turn(TurnContext(
+            turn_id="channel-listing", session_id=auth.channel_id, trigger="user_message",
+            channel_id=auth.channel_id, started_at=0.0, auth_context=auth,
+            ifc_labels=auth.ifc_labels,
+        ))
+        try:
+            result = await BudgetGateMiddleware().awrap_tool_call(request, run_listing)
+        finally:
+            reset_current_turn(turn_token)
+
+        assert result.status == "success", result.content
+        listing = json.loads(result.content)
+        assert {"channel_id": "discord-456", "kind": "public"} in listing["channels"]
+        labels = auth.ifc_state.current(auth.ifc_labels)
+        assert any(source.domain == "channel_metadata" for source in labels.sources)
+
+    return list_channels
+
+
+def _listing_admin(
+    origin: str, bridge: str, *, sensitivity: str = "public", slack_channel_type: str | None = None,
+) -> AuthContext:
     ingress = SourceLabel(
-        principal="alice", domain="channel", resource_id=origin, bridge_instance="discord",
-        sensitivity="public", authorized_principals=frozenset({"alice"}), integrity="trusted",
+        principal="alice", domain="channel", resource_id=origin, bridge_instance=bridge,
+        sensitivity=sensitivity, authorized_principals=frozenset({"alice"}), integrity="trusted",
     )
-    auth = replace(
+    return replace(
         _auth_context(origin, roles=("admin",), enforce=True),
-        principal="discord-789", interactivity=TurnInteractivity.INTERACTIVE,
+        principal=f"{bridge}-alice", bridge_instance=bridge, slack_channel_type=slack_channel_type,
+        interactivity=TurnInteractivity.INTERACTIVE,
         ifc_labels=InformationFlowLabels(sources=(ingress,)),
     )
-    turn_token = set_current_turn(TurnContext(
-        turn_id="discord-channel-listing", session_id=origin, trigger="user_message",
-        channel_id=origin, started_at=0.0, auth_context=auth,
-    ))
-    capture_token = begin_protected_result_capture()
-    try:
-        listing = json.loads(await registry.list_channels.ainvoke({}))
-    finally:
-        provenance = end_protected_result_capture(capture_token)
-        reset_current_turn(turn_token)
 
-    assert listing["channels"] == [{"channel_id": "discord-456", "kind": "public"}]
-    assert provenance is not None
-    [routing] = provenance.sources
-    assert routing.domain == "channel_metadata" and routing.integrity == "trusted"
-    labels = auth.ifc_labels.with_source(routing)
-    auth = replace(auth, ifc_labels=labels)
 
-    checkout = SinkGate.check_sink_flow(
-        "repo_checkout", "owner/repo#pull/17", labels, auth, enforce=True,
-        sink_category=SinkCategory.FORGE,
-        repo_pr_action_scope=SimpleNamespace(canonical_repo="owner/repo", pr_number=17),
+def _listing_authorization(auth: AuthContext, tool: str, target: str | None = None, **arguments):
+    authorization, _ = _authorize_tool_call(
+        tool, auth, target, auth.ifc_state.current(auth.ifc_labels), arguments=arguments,
     )
-    assert not checkout.allowed
-    assert checkout.reason == "ifc_label_blocked:forge"
+    return authorization
 
-    send = get_tool_registry().authorize_tool(
-        "send_message", auth, enforce=True, target_channel="discord-456", ifc_labels=labels,
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "channel_type", "sensitivity"), [
+    pytest.param("slack-C123", "channel", "public", id="public"),
+    pytest.param("slack-G123", "group", "private", id="private-channel"),
+    pytest.param("dm-slack-C234", "mpim", "private", id="group-dm"),
+    pytest.param("dm-slack-D123", "im", "private", id="dm"),
+])
+async def test_slack_sends_after_default_channel_listing(channel_listing, origin, channel_type, sensitivity):
+    auth = _listing_admin(origin, "slack", sensitivity=sensitivity, slack_channel_type=channel_type)
+    other_targets = ("slack-C456", "slack-G456", "dm-slack-D456")
+    if channel_type != "im":
+        other_targets += ("dm-slack-D123",)  # The admin's own DM.
+
+    assert _listing_authorization(auth, "send_message").allowed  # Implicit reply.
+    if channel_type == "channel":
+        for target in other_targets:
+            assert _listing_authorization(auth, "send_message", target).allowed, target
+
+    await channel_listing(auth)
+
+    reply = _listing_authorization(auth, "send_message")
+    assert reply.allowed is (channel_type != "channel"), reply
+    if channel_type == "channel":
+        assert reply.reason == "ifc_label_blocked:same_channel"
+    for target in other_targets:
+        send = _listing_authorization(auth, "send_message", target)
+        assert (send.allowed, send.reason) == (False, "ifc_label_blocked:same_channel"), target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "bridge", "channel_type", "sensitivity"), [
+    pytest.param("slack-C123", "slack", "channel", "public", id="slack-public"),
+    pytest.param("dm-slack-D123", "slack", "im", "private", id="slack-dm"),
+    pytest.param("discord-123", "discord", None, "public", id="discord"),
+    pytest.param("web-alice", "web", None, "private", id="web"),
+    pytest.param("acp:stdio", "acp-stdio", None, "private", id="acp"),
+])
+async def test_approved_web_fetch_after_default_channel_listing(
+    channel_listing, monkeypatch, origin, bridge, channel_type, sensitivity,
+):
+    url = "https://example.com/status"
+    monkeypatch.setenv("MIMIR_EGRESS_APPROVED_URLS", url)
+    auth = _listing_admin(origin, bridge, sensitivity=sensitivity, slack_channel_type=channel_type)
+
+    before = _listing_authorization(auth, "fetch_url", url, url=url)
+    assert before.allowed, before
+
+    await channel_listing(auth)
+
+    after = _listing_authorization(auth, "fetch_url", url, url=url)
+    assert after.allowed is (channel_type is None), after
+    if channel_type is not None:
+        assert after.reason == "ifc_label_blocked:network"
+
+
+@pytest.mark.asyncio
+async def test_non_slack_forge_tools_after_default_channel_listing(channel_listing, repo_review_state):
+    from mimir.access_control import ScopedPRGrants, _SCOPED_PR_ISSUER
+    from mimir.plugins.core import selected_policy_registry
+    from mimir_cultivate.policy import RepoPRScopeRegistry, RepoReviewState
+
+    scope = repo_review_state.action_scope
+    auth = _listing_admin("discord-123", "discord")
+    auth = replace(
+        auth,
+        repo_pr_scope_registry=RepoPRScopeRegistry((RepoReviewState(scope),)),
+        scoped_pr_grants=ScopedPRGrants(
+            auth.canonical_principal, (scope,), protocols=selected_policy_registry().scoped_actions,
+            _issuer=_SCOPED_PR_ISSUER,
+        ),
     )
+    repo = {"repository": scope.canonical_repo}
+    pr = {**repo, "pull_request": scope.pr_number}
+
+    checkout = _listing_authorization(auth, "repo_checkout", **pr)
+    assert checkout.allowed, checkout
+
+    await channel_listing(auth)
+
+    for tool in ("repo_checkout", "repo_test", "pr_comment"):
+        decision = _listing_authorization(auth, tool, **pr)
+        assert (decision.allowed, decision.reason) == (False, "ifc_label_blocked:forge"), decision
+    read = _listing_authorization(auth, "pr_list", **repo)
+    assert read.allowed, read
+    send = _listing_authorization(auth, "send_message", "discord-456")
     assert send.allowed, send
 
 
