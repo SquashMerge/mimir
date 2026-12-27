@@ -192,7 +192,7 @@ def _submit_pr_remediation(
             if result.code != "ci_failure_unrelated":
                 raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
-        order, base_oid = prepare_pr_remediation_delivery(
+        order, base_oid, proven_receipts = prepare_pr_remediation_delivery(
             context, state, requested_changes=decision.requested_changes,
             code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
             reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
@@ -224,6 +224,7 @@ def _submit_pr_remediation(
             delivery_id=binding.delivery_id, expires=binding.expires_at,
             order=asdict(order) if order else {}, mode=decision.decision, submission=submission,
             attachment=attachment, reason=decision.reason, allow_new_arm=allow_new_arm,
+            proven_receipts=proven_receipts,
         )
     except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
         if state is not None:
