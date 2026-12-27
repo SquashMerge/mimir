@@ -69,6 +69,7 @@ from .pr_ownership import (
     BUILDER_CLEANUP_UNVERIFIED, PRControlError, prove_repair_receipts, pr_control_directory, pr_ledger_transaction,
     read_pr_ledger, try_arm_pr, update_pr_owner,
 )
+from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
 
 if TYPE_CHECKING:
     from .checkout import ExactPRCheckout
@@ -213,10 +214,14 @@ def order_from_ledger(data: dict[str, Any]):
 
 # -- Controller-owned Git ---------------------------------------------------------------------------------
 
+# A local push starts receive-pack with its own config, so the sending Git
+# process's overrides alone do not prevent maintenance in the receiving mirror.
+_MIRROR_RECEIVE_PACK = f"--receive-pack={shlex.join((*GIT_WITHOUT_AUTO_MAINTENANCE, 'receive-pack'))}"
+
 
 def _git(repo: Path, *args: str, check: bool = True, timeout: float = 600) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
-        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True, text=True, timeout=timeout,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
@@ -802,7 +807,8 @@ async def _build(
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
-            pushed = publication.run("push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+            pushed = publication.run("push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK,
+                                     f"--force-with-lease={target}:",
                                      str(gen.mirror), f"{candidate}:{target}")
             if pushed.returncode != 0:
                 raise PRPublishDeferred("controller git push failed while retaining the builder candidate")
@@ -928,7 +934,7 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
             return None
         head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
         target = f"refs/worklink/pr/{gen.number}/merged-{gen.owner_digest}-{gen.generation}-{gen.merges}"
-        _git(work, "push", "--quiet", "--no-verify", f"--force-with-lease={target}:",
+        _git(work, "push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK, f"--force-with-lease={target}:",
              str(gen.mirror), f"{head}:{target}")
     for parent in (start, other):
         if not _is_ancestor(gen.mirror, parent, head):

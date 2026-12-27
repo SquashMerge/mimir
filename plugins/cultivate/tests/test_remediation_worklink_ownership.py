@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -1515,6 +1516,49 @@ def _queue_second_pr(case, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EIO], ids=["disappeared", "io_error"])
+async def test_pr_remediation_checkout_retire_entry_race(publish_case, monkeypatch, error):
+    case = publish_case
+    lock = "retirement-test.lock"
+    raced = False
+    unlink = os.unlink
+
+    def build(work, prepared):
+        (work / ".git" / lock).touch()
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    def unlink_during_retirement(name, *, dir_fd=None):
+        nonlocal raced
+        if name == lock and dir_fd is not None:
+            assert not raced
+            raced = True
+            if error == errno.EIO:
+                raise OSError(error, os.strerror(error), name)
+            # The walker has already enumerated this entry; another process
+            # unlinks it just before the walker's actual unlink.
+            unlink(name, dir_fd=dir_fd)
+        unlink(name, dir_fd=dir_fd)
+
+    case.builder.hook = build
+    with monkeypatch.context() as retirement:
+        retirement.setattr(os, "unlink", unlink_during_retirement)
+        outcome = await case.drain()
+
+    [built] = case.builds
+    assert raced
+    work = built.spec.local_checkout
+    if error == errno.EIO:
+        assert outcome == "refused:checkout_retire_failed"
+        assert (work / ".git" / lock).is_file()
+        assert not case.pushes
+    else:
+        assert outcome == "parked_ci"
+        assert not work.exists()
+        assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
 async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, monkeypatch):
     import os
     import socket
@@ -1554,7 +1598,7 @@ async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, 
             # builder's inode once the executor has removed it.
             cache = None
             denied.append(name)
-            raise PermissionError("the controller cannot unlink inside a worker's 2755 directory")
+            raise PermissionError(errno.EACCES, "controller cannot unlink in a worker's 2755 directory", name)
         unlink(name, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "unlink", unlink_as_actor)
@@ -1576,6 +1620,56 @@ async def test_pr_remediation_retires_worker_bytecode_after_build(publish_case, 
     assert not built.spec.local_checkout.exists()
     assert (case.source / "app.py").read_text() == "value = 2\n"
     assert _sh(case.origin, "show", f"{case.provider.head()}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_checkout_git_does_not_start_auto_maintenance(publish_case, monkeypatch, tmp_path):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    # Exercise controller merge and commit, plus both pushes into the mirror.
+    # The local origin stands in for GitHub, where Worklink doesn't run Git.
+    _sh(case.origin, "config", "receive.autogc", "false")
+    _advance_base(case)
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    _sh(mirror, "config", "maintenance.auto", "true")
+    _sh(mirror, "config", "maintenance.autoDetach", "true")
+    trace = tmp_path / "git-trace.jsonl"
+    run = subprocess.run
+
+    def trace_git(argv, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv[0] == "git":
+            env = kwargs.get("env", os.environ)
+            kwargs["env"] = {**env, "GIT_TRACE2_EVENT": str(trace)}
+        return run(argv, **kwargs)
+
+    def build(work, prepared):
+        config = _sh(work, "config", "--local", "--list").splitlines()
+        assert not any(line.startswith(("maintenance.auto=", "gc.auto=")) for line in config)
+        (work / "app.py").write_text("value = 3\n")
+        return True
+
+    case.builder.hook = build
+    with monkeypatch.context() as tracing:
+        # Add tracing after the controller has sanitized Git environment variables.
+        tracing.setattr(subprocess, "run", trace_git)
+        assert await case.drain() == "parked_ci"
+
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    maintenance = [
+        event["argv"] for event in events
+        if event["event"] == "child_start" and event["argv"][1:3] == ["maintenance", "run"]
+    ]
+    assert maintenance == []
+    commands = [event["argv"] for event in events if event["event"] == "start"]
+    for operation in ("fetch", "merge", "commit"):
+        invocations = [argv for argv in commands if operation in argv]
+        assert invocations
+        assert all({"maintenance.auto=false", "gc.auto=0"} <= set(argv) for argv in invocations)
+    receivers = [argv for argv in commands if "receive-pack" in argv and str(mirror) in argv]
+    assert len(receivers) == 2
+    assert all({"maintenance.auto=false", "gc.auto=0"} <= set(argv) for argv in receivers)
+    assert _sh(mirror, "config", "--local", "--get", "maintenance.auto") == "true"
 
 
 @pytest.mark.asyncio

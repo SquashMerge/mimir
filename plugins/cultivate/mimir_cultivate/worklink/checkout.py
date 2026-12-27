@@ -23,6 +23,7 @@ from mimir._rmtree import rmtree_missing_ok
 from mimir.plugins.discovery import enabled_plugins
 from mimir.redaction import redact_text, redact_url_userinfo
 from .identities import get_identities
+from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
 from .worker_client import WORKLINK_CHECKOUT_ROOT, worklink_checkout_root
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -34,6 +35,7 @@ _OPENCODE_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/opencode-checkouts")
 _AUTHORIZATION_FACTORY = object()
 _DIRTY_PATH_SAMPLE_LIMIT = 20
 _WRITABLE_PATH_SAMPLE_LIMIT = 5
+_PR_RMTREE_ATTEMPTS = 3
 _BASE_FETCH_ATTEMPTS = 3
 _BASE_FETCH_NETWORK_BACKOFF = (10, 20, 30)
 # Only known git/curl stderr diagnostics qualify, never an arbitrary exit code 128.
@@ -322,7 +324,27 @@ def _open_pr_allocation(parent: int, name: str, expected: tuple[int, int]) -> in
 def _pr_rmtree(parent: int, name: str) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
         raise RuntimeError("exact PR cleanup requires no-follow directory removal")
-    shutil.rmtree(name, dir_fd=parent)
+
+    def onerror(
+        _operation: Callable[..., object],
+        path: str,
+        exc_info: tuple[type[BaseException], BaseException, object],
+    ) -> None:
+        # Python 3.11/3.12 report disappearing descendants through onerror.
+        # A missing allocation itself still fails retirement.
+        error = exc_info[1]
+        if path == name or not isinstance(error, FileNotFoundError):
+            raise error
+
+    for attempt in range(_PR_RMTREE_ATTEMPTS):
+        try:
+            shutil.rmtree(name, dir_fd=parent, onerror=onerror)
+            return
+        except OSError as exc:
+            # An entry created after enumeration can leave a directory nonempty.
+            # Scan again under the same pinned parent, with a bounded budget.
+            if exc.errno != errno.ENOTEMPTY or attempt == _PR_RMTREE_ATTEMPTS - 1:
+                raise
 
 
 def _retire_pr_projection(boundary: int, checkout: int, projection: int) -> None:
@@ -417,7 +439,7 @@ def _run_exact_git(path: Path, *args: str, fd: int | None = None) -> subprocess.
                GIT_ALLOW_PROTOCOL="file")
     directory = str(path) if fd is None else f"/proc/self/fd/{fd}"
     return subprocess.run(
-        ["git", "--no-pager", "-C", directory, "-c", "core.hooksPath=/dev/null",
+        [*GIT_WITHOUT_AUTO_MAINTENANCE, "--no-pager", "-C", directory, "-c", "core.hooksPath=/dev/null",
          "-c", "core.fsmonitor=false", *args],
         env=env, capture_output=True, text=True, errors="surrogateescape", check=False,
         pass_fds=() if fd is None else (fd,),
@@ -522,7 +544,7 @@ def _create_exact_pr_checkout(
                 _exact_git(path, "init", "--quiet", "--template=",
                            f"--object-format={'sha1' if len(oid) == 40 else 'sha256'}", fd=fd)
                 _exact_git(path, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                           "--no-auto-maintenance", "--", str(source), oid, *extra_oids, fd=fd)
+                           "--", str(source), oid, *extra_oids, fd=fd)
                 _exact_git(path, "checkout", "--quiet", "--no-track", "-b", branch, oid, fd=fd)
                 tree = _exact_git(path, "rev-parse", "--verify", "HEAD^{tree}", fd=fd).strip()
                 _verify_exact_pr_tree(path, branch, oid, expected_tree if expected_tree is not None else tree, fd)
@@ -545,7 +567,8 @@ def _create_exact_pr_checkout(
                                       PR_REMEDIATION_EVIDENCE_DIR + "/", fd=fd).returncode:
                         raise RuntimeError("reviewed ignore rules do not exclude the reserved PR evidence directory")
                     _configure_build_identity(
-                        identity_repo, path, runner=_default_runner,
+                        identity_repo, path,
+                        runner=lambda argv: _default_runner([*GIT_WITHOUT_AUTO_MAINTENANCE, *argv[1:]]),
                         write_config=lambda key, value: _exact_git(path, "config", "--local", "--", key, value, fd=fd),
                     )
                 value = os.fstat(fd)

@@ -22,6 +22,10 @@ import threading
 from mimir._rmtree import rmtree_missing_ok
 
 
+# Keep maintenance out of disposable checkouts and mirrors without modifying
+# their config or the builder's own Git environment.
+GIT_WITHOUT_AUTO_MAINTENANCE = ("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0")
+
 _MAX_FILE_BYTES = 1024 * 1024
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _METADATA_TOKEN_FILE = "identity-token"
@@ -378,7 +382,7 @@ class ControllerGitPublication:
             self._require_open()
             self._validate_identities()
             command = [
-                "git",
+                *GIT_WITHOUT_AUTO_MAINTENANCE,
                 f"--git-dir={self._git_path}",
                 f"--work-tree={_fd_path(self._checkout_fd)}",
                 "-c",
@@ -835,7 +839,7 @@ def _git_config_value(repo: Path, key: str) -> str | None:
 
 def _git_config_values(repo: Path, key: str) -> list[str]:
     result = subprocess.run(
-        ["git", "-C", str(repo), "config", "--get-all", key],
+        [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "config", "--get-all", key],
         capture_output=True,
         check=False,
         env=_capture_environment(),
@@ -867,7 +871,7 @@ def _git_credential_settings(repo: Path) -> tuple[tuple[str, str], ...]:
     every ``https://`` scoped key this exists to read.
     """
     result = subprocess.run(
-        ["git", "-C", str(repo), "config", "--get-regexp", r"^credential\.(.+\.)?helper$"],
+        [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "config", "--get-regexp", r"^credential\.(.+\.)?helper$"],
         capture_output=True,
         check=False,
         env=_capture_environment(),
