@@ -1,0 +1,1 @@
+- Run the macOS tests on one Python version for pull requests. The merge queue still runs all three versions.
