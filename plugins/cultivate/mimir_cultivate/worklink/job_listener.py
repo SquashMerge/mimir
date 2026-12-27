@@ -139,7 +139,8 @@ async def serve(reference: dict) -> None:
                 request = await asyncio.wait_for(reader.readline(), 5)
                 # Transparent forwarding: this process has NO session auth token.
                 # Only the lifetime host can authenticate or dispatch a request.
-                timeout = reply_timeout(json.loads(request))
+                payload = json.loads(request)
+                timeout = reply_timeout(payload)
                 host_reader, upstream = await asyncio.wait_for(
                     asyncio.open_unix_connection("\0" + reference["host_socket"].removeprefix("@"),
                                                  limit=128 * 1024), RPC_CONNECT_TIMEOUT_S)
@@ -148,6 +149,8 @@ async def serve(reference: dict) -> None:
                 reply = await reply_while_connected(reader, asyncio.wait_for(host_reader.readline(), timeout))
                 if reply is None:
                     return
+                if not reply and isinstance(payload, dict) and payload.get("op") == "wait":
+                    return  # Preserve EOF so the caller can report a lost wait connection.
                 response = json.loads(reply)
             except (OSError, TimeoutError) as exc:
                 response = {

@@ -413,11 +413,12 @@ def shell_startup(native_image_shell_proof, tmp_path):
     )
     request = client._request = AsyncMock()
     location = {"location[directory]": str(tmp_path)}
+    child = SimpleNamespace(returncode=None)
 
     async def wait():
-        await native_image_shell_proof["wait_for_startup"](client, SimpleNamespace(returncode=None), location)
+        await native_image_shell_proof["wait_for_startup"](client, child, location)
 
-    return SimpleNamespace(wait=wait, request=request, clock=clock, location=location,
+    return SimpleNamespace(wait=wait, request=request, clock=clock, location=location, child=child,
                            info={"version": native_image_shell_proof["OPENCODE_VERSION"]})
 
 
@@ -492,37 +493,58 @@ async def test_native_image_shell_startup_rejects_wrong_version(shell_startup):
     shell_startup.clock.sleep.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("output", "socket_timeout", "error"), [
-    pytest.param("native-timeout=625000\n", 600, None, id="propagated"),
-    pytest.param("native-timeout=\n", 600, "native hook missed shell timeout", id="hook-missing"),
-    pytest.param("native-timeout=625000\n", 60, "did not request a 600-second wait: 60", id="cli-fallback"),
+async def test_native_image_shell_startup_stops_as_soon_as_daemon_exits(shell_startup):
+    from mimir_cultivate.worklink.daemon_client import DaemonClientError
+
+    shell_startup.request.side_effect = [DaemonClientError("startup still pending", status=503)]
+
+    async def daemon_exits(_):
+        shell_startup.child.returncode = 1
+
+    shell_startup.clock.sleep.side_effect = daemon_exits
+    with pytest.raises(AssertionError, match="proof daemon exited during startup"):
+        await shell_startup.wait()
+    shell_startup.clock.sleep.assert_awaited_once_with(0.2)
+    shell_startup.request.assert_awaited_once_with("GET", "/api/info")
+
+
+@pytest.mark.parametrize(("output", "first_wait", "second_wait", "error"), [
+    pytest.param("native-deadline=1625000\n", 598, 597, None, id="propagated"),
+    pytest.param("native-deadline=\n", 598, 597, "native hook missed shell deadline", id="hook-missing"),
+    pytest.param("native-deadline=625000\n", 598, 597, "wrong shell deadline", id="duration-not-deadline"),
+    pytest.param("native-deadline=1625000\n", 60, 60, "did not use the remaining shell time", id="cli-fallback"),
+    pytest.param("native-deadline=1625000\n", 600, 600, "did not use the remaining shell time", id="ignores-slow-command"),
+    pytest.param("native-deadline=1625000\n", 598, 598, "second wait reused", id="ignores-first-wait"),
 ])
-async def test_native_image_shell_payload_requires_propagated_timeout(
-    native_image_shell_proof, tmp_path, output, socket_timeout, error,
+async def test_native_image_shell_payload_requires_propagated_deadline(
+    native_image_shell_proof, tmp_path, output, first_wait, second_wait, error,
 ):
-    import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, call
 
-    observed = asyncio.get_running_loop().create_future()
-    observed.set_result({"auth": "shell-proof", "op": "wait", "id": "hook-proof",
-                         "timeout": socket_timeout})
+    native_image_shell_proof["now_ms"] = lambda: 1_000_000
+    observed = [
+        (1_002_100, {"auth": "shell-proof", "op": "wait", "id": "hook-first", "timeout": first_wait}),
+        (1_003_100, {"auth": "shell-proof", "op": "wait", "id": "hook-second", "timeout": second_wait}),
+    ]
     request = AsyncMock(side_effect=[
         {"data": {"id": "sh_proof", "status": "exited", "exit": 0}},
         {"data": {"output": output}},
     ])
     client = SimpleNamespace(_request=request)
     location = {"location[directory]": str(tmp_path)}
-    check_timeout = native_image_shell_proof["check_timeout"]
+    check_deadline = native_image_shell_proof["check_deadline"]
     if error:
         with pytest.raises(AssertionError, match=error):
-            await check_timeout(client, location, observed)
+            await check_deadline(client, location, observed)
     else:
-        await check_timeout(client, location, observed)
+        await check_deadline(client, location, observed)
     start, read_output = request.await_args_list
     assert start.args == ("POST", "/api/shell")
     assert start.kwargs["params"] == location
-    assert start.kwargs["payload"]["command"].startswith("worklink-job wait hook-proof")
+    assert start.kwargs["payload"]["command"].startswith(
+        "sleep 1 && worklink-job wait hook-first && worklink-job wait hook-second && "
+    )
     assert start.kwargs["payload"]["timeout"] == 625000
     assert read_output == call("GET", "/api/shell/sh_proof/output", params=location)
 

@@ -43,6 +43,7 @@ SOCKET_ENV = "WORKLINK_JOB_SOCKET"
 AUTH_ENV = "WORKLINK_JOB_AUTH"
 HOST_ENV = "WORKLINK_JOB_HOST_SOCKET"
 SHELL_TIMEOUT_ENV = "WORKLINK_JOB_SHELL_TIMEOUT_MS"
+SHELL_DEADLINE_ENV = "WORKLINK_JOB_SHELL_DEADLINE_MS"
 RECOVERY_TIMEOUT_S = 10
 # Leave room for the CLI, connection attempts, listener recovery and the reply.
 SHELL_WAIT_MARGIN_S = 25
@@ -420,6 +421,15 @@ def shell_wait_limit(timeout_ms: str | None) -> float:
     return MAX_WAIT_S if available >= MAX_WAIT_S else min(SHORT_WAIT_S, available)
 
 
+def shell_wait_remaining(deadline_ms: str | None) -> float | None:
+    try:
+        deadline = int(deadline_ms)
+    except (TypeError, ValueError):
+        return None
+    remaining_ms = deadline - time.time_ns() // 1_000_000 - SHELL_WAIT_MARGIN_S * 1000
+    return max(0, min(remaining_ms, MAX_WAIT_S * 1000)) / 1000
+
+
 @dataclass
 class Job:
     identifier: str
@@ -572,6 +582,7 @@ class JobService:
                         expected = b"acquired " if job.tier == "small" else b"acquired\n"
                         response = await reader.readline()
                         if not response.startswith(expected):
+                            job.lease_refused = True
                             raise ValueError("controller refused heavy lease")
                         if job.tier == "small":
                             seconds = response.removeprefix(expected).decode("ascii").strip()
@@ -694,7 +705,6 @@ class JobService:
                 # The listener can still be healthy while its job infrastructure
                 # is unreachable (the original class-only job-log incident).
                 self.admission_error = f"{stage}: {failure_cause(exc)}; job admission unavailable"
-            job.lease_refused = stage == "controller lease relay"
             job.exit_code = 1
         finally:
             if pump is not None and not pump.done():
@@ -767,11 +777,11 @@ class JobService:
             raise ValueError("unknown session job")
         if op == "wait":
             timeout = bounded_timeout(request.get("timeout", SHORT_WAIT_S))
-            if job.state == "queued" and timeout > SHORT_WAIT_S:
-                # A long queue wait must return promptly when the job starts.
+            if job.state == "queued":
+                # Queue waits in either lane return promptly when the job starts.
                 event = job.left_queue
             else:
-                # Short waits still wait for completion or a bounded log update.
+                # Running jobs return completion or a bounded log update.
                 event = job.done
                 timeout = min(timeout, SHORT_WAIT_S)
             try:
@@ -784,7 +794,7 @@ class JobService:
             if not job.done.is_set():
                 if not job.task.cancelling():
                     job.task.cancel()
-                await asyncio.gather(job.task, return_exceptions=True)
+                await job.done.wait()
             if self.cleanup_error:
                 raise RuntimeError("job process cleanup unverified")
         elif op == "log":
@@ -833,7 +843,12 @@ class JobService:
         for job in self.jobs.values():
             if not job.done.is_set() and not job.task.cancelling():
                 job.task.cancel()
-        await asyncio.gather(*(job.task for job in self.jobs.values()), return_exceptions=True)
+        # A task can already be done while its finalization callback is pending.
+        await asyncio.gather(
+            *(job.task for job in self.jobs.values()),
+            *(job.done.wait() for job in self.jobs.values()),
+            return_exceptions=True,
+        )
         if self.cleanup_error:
             survivors = await terminate_descendants(self.command_descendants())
             if survivors:
@@ -852,6 +867,14 @@ class JobServiceUnavailable(RuntimeError):
     """Safe, typed transport failure; no payload or credential in diagnostics."""
 
 
+class JobWaitConnectionLost(JobServiceUnavailable):
+    def __init__(self) -> None:
+        super().__init__(
+            "Connection lost while waiting for a job. The job is unaffected by the disconnect; "
+            "retry worklink-job wait in a fresh shell call."
+        )
+
+
 async def _rpc(reference: dict, op: str, **arguments: object) -> dict:
     reader, writer = await asyncio.wait_for(
         asyncio.open_unix_connection(address(reference["socket"]), limit=128 * 1024), RPC_CONNECT_TIMEOUT_S)
@@ -859,15 +882,23 @@ async def _rpc(reference: dict, op: str, **arguments: object) -> dict:
         request = {"auth": reference["auth"], "op": op, **arguments}
         writer.write((json.dumps(request) + "\n").encode())
         await writer.drain()
-        response = json.loads(await asyncio.wait_for(reader.readline(), reply_timeout(request)))
+        reply = await asyncio.wait_for(reader.readline(), reply_timeout(request))
+        if op == "wait" and not reply:
+            raise JobWaitConnectionLost()
+        response = json.loads(reply)
         if "error" in response:
             if response.get("type") == "job_service_unavailable":
                 raise JobServiceUnavailable(response["error"])
             raise ValueError(response["error"])
         return response
+    except (ConnectionResetError, BrokenPipeError):
+        if op == "wait":
+            raise JobWaitConnectionLost() from None
+        raise
     finally:
         writer.close()
-        await writer.wait_closed()
+        with suppress(OSError):
+            await writer.wait_closed()
 
 
 async def rpc(reference: dict, op: str, **arguments: object) -> dict:
@@ -884,6 +915,8 @@ async def rpc(reference: dict, op: str, **arguments: object) -> dict:
             async with asyncio.timeout(RECOVERY_TIMEOUT_S):
                 await _rpc({**reference, "socket": recovery}, "recover")
             return await _rpc(reference, op, **arguments)
+        except JobWaitConnectionLost:
+            raise
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
             detail = str(exc) if isinstance(exc, JobServiceUnavailable) else failure_cause(exc)
             raise JobServiceUnavailable(
@@ -1182,13 +1215,26 @@ def main() -> int:
     if op == "start-step" and args["selectors"][:1] == ["--"]:
         args["selectors"] = args["selectors"][1:]
     try:
+        no_wait_budget = False
         if op == "wait":
             limit = shell_wait_limit(os.environ.get(SHELL_TIMEOUT_ENV))
+            remaining = shell_wait_remaining(os.environ.get(SHELL_DEADLINE_ENV))
+            if remaining is not None:
+                # Clock skew or a backwards jump may overstate the remainder.
+                # Never wait longer than the original native timeout allows.
+                limit = min(limit, remaining)
+                no_wait_budget = limit == 0
             requested = args["timeout"]
             args["timeout"] = limit if requested is None else min(bounded_timeout(requested), limit)
         reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV],
                      "host_socket": os.environ.get(HOST_ENV)}
-        print(json.dumps(asyncio.run(rpc(reference, op, **args))))
+        result = asyncio.run(rpc(reference, op, **args))
+        if no_wait_budget and result["state"] != "done":
+            result["wait_notice"] = (
+                "Too little time remains in this shell call to wait. "
+                "Run worklink-job wait again in a fresh shell call."
+            )
+        print(json.dumps(result))
         return 0
     except JobServiceUnavailable as exc:
         print(f"worklink-job: {exc}", file=sys.stderr)

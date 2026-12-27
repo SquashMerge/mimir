@@ -499,6 +499,7 @@ def live_wait_chain(tmp_path, monkeypatch):
                 await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready.values())), 8)
             job = jobs.Job("queued-job", [], tmp_path, "medium")
             job.task = asyncio.create_task(asyncio.Event().wait())
+            job.task.add_done_callback(job.finish)
             host.jobs[job.identifier] = job
             entered = asyncio.Event()
             queue_wait_finished = asyncio.Event()
@@ -822,6 +823,7 @@ async def test_worklink_job_downstream_connection_failure_names_service(service,
     result = await done(reference, (await start_job(reference, tmp_path))["id"])
     assert result["exit_code"] == 1
     assert "JobExecutionError: controller lease relay: ConnectionRefusedError" in result["log"]
+    assert "queue_notice" not in result
     assert "command not retried" in result["log"]
     assert str(tmp_path) not in result["log"] and "private" not in result["log"]
     with pytest.raises(jobs.JobServiceUnavailable, match="controller lease relay"):
@@ -1319,13 +1321,14 @@ async def test_third_focused_step_in_container_queues_in_both_shared_queues_and_
             await asyncio.gather(waiting, return_exceptions=True)
 
 
-async def test_repair_wait_returns_when_focused_step_leaves_queue(repair_jobs, lease_env, tmp_path):
+@pytest.mark.parametrize("wait_timeout", [30, 600])
+async def test_repair_wait_returns_when_focused_step_leaves_queue(repair_jobs, lease_env, tmp_path, wait_timeout):
     async with occupying_lease(lease_env, "large") as large:
         env = {**lease_env, "MIMIR_HEAVY_SMALL_MAX_S": "1"}
         async with repair_jobs(env, code="import time; time.sleep(60)") as (repair, _):
             job = await repair.focused()
             await until(lambda: any(tmp_path.glob("heavy.small.queue/*/owner")))
-            waiting = asyncio.create_task(jobs.rpc(repair.reference, "wait", id=job["id"], timeout=30))
+            waiting = asyncio.create_task(jobs.rpc(repair.reference, "wait", id=job["id"], timeout=wait_timeout))
             try:
                 # Deliberately queue for longer than the run cap.
                 await asyncio.sleep(1.1)
@@ -1372,6 +1375,7 @@ async def test_repair_focused_step_timeout_reaps_group_and_releases_slot(repair_
             assert await asyncio.wait_for(large.stdout.readline(), 8) == b"queued\n"
             result = await done(repair.reference, job["id"])
             assert result["exit_code"] == 125, result
+            assert result["tier"] == "small" and "queue_notice" not in result
             pgid, message = result["log"].splitlines()
             assert "small-lane time limit reached (1 s)" in message
             assert "fewer selectors" in message and "controller owns the tier and cap" in message
@@ -1607,6 +1611,17 @@ async def test_worklink_job_cancel_queued_never_executes(service, tmp_path, leas
         await relay.close()
 
 
+async def test_worklink_job_cancel_before_task_starts_finishes_job(tmp_path, monkeypatch):
+    service = jobs.JobService(policy=["true"], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    run = AsyncMock()
+    monkeypatch.setattr(service, "run", run)
+    job = service.start(["true"], str(tmp_path), "medium")
+    result = await service.dispatch({"auth": "own", "op": "cancel", "id": job.identifier})
+    run.assert_not_awaited()
+    assert result["state"] == "done" and result["exit_code"] == 130
+    assert job.done.is_set() and job.left_queue.is_set()
+
+
 async def test_worklink_job_30_minutes_queued_needs_at_most_three_waits(tmp_path, monkeypatch):
     service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
     job = jobs.Job("known", [], tmp_path, "medium", queued_at=0)
@@ -1642,6 +1657,7 @@ async def test_worklink_job_60_second_cap_mutation_killed(tmp_path, monkeypatch)
     (None, 60), ("0", 60), ("-1", 60), ("120000", 60), ("40000", 15),
 ])
 def test_worklink_job_cli_honors_short_backend_limit(monkeypatch, shell_timeout_ms, expected):
+    monkeypatch.delenv(jobs.SHELL_DEADLINE_ENV, raising=False)
     if shell_timeout_ms is None:
         monkeypatch.delenv(jobs.SHELL_TIMEOUT_ENV, raising=False)
     else:
@@ -1654,6 +1670,57 @@ def test_worklink_job_cli_honors_short_backend_limit(monkeypatch, shell_timeout_
         monkeypatch.setattr(sys, "argv", ["worklink-job", "wait", "owned", *args])
         assert jobs.main() == 0
         assert rpc.await_args.kwargs["timeout"] == expected, "wait ignored the backend's actual shell limit"
+
+
+@pytest.fixture
+def cli_shell_wait(monkeypatch):
+    clock = SimpleNamespace(ms=1_000_000)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time_ns=lambda: clock.ms * 1_000_000))
+    monkeypatch.setenv(jobs.SOCKET_ENV, "socket")
+    monkeypatch.setenv(jobs.AUTH_ENV, "owner")
+    monkeypatch.setenv(jobs.SHELL_TIMEOUT_ENV, "625000")
+    monkeypatch.setenv(jobs.SHELL_DEADLINE_ENV, str(clock.ms + 625_000))
+    rpc = AsyncMock(return_value={"state": "queued", "queue_notice": "controller credit"})
+    monkeypatch.setattr(jobs, "rpc", rpc)
+
+    def wait(identifier, *args):
+        monkeypatch.setattr(sys, "argv", ["worklink-job", "wait", identifier, *args])
+        assert jobs.main() == 0
+        assert rpc.await_args.kwargs["id"] == identifier
+        return rpc.await_args.kwargs["timeout"]
+
+    return clock, wait
+
+
+def test_two_job_waits_share_one_shell_deadline(cli_shell_wait):
+    clock, wait = cli_shell_wait
+    assert wait("first") == 600
+    clock.ms += 550_000  # Shell time consumed by the first wait.
+    assert wait("second") == 50
+
+
+def test_job_wait_after_slow_shell_command_uses_remaining_time(cli_shell_wait):
+    clock, wait = cli_shell_wait
+    clock.ms += 80_000
+    assert wait("after-command") == 520
+    assert wait("explicit-shorter-wait", "--timeout", "20") == 20
+
+
+def test_job_wait_with_only_shell_reserve_left_reports_current_state(cli_shell_wait, capsys):
+    clock, wait = cli_shell_wait
+    clock.ms += 601_000
+    assert wait("queued") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "queued" and result["queue_notice"] == "controller credit"
+    assert "fresh shell call" in result["wait_notice"]
+
+
+@pytest.mark.parametrize("native_timeout, expected", [("40000", 15), ("120000", 60), ("625000", 600)])
+def test_job_wait_clock_mismatch_cannot_extend_native_cap(cli_shell_wait, monkeypatch, native_timeout, expected):
+    clock, wait = cli_shell_wait
+    monkeypatch.setenv(jobs.SHELL_TIMEOUT_ENV, native_timeout)
+    clock.ms -= 3_600_000
+    assert wait("after-clock-jump") == expected
 
 
 def test_worklink_job_ignoring_backend_limit_mutation_killed(monkeypatch):
@@ -1764,6 +1831,47 @@ async def test_shutdown_retires_live_wait_before_wait_closed(live_wait_chain, ho
             await writer.wait_closed()
 
 
+async def test_listener_preserves_eof_from_host_during_wait(live_wait_chain):
+    async with live_wait_chain() as chain:
+        chain.connections["host"].task.cancel()
+        with pytest.raises(jobs.JobWaitConnectionLost, match="Connection lost"):
+            await asyncio.wait_for(chain.waiting, 8)
+        assert not chain.job.task.done()
+
+
+async def test_worklink_job_listener_ends_during_cli_wait(service, tmp_path, long_waits_entered):
+    _, reference, environment = await service()
+    release = tmp_path / "finish"
+    job = await start_job(reference, tmp_path, "import time; from pathlib import Path\n"
+                          f"while not Path({str(release)!r}).exists(): time.sleep(0.01)")
+    identifier = job["id"]
+    shell_timeout_ms = 635_000
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs", "wait", identifier,
+        cwd=tmp_path, env={
+            **os.environ, **environment,
+            jobs.SHELL_TIMEOUT_ENV: str(shell_timeout_ms),
+            jobs.SHELL_DEADLINE_ENV: str(time.time_ns() // 1_000_000 + shell_timeout_ms),
+        },
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        await long_waits_entered(identifier, 1)
+        await kill_listener(reference)
+        output, error = await asyncio.wait_for(process.communicate(), 8)
+        assert process.returncode == 1 and not output
+        assert b"Connection lost" in error and b"The job is unaffected" in error
+        assert b"retry worklink-job wait" in error and b"request refused" not in error
+        assert (await jobs.rpc(reference, "wait", id=identifier, timeout=0))["state"] in {"queued", "running"}
+        release.touch()
+        assert (await done(reference, identifier))["exit_code"] == 0
+    finally:
+        release.touch()
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
 async def test_listener_shutdown_retires_connection_accepted_as_stop_is_set(monkeypatch):
     suffix = os.urandom(8).hex()
     reference = {"socket": f"@late-listener-{suffix}", "host_socket": f"@late-host-{suffix}"}
@@ -1835,9 +1943,10 @@ async def test_listener_shutdown_retires_connection_accepted_as_stop_is_set(monk
 @pytest.mark.parametrize("remove_cap", [
     pytest.param(False, id="production"), pytest.param(True, id="no-running-cap"),
 ])
-async def test_running_job_wait_is_capped_at_one_minute(tmp_path, monkeypatch, remove_cap):
+@pytest.mark.parametrize("tier", ["small", "medium"])
+async def test_running_job_wait_is_capped_at_one_minute(tmp_path, monkeypatch, remove_cap, tier):
     service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
-    job = jobs.Job("known", [], tmp_path, "medium", state="running")
+    job = jobs.Job("known", [], tmp_path, tier, state="running")
     job.left_queue.set()
     service.jobs[job.identifier] = job
     actual = []
@@ -1952,6 +2061,24 @@ async def test_worklink_job_queue_credit_auth_and_mutation(monkeypatch):
         LeaseRelay._accept, 'if not hmac.compare_digest(request["auth"], self.token):', "if False:"))
     with pytest.raises(AssertionError, match="foreign session read lease credit"):
         await assert_refused()
+
+
+async def test_small_lease_token_gets_no_credit_reply():
+    relay = LeaseRelay({})
+    relay.total = 100
+    await relay.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(relay.path)
+        try:
+            writer.write(json.dumps({"auth": relay.small_token, "op": "credit"}).encode() + b"\n")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readline(), 5) == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert (await lease_wait.credit_status(relay.env))["lease_extension_s"] == 100
+    finally:
+        await relay.close()
 
 
 async def test_credit_status_without_relay():

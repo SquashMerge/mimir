@@ -18,7 +18,7 @@ from mimir_cultivate.worklink.daemon_config import (
     snapshot_matches, telemetry_service_name,
 )
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig
-from mimir_cultivate.worklink.jobs import SHELL_TIMEOUT_ENV, SOCKET_ENV
+from mimir_cultivate.worklink.jobs import SHELL_DEADLINE_ENV, SHELL_TIMEOUT_ENV, SOCKET_ENV
 
 
 def test_mutation_capture_off_logs():
@@ -196,14 +196,14 @@ def test_telemetry_default_off():
     assert result.config["plugins"][1]["options"] == {"enabled": False}
 
 
-def test_installed_job_wait_hook_projects_the_native_timeout():
+def test_installed_job_wait_hook_projects_the_native_shell_deadline():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is required to exercise the OpenCode shell hook")
     config = daemon_configuration({}, resolve_daemon_credentials({})).config
     program = """
         import assert from "node:assert/strict"
-        const [source, socketKey, timeoutKey] = process.argv.slice(1)
+        const [source, socketKey, timeoutKey, deadlineKey] = process.argv.slice(1)
         const packageURL = new URL(source + "/")
         const { readFileSync } = await import("node:fs")
         const manifest = JSON.parse(readFileSync(new URL("package.json", packageURL), "utf8"))
@@ -213,22 +213,26 @@ def test_installed_job_wait_hook_projects_the_native_timeout():
           assert.equal(name, "create.before")
           before = callback
         } } })
-        for (const timeout of [625000, 120000, 40000, 0]) {
-          const input = { command: "worklink-job wait owned", env: { [socketKey]: "socket" }, timeout }
-          before(input)
-          assert.equal(input.env[timeoutKey], String(timeout))
-          assert.equal(input.timeout, timeout)
-          assert.equal(input.command, "worklink-job wait owned")
+        const started = 1700000000000
+        Date.now = () => started
+        for (const command of ["worklink-job wait a && worklink-job wait b", "sleep 15 && worklink-job wait a"]) {
+          for (const timeout of [625000, 120000, 40000, 0]) {
+            const input = { command, env: { [socketKey]: "socket" }, timeout }
+            before(input)
+            assert.equal(input.env[timeoutKey], String(timeout))
+            assert.equal(input.env[deadlineKey], timeout > 0 ? String(started + timeout) : undefined)
+            assert.equal(input.timeout, timeout)
+            assert.equal(input.command, command)
+          }
         }
-        const other = { command: "git status", env: { [socketKey]: "socket" }, timeout: 625000 }
         const unmanaged = { command: "worklink-job wait owned", env: {}, timeout: 625000 }
-        before(other)
         before(unmanaged)
-        assert.equal(other.env[timeoutKey], undefined)
         assert.equal(unmanaged.env[timeoutKey], undefined)
+        assert.equal(unmanaged.env[deadlineKey], undefined)
     """
     result = subprocess.run(
-        [node, "--input-type=module", "-e", program, config["plugins"][-1]["package"], SOCKET_ENV, SHELL_TIMEOUT_ENV],
+        [node, "--input-type=module", "-e", program, config["plugins"][-1]["package"],
+         SOCKET_ENV, SHELL_TIMEOUT_ENV, SHELL_DEADLINE_ENV],
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stderr

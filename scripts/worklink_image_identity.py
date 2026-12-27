@@ -254,7 +254,7 @@ if __name__ == '__main__':
 
 # The location shell API accepts a native timeout without a model turn. Use
 # the production config verbatim with an isolated daemon so its environment can
-# point the installed worklink-job at a one-request socket owned by this proof.
+# point the installed worklink-job at a socket owned by this proof.
 JOB_WAIT_SHELL_PROOF = r'''
 import asyncio
 import json
@@ -262,6 +262,7 @@ import os
 from pathlib import Path
 import secrets
 import tempfile
+import time
 
 from mimir_cultivate.worklink.daemon_client import DaemonClientError, OpenCodeDaemonClient
 from mimir_cultivate.worklink.daemon_config import daemon_environment, resolve_daemon_credentials
@@ -273,11 +274,14 @@ async def main():
     assert os.geteuid() == 1002
     password = secrets.token_urlsafe(24)
     socket = '@image-shell-proof-' + secrets.token_hex(12)
-    observed = asyncio.get_running_loop().create_future()
+    observed = []
 
     async def accept(reader, writer):
         try:
-            observed.set_result(json.loads(await reader.readline()))
+            request = json.loads(await reader.readline())
+            observed.append((now_ms(), request))
+            if request['id'] == 'hook-first':
+                await asyncio.sleep(1)
             writer.write(b'{"state":"queued"}\n')
             await writer.drain()
         finally:
@@ -300,7 +304,7 @@ async def main():
                 async with OpenCodeDaemonClient(base_url=f'http://127.0.0.1:{port}', username='opencode',
                                                password=password, timeout=5) as client:
                     await wait_for_startup(client, child, location)
-                    await check_timeout(client, location, observed)
+                    await check_deadline(client, location, observed)
             finally:
                 if child.returncode is None:
                     child.terminate()
@@ -309,7 +313,7 @@ async def main():
                     except TimeoutError:
                         child.kill()
                         await child.wait()
-    print('real-image OpenCode shell hook passed: native 625000ms became a 600s job wait')
+    print('real-image OpenCode shell hook passed: two job waits used the same native shell deadline')
 
 async def wait_for_startup(client, child, location):
     last_error = None
@@ -339,10 +343,14 @@ async def wait_for_startup(client, child, location):
             message += f'; last startup error: {last_error}'
         raise TimeoutError(message) from exc
 
-async def check_timeout(client, location, observed):
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+async def check_deadline(client, location, observed):
     timeout = 625000
-    command = ('worklink-job wait hook-proof && '
-               'printf "native-timeout=%s\\n" "$WORKLINK_JOB_SHELL_TIMEOUT_MS"')
+    command = ('sleep 1 && worklink-job wait hook-first && worklink-job wait hook-second && '
+               'printf "native-deadline=%s\\n" "$WORKLINK_JOB_SHELL_DEADLINE_MS"')
+    started = now_ms()
     shell = (await client._request('POST', '/api/shell', params=location,
                                    payload={'command': command, 'timeout': timeout}))['data']
     path = '/api/shell/' + shell['id']
@@ -352,14 +360,24 @@ async def check_timeout(client, location, observed):
             shell = (await client._request('GET', path, params=location))['data']
         output = (await client._request('GET', path + '/output', params=location))['data']['output']
         assert shell['status'] == 'exited' and shell['exit'] == 0, (shell['status'], output)
-        assert output.splitlines()[-1:] == [f'native-timeout={timeout}'], (
-            f'native hook missed shell timeout: {output}'
+        lines = output.splitlines()
+        assert lines and lines[-1].startswith('native-deadline='), f'native hook missed shell deadline: {output}'
+        deadline = lines[-1].removeprefix('native-deadline=')
+        assert deadline.isdecimal(), f'native hook missed shell deadline: {output}'
+        deadline = int(deadline)
+        assert len(observed) == 2, 'installed worklink-job did not send both wait requests'
+        assert started + timeout <= deadline <= observed[0][0] + timeout, (
+            f'native hook passed the wrong shell deadline: {deadline}'
         )
-        assert observed.done(), 'installed worklink-job did not reach its socket'
-        request = observed.result()
-        assert request == {'auth': 'shell-proof', 'op': 'wait', 'id': 'hook-proof', 'timeout': 600}, (
-            f'installed worklink-job did not request a 600-second wait: {request.get("timeout")}'
-        )
+        waits = []
+        for (received, request), identifier in zip(observed, ('hook-first', 'hook-second')):
+            seconds = request['timeout']
+            assert request == {'auth': 'shell-proof', 'op': 'wait', 'id': identifier, 'timeout': seconds}
+            assert max(60, (deadline - received) / 1000 - 25) <= seconds <= 599.5, (
+                f'installed worklink-job did not use the remaining shell time: {seconds}'
+            )
+            waits.append(seconds)
+        assert waits[0] - waits[1] >= 0.5, f'second wait reused the first wait budget: {waits}'
 
 if __name__ == '__main__':
     asyncio.run(main())
