@@ -1089,8 +1089,6 @@ def _contextualize_grep_matches(
         missing = {}
         for number, text in file_matches.items():
             text = text.removesuffix("\r")
-            if number == 1:
-                text = text.removeprefix("\ufeff")
             if number <= last_line and recovered.get(number) != text:
                 missing[number] = text
         if (missing or len(recovered) < len(lines)) and truncated is None:
@@ -1343,6 +1341,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         on_visit: Callable[[], None] | None = None,
         descend: Callable[[Path], bool] | None = None,
         on_withheld: Callable[[str], None] | None = None,
+        on_unreadable: Callable[[], None] | None = None,
         visited: list[bool] | None = None,
     ) -> Iterator[Path]:
         """Walk incrementally so callers can bound and observe every entry.
@@ -1400,17 +1399,21 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         _check_traversal_deadline(deadline)
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
-                    except OSError:
+                    except OSError as exc:
+                        if on_unreadable is not None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                            on_unreadable()
+                        if strict_deadline:
+                            _check_traversal_deadline(deadline)
                         continue
                     (directories if is_dir else files).append(candidate)
-        except OSError:
+        except OSError as exc:
             if tool != "grep":
                 raise
-            # Like os.walk without an onerror callback: skip the unreadable
-            # or removed directory and let the parent continue with siblings.
+            if on_unreadable is not None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                on_unreadable()
             if deadline is not None:
                 _check_traversal_deadline(deadline)
-            return
+            # A scan can fail after yielding entries. Keep those we can verify.
 
         # Match the deterministic ordering of the os.walk fast path: files in
         # the current directory first, then each child directory recursively.
@@ -1426,6 +1429,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     on_visit=on_visit,
                     descend=descend,
                     on_withheld=on_withheld,
+                    on_unreadable=on_unreadable,
                     visited=visited,
                 )
 
@@ -1522,14 +1526,15 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             timer_started = True
             output = proc.stdout
             assert output is not None
-            # A single record can contain both a long source line and thousands
-            # of submatches. Parse the whole record; only cap the displayed text.
+            # A record can contain a long source line and thousands of submatches.
+            # The formatter needs the full line to locate the match and count
+            # the characters clipped from either side.
             for line in output:
                 _check_traversal_deadline(deadline)
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
-                    truncated = _GREP_UNVERIFIED_SOURCE
+                    truncated = truncated or _GREP_UNVERIFIED_SOURCE
                     continue
                 if data.get("type") != "match":
                     continue
@@ -1574,7 +1579,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if max_count is not None and match_count >= max_count:
                     truncated = truncated or f"matched more than {max_count} lines"
                     break
-                text = raw.removesuffix(b"\n")[:_GREP_READ_CHUNK_BYTES].decode("utf-8", errors="replace")
+                encoding = "utf-8-sig" if number == 1 else "utf-8"
+                text = raw.decode(encoding, errors="replace").removesuffix("\n")
+                _check_traversal_deadline(deadline)
                 results[p, expected] = file_matches
                 file_matches.append((number, text))
                 match_count += 1
@@ -1655,7 +1662,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
     def _read_ripgrep_context_lines(
         self, path: Path, wanted: Iterator[int], deadline: float | None,
     ) -> list[tuple[int, str | None]] | None:
-        """Read selected lines, marking unavailable text and clipping long lines."""
+        """Read selected lines in bounded chunks for the grep formatter."""
         with self._open_grep_file(path, deadline) as handle:
             _check_traversal_deadline(deadline)
             metadata = os.fstat(handle.fileno())
@@ -1674,7 +1681,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             # the size observed at open, whichever comes first.
             remaining = metadata.st_size
             for selected in wanted:
-                prefix = b""
+                raw = bytearray()
                 contains_nul = False
                 while number <= selected and remaining > 0:
                     _check_traversal_deadline(deadline)
@@ -1686,14 +1693,15 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         return lines
                     remaining -= len(chunk)
                     if number == selected:
-                        if not prefix:
-                            prefix = chunk[:_GREP_READ_CHUNK_BYTES]
+                        raw.extend(chunk)
                         contains_nul |= b"\x00" in chunk
                     if chunk.endswith(b"\n") or remaining == 0:
                         if number == selected:
                             encoding = "utf-8-sig" if number == 1 else "utf-8"
-                            text = prefix.decode(encoding, errors="replace").removesuffix("\n").removesuffix("\r")
-                            lines.append((number, None if contains_nul else text))
+                            text = None if contains_nul else raw.decode(
+                                encoding, errors="replace",
+                            ).removesuffix("\n").removesuffix("\r")
+                            lines.append((number, text))
                         number += 1
                 if remaining == 0:
                     break
@@ -1711,16 +1719,31 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             protected_read_result_reason,
         )
 
-        candidates: Iterator[Path]
-        if base_full.is_dir():
-            candidates = self._walk_files(base_full, tool="grep", deadline=deadline)
-        elif base_full.is_file():
+        truncated = None
+
+        def mark_unreadable() -> None:
+            nonlocal truncated
+            truncated = truncated or _GREP_UNREADABLE
+            _check_traversal_deadline(deadline)
+
+        try:
+            mode = base_full.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            _check_traversal_deadline(deadline)
+            return None
+        except OSError:
+            mark_unreadable()
+            return truncated
+        if stat.S_ISDIR(mode):
+            candidates = self._walk_files(
+                base_full, tool="grep", deadline=deadline, on_unreadable=mark_unreadable,
+            )
+        elif stat.S_ISREG(mode):
             candidates = iter((base_full,))
         else:
             return None
         filtering = non_admin_read_filter_enabled()
         scanned = 0
-        truncated = None
         for fp in candidates:
             _check_traversal_deadline(deadline)
             try:
@@ -1733,9 +1756,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if target != fp and self._is_excluded(target, tool="grep"):
                     continue
                 _check_traversal_deadline(deadline)
-                if not target.is_file():
+                if not stat.S_ISREG(target.stat().st_mode):
                     continue
-            except (OSError, RuntimeError, ValueError):
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                # Disappeared entries and policy refusals are not read errors.
+                continue
+            except (OSError, RuntimeError):
+                mark_unreadable()
                 continue
             if include_glob and not fp.match(include_glob):
                 continue
@@ -1745,8 +1772,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             _check_traversal_deadline(deadline)
             try:
                 content = self._read_grep_file(target, deadline)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except (OSError, RuntimeError):
-                truncated = truncated or _GREP_UNREADABLE
+                mark_unreadable()
                 continue
             if content is None:
                 continue
@@ -1767,7 +1796,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     out_path = self._display_discovered_path(fp)
                     sources = self._read_path_sources([target], deadline=deadline)
                     if sources is None:
-                        truncated = _GREP_UNVERIFIED_SOURCE
+                        truncated = truncated or _GREP_UNVERIFIED_SOURCE
                         break
                     path_sources[out_path] = sources
                     targets[out_path] = target
@@ -1847,9 +1876,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     matches, targets, refused_context, before_context=before_context, after_context=after_context,
                     max_count=max_count, deadline=deadline, ripgrep=rg_results is not None,
                 )
-                if (
-                    truncated is None or context_truncated == _GREP_UNVERIFIED_SOURCE
-                    or (context_truncated == _GREP_MISSING_CONTEXT and truncated != _GREP_UNVERIFIED_SOURCE)
+                unreadable_python_scan = rg_results is None and truncated == _GREP_UNREADABLE
+                if truncated is None or (
+                    not unreadable_python_scan
+                    and (
+                        context_truncated == _GREP_UNVERIFIED_SOURCE
+                        or (context_truncated == _GREP_MISSING_CONTEXT and truncated != _GREP_UNVERIFIED_SOURCE)
+                    )
                 ):
                     truncated = context_truncated
             if truncated:
@@ -2355,7 +2388,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                             raise ValueError("Listing entry changed during verification")
                     except _ReadBoundaryViolation as exc:
                         _check_traversal_deadline(deadline)
-                        emit_hard_read_denial("ls", str(child_path), exc.reason)
+                        if exc.reason == "service_scoped_read_boundary":
+                            emit_hard_read_denial("ls", str(child_path), exc.reason)
                         incomplete = True
                         continue
                     except (OSError, RuntimeError, ValueError):

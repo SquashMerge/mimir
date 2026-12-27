@@ -414,7 +414,8 @@ async def test_python_grep_walk_timeout_reports_incomplete_tool_results(
 
 
 @pytest.mark.parametrize("error", [PermissionError, FileNotFoundError], ids=["unreadable", "removed"])
-def test_python_grep_skips_unopenable_subdirectory(tmp_path, monkeypatch, error):
+@pytest.mark.parametrize("named_directly", [False, True], ids=["nested", "named"])
+def test_python_grep_skips_unopenable_subdirectory(tmp_path, monkeypatch, error, named_directly):
     state = tmp_path / "state"
     blocked = state / "blocked"
     readable = state / "readable"
@@ -434,16 +435,90 @@ def test_python_grep_skips_unopenable_subdirectory(tmp_path, monkeypatch, error)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
 
-    result = backend.grep("needle", "/state")
+    path = "/state/blocked" if named_directly else "/state"
+    result = backend.grep("needle", path)
 
     assert failures == [blocked]
     assert result.error is None
-    assert result.truncated is False
-    assert result.matches == [
+    assert result.truncated is (error is PermissionError)
+    assert result.matches == ([] if named_directly else [
         {"path": "/state/readable/note.txt", "line": 1, "text": "needle in readable sibling"},
-    ]
-    assert backend.glob("**/*.txt", "/state").error == (
-        "Glob of '/state' aborted partway: simulated directory open error"
+    ])
+
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+    message = tool.func(
+        pattern="needle", path=path, output_mode="content", runtime=SimpleNamespace(tool_call_id="directory-error"),
+    )
+    assert message.status == "success"
+    assert ("Grep could not read all files; results are incomplete." in message.content) is (error is PermissionError)
+    if named_directly and error is FileNotFoundError:
+        assert message.content == "No matches found"
+    if not named_directly:
+        assert backend.glob("**/*.txt", "/state").error == (
+            "Glob of '/state' aborted partway: simulated directory open error"
+        )
+
+
+@pytest.mark.parametrize("operation", ["entry-is-dir", "scandir-iteration", "resolve"])
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError], ids=["unreadable", "removed"])
+def test_python_grep_keeps_other_matches_after_lookup_failure(tmp_path, monkeypatch, operation, error):
+    root = tmp_path / "root"
+    root.mkdir()
+    unread = root / "a.txt"
+    unread.write_text("needle unavailable\n")
+    safe = root / "b.txt"
+    safe.write_text("needle safe\n")
+    # A policy refusal is never a filesystem error.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("needle outside\n")
+    (root / "escape").symlink_to(outside)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    backend = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True)
+
+    def fail():
+        if error is FileNotFoundError:
+            unread.unlink()
+        raise error("lookup failed")
+
+    if operation == "resolve":
+        real_resolve = backend._resolve_discovered_path
+
+        def resolve(path):
+            if path == unread:
+                fail()
+            return real_resolve(path)
+
+        monkeypatch.setattr(backend, "_resolve_discovered_path", resolve)
+    else:
+        real_scandir = os.scandir
+
+        def entries_with_error(entries):
+            entries = {entry.name: entry for entry in entries}
+            yield entries[safe.name]
+            yield entries["escape"]
+            if operation == "scandir-iteration":
+                fail()
+            yield SimpleNamespace(path=str(unread), is_dir=lambda **kwargs: fail())
+
+        @contextmanager
+        def scandir(path):
+            with real_scandir(path) as entries:
+                yield entries_with_error(entries) if Path(path) == root else entries
+
+        monkeypatch.setattr(os, "scandir", scandir)
+
+    state = readonly_backend._GrepState()
+    token = readonly_backend._grep_state.set(state)
+    try:
+        result = backend.grep("needle", "/")
+    finally:
+        readonly_backend._grep_state.reset(token)
+
+    assert result.error is None
+    assert result.matches == [{"path": "/b.txt", "line": 1, "text": "needle safe"}]
+    assert result.truncated is (error is PermissionError)
+    assert state.incomplete_notice == (
+        "Grep could not read all files; results are incomplete." if error is PermissionError else None
     )
 
 
@@ -486,7 +561,7 @@ async def test_python_grep_shares_one_deadline_across_routed_roots(
     started = []
 
     def read(backend, path, deadline):
-        started.append(path.name)
+        started.append((path.name, deadline))
         # Each read fits a fresh budget; together they take exactly one budget.
         traversal_clock.now += _FAKE_TRAVERSAL_BUDGET / 2
         return original_read(backend, path, deadline)
@@ -500,7 +575,7 @@ async def test_python_grep_shares_one_deadline_across_routed_roots(
     if method == "agrep":
         result = await result
 
-    assert started == ["first.txt", "late.txt"]
+    assert started == [("first.txt", traversal_clock.deadline), ("late.txt", traversal_clock.deadline)]
     assert result.error is None
     assert result.truncated is True
     assert result.matches == [{"path": "/first.txt", "line": 1, "text": "needle in home"}]
@@ -539,6 +614,42 @@ def test_python_grep_stops_context_reads_at_shared_deadline(tmp_path, monkeypatc
     assert "results are incomplete" in message.content
     assert "/a.txt" in message.content and "/b.txt" in message.content
     assert "context line" not in message.content
+
+
+def test_python_grep_timeout_does_not_restore_a_policy_refused_match(tmp_path, monkeypatch, traversal_clock):
+    private, safe = tmp_path / "a.txt", tmp_path / "b.txt"
+    private.write_text("needle private\nprivate context\n")
+    safe.write_text("needle safe\nsafe context\n")
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, grep_timeout_seconds=_FAKE_TRAVERSAL_BUDGET,
+    )
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    real_context = backend._read_discovered_grep_context
+    policy = Mock(side_effect=[None, None, "protected_read_result"])
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", policy)
+    denial = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denial)
+
+    def read_context(path, *args):
+        if path == safe:
+            traversal_clock.now = traversal_clock.deadline
+        return real_context(path, *args)
+
+    monkeypatch.setattr(backend, "_read_discovered_grep_context", read_context)
+    state = readonly_backend._GrepState()
+    token = readonly_backend._grep_state.set(state)
+    capture = begin_protected_result_capture()
+    try:
+        result = backend.grep("needle", "/", after_context=1)
+    finally:
+        provenance = end_protected_result_capture(capture)
+        readonly_backend._grep_state.reset(token)
+
+    denial.assert_called_once_with("grep", str(private), "protected_read_result")
+    assert result.error is None and result.truncated
+    assert state.incomplete_notice.startswith("Grep timed out;")
+    assert result.matches == [{"path": "/b.txt", "line": 1, "text": "needle safe"}]
+    assert [source.resource_id for source in provenance.sources] == [str(safe)]
 
 
 @pytest.mark.parametrize("filtering", [False, True], ids=["unfiltered", "protected-read"])
@@ -716,7 +827,7 @@ def test_python_grep_uses_search_only_directory_opens_when_o_path_is_unavailable
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
 
     assert backend._read_grep_file(target, None) == "needle\n"
-    assert dir_opens and all(flags & search_flag for flags in dir_opens)
+    assert dir_opens and all((flags & search_flag) == search_flag for flags in dir_opens)
 
 
 def test_python_grep_decodes_invalid_utf8_in_text_files(tmp_path, monkeypatch):
@@ -846,8 +957,8 @@ def test_python_grep_reports_incomplete_when_match_source_changes(tmp_path, monk
     assert [source.resource_id for source in provenance.sources] == ([str(safe)] if other_match else [])
 
 
-@pytest.mark.parametrize("limit", ["files", "requested-matches", "backend-matches"])
-def test_python_grep_retains_source_loss_reason_at_later_limit(tmp_path, monkeypatch, limit):
+@pytest.mark.parametrize("limit", ["files", "requested-matches", "backend-matches", "unreadable-first"])
+def test_python_grep_retains_first_incomplete_reason(tmp_path, monkeypatch, limit):
     lost, safe, later = (tmp_path / name for name in ("a.txt", "b.txt", "c.txt"))
     lost.write_text("needle in disappearing file\n")
     safe.write_text("needle first\nneedle second\n")
@@ -866,6 +977,17 @@ def test_python_grep_retains_source_loss_reason_at_later_limit(tmp_path, monkeyp
 
     monkeypatch.setattr(backend, "_read_path_sources", sources)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    if limit == "unreadable-first":
+        blocked = tmp_path / "0.txt"
+        blocked.touch()
+        resolve = backend._resolve_discovered_path
+
+        def fail_lookup(path):
+            if path == blocked:
+                raise PermissionError("lookup failed before source loss")
+            return resolve(path)
+
+        monkeypatch.setattr(backend, "_resolve_discovered_path", fail_lookup)
     state = readonly_backend._GrepState()
     token = readonly_backend._grep_state.set(state)
     try:
@@ -876,10 +998,16 @@ def test_python_grep_retains_source_loss_reason_at_later_limit(tmp_path, monkeyp
     assert not lost.exists()
     assert result.truncated is True
     assert result.error is None
-    assert [match["text"] for match in result.matches] == (
-        ["needle first", "needle second"] if limit == "files" else ["needle first"]
+    expected = ["needle first"]
+    if limit in ("files", "unreadable-first"):
+        expected.append("needle second")
+    if limit == "unreadable-first":
+        expected.append("needle past the limit")
+    assert [match["text"] for match in result.matches] == expected
+    assert state.incomplete_notice == (
+        "Grep could not read all files; results are incomplete." if limit == "unreadable-first"
+        else "Grep could not verify a match source; results are incomplete."
     )
-    assert state.incomplete_notice == "Grep could not verify a match source; results are incomplete."
 
 
 def test_python_grep_reports_incomplete_when_file_disappears_before_context(tmp_path, monkeypatch):
@@ -907,7 +1035,9 @@ def test_python_grep_reports_incomplete_when_file_disappears_before_context(tmp_
     assert message.content == "Grep could not verify a match source; results are incomplete."
 
 
-@pytest.mark.parametrize("failure", ["protected-model", "policy-denial", "unknown-source", "changed-target", None])
+@pytest.mark.parametrize(
+    "failure", ["protected-model", "policy-denial", "policy-error", "unknown-source", "changed-target", None],
+)
 def test_grep_context_checks_target_policy_and_provenance(tmp_path, monkeypatch, failure):
     from mimir import memory_proposals
 
@@ -919,7 +1049,10 @@ def test_grep_context_checks_target_policy_and_provenance(tmp_path, monkeypatch,
         target.symlink_to("changed.txt")
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(memory_proposals, "is_protected_model_path", lambda path: failure == "protected-model")
-    policy = Mock(return_value="protected_read_result" if failure == "policy-denial" else None)
+    policy = Mock(
+        return_value="protected_read_result" if failure == "policy-denial" else None,
+        side_effect=OSError("could not verify context") if failure == "policy-error" else None,
+    )
     monkeypatch.setattr(read_policy, "protected_read_result_reason", policy)
     denial = Mock()
     monkeypatch.setattr(read_policy, "emit_hard_read_denial", denial)
@@ -1300,11 +1433,30 @@ async def test_root_ls_preserves_configured_roots_when_home_listing_is_partial(
     assert message.content == f"{expected}\n\n{listing.incomplete_notice}"
     assert provenance.content_free_error is None
     assert [source.resource_id for source in provenance.sources] == ([] if routes_only else [str(home)])
-    if obstacle == "outside-link":
-        denials.assert_called_with("ls", str(home / "unverified"), "outside_file_tool_roots")
-    else:
-        denials.assert_not_called()
+    denials.assert_not_called()
     route_listing.assert_not_called()
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_routed_partial_ls_keeps_notice_and_prefixed_paths(tmp_path, use_async):
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    nested = repo / "nested"
+    home.mkdir()
+    nested.mkdir(parents=True)
+    (nested / "ok.txt").touch()
+    (nested / "stale").symlink_to("removed")
+    router = FileToolRouter(
+        default=WriteGuardBackend(home, ["state"]),
+        routes={"/repo/": ReadOnlyFilesystemBackend(repo)},
+    )
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=router).tools if tool.name == "ls")
+    args = {"path": "/repo/nested", "runtime": SimpleNamespace(tool_call_id="routed-partial")}
+
+    message = await tool.coroutine(**args) if use_async else tool.func(**args)
+
+    assert message.status == "success"
+    assert message.content == "['/repo/nested/ok.txt']\n\nls could not verify all entries; listing is incomplete."
 
 
 @pytest.mark.parametrize("operation", ["ls", "grep"])
@@ -1711,6 +1863,8 @@ def test_ls_checks_the_lexical_lease_path_of_a_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(read_policy, "is_current_service_scoped_read_path", scope_check)
     monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
     monkeypatch.setattr(read_policy, "protected_read_result_reason", lambda path: None)
+    denials = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
     authority = SimpleNamespace(authority_profile="github")
     token = set_current_turn(SimpleNamespace(
@@ -1722,6 +1876,7 @@ def test_ls_checks_the_lexical_lease_path_of_a_symlink(tmp_path, monkeypatch):
         reset_current_turn(token)
 
     scope_check.assert_called_once_with(alias)
+    denials.assert_called_once_with("ls", str(alias), "service_scoped_read_boundary")
     assert result.error is None
     assert "listing is incomplete" in result.incomplete_notice
     assert [entry["path"] for entry in result.entries] == ["/lease/"]
@@ -1936,7 +2091,8 @@ def _ripgrep_match(path, number, text):
 def ripgrep_output(monkeypatch):
     def use_frames(*frames):
         process = SimpleNamespace(
-            stdout=io.StringIO("".join(json.dumps(frame) + "\n" for frame in frames)),
+            stdout=io.StringIO("".join((frame if isinstance(frame, str) else json.dumps(frame)) + "\n"
+                                       for frame in frames)),
             kill=Mock(), wait=Mock(),
         )
         popen = Mock(return_value=process)
@@ -2032,6 +2188,10 @@ async def test_admin_ripgrep_keeps_healthy_routes(
         "/", "needle", {("/long.txt", 1)}, "long match context", id="long-only",
     ),
     pytest.param(
+        {"long.txt": b"\xef\xbb\xbf" + b"x" * 70_000 + b"needle\nlong match context\n"},
+        "/", "needle", {("/long.txt", 1)}, "long match context", id="long-bom-deep-match",
+    ),
+    pytest.param(
         {"long.txt": b"needle one\n" + b"x" * 70_000 + b"\nneedle two\n"},
         "/long.txt", "needle", {("/long.txt", 1), ("/long.txt", 3)}, "xxxx", id="long-neighbor-direct",
     ),
@@ -2092,6 +2252,40 @@ def test_ripgrep_keeps_later_records_after_a_long_record(tmp_path, ripgrep_outpu
     assert result.error is None
     assert [match["path"] for match in result.matches] == ["/long.txt", "/later.txt"]
     assert all(match["text"].startswith("needle") for match in result.matches)
+
+
+@pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
+@pytest.mark.parametrize("position", ["beyond-cutoff", "across-cutoff", "first-line-bom"])
+def test_ripgrep_clips_around_the_match_and_counts_all_omitted_characters(
+    tmp_path, ripgrep_output, with_context, position,
+):
+    chunk_bytes = readonly_backend._GREP_READ_CHUNK_BYTES
+    offset = chunk_bytes - 2 if position == "across-cutoff" else chunk_bytes + 500
+    prefix = "é" * 300 + "x" * (offset - 600)
+    suffix = "y" * 12_000
+    line = prefix + "needle" + suffix
+    raw_line = "\ufeff" + line if position == "first-line-bom" else line
+    context_line = "neighbor " + "z" * 72_000
+    target = tmp_path / "long.txt"
+    target.write_text(raw_line + "\n" + context_line + "\n", encoding="utf-8")
+    ripgrep_output(_ripgrep_match(target, 1, raw_line))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    message = tool.func(
+        pattern="needle", path="/long.txt", output_mode="content", after_context=int(with_context),
+        runtime=SimpleNamespace(tool_call_id="clip-long-match"),
+    )
+
+    assert message.status == "success"
+    assert "incomplete" not in message.content
+    assert "\ufeff" not in message.content
+    width = readonly_backend.deepagents_filesystem.GREP_LINE_CHAR_LIMIT
+    flank = (width - len("needle")) // 2
+    start, end = len(prefix) - flank, len(prefix) + len("needle") + flank
+    assert f"[{start} chars clipped] {line[start:end]} [{len(line) - end} chars clipped]" in message.content
+    clipped_neighbor = f"{context_line[:width]} [{len(context_line) - width} chars clipped]"
+    assert (clipped_neighbor in message.content) is with_context
 
 
 @pytest.mark.parametrize("with_context", [False, True], ids=["matches", "context"])
@@ -2251,13 +2445,65 @@ def test_ripgrep_context_stops_at_observed_size(tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("lost", ["unknown-source", "undecodable-path", "unresolved-path", "outside-root"])
+def test_ripgrep_reports_missing_context_when_file_shrinks_after_the_match(tmp_path, monkeypatch, ripgrep_output):
+    target = tmp_path / "log.txt"
+    target.write_text("needle\nlost context\n")
+    ripgrep_output(_ripgrep_match(target, 1, "needle"))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    real_fstat = os.fstat
+    inode = target.stat().st_ino
+
+    def fstat(fd):
+        metadata = real_fstat(fd)
+        if metadata.st_ino == inode:
+            target.write_text("needle\n")
+        return metadata
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+    message = tool.func(
+        pattern="needle", path="/log.txt", output_mode="content", after_context=1,
+        runtime=SimpleNamespace(tool_call_id="shortened-after-match"),
+    )
+
+    assert message.status == "success"
+    assert "/log.txt" in message.content and "needle" in message.content
+    assert "lost context" not in message.content
+    assert "Grep could not recover all requested context; results are incomplete." in message.content
+
+
+@pytest.mark.parametrize("lost_context", [False, True], ids=["normal-limit", "restore-matches"])
+def test_ripgrep_context_output_limit(tmp_path, ripgrep_output, lost_context):
+    target = tmp_path / "log.txt"
+    first = "x" * 5_000 + "needle first" + ("\0" if lost_context else "")
+    target.write_text(f"neighbor\n{first}\nother\nneedle second\n")
+    ripgrep_output(_ripgrep_match(target, 2, first.removesuffix("\0")), _ripgrep_match(target, 4, "needle second"))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    state = readonly_backend._GrepState()
+    token = readonly_backend._grep_state.set(state)
+    try:
+        result = backend.grep("needle", "/log.txt", before_context=1, after_context=1, max_count=2)
+    finally:
+        readonly_backend._grep_state.reset(token)
+
+    assert result.error is None and result.truncated
+    assert [match["line"] for match in result.matches] == ([2, 4] if lost_context else [1, 2])
+    assert state.incomplete_notice == (
+        "Grep could not recover all requested context; results are incomplete." if lost_context else None
+    )
+
+
+@pytest.mark.parametrize("lost", ["unknown-source", "undecodable-path", "unresolved-path", "outside-root", "changed-target"])
 def test_ripgrep_reports_incomplete_without_unverified_matches(tmp_path, monkeypatch, ripgrep_output, lost):
     target = tmp_path / "unverified.txt"
     if lost == "outside-root":
         target = tmp_path.parent / "unverified.txt"
     if lost in ("unknown-source", "unresolved-path"):
         target.touch()
+    if lost == "changed-target":
+        replacement = tmp_path / "replacement.txt"
+        replacement.write_text("different contents\n")
+        target.symlink_to(replacement)
     frame = _ripgrep_match(None if lost == "undecodable-path" else target, 1, "needle from unverified source")
     ripgrep_output(frame)
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
@@ -2278,6 +2524,32 @@ def test_ripgrep_reports_incomplete_without_unverified_matches(tmp_path, monkeyp
     assert message.status == "success"
     assert message.content == "Grep could not verify a match source; results are incomplete."
     assert provenance.sources == ()
+
+
+@pytest.mark.parametrize("damage", ["invalid-json", "missing-line-number", "missing-text"])
+def test_ripgrep_reports_malformed_records_and_keeps_valid_matches(tmp_path, ripgrep_output, damage):
+    good, bad = tmp_path / "good.txt", tmp_path / "bad.txt"
+    good.write_text("needle good\n")
+    bad.touch()
+    record = _ripgrep_match(bad, 1, "needle bad")
+    if damage == "missing-line-number":
+        del record["data"]["line_number"]
+    elif damage == "missing-text":
+        del record["data"]["lines"]["text"]
+    else:
+        record = '{"type": "match", malformed}'
+    ripgrep_output(record, _ripgrep_match(good, 1, "needle good"))
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == "grep")
+
+    message = tool.func(
+        pattern="needle", path="/", output_mode="content", runtime=SimpleNamespace(tool_call_id="malformed-rg"),
+    )
+
+    assert message.status == "success"
+    assert "/good.txt" in message.content and "needle good" in message.content
+    assert "/bad.txt" not in message.content and "needle bad" not in message.content
+    assert "Grep could not verify a match source; results are incomplete." in message.content
 
 
 @pytest.mark.parametrize("limit", ["requested-matches", "backend-matches", "context-lines"])
@@ -2356,7 +2628,7 @@ def test_refused_grep_path_returns_fixed_error(tmp_path, monkeypatch, filtering,
         assert message.content == result.error
 
 
-@pytest.mark.parametrize("via", ["file-link", "directory-link", "traversal"])
+@pytest.mark.parametrize("via", ["file-link", "directory-link", "double-dot-file", "double-dot-directory", "traversal"])
 def test_routed_reads_writes_and_edits_refuse_outside_root_targets(tmp_path, via):
     home = tmp_path / "home"
     repo = tmp_path / "repo"
@@ -2365,12 +2637,13 @@ def test_routed_reads_writes_and_edits_refuse_outside_root_targets(tmp_path, via
         root.mkdir()
     secret = outside / "note.txt"
     secret.write_text("outside contents\n")
-    if via == "file-link":
-        (repo / "alias").symlink_to(secret)
-        key = "alias"
-    elif via == "directory-link":
-        (repo / "alias").symlink_to(outside, target_is_directory=True)
-        key = "alias/note.txt"
+    if via in ("file-link", "double-dot-file"):
+        key = "a..b" if via == "double-dot-file" else "alias"
+        (repo / key).symlink_to(secret)
+    elif via in ("directory-link", "double-dot-directory"):
+        directory = "dir..x" if via == "double-dot-directory" else "alias"
+        (repo / directory).symlink_to(outside, target_is_directory=True)
+        key = f"{directory}/note.txt"
     else:
         key = "../outside/note.txt"
     path = str(repo / key)
@@ -2384,7 +2657,7 @@ def test_routed_reads_writes_and_edits_refuse_outside_root_targets(tmp_path, via
     assert read.error and read.file_data is None
     assert edit.error and write.error
     assert secret.read_text() == "outside contents\n"
-    if via != "file-link":
+    if via not in ("file-link", "double-dot-file"):
         assert router.write(str(Path(path).with_name("new.txt")), "new contents").error
         assert not (outside / "new.txt").exists()
 

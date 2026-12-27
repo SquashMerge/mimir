@@ -222,19 +222,27 @@ async def test_skill_loader_keeps_complete_catalog(skill_home, monkeypatch, use_
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_skill_loader_omits_stale_link_without_load_error(skill_home, caplog, use_async):
+async def test_skill_loader_omits_stale_link_without_load_error(skill_home, monkeypatch, caplog, use_async):
     source = skill_home / "skills"
     (source / "stale").symlink_to("removed-skill", target_is_directory=True)
     backend = FileToolRouter(default=WriteGuardBackend(skill_home, writable_dirs=["state"]), routes={})
     middleware = SeedFilteredSkillsMiddleware(
         backend=backend, sources=[str(source)], home=skill_home, policy=None,
     )
+    denials = Mock()
+    monkeypatch.setattr(read_policy, "emit_hard_read_denial", denials)
 
-    update = await middleware.abefore_agent({}, None, None) if use_async else middleware.before_agent({}, None, None)
+    capture = read_policy.begin_read_policy_refusal_capture()
+    try:
+        update = await middleware.abefore_agent({}, None, None) if use_async else middleware.before_agent({}, None, None)
+    finally:
+        refusal = read_policy.end_read_policy_refusal_capture(capture)
 
     assert [(skill["name"], skill["description"]) for skill in update["skills_metadata"]] == [("demo", "OPERATOR")]
     assert update["skills_load_errors"] == []
     assert "Cannot load skills from" not in caplog.text
+    assert refusal is None
+    denials.assert_not_called()
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
