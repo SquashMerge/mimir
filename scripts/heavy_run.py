@@ -590,14 +590,17 @@ def _medium_class(owner: dict) -> str | None:
     return None
 
 
-def _ticket_wait_reason(fd: int, reason: str | None) -> None:
+def _ticket_wait_reason(fd: int, reason: str | None) -> bool:
     try:
         if reason is None:
             os.unlink("wait_reason", dir_fd=fd)
         else:
             _write(fd, "wait_reason", reason + "\n")
+    except FileNotFoundError:
+        return reason is None  # An already absent marker is cleared.
     except OSError:
-        pass  # Advisory; a failed update must not abort admission.
+        return False  # Advisory; retry on the next poll without blocking admission.
+    return True
 
 
 class Heartbeat:
@@ -782,10 +785,10 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     def record_wait(reason: str | None) -> None:
         nonlocal wait_reason
         if reason != wait_reason:
-            wait_reason = reason
             if reason is not None:
                 hb.wait_reason = reason
-            _ticket_wait_reason(tfd, reason)
+            if _ticket_wait_reason(tfd, reason):
+                wait_reason = reason
 
     def class_blocked(name: str, *, reserved: Lease | None = None) -> bool:
         others = [other_probes.setdefault(lease.path, lease)
@@ -1141,9 +1144,8 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         else:
             at_head, blocked_ahead = queue.focused_small_turn(ticket, snapshot)
         blocked = (at_head or wait_for_large) and memory_gate is not None and memory_gate.blocked()
-        if blocked != memory_blocked:
+        if blocked != memory_blocked and _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None):
             memory_blocked = blocked
-            _ticket_wait_reason(tfd, _MEMORY_WAIT_REASON if blocked else None)
         ready = at_head and not blocked
         if main_queue is not None:
             # Don't block the main queue if the small FIFO can't reach us while

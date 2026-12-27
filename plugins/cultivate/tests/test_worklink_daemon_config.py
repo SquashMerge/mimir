@@ -12,12 +12,13 @@ import warnings
 import pytest
 
 from mimir_cultivate.worklink.daemon_config import (
-    CONFIG_PATH, DAEMON_ROOT, FACTORY_PROFILE_KEYS, DaemonConfigError, PublishingCredentials,
+    CONFIG_PATH, DAEMON_ROOT, FACTORY_PROFILE_KEYS, JOB_WAIT_SHELL_PLUGIN, DaemonConfigError, PublishingCredentials,
     daemon_configuration, daemon_environment, deployment_model, make_launch_snapshot,
     parse_launch_snapshot, resolve_daemon_credentials, resolve_epic_credentials,
     snapshot_matches, telemetry_service_name,
 )
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig
+from mimir_cultivate.worklink.jobs import SHELL_DEADLINE_ENV, SHELL_TIMEOUT_ENV, SOCKET_ENV
 
 
 def test_mutation_capture_off_logs():
@@ -184,6 +185,7 @@ def test_exact_telemetry_options_and_plugin_entries(capture):
             "disabledMetrics": [], "disabledTraces": [] if capture else ["session", "llm", "tool"],
             "capturePromptInLogs": capture, "captureModelContext": capture,
         }},
+        {"package": JOB_WAIT_SHELL_PLUGIN},
     ]}
     assert result.explanation is None
 
@@ -192,6 +194,48 @@ def test_telemetry_default_off():
     result = daemon_configuration({}, resolve_daemon_credentials({}))
     assert result.telemetry_state == "off"
     assert result.config["plugins"][1]["options"] == {"enabled": False}
+
+
+def test_installed_job_wait_hook_projects_the_native_shell_deadline():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to exercise the OpenCode shell hook")
+    config = daemon_configuration({}, resolve_daemon_credentials({})).config
+    program = """
+        import assert from "node:assert/strict"
+        const [source, socketKey, timeoutKey, deadlineKey] = process.argv.slice(1)
+        const packageURL = new URL(source + "/")
+        const { readFileSync } = await import("node:fs")
+        const manifest = JSON.parse(readFileSync(new URL("package.json", packageURL), "utf8"))
+        const { default: plugin } = await import(new URL(manifest.exports, packageURL))
+        let before
+        await plugin.setup({ shell: { hook(name, callback) {
+          assert.equal(name, "create.before")
+          before = callback
+        } } })
+        const started = 1700000000000
+        Date.now = () => started
+        for (const command of ["worklink-job wait a && worklink-job wait b", "sleep 15 && worklink-job wait a"]) {
+          for (const timeout of [625000, 120000, 40000, 0]) {
+            const input = { command, env: { [socketKey]: "socket" }, timeout }
+            before(input)
+            assert.equal(input.env[timeoutKey], String(timeout))
+            assert.equal(input.env[deadlineKey], timeout > 0 ? String(started + timeout) : undefined)
+            assert.equal(input.timeout, timeout)
+            assert.equal(input.command, command)
+          }
+        }
+        const unmanaged = { command: "worklink-job wait owned", env: {}, timeout: 625000 }
+        before(unmanaged)
+        assert.equal(unmanaged.env[timeoutKey], undefined)
+        assert.equal(unmanaged.env[deadlineKey], undefined)
+    """
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program, config["plugins"][-1]["package"],
+         SOCKET_ENV, SHELL_TIMEOUT_ENV, SHELL_DEADLINE_ENV],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_daemon_does_not_configure_or_discover_mcp_servers_for_pooling():
@@ -482,6 +526,7 @@ def test_factory_profiles_unset_preserves_exact_serialized_output(tmp_path, mode
     expected = {"plugins": [
         {"package": "opencode2-feature-factory@0.15.1"},
         {"package": "@devtheops/opencode-plugin-otel@2.1.0", "options": {"enabled": False}},
+        {"package": JOB_WAIT_SHELL_PLUGIN},
     ]}
     if model:
         expected["plugins"][0]["options"] = {"profile": {"model": "openai/gpt-6.1-sol"}}
