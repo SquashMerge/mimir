@@ -1211,9 +1211,29 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 
 While CI is parked, a new verified `code_change` order for a changes-requested
 review on that published SHA can take over before the checks finish. One ledger
-transaction marks the published repair `consumed` and queues the review as the new
-owner. The handoff spends no CI retry. Otherwise, red CI readmits a new generation,
-up to three; anything unproven waits for the park deadline.
+transaction marks the published repair's deliveries `consumed` and queues the review
+as the new owner. The handoff spends no CI retry. Otherwise, red CI readmits a new
+generation, up to three; anything unproven waits for the park deadline.
+
+**Review batches.** On handoff and again before the first launch, the controller
+collects compatible, unexpired `code_change` deliveries under the PR ledger lock.
+One builder gets their requested changes and versioned review and comment excerpts.
+The brief identifies the commit each source reviewed (or its admitted head when
+GitHub gives no source commit). The checkout starts from the live PR head after
+verifying trusted descent from every admitted head, and incorporates the verified
+live base as needed. A batch requires the same PR, branches, ownership basis,
+handoff and test suites. CI edit-limit orders and base-update orders remain separate.
+
+The brief holds up to eight excerpts and 8192 characters of requested changes.
+Repeated versions use one excerpt; an edit to the same source is eligible for its
+own repair. Deliveries beyond the limits stay attached for a subsequent order.
+When the worker request is too small for the full batch, the controller projects
+the brief as a sealed evidence file instead of shortening the selected excerpts.
+Feedback arriving during a run waits. A retry keeps the same open deliveries;
+it can take more queued reviews before a fresh build if no send has been recorded.
+A builder or gate failure and a definitive provider denial use the bounded retry
+budget. A stale authority binding still requires fresh triage. Successful settlement
+records the same published commit for each included delivery; a failed batch earns no receipts.
 
 A `consumed` receipt can also settle a repeat without starting a builder.
 Every incoming review and comment version, including those beyond the excerpt

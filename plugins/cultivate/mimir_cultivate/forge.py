@@ -4920,10 +4920,14 @@ def _remediation_reviews(
                 excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
         # Keep blocking-review evidence even when there is no excerpt.
         change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        reviewed_head = raw.get("original_commit_id") if kind == "pr_review_comment" else None
+        if not isinstance(reviewed_head, str) or not _SHA.fullmatch(reviewed_head):
+            reviewed_head = raw.get("commit_id")
         feedback.append(PRRemediationFeedback(
             kind, raw["id"], _remediation_settlement_version(kind, raw),
             changes_requested_at=raw.get("commit_id") if change_request else None,
             has_text=has_text,
+            reviewed_head=reviewed_head.lower() if isinstance(reviewed_head, str) and _SHA.fullmatch(reviewed_head) else None,
         ))
     return tuple(excerpts), tuple(feedback)
 

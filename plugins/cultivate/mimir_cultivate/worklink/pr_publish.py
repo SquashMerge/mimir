@@ -63,7 +63,7 @@ import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Iterator, Protocol
 
 from .pr_ownership import (
     BUILDER_CLEANUP_UNVERIFIED, PRControlError, prove_repair_receipts, pr_control_directory, pr_ledger_transaction,
@@ -75,6 +75,10 @@ if TYPE_CHECKING:
     from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
+_RETRYABLE_BATCH_REFUSALS = {
+    "builder_preparation_failed", "builder_incomplete", "checkout_retire_failed", "commit_failed",
+    "no_change", "evidence_tampered", "evidence_committed", "unverified_merge", "gate_failed", "destination_not_authorized",
+}
 MAX_HEAD_RACES = 2
 CI_PARK_SECONDS = 6 * 60 * 60
 # GitHub applies update-branch asynchronously; observe the head for a bounded
@@ -161,7 +165,7 @@ class PRPublishRuntime:
 
 
 def order_from_ledger(data: dict[str, Any]):
-    """Rebuild the immutable order exactly as admitted into the protected ledger."""
+    """Rebuild a typed order from protected delivery data."""
     from .compute import (
         PRRemediationCI, PRRemediationCILimit, PRRemediationCIOverride, PRRemediationFailure,
         PRRemediationFeedback, PRRemediationHandoff, PRRemediationOrder, PRRemediationReview,
@@ -528,6 +532,8 @@ def _live(gen: _Generation) -> dict[str, Any]:
         raise PRPublishRefused("pr_closed", "the PR is no longer open")
     if (str(live.get("head_repo", "")).lower(), live.get("head_ref")) != (gen.order.head_repo.lower(), gen.order.head_ref):
         raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted head branch")
+    if gen.row["members"] and live.get("base_ref") != gen.order.base_ref:
+        raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted base branch")
     return live
 
 
@@ -554,16 +560,20 @@ def _head_tip(runtime: PRPublishRuntime, order: Any) -> str | None:
     return tip if isinstance(tip, str) and _OID.fullmatch(tip) else None
 
 
-def _current_head(gen: _Generation, known: str) -> tuple[dict[str, Any], bool]:
+def _current_head(gen: _Generation, known: str, *, for_review_start: bool = False) -> tuple[dict[str, Any], bool]:
     """The live PR, and whether a read lagging behind ``known`` was corrected by the branch tip.
 
     The PR's head (and its pull ref) can trail a push. A lagging read of an
     older head never stands in for the branch: when the branch tip is
-    ``known``, the PR is at ``known``.
+    ``known``, the PR is at ``known``. A fresh review build waits if the
+    readable branch tip and PR disagree and this correction does not apply.
     """
     live = _live(gen)
-    if live["head_oid"] != known and _head_tip(gen.runtime, gen.order) == known:
+    tip = _head_tip(gen.runtime, gen.order) if for_review_start or live["head_oid"] != known else None
+    if live["head_oid"] != known and tip == known:
         return {**live, "head_oid": known}, True
+    if for_review_start and tip not in (None, live["head_oid"]):
+        raise PRPublishDeferred("the PR read has not caught up with its head branch")
     return live, False
 
 
@@ -653,7 +663,7 @@ def _require_base(gen: _Generation) -> None:
         raise PRPublishRefused("base_moved", "the base branch moved after the order was verified")
 
 
-def _verified_base_tip(gen: _Generation, verified: str) -> str:
+def _verified_base_tip(gen: _Generation, verified: str, *, other_bases: Iterable[str] = ()) -> str:
     """PR repair's live base (#2414): the exact base-ref tip, descending from ``verified``.
 
     The tip is read from the provider's exact base ref of the PR repository and
@@ -664,7 +674,7 @@ def _verified_base_tip(gen: _Generation, verified: str) -> str:
     if not isinstance(tip, str) or not _OID.fullmatch(tip):
         raise PRPublishDeferred("the live base tip could not be observed")
     fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
-    if not _is_ancestor(gen.mirror, verified, tip):
+    if not all(_is_ancestor(gen.mirror, base, tip) for base in dict.fromkeys((verified, *other_bases))):
         raise PRPublishRefused("base_rewritten", "the base branch no longer descends from its verified tip")
     return tip
 
@@ -760,7 +770,10 @@ async def _build(
         # frozen CI edit limit rebound to it) and the controller's trusted
         # merge instruction differ between generations.
         limit = gen.order.ci_limit
-        order = replace(gen.order, head_oid=start,
+        ci = gen.order.ci
+        if (gen.order.feedback or gen.order.reviews) and limit is None and gen.order.base_update is None:
+            ci = tuple(item for item in ci if item.head_oid == start)
+        order = replace(gen.order, head_oid=start, ci=ci,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         try:
             checkout = create_pr_remediation_checkout(
@@ -771,6 +784,7 @@ async def _build(
             prepared = prepare_pr_remediation_leaf(
                 order, checkout, backend=runtime.backend, home=runtime.home,
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
+                admitted_head=gen.order.head_oid, combined_request=gen.row.get("combined_request"),
             )
         except Exception as exc:
             # A preparation error is local to this order. Details can contain
@@ -1427,27 +1441,37 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         # (review and CI orders) merges the verified live base first and
         # reconciles a base that moves again before publication (#2414).
         repair = order.base_update is None
+        review = repair and order.ci_limit is None and bool(order.feedback or order.reviews)
+        review_inputs = row.get("review_inputs", ())
         base = order.base_oid if order.base_update == "merge" else None
         resume, gen.priors = _resume_point(row) if repair else (None, [])
         if gen.priors and (landed := _landed_prior(gen)) is not None:
             return _finish_prior(gen, landed)
-        live, lagged = _current_head(gen, trusted_head)
+        live, lagged = _current_head(gen, trusted_head, for_review_start=review and resume is None)
         if live["head_oid"] == trusted_head:
             _have_head(gen, trusted_head, lagged=lagged)
         else:
             _trusted_move(gen, trusted_head, live["head_oid"])
-        start, base_tip = trusted_head, None
+        # Each member's original binding remains a precondition, even when a
+        # single builder can begin at today's verified head.
+        if review_inputs and not (row.get("result") or {}).get("published"):
+            for head in dict.fromkeys(head for head, _ in review_inputs):
+                if head not in {trusted_head, live["head_oid"]}:
+                    _trusted_move(gen, head, live["head_oid"])
+        expected = live["head_oid"] if review else trusted_head
+        start, base_tip = expected, None
         if resume is not None:
             # The candidate is already built; the race below merges the moved
             # base into it and re-gates it (#2414).
             candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
+            expected = trusted_head
             gen.omitted_excerpts = {tuple(item) for item in resume.get("omitted_excerpts", ())}
         else:
             if base is not None:
                 _require_base(gen)  # Spend no builder on an order whose base already moved.
                 fetch_base(gen.mirror, gen.number, order.base_ref, base)
             elif repair:
-                base = _verified_base_tip(gen, order.base_oid)
+                base = _verified_base_tip(gen, order.base_oid, other_bases=(base for _, base in review_inputs))
                 if not _is_ancestor(gen.mirror, base, start):
                     merged = _controller_merge(gen, start, base)
                     if merged is None:
@@ -1455,7 +1479,6 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
                     else:
                         start = merged
             candidate = await _build(gen, start, base_oid=None if repair else base, base_tip=base_tip)
-        expected = trusted_head
         for _race in range(MAX_HEAD_RACES + 1):
             live, _ = _current_head(gen, expected)
             if live["head_oid"] != expected:
@@ -1511,6 +1534,12 @@ def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
 
 
 def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
+    if (gen.row["members"] and refusal.code in _RETRYABLE_BATCH_REFUSALS
+            and gen.row["charged"] + 1 < MAX_GENERATIONS):
+        with contextlib.suppress(PRPublishDeferred):
+            _comment(gen, f"retry-{refusal.code}", f"Worklink will retry all reviews in this repair: {refusal}.")
+        gen.update("queued", charge=True)
+        return
     with contextlib.suppress(PRPublishDeferred):
         _comment(gen, f"refused-{refusal.code}", f"Worklink stopped this PR remediation without publishing: {refusal}.")
     result = refusal.result if isinstance(refusal, _CheckoutRetireFailed) else {"refused": refusal.code}
