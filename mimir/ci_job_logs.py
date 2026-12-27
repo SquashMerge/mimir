@@ -203,17 +203,22 @@ def ci_job_log_lease(path: Path, auth: Any, *, home: Path | None = None) -> Any:
 
 
 def service_ci_job_log_access(path: Path, auth: Any) -> bool | None:
-    """Legacy CI-log admission check; GitHub uses the identity-aware reservation."""
+    """Check the CI-log reservation on both routes without reserving other logs."""
+    from .read_policy import _matches_reserved_root
+
     home = os.environ.get("MIMIR_HOME")
     if not home:
         return None
     try:
         root = Path(home).resolve() / LOG_ROOT
-        candidates = (path, path.resolve(strict=False))
+        resolved = path.resolve(strict=False)
+        if not (
+            _matches_reserved_root(path, root)
+            or (resolved != path and _matches_reserved_root(resolved, root))
+        ):
+            return None
     except (OSError, RuntimeError):
         return False
-    if not any(candidate.is_relative_to(root) for candidate in candidates):
-        return None
     service = getattr(auth, "service_authority", None)
     if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
         return False

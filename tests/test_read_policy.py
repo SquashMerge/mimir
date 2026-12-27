@@ -392,10 +392,19 @@ def test_service_reserved_logs_are_withheld_through_case_aliases(
 
 
 @pytest.mark.parametrize("turn", [_scheduled_tick, _heartbeat, _upgrade])
+@pytest.mark.parametrize(("state_name", "ci_name"), [
+    ("state", "ci-job-logs"),
+    ("STATE", "ci-job-logs"),
+    ("ſtate", "ci-job-logs"),
+    ("state", "CI-JOB-LOGS"),
+])
 def test_non_github_reserved_log_collections_and_shell_keep_existing_policy(
-    tmp_path, monkeypatch, middleware_event_logger, turn,
+    tmp_path, monkeypatch, middleware_event_logger, turn, state_name, ci_name,
 ):
+    from types import SimpleNamespace
+
     from mimir.access_control import _service_shell_read_operand_refusal, create_auth_context
+    from mimir.ci_job_logs import publish_ci_job_log
 
     home = tmp_path.resolve()
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -408,29 +417,55 @@ def test_non_github_reserved_log_collections_and_shell_keep_existing_policy(
             event.service_authority, list(argv), auth_context=auth, read_cwd=home,
         )
 
-    for root in ("repo-test-logs", "worklink/transcripts"):
+    ordinary_roots = ("repo-test-logs", "worklink/transcripts")
+    for root in ordinary_roots:
         virtual = f"/state/{root}/diagnostic.log"
         log = home / virtual.lstrip("/")
         log.parent.mkdir(parents=True)
         log.write_text("needle: ordinary diagnostic\n", encoding="utf-8")
         assert virtual in call("ls", path=str(Path(virtual).parent))
         assert "ordinary diagnostic" in call("read_file", file_path=virtual)
-        assert shell_refusal("cat", str(log)) is None
         assert virtual in call("grep", path="/state", pattern="needle")
         assert virtual in call("glob", path="/state", pattern="*.log")
     assert shell_refusal("rg", "--no-config", "needle", "state") is None
 
-    ci = home / "state/ci-job-logs/diagnostic.log"
-    ci.parent.mkdir()
-    ci.write_text("needle: CI diagnostic\n", encoding="utf-8")
+    scope = SimpleNamespace(canonical_repo="owner/repo", pr_number=17, observed_head_sha="a" * 40)
+    virtual = publish_ci_job_log(home, scope, b"needle: CI diagnostic\n")
+    assert virtual is not None
+    published = home / virtual.lstrip("/")
     assert "/state/ci-job-logs" in call("ls", path="/state")
     for tool, pattern in (("grep", "needle"), ("glob", "*.log")):
-        assert "/state/ci-job-logs/diagnostic.log" in call(tool, path="/state", pattern=pattern)
-    # The existing CI admission check still applies to a bounded shell's operands.
-    assert shell_refusal("cat", str(ci)) == "a filesystem operand is outside the read roots or withheld"
-    assert shell_refusal("rg", "--no-config", "needle", "state") == (
-        f"recursive read preflight withheld {ci.parent}"
+        assert virtual in call(tool, path="/state", pattern=pattern)
+
+    state = home / state_name
+    ci_root = state / ci_name
+    # Put the alias spellings on disk so the recursive walk uses real scandir
+    # entries even on case-sensitive hosts. The intermediate names also work
+    # on filesystems where a case-only rename would keep the original spelling.
+    if state_name != "state":
+        (home / "state").rename(home / "moved-state").rename(state)
+    if ci_name != published.parent.name:
+        (state / published.parent.name).rename(state / "moved-logs").rename(ci_root)
+    _simulate_case_aliases(monkeypatch, state, ci_root, resolve_aliases=True, stat_aliases=True)
+
+    ci = ci_root / published.name
+    refused = "a filesystem operand is outside the read roots or withheld"
+    assert shell_refusal("cat", str(ci)) == refused
+    assert shell_refusal("grep", "-r", "needle", str(ci_root)) == refused
+    assert shell_refusal("grep", "-r", "needle", str(state)) == (
+        f"recursive read preflight withheld {ci_root}"
     )
+    for root in ordinary_roots:
+        ordinary = state / root
+        assert shell_refusal("cat", str(ordinary / "diagnostic.log")) is None
+        assert shell_refusal("grep", "-r", "needle", str(ordinary)) is None
+
+    inbound = state / "inbound.log"
+    inbound.symlink_to(ci)
+    assert shell_refusal("cat", str(inbound)) == refused
+    outbound = ci_root / "outbound.log"
+    outbound.symlink_to(state / ordinary_roots[0] / "diagnostic.log")
+    assert shell_refusal("cat", str(outbound)) == refused
 
 
 @pytest.mark.parametrize("names", [
@@ -458,9 +493,17 @@ def test_reserved_read_roots_fall_back_to_spelling_only_for_unavailable_names(
         assert not _matches_reserved_root(alias / "existing.log", reserved)
 
 
-@pytest.mark.parametrize("directory", ["repo-test-logs", "ci-job-logs", "worklink/transcripts"])
+@pytest.mark.parametrize(("link_path", "log_subdir"), [
+    ("state/repo-test-logs", "."),
+    ("state/ci-job-logs", "."),
+    ("state/worklink/transcripts", "."),
+    ("state", "repo-test-logs"),
+    ("state", "ci-job-logs"),
+    ("state", "worklink/transcripts"),
+    ("state/worklink", "transcripts"),
+])
 def test_github_reservation_precedes_general_roots_on_both_routes(
-    tmp_path, monkeypatch, directory,
+    tmp_path, monkeypatch, link_path, log_subdir,
 ):
     from types import SimpleNamespace
 
@@ -469,12 +512,13 @@ def test_github_reservation_precedes_general_roots_on_both_routes(
     from mimir.read_policy import is_current_service_scoped_read_path
 
     home = tmp_path.resolve() / "home"
-    reserved = home / "state" / directory
-    reserved.parent.mkdir(parents=True)
+    link = home / link_path
+    link.parent.mkdir(parents=True)
     target = home.parent / "configured-root" / "diagnostics"
-    target.mkdir(parents=True)
-    reserved.symlink_to(target, target_is_directory=True)
-    (target / "withheld.log").write_text("private diagnostic")
+    log = target / log_subdir / "withheld.log"
+    log.parent.mkdir(parents=True)
+    link.symlink_to(target, target_is_directory=True)
+    log.write_text("private diagnostic")
     ordinary = target.parent / "ordinary.log"
     ordinary.write_text("ordinary diagnostic")
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -486,8 +530,43 @@ def test_github_reservation_precedes_general_roots_on_both_routes(
     token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="reserved-log-route"))
     try:
         assert is_current_service_scoped_read_path(ordinary)
-        assert not is_current_service_scoped_read_path(reserved / "withheld.log")
-        assert not is_current_service_scoped_read_path(target / "withheld.log")
+        assert not is_current_service_scoped_read_path(link / log_subdir / log.name)
+        assert not is_current_service_scoped_read_path(log)
+    finally:
+        reset_current_turn(token)
+
+
+def test_github_log_reservation_precedes_large_tool_result_exemption(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.read_policy import (
+        framework_large_tool_results_root,
+        is_large_tool_results_path,
+        protected_read_result_reason,
+    )
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    artifacts = framework_large_tool_results_root(home)
+    target = artifacts / "diagnostics"
+    target.mkdir(parents=True)
+    reserved = home / "state/ci-job-logs"
+    reserved.parent.mkdir(exist_ok=True)
+    reserved.symlink_to(target, target_is_directory=True)
+    log = target / "withheld.log"
+    log.write_text("private diagnostic")
+    ordinary = artifacts / "ordinary.txt"
+    ordinary.write_text("ordinary result")
+
+    auth = create_auth_context(_github_poller(home), enforce=True)
+    token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="reserved-artifact"))
+    try:
+        assert protected_read_result_reason(ordinary) is None
+        for route in (log, reserved / log.name):
+            assert is_large_tool_results_path(route)
+            assert protected_read_result_reason(route) == "service_scoped_read_boundary"
     finally:
         reset_current_turn(token)
 
@@ -515,6 +594,32 @@ def test_github_log_reservation_fails_closed_on_identity_lookup_error(
 
     monkeypatch.setattr(Path, "samefile", broken_lookup)
     assert service_reserved_log_access(alias / "diagnostic.log", auth) is False
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ELOOP])
+def test_github_log_reservation_fails_closed_on_route_resolution_error(
+    tmp_path, monkeypatch, error,
+):
+    from mimir.access_control import create_auth_context
+    from mimir.read_policy import service_reserved_log_access
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = create_auth_context(_github_poller(home), enforce=True)
+    path = home / "state/diagnostic.log"
+    path.parent.mkdir(exist_ok=True)
+    path.touch()
+    assert service_reserved_log_access(path, auth) is None
+
+    resolve = Path.resolve
+
+    def broken_lookup(candidate, *, strict=False):
+        if candidate == path and strict:
+            raise OSError(error, "cannot resolve log route")
+        return resolve(candidate, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", broken_lookup)
+    assert service_reserved_log_access(path, auth) is False
 
 
 def test_github_log_reservation_reuses_roots_and_skips_unrelated_entry_probes(
@@ -931,6 +1036,32 @@ def test_shell_recursive_operand_lookup_error_classifies_as_outside_content(tmp_
     monkeypatch.setattr(Path, "samefile", broken_lookup)
     assert _shell_reads_home_content({"command": f"rg needle '{unknown}'", "cwd": str(checkout)})
     assert not _shell_reads_home_content({"command": "rg needle .", "cwd": str(checkout)})
+
+
+@pytest.mark.parametrize("lookup", ["cwd", "cd"])
+def test_shell_directory_lookup_error_classifies_as_outside_content(tmp_path, monkeypatch, lookup):
+    from mimir.access_control import _shell_reads_home_content
+
+    home = tmp_path.resolve() / "home"
+    checkout = home.with_name("checkout")
+    home.mkdir()
+    checkout.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    args = (
+        {"command": "cat record.txt", "cwd": str(checkout)}
+        if lookup == "cwd"
+        else {"command": "cd ../checkout && cat record.txt", "cwd": str(home)}
+    )
+    assert not _shell_reads_home_content(args)
+    resolve = Path.resolve
+
+    def broken_lookup(path, **kwargs):
+        if path == checkout or path == home / "../checkout":
+            raise OSError(errno.EIO, "cannot resolve shell directory")
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", broken_lookup)
+    assert _shell_reads_home_content(args)
 
 
 @pytest.mark.parametrize("scope", ["static", "trigger"])
@@ -1642,6 +1773,66 @@ def test_shell_descriptor_refuses_only_an_open_configured_secret(tmp_path, monke
         fstat(fd)
     assert closed.value.errno == errno.EBADF
     refuse_protected_shell_operands(command, tmp_path, "shell_exec")
+
+
+def test_missing_configured_secret_does_not_protect_unrelated_descriptor(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(tmp_path / "missing.json"))
+    ordinary = tmp_path / "ordinary.json"
+    ordinary.touch()
+
+    with ordinary.open("rb") as stream:
+        assert not is_operator_secret_read_path(Path(f"/dev/fd/{stream.fileno()}"))
+
+
+def test_oversized_descriptor_is_not_a_configured_secret(tmp_path, monkeypatch):
+    secret = tmp_path / "operator.json"
+    secret.touch()
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+    assert not is_operator_secret_read_path(Path(f"/dev/fd/{1 << 128}"))
+
+
+def test_unexpected_descriptor_lookup_failure_is_withheld(tmp_path, monkeypatch):
+    secret = tmp_path / "operator.json"
+    secret.touch()
+    monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(secret))
+    ordinary = tmp_path / "ordinary.json"
+    ordinary.touch()
+    fstat = os.fstat
+
+    with ordinary.open("rb") as stream:
+        descriptor = stream.fileno()
+        operand = Path(f"/dev/fd/{descriptor}")
+        assert not is_operator_secret_read_path(operand)
+
+        def broken_fstat(fd):
+            if fd == descriptor:
+                raise OSError(errno.EIO, "cannot verify descriptor identity")
+            return fstat(fd)
+
+        monkeypatch.setattr(os, "fstat", broken_fstat)
+        assert is_operator_secret_read_path(operand)
+
+
+def test_descriptor_configured_as_the_secret_is_withheld(tmp_path, monkeypatch):
+    secret = tmp_path / "operator.json"
+    secret.touch()
+    resolve, stat = Path.resolve, Path.stat
+
+    with secret.open("rb") as stream:
+        operand = Path(f"/dev/fd/{stream.fileno()}")
+        monkeypatch.setenv("MIMIR_MCP_SERVERS_PATH", str(operand))
+
+        # On some filesystems /dev/fd/N is a device node, so stat on the
+        # configured pathname does not identify the open file.
+        def resolve_descriptor(path, **kwargs):
+            return path if path == operand else resolve(path, **kwargs)
+
+        def stat_descriptor(path, **kwargs):
+            return stat(Path(os.devnull) if path == operand else path, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_descriptor)
+        monkeypatch.setattr(Path, "stat", stat_descriptor)
+        assert is_operator_secret_read_path(operand)
 
 
 def test_existing_case_distinct_entry_is_not_the_missing_configured_secret(tmp_path, monkeypatch):
