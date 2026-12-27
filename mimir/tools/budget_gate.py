@@ -4757,35 +4757,47 @@ def _checkout_target(tool_call: Mapping[str, Any], auth: AuthContext, policy: An
     if name in {"shell_exec", "bash_async"}:
         # For bash_async (including shell_exec in async mode), this orders job
         # start only. Wait for the background job to finish before calling cleanup.
-        path = arguments.get("cwd")
         command = arguments.get("command")
         try:
             argv = shlex.split(command) if isinstance(command, str) else []
         except ValueError:
             return None
-        if argv[:1] == ["git"]:
-            git_args = _git_arguments_without_restrictive_global_options(argv[1:])
-            if git_args[:1] == ["-C"] and len(git_args) >= 2:
-                path = git_args[1]
-        if path is None:
-            service = get_trusted_service_from_auth_context(auth)
-            shell_policy = service.sink_policy_for(name) if service is not None else None
-            if shell_policy is None or shell_policy.destination != "repo_review":
+        git_args = _git_arguments_without_restrictive_global_options(argv[1:]) if argv[:1] == ["git"] else []
+        if git_args[:1] == ["-C"] and len(git_args) >= 2:
+            candidate = Path(git_args[1])
+        else:
+            cwd = arguments.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
                 return None
-            state, _ = resolve_repository_review_state(auth, command=command)
-            scope = getattr(state, "action_scope", None)
-            if scope is not None and state.checkout_lease is not None:
-                return scope.canonical_repo.lower(), scope.pr_number
+            service = get_trusted_service_from_auth_context(auth) if not cwd else None
+            if service is not None:
+                # Trusted-service shells use their authorized scope, not the
+                # interactive session's remembered directory.
+                shell_policy = service.sink_policy_for(name)
+                if shell_policy is None or shell_policy.destination != "repo_review":
+                    return None
+                state, _ = resolve_repository_review_state(auth, command=command)
+                scope = getattr(state, "action_scope", None)
+                if scope is not None and state.checkout_lease is not None:
+                    return scope.canonical_repo.lower(), scope.pr_number
+                return None
+
+            from .extra import _effective_shell_cwd
+
+            try:
+                candidate = _effective_shell_cwd(cwd)
+            except (OSError, RuntimeError, ValueError):
+                return None
     elif name in {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "replace_file"}:
         path = arguments.get("file_path") or arguments.get("path")
         if path is None and name == "glob":
             path = arguments.get("pattern")
+        if not isinstance(path, str):
+            return None
+        candidate = Path(path)
     else:
         return None
-    if not isinstance(path, str):
-        return None
-    candidate = Path(path)
-    if ".." in candidate.parts:
+    if candidate is None or ".." in candidate.parts:
         return None
     if not candidate.is_absolute():
         home = os.environ.get("MIMIR_HOME")
@@ -4828,10 +4840,16 @@ def _pr_cleanup_dependencies(
     for call in cleanup:
         target = _checkout_target(call, auth, policy)
         if target is not None:
-            # A post with an unreadable target could be for this checkout.
+            # A task can use any checkout. A post with an unreadable target
+            # could also be for this checkout.
             related = [
-                (peer_id, name) for peer_id, name, peer_target in peers
-                if peer_target == target or (peer_target is None and name in _PR_DELIVERY_TOOLS)
+                (peer_id, name)
+                for peer_id, name, peer_target in peers
+                if (
+                    name == "task"
+                    or peer_target == target
+                    or (peer_target is None and name in _PR_DELIVERY_TOOLS)
+                )
             ]
             if related:
                 dependencies[call.get("id") or ""] = related
@@ -4845,8 +4863,10 @@ class _PRCleanupBatch:
     ambiguous_ids: set[str]
 
 
-def _pr_delivery_cleanup_reason(name: str, result: ToolMessage | Command, policy: Any) -> str | None:
-    """Require delivery evidence for PR posts; other results only need to be terminal."""
+def _pr_peer_cleanup_reason(name: str, result: ToolMessage | Command, policy: Any) -> str | None:
+    """Require successful tasks and confirmed PR posts before cleanup."""
+    if name == "task":
+        return "a subagent task failed" if _result_is_error(name, result, policy=policy) else None
     if name not in _PR_DELIVERY_TOOLS:
         return None
     unconfirmed = "a PR post was not confirmed"
@@ -4874,6 +4894,8 @@ def _pr_cleanup_barrier(
         return None, []
     answered = {}
     ambiguous_ids = {""}
+    # Only use this graph's latest model step. A child must not depend on
+    # the parent cleanup that is waiting for it.
     for message in reversed(state.get("messages") or ()):
         if isinstance(message, AIMessage):
             break
@@ -4911,7 +4933,7 @@ def _pr_cleanup_barrier(
                         # This snapshot already has the peer's terminal answer,
                         # for example after resuming an interrupted batch.
                         completion.set_result(
-                            _pr_delivery_cleanup_reason(peer_name, answered[peer_id], policy)
+                            _pr_peer_cleanup_reason(peer_name, answered[peer_id], policy)
                         )
                     elif available and peer_name not in available:
                         # We cannot observe a result for this call here.
@@ -5048,7 +5070,7 @@ class BudgetGateMiddleware(AgentMiddleware):
         reason = _PR_CALL_INTERRUPTED
         try:
             result = self._run_tool_call(request, handler)
-            reason = (_pr_delivery_cleanup_reason(_tool_call_name(request), result, self._policy)
+            reason = (_pr_peer_cleanup_reason(_tool_call_name(request), result, self._policy)
                       if completion is not None else None)
             return result
         finally:
@@ -5161,7 +5183,7 @@ class BudgetGateMiddleware(AgentMiddleware):
         reason = _PR_CALL_INTERRUPTED
         try:
             result = await self._run_tool_call_async(request, handler)
-            reason = (_pr_delivery_cleanup_reason(_tool_call_name(request), result, self._policy)
+            reason = (_pr_peer_cleanup_reason(_tool_call_name(request), result, self._policy)
                       if completion is not None else None)
             return result
         finally:
