@@ -1209,6 +1209,17 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 - posts one idempotent comment;
 - parks for hosted CI on that exact SHA, which is trusted only with the recorded attestation.
 
+The bare mirror (`<home>/.mimir/cultivate/pr-mirror/<digest>.git`) is shared by
+all PRs in a repository. Ordinary controller Git commands keep automatic
+maintenance disabled, including in disposable checkouts. At the start of each armed
+generation, the controller tries `git maintenance run --auto --task=gc` on the
+mirror, with a positive loose-object threshold (`gc.auto=1024`) and both
+maintenance and GC running in the foreground. Mirror Git operations (including
+fetch, local push, and clone) hold a shared lock; if the controller cannot take
+that mirror's exclusive lock immediately, it skips maintenance. A maintenance
+timeout (10 seconds) stops the Git process group. Failures and timeouts are
+logged and the repair continues.
+
 While CI is parked, a new verified `code_change` order for a changes-requested
 review on that published SHA can take over before the checks finish. One ledger
 transaction marks the published repair `consumed` and queues the review as the new

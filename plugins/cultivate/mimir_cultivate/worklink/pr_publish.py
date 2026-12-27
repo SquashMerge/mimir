@@ -57,6 +57,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -217,28 +218,24 @@ def order_from_ledger(data: dict[str, Any]):
 # A local push starts receive-pack with its own config, so the sending Git
 # process's overrides alone do not prevent maintenance in the receiving mirror.
 _MIRROR_RECEIVE_PACK = f"--receive-pack={shlex.join((*GIT_WITHOUT_AUTO_MAINTENANCE, 'receive-pack'))}"
+_MIRROR_GC_AUTO = 1024  # Approximate loose-object threshold used by Git's auto GC.
+_MIRROR_MAINTENANCE_TIMEOUT = 10.0
 
 
-def _git(repo: Path, *args: str, check: bool = True, timeout: float = 600) -> subprocess.CompletedProcess[str]:
+def _git(
+    repo: Path, *args: str, check: bool = True, timeout: float = 600, mirror_lock_fd: int | None = None,
+) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True, text=True, timeout=timeout,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        # A helper (e.g. index-pack) can still be finishing after the Git
+        # parent times out. It must retain the mirror lock until it exits.
+        pass_fds=() if mirror_lock_fd is None else (mirror_lock_fd,),
     )
     if check and result.returncode:
         raise PRPublishDeferred(f"controller git {args[0]} failed")
     return result
-
-
-def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
-    return _git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
-
-
-def _resolve(repo: Path, oid: str) -> str:
-    resolved = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{oid}^{{commit}}").stdout.strip()
-    if resolved != oid:
-        raise PRPublishDeferred("an object did not resolve to its exact commit")
-    return resolved
 
 
 def mirror_path(home: Path, repo_slug: str) -> Path:
@@ -246,33 +243,110 @@ def mirror_path(home: Path, repo_slug: str) -> Path:
     return home / ".mimir" / "cultivate" / "pr-mirror" / f"{digest}.git"
 
 
+@contextlib.contextmanager
+def _mirror_lock(mirror: Path, *, maintenance: bool = False) -> Iterator[int | None]:
+    """Mirror users share a lock; maintenance takes it exclusively or skips."""
+    fd = os.open(mirror.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if maintenance:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield None
+                return
+        else:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _maintain_mirror(mirror: Path) -> None:
+    try:
+        with _mirror_lock(mirror, maintenance=True) as fd:
+            if fd is None:
+                return
+            # Ordinary Git commands use gc.auto=0. Give this explicit auto GC
+            # its own threshold, and keep both maintenance and its GC in the foreground.
+            with subprocess.Popen(
+                ["git", "-C", str(mirror), "-c", "core.hooksPath=/dev/null", "-c", f"gc.auto={_MIRROR_GC_AUTO}",
+                 "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                 "maintenance", "run", "--auto", "--task=gc"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                process_group=0, pass_fds=(fd,),
+            ) as process:
+                try:
+                    status = process.wait(timeout=_MIRROR_MAINTENANCE_TIMEOUT)
+                except BaseException:
+                    # Let Git remove its lockfiles, then kill any remaining
+                    # descendants before reaping the leader and releasing the lock.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+                        time.sleep(0.5)
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    raise
+            if status:
+                log.warning("PR mirror maintenance failed for %s (exit %d)", mirror.name, status)
+    except subprocess.TimeoutExpired:
+        log.warning("PR mirror maintenance timed out for %s (%.1fs)", mirror.name, _MIRROR_MAINTENANCE_TIMEOUT)
+    except OSError as exc:
+        log.warning("PR mirror maintenance failed for %s (%s)", mirror.name, type(exc).__name__)
+
+
+def _mirror_git(mirror: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    with _mirror_lock(mirror) as fd:
+        return _git(mirror, *args, check=check, mirror_lock_fd=fd)
+
+
+def _is_ancestor(mirror: Path, older: str, newer: str) -> bool:
+    return _mirror_git(mirror, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def _resolve(mirror: Path, oid: str) -> str:
+    resolved = _mirror_git(mirror, "rev-parse", "--verify", "--end-of-options", f"{oid}^{{commit}}").stdout.strip()
+    if resolved != oid:
+        raise PRPublishDeferred("an object did not resolve to its exact commit")
+    return resolved
+
+
 def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
     """A bare repository only the controller writes; the gate allocator's source."""
     path = mirror_path(runtime.home, order.repo_slug)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    if not (path / "HEAD").exists():
-        staging = Path(tempfile.mkdtemp(prefix=".mirror-", dir=path.parent))
-        _git(staging, "init", "--quiet", "--bare", "--template=")
-        os.replace(staging, path)
-    if path.is_symlink() or path.stat().st_uid != os.geteuid():
-        raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
-    _git(path, "config", "remote.origin.url", runtime.origin_url)
-    branch = order.head_ref.removeprefix("refs/heads/")
-    for name in (branch, "worklink/pr-gate"):
-        _git(path, "config", f"branch.{name}.remote", "origin")
-    for key in ("user.name", "user.email"):
-        value = _git(runtime.identity_repo, "config", "--get", key, check=False).stdout.strip()
-        if value:
-            _git(path, "config", key, value)
+    # Serialize initialization and config writes across PRs. Take the shared
+    # use lock only once setup is our turn, so queued setup doesn't prevent maintenance.
+    setup = os.open(path.with_suffix(".setup.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(setup, fcntl.LOCK_EX)
+        with _mirror_lock(path):
+            if not (path / "HEAD").exists():
+                with tempfile.TemporaryDirectory(prefix=".mirror-", dir=path.parent) as scratch:
+                    staging = Path(scratch) / "repo.git"
+                    staging.mkdir(mode=0o700)
+                    _git(staging, "init", "--quiet", "--bare", "--template=")
+                    os.replace(staging, path)
+            if path.is_symlink() or path.stat().st_uid != os.geteuid():
+                raise PRPublishRefused("mirror_not_controller_owned", "the PR mirror is not controller-owned")
+            _git(path, "config", "remote.origin.url", runtime.origin_url)
+            branch = order.head_ref.removeprefix("refs/heads/")
+            for name in (branch, "worklink/pr-gate"):
+                _git(path, "config", f"branch.{name}.remote", "origin")
+            for key in ("user.name", "user.email"):
+                value = _git(runtime.identity_repo, "config", "--get", key, check=False).stdout.strip()
+                if value:
+                    _git(path, "config", key, value)
+    finally:
+        os.close(setup)
     return path
 
 
 def fetch_pr_head(mirror: Path, number: int, expected: str) -> None:
     """Fetch the PR's provider ref and require the exact observed head."""
     ref = f"refs/worklink/pr/{number}/head"
-    _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:{ref}")
-    if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
+    _mirror_git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:{ref}")
+    if _mirror_git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
         raise PRPublishDeferred("the fetched PR head does not match the observed head")
     _resolve(mirror, expected)
 
@@ -280,8 +354,8 @@ def fetch_pr_head(mirror: Path, number: int, expected: str) -> None:
 def fetch_base(mirror: Path, number: int, base_ref: str, expected: str) -> None:
     """Fetch the PR's base branch and require the order's exact verified tip."""
     ref = f"refs/worklink/pr/{number}/base"
-    _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+{base_ref}:{ref}")
-    if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
+    _mirror_git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+{base_ref}:{ref}")
+    if _mirror_git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
         raise PRPublishDeferred("the fetched base does not match the verified base")
     _resolve(mirror, expected)
 
@@ -738,6 +812,17 @@ async def _update_branch(gen: _Generation, trusted_head: str) -> dict[str, Any]:
     return _record_stage(gen, cas, "acknowledged", published=published)
 
 
+def _capture_publication(gen: _Generation, checkout: ExactPRCheckout) -> ControllerGitPublication:
+    from .safe_git import ControllerGitPublication
+
+    fd = checkout.open()
+    try:
+        with _mirror_lock(gen.mirror):
+            return ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, gen.runtime.metadata_root)
+    finally:
+        os.close(fd)
+
+
 async def _build(
     gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
     base_tip: str | None = None,
@@ -752,7 +837,6 @@ async def _build(
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
     from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
-    from .safe_git import ControllerGitPublication
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
@@ -768,11 +852,12 @@ async def _build(
         order = replace(gen.order, head_oid=start,
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         try:
-            checkout = create_pr_remediation_checkout(
-                gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
-                reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-                extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid), owner_id=gen.owner_id,
-            )
+            with _mirror_lock(gen.mirror):
+                checkout = create_pr_remediation_checkout(
+                    gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
+                    reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
+                    extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid), owner_id=gen.owner_id,
+                )
             prepared = prepare_pr_remediation_leaf(
                 order, checkout, backend=runtime.backend, home=runtime.home,
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
@@ -795,21 +880,17 @@ async def _build(
             raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
         if not complete:
             raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
-        fd = checkout.open()
-        try:
-            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
-        finally:
-            os.close(fd)
-        with publication:
+        with _capture_publication(gen, checkout) as publication:
             _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
-            pushed = publication.run("push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK,
-                                     f"--force-with-lease={target}:",
-                                     str(gen.mirror), f"{candidate}:{target}")
+            with _mirror_lock(gen.mirror):
+                pushed = publication.run("push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK,
+                                         f"--force-with-lease={target}:",
+                                         str(gen.mirror), f"{candidate}:{target}")
             if pushed.returncode != 0:
                 raise PRPublishDeferred("controller git push failed while retaining the builder candidate")
             gen.candidate_ref = target
@@ -833,7 +914,7 @@ async def _build(
     _resolve(gen.mirror, candidate)
     if candidate == start:
         raise PRPublishRefused("no_change", "the builder made no change")
-    if _git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
+    if _mirror_git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
     for parent in filter(None, (start, merge_oid, base_oid, base_tip)):
         if not _is_ancestor(gen.mirror, parent, candidate):
@@ -913,7 +994,7 @@ def _commit_builder_changes(
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
-    diff = _git(mirror, "diff", "--no-ext-diff", "--no-color", "--unified=0", base, candidate).stdout
+    diff = _mirror_git(mirror, "diff", "--no-ext-diff", "--no-color", "--unified=0", base, candidate).stdout
     if _CONFLICT_MARKER.search(diff):
         raise PRPublishRefused("unverified_merge", "the candidate adds unresolved conflict markers")
 
@@ -923,10 +1004,12 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
     gen.merges += 1
     with tempfile.TemporaryDirectory(dir=gen.runtime.metadata_root) as scratch:
         work = Path(scratch) / "merge"
-        _git(Path(scratch), "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(gen.mirror), str(work))
+        with _mirror_lock(gen.mirror) as fd:
+            _git(Path(scratch), "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(gen.mirror), str(work),
+                 mirror_lock_fd=fd)
         _git(work, "checkout", "--quiet", "--detach", start)
         for key in ("user.name", "user.email"):
-            value = _git(gen.mirror, "config", "--get", key, check=False).stdout.strip()
+            value = _mirror_git(gen.mirror, "config", "--get", key, check=False).stdout.strip()
             if value:
                 _git(work, "config", key, value)
         merged = _git(work, "merge", "--no-ff", "--no-edit", other, check=False)
@@ -934,8 +1017,9 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
             return None
         head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
         target = f"refs/worklink/pr/{gen.number}/merged-{gen.owner_digest}-{gen.generation}-{gen.merges}"
-        _git(work, "push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK, f"--force-with-lease={target}:",
-             str(gen.mirror), f"{head}:{target}")
+        with _mirror_lock(gen.mirror) as fd:
+            _git(work, "push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK, f"--force-with-lease={target}:",
+                 str(gen.mirror), f"{head}:{target}", mirror_lock_fd=fd)
     for parent in (start, other):
         if not _is_ancestor(gen.mirror, parent, head):
             raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
@@ -960,10 +1044,19 @@ def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
     return " && ".join(legs)
 
 
+def _gate_checkout(gen: _Generation, candidate: str, tree: str, sequence: int) -> ExactPRCheckout:
+    from .checkout import create_pr_gate_checkout
+
+    with _mirror_lock(gen.mirror):
+        return create_pr_gate_checkout(
+            gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
+            candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id,
+        )
+
+
 async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
     """Observe the repository's pre-publication gate on the exact candidate."""
     from ..repository import RepositoryInventory
-    from .checkout import create_pr_gate_checkout
     from .compute import WorkSpec, resolve_pr_remediation_suites
     from .evidence import observe_evidence
 
@@ -971,15 +1064,12 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
     repository = RepositoryInventory.load(runtime.home / "repositories.yaml").repository(gen.repo)
     ci_gate = repository is not None and repository.worklink_gate == "ci"
     quick_command = repository.quick_gate_command if ci_gate else None
-    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    tree = _mirror_git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     if ci_gate and quick_command is None:
         return {"mode": "ci", "command": None, "tree": tree, "suites": [], "status": "pending_ci"}
 
     sequence = gen.next_sequence()
-    checkout = create_pr_gate_checkout(
-        gen.mirror, repo_slug=gen.repo, pr_number=gen.number, gate_sequence=sequence,
-        candidate_oid=candidate, candidate_tree=tree, owner_id=gen.owner_id,
-    )
+    checkout = _gate_checkout(gen, candidate, tree, sequence)
     try:
         # The allocator proved the exact candidate tree before any execution.
         # Running the gate may refresh its index or add files; publication
@@ -989,7 +1079,8 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
             command = quick_command
         else:
             suites = resolve_pr_remediation_suites(gen.order, root=checkout.path, repository=repository)
-            leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
+            leased = _mirror_git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh",
+                                 check=False).returncode == 0
             command = gate_command(suites, leased=leased)
         spec = WorkSpec(
             gen.number, sequence, f"https://github.com/{gen.repo}.git", candidate, checkout.branch, "", None,
@@ -1028,17 +1119,20 @@ def _check_edit_limit(gen: _Generation, expected: str, candidate: str, base_tip:
     limit = gen.order.ci_limit
     if limit is None:
         return
-    reference = expected
-    if base_tip is not None and not _is_ancestor(gen.mirror, base_tip, expected):
-        merged = _git(gen.mirror, "merge-tree", "--write-tree", "--no-messages", expected, base_tip, check=False)
-        lines = merged.stdout.splitlines()
-        if merged.returncode not in (0, 1) or not lines or not _OID.fullmatch(lines[0]):
-            raise PRPublishDeferred("the merged-base edit reference could not be computed")
-        reference = lines[0]
     allowed = set(limit.requested_edit_paths) | set(limit.matched_paths)
-    changed = set(filter(None, _git(
-        gen.mirror, "diff", "--name-only", "--no-renames", reference, candidate,
-    ).stdout.splitlines()))
+    # The synthesized reference tree is unreferenced while we diff it.
+    with _mirror_lock(gen.mirror) as fd:
+        reference = expected
+        if base_tip is not None and not _is_ancestor(gen.mirror, base_tip, expected):
+            merged = _git(gen.mirror, "merge-tree", "--write-tree", "--no-messages", expected, base_tip,
+                          check=False, mirror_lock_fd=fd)
+            lines = merged.stdout.splitlines()
+            if merged.returncode not in (0, 1) or not lines or not _OID.fullmatch(lines[0]):
+                raise PRPublishDeferred("the merged-base edit reference could not be computed")
+            reference = lines[0]
+        changed = set(filter(None, _git(
+            gen.mirror, "diff", "--name-only", "--no-renames", reference, candidate, mirror_lock_fd=fd,
+        ).stdout.splitlines()))
     if not changed <= allowed:
         raise PRPublishRefused("edit_limit", "the candidate changes paths outside the verified CI edit limit")
 
@@ -1062,25 +1156,17 @@ def _publish(
     - an unknown outcome stays ``publishing`` until the branch resolves it.
     Returns the record of a send that landed.
     """
-    from .checkout import create_pr_gate_checkout
-    from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
+    from .safe_git import ExistingPRPushCode, ExistingPRPushRefusal
 
     runtime = gen.runtime
     target = _destination(gen, live, expected)
     if target is None:
         raise PRPublishDeferred("the PR push destination could not be verified")
     destination, credential = target
-    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
-    checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
-                                       owner_id=gen.owner_id)
+    tree = _mirror_git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    checkout = _gate_checkout(gen, candidate, tree, gen.next_sequence())
     try:
-        fd = checkout.open()
-        try:
-            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
-        finally:
-            os.close(fd)
-        with publication:
+        with _capture_publication(gen, checkout) as publication:
             cas = _record_send(gen, {
                 "kind": "push", "expected": expected, "candidate": candidate, "gate": gate,
                 "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None,
@@ -1295,8 +1381,7 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     charge, no readmission. The record is updated before the call, so a crash
     leaves it resolvable.
     """
-    from .checkout import create_pr_gate_checkout
-    from .safe_git import ControllerGitPublication, ExistingPRPushRefusal
+    from .safe_git import ExistingPRPushRefusal
 
     runtime, order = gen.runtime, gen.order
 
@@ -1325,17 +1410,10 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
     if target is None:
         return "pending", cas
     candidate = _resolve(gen.mirror, cas["candidate"])
-    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
-    checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
-                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree,
-                                       owner_id=gen.owner_id)
+    tree = _mirror_git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    checkout = _gate_checkout(gen, candidate, tree, gen.next_sequence())
     try:
-        fd = checkout.open()
-        try:
-            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
-        finally:
-            os.close(fd)
-        with publication:
+        with _capture_publication(gen, checkout) as publication:
             earlier, cas = cas, resending()
             # The last read before the push, after checkout, capture and the record (as in _publish).
             if (verdict := _resend_base(gen, earlier)) is not None:
@@ -1420,6 +1498,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         # The budget counts only the repair's own failures; the generation is a fence.
         if row["charged"] >= MAX_GENERATIONS:
             raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")
+        _maintain_mirror(gen.mirror)
         # The last head this owner may build on: the reviewed head, or its own
         # previously published head (recorded only after the provider showed it).
         trusted_head = (row.get("result") or {}).get("published") or order.head_oid

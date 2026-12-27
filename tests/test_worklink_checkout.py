@@ -452,7 +452,7 @@ def test_pr_checkout_retirement_retries_nonempty_directory(tmp_path, monkeypatch
                 (pinned / work.name / "objects" / "late.lock").touch()
         rmdir(name, dir_fd=dir_fd)
 
-    fd = os.open(parent, os.O_PATH | os.O_DIRECTORY)
+    fd = os.open(parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
     try:
         parent.rename(pinned)
         work.mkdir(parents=True)
@@ -474,7 +474,7 @@ def test_pr_checkout_retirement_retries_nonempty_directory(tmp_path, monkeypatch
 
 
 def test_pr_checkout_retirement_refuses_missing_root(tmp_path):
-    fd = os.open(tmp_path, os.O_PATH | os.O_DIRECTORY)
+    fd = os.open(tmp_path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
     try:
         with pytest.raises(FileNotFoundError):
             checkout_module._pr_rmtree(fd, "missing")
@@ -485,7 +485,7 @@ def test_pr_checkout_retirement_refuses_missing_root(tmp_path):
 def test_pr_checkout_retirement_requires_symlink_safe_rmtree(tmp_path, monkeypatch):
     work = tmp_path / "checkout"
     work.mkdir()
-    fd = os.open(tmp_path, os.O_PATH | os.O_DIRECTORY)
+    fd = os.open(tmp_path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
     try:
         monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False)
         with pytest.raises(RuntimeError, match="no-follow directory removal"):
