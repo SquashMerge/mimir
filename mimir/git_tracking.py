@@ -856,24 +856,42 @@ async def _cleanup_resolved_proposal_branches(*, home: Path, turn_id: str) -> No
 # A literal exclusion makes git add reject an ignored .mimir directory as if
 # it were explicitly named for staging. Wildcards cover the entry and its contents.
 _NON_CONTROLLER_PATHS = (".", ":(top,exclude)[.]mimir", ":(top,exclude)[.]mimir/*")
-_RECONCILE_REF = "refs/mimir/reconcile"
+_RECONCILE_REF_PREFIX = "refs/mimir/reconcile/"
 
 
-async def _reconcile_ref_exists(home: Path) -> bool:
+async def _controller_baseline(home: Path) -> str:
+    """Use a recovery baseline only while HEAD is at its soft-reset target."""
     try:
-        await _git("rev-parse", "--verify", "--quiet", _RECONCILE_REF, cwd=home)
+        head = await _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=home)
     except GitError as exc:
-        if exc.returncode == 1:
-            return False
+        if exc.returncode == 1 and not exc.stderr:
+            return "HEAD"  # Unborn branch; git reset's path form handles it.
         raise
-    return True
 
-
-async def _clear_reconcile_ref(home: Path) -> None:
+    ref = f"{_RECONCILE_REF_PREFIX}{head.stdout.strip()}"
     try:
-        await _git("update-ref", "-d", _RECONCILE_REF, cwd=home)
+        await _git("rev-parse", "--verify", "--quiet", ref, cwd=home)
+    except GitError as exc:
+        if exc.returncode == 1 and not exc.stderr:
+            return "HEAD"
+        raise
+    return ref
+
+
+async def _clear_reconcile_refs(home: Path) -> None:
+    try:
+        refs = await _git("for-each-ref", "--format=%(refname)", _RECONCILE_REF_PREFIX, cwd=home)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
-        log.warning("Could not clear %s in %s: %s", _RECONCILE_REF, home, _short_err(exc))
+        log.warning("Could not list %s in %s: %s", _RECONCILE_REF_PREFIX, home, _short_err(exc))
+        return
+    if refs.stderr:
+        log.warning("Could not list all %s in %s: %s", _RECONCILE_REF_PREFIX, home, refs.stderr.strip())
+
+    for ref in refs.stdout.splitlines():
+        try:
+            await _git("update-ref", "--no-deref", "-d", ref, cwd=home)
+        except (GitError, asyncio.TimeoutError, OSError) as exc:
+            log.warning("Could not clear %s in %s: %s", ref, home, _short_err(exc))
 
 
 async def _embedded_repo_exclusions(
@@ -1023,10 +1041,9 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
 
     # 2. Stage eligible new paths and tracked changes.
     try:
-        recovering = await _reconcile_ref_exists(home)
+        baseline = await _controller_baseline(home)
         await _stage_home_changes(
-            home=home, turn_id=turn_id, for_turn=True,
-            controller_ref=_RECONCILE_REF if recovering else "HEAD",
+            home=home, turn_id=turn_id, for_turn=True, controller_ref=baseline,
         )
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
@@ -1077,8 +1094,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
             home=home, stage="commit", turn_id=turn_id, exc=exc,
         )
         return False
-    if recovering:
-        await _clear_reconcile_ref(home)
+    await _clear_reconcile_refs(home)
     await _recover_index_lock_episode(home=home, turn_id=turn_id)
     await _clear_commit_failures(home)
     return True
@@ -1469,14 +1485,17 @@ async def _reconcile_redundant_remote_changes(
     merged), refuse to guess.
     """
     try:
+        target = (
+            await _git("rev-parse", "--verify", "--end-of-options", f"{remote_ref}^{{commit}}", cwd=home)
+        ).stdout.strip()
         merge_base = (
             await _git(
-                "merge-base", "HEAD", remote_ref,
+                "merge-base", "HEAD", target,
                 cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
             )
         ).stdout.strip()
         changed = await _git(
-            "diff", "--name-only", merge_base, remote_ref,
+            "diff", "--name-only", merge_base, target,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         local_changed = await _git(
@@ -1490,7 +1509,7 @@ async def _reconcile_redundant_remote_changes(
     local_paths = {p for p in local_changed.stdout.splitlines() if p.strip()}
     mode = "remote_changes_already_local"
     for path in paths:
-        if await _blob_equal(home=home, left="HEAD", right=remote_ref, path=path):
+        if await _blob_equal(home=home, left="HEAD", right=target, path=path):
             continue
         if not _is_proposal_surface_path(path) or path not in local_paths:
             return False
@@ -1500,18 +1519,19 @@ async def _reconcile_redundant_remote_changes(
         # squash-merged remote and recommit the delta after resetting to origin.
         mode = "remote_changes_superseded_locally"
 
+    recovery_ref = f"{_RECONCILE_REF_PREFIX}{target}"
     try:
-        # Retain the pre-reset controller baseline across failures and process exit.
-        # An empty old value makes this a create-only update.
-        if not await _reconcile_ref_exists(home):
-            await _git("update-ref", _RECONCILE_REF, "HEAD", "", cwd=home)
+        # Record the baseline before moving HEAD. A prior reset to this target
+        # could have failed, so replace any record with the selected baseline.
+        baseline = await _controller_baseline(home)
+        await _git("update-ref", "--no-deref", recovery_ref, baseline, cwd=home)
         await _git(
-            "reset", "--soft", remote_ref,
+            "reset", "--soft", target,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         if await _has_diff(home, "--cached") or await _has_diff(home):
             await _stage_home_changes(
-                home=home, turn_id=turn_id, for_turn=False, controller_ref=_RECONCILE_REF,
+                home=home, turn_id=turn_id, for_turn=False, controller_ref=recovery_ref,
             )
             await _git(
                 "commit", "-m",
@@ -1524,7 +1544,7 @@ async def _reconcile_redundant_remote_changes(
     except (GitError, asyncio.TimeoutError, OSError):
         return False
 
-    await _clear_reconcile_ref(home)
+    await _clear_reconcile_refs(home)
     await log_event(
         "git_pull_reconciled",
         mode=mode,

@@ -723,10 +723,12 @@ async def test_auto_commit_excludes_new_and_tracked_social_outboxes(home_repo, p
         approved.write_text("pre-reconcile value\n")
         git("add", "-A")
         git("commit", "-qm", "pre-reconcile outbox")
-        git("update-ref", "refs/mimir/reconcile", "HEAD")
+        baseline = git("rev-parse", "HEAD")
     approved.write_text("approved\n")
     git("add", "-A")
     git("commit", "-qm", "operator merged outbox")
+    if recovering:
+        git("update-ref", f"refs/mimir/reconcile/{git('rev-parse', 'HEAD')}", baseline)
     approved.write_text("unreviewed edit\n")
     new = root / "outbox-new.yaml"
     new.write_text("unreviewed new file\n")
@@ -1094,6 +1096,8 @@ async def test_empty_porcelain_no_commit_no_push(
         ["git", "rev-parse", "HEAD"],
         cwd=home_repo, capture_output=True, text=True, check=True,
     ).stdout.strip()
+    recovery_ref = f"refs/mimir/reconcile/{pre}"
+    _repo_git(home_repo, "update-ref", recovery_ref, pre)
 
     await git_tracking.commit_turn_changes(
         turn_id="t1", trigger="user_message", home=home_repo, enabled=True,
@@ -1104,6 +1108,7 @@ async def test_empty_porcelain_no_commit_no_push(
     ).stdout.strip()
 
     assert pre == post  # no new commit
+    assert _recovery_refs(home_repo) == {recovery_ref: pre}
     # And critically: no push was scheduled (tracked via module state).
     assert git_tracking._pending_push_task is None
     # Wait past debounce just to make sure nothing fires asynchronously.
@@ -2861,6 +2866,34 @@ def locally_committed_controller_path(home_repo: Path) -> str:
     return controller_path
 
 
+def _recovery_refs(repo: Path) -> dict[str, str]:
+    refs = _repo_git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/mimir/reconcile/")
+    return dict(line.split() for line in refs.splitlines())
+
+
+@pytest.fixture
+def refusing_reconcile_hook(home_repo: Path) -> Path:
+    hook = home_repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    _repo_git(home_repo, "config", "core.hooksPath", ".git/hooks")
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    return hook
+
+
+def _clone_home_upstream(home: Path, tmp_path: Path, *, branch: str) -> Path:
+    upstream = tmp_path / "upstream.git"
+    clone = tmp_path / "remote-work"
+    _repo_git(tmp_path, "init", "--bare", "-q", "-b", "main", str(upstream))
+    _repo_git(home, "remote", "add", "origin", str(upstream))
+    _repo_git(home, "push", "-q", "origin", f"{branch}:main")
+    _repo_git(tmp_path, "clone", "-q", str(upstream), str(clone))
+    _repo_git(clone, "config", "user.name", "remote")
+    _repo_git(clone, "config", "user.email", "remote@example.com")
+    _repo_git(clone, "config", "commit.gpgsign", "false")
+    return clone
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other_change", [False, True], ids=["controller-only", "with-other-change"])
 async def test_reconcile_preserves_locally_committed_controller_file(
@@ -2882,38 +2915,39 @@ async def test_reconcile_preserves_locally_committed_controller_file(
     committed_paths = _repo_git(home_repo, "diff", "--name-only", "HEAD^", "HEAD").splitlines()
     assert set(committed_paths) == expected_paths
     assert _repo_git(home_repo, "status", "--porcelain") == ""
-    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
+    assert _recovery_refs(home_repo) == {}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_blocked", [False, True], ids=["clear-ref", "locked-ref"])
-async def test_noop_reconcile_succeeds_with_existing_ref(home_repo: Path, cleanup_blocked: bool) -> None:
+async def test_noop_reconcile_succeeds_with_existing_ref(
+    home_repo: Path, cleanup_blocked: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    prior_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    _repo_git(home_repo, "commit", "-qm", "advance main", "--allow-empty")
     head = _repo_git(home_repo, "rev-parse", "HEAD")
     _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", head)
-    _repo_git(home_repo, "update-ref", "refs/mimir/reconcile", head)
+    _repo_git(home_repo, "update-ref", f"refs/mimir/reconcile/{head}", head)
+    stale_ref = f"refs/mimir/reconcile/{prior_head}"
+    _repo_git(home_repo, "update-ref", stale_ref, prior_head)
     if cleanup_blocked:
-        (home_repo / ".git" / "refs" / "mimir" / "reconcile.lock").touch()
+        (home_repo / ".git" / f"{stale_ref}.lock").touch()
 
     assert await git_tracking._reconcile_redundant_remote_changes(
         home=home_repo, remote_ref="origin/main", turn_id="reconcile-noop", branch="main",
     )
 
     assert _repo_git(home_repo, "rev-parse", "HEAD") == head
-    remaining_ref = _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile")
-    assert remaining_ref == ("refs/mimir/reconcile" if cleanup_blocked else "")
+    assert _recovery_refs(home_repo) == ({stale_ref: prior_head} if cleanup_blocked else {})
+    assert (f"Could not clear {stale_ref}" in caplog.text) == cleanup_blocked
 
 
 @pytest.mark.asyncio
 async def test_turn_recovers_controller_file_after_reconcile_hook_failure(
-    home_repo: Path, locally_committed_controller_path: str,
+    home_repo: Path, locally_committed_controller_path: str, refusing_reconcile_hook: Path,
 ) -> None:
     local_head = _repo_git(home_repo, "rev-parse", "HEAD")
     remote_head = _repo_git(home_repo, "rev-parse", "origin/main")
-    hook = home_repo / ".git" / "hooks" / "pre-commit"
-    hook.parent.mkdir(exist_ok=True)
-    _repo_git(home_repo, "config", "core.hooksPath", ".git/hooks")
-    hook.write_text("#!/bin/sh\nexit 1\n")
-    hook.chmod(0o755)
 
     # A failed retry must keep the original baseline even though HEAD is already remote.
     for turn_id in ("reconcile-refused", "reconcile-retry-refused"):
@@ -2921,9 +2955,9 @@ async def test_turn_recovers_controller_file_after_reconcile_hook_failure(
             home=home_repo, remote_ref="origin/main", turn_id=turn_id, branch="main",
         )
         assert _repo_git(home_repo, "rev-parse", "HEAD") == remote_head
-        assert _repo_git(home_repo, "rev-parse", "refs/mimir/reconcile") == local_head
+        assert _recovery_refs(home_repo) == {f"refs/mimir/reconcile/{remote_head}": local_head}
 
-    hook.unlink()
+    refusing_reconcile_hook.unlink()
     (home_repo / "README.md").write_text("ordinary turn change\n")
     try:
         await git_tracking.commit_turn_changes(turn_id="after-refusal", trigger="test", home=home_repo)
@@ -2932,7 +2966,7 @@ async def test_turn_recovers_controller_file_after_reconcile_hook_failure(
 
     assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
     assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
-    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
+    assert _recovery_refs(home_repo) == {}
 
 
 @pytest.mark.asyncio
@@ -2961,7 +2995,7 @@ async def test_turn_recovers_controller_file_after_reconcile_cancellation(
             await task
 
     assert _repo_git(home_repo, "rev-parse", "HEAD") == remote_head
-    assert _repo_git(home_repo, "rev-parse", "refs/mimir/reconcile") == local_head
+    assert _recovery_refs(home_repo) == {f"refs/mimir/reconcile/{remote_head}": local_head}
     git_tracking.reset_module_state()
     (home_repo / "README.md").write_text("ordinary turn change\n")
     try:
@@ -2971,7 +3005,235 @@ async def test_turn_recovers_controller_file_after_reconcile_cancellation(
 
     assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
     assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
-    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
+    assert _recovery_refs(home_repo) == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_keeps_pulled_controller_file_after_reconcile_result_is_lost(
+    home_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_path = ".mimir/deleted.txt"
+    (home_repo / ".mimir").mkdir()
+    (home_repo / deleted_path).write_text("shared controller file\n")
+    _repo_git(home_repo, "add", deleted_path)
+    _repo_git(home_repo, "commit", "-qm", "track shared controller file")
+    remote = _clone_home_upstream(home_repo, tmp_path, branch="main")
+    _repo_git(remote, "rm", deleted_path)
+    _repo_git(remote, "commit", "-qm", "delete on remote")
+    _repo_git(remote, "push", "-q")
+    target = _repo_git(remote, "rev-parse", "HEAD")
+
+    _repo_git(home_repo, "rm", deleted_path)
+    (home_repo / "README.md").write_text("local change to reconcile\n")
+    _repo_git(home_repo, "commit", "-qam", "delete locally and edit README")
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    _repo_git(home_repo, "fetch", "-q", "origin")
+
+    real_git = git_tracking._git
+
+    async def lose_commit_result(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        result = await real_git(*args, **kwargs)
+        if args[0] == "commit":
+            raise asyncio.TimeoutError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git_tracking, "_git", lose_commit_result)
+        assert not await git_tracking._reconcile_redundant_remote_changes(
+            home=home_repo, remote_ref="origin/main", turn_id="lost-result", branch="main",
+        )
+
+    assert _repo_git(home_repo, "rev-parse", "HEAD^") == target
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "local change to reconcile"
+    assert _recovery_refs(home_repo) == {f"refs/mimir/reconcile/{target}": local_head}
+    _repo_git(home_repo, "push", "-qu", "origin", "main")
+    _repo_git(remote, "pull", "-q", "--ff-only")
+    new_path = ".mimir/new.txt"
+    (remote / ".mimir").mkdir()
+    (remote / new_path).write_text("new remote controller file\n")
+    _repo_git(remote, "add", new_path)
+    _repo_git(remote, "commit", "-qm", "track a new controller file")
+    _repo_git(remote, "push", "-q")
+    _repo_git(home_repo, "pull", "-q", "--ff-only")
+
+    (home_repo / "README.md").write_text("next turn change\n")
+    try:
+        await git_tracking.commit_turn_changes(turn_id="after-lost-result", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "next turn change"
+    assert _repo_git(home_repo, "show", f"HEAD:{new_path}") == "new remote controller file"
+    assert _repo_git(home_repo, "ls-tree", "HEAD", "--", deleted_path) == ""
+    assert _recovery_refs(home_repo) == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_respects_manual_controller_untracking_after_refused_reconcile(
+    home_repo: Path, locally_committed_controller_path: str, refusing_reconcile_hook: Path,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    target = _repo_git(home_repo, "rev-parse", "origin/main")
+    assert not await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="refused", branch="main",
+    )
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == target
+    recovery = {f"refs/mimir/reconcile/{target}": local_head}
+    assert _recovery_refs(home_repo) == recovery
+
+    refusing_reconcile_hook.unlink()
+    _repo_git(home_repo, "rm", "--cached", locally_committed_controller_path)
+    (home_repo / ".gitignore").write_text(".mimir/\n")
+    _repo_git(home_repo, "add", ".gitignore")
+    _repo_git(home_repo, "commit", "-qm", "stop tracking controller files")
+    assert _recovery_refs(home_repo) == recovery
+
+    (home_repo / "README.md").write_text("next turn change\n")
+    try:
+        await git_tracking.commit_turn_changes(turn_id="after-untracking", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "next turn change"
+    assert _repo_git(home_repo, "ls-files", "--", ".mimir") == ""
+    assert _repo_git(home_repo, "ls-tree", "HEAD", "--", ".mimir") == ""
+    assert (home_repo / locally_committed_controller_path).read_text() == "local controller value\n"
+    assert _recovery_refs(home_repo) == {}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retry_carries_controller_baseline_to_advanced_target(
+    home_repo: Path, tmp_path: Path, locally_committed_controller_path: str, refusing_reconcile_hook: Path,
+) -> None:
+    remote = _clone_home_upstream(home_repo, tmp_path, branch="upstream-squash")
+    old_target = _repo_git(home_repo, "rev-parse", "origin/main")
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    assert not await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="refused", branch="main",
+    )
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == old_target
+    assert _recovery_refs(home_repo) == {f"refs/mimir/reconcile/{old_target}": local_head}
+
+    # Advance the target while keeping the remote changes eligible for reconcile.
+    _repo_git(remote, "commit", "-qm", "advance remote", "--allow-empty")
+    _repo_git(remote, "push", "-q")
+    _repo_git(home_repo, "fetch", "-q", "origin")
+    target = _repo_git(remote, "rev-parse", "HEAD")
+    assert target != old_target
+    refusing_reconcile_hook.unlink()
+
+    assert await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="retry-advanced-target", branch="main",
+    )
+    assert _repo_git(home_repo, "rev-parse", "HEAD^") == target
+    assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
+    assert _recovery_refs(home_repo) == {}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retry_replaces_baseline_after_failed_soft_reset(
+    home_repo: Path, locally_committed_controller_path: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    target = _repo_git(home_repo, "rev-parse", "origin/main")
+    recovery_ref = f"refs/mimir/reconcile/{target}"
+    branch_lock = home_repo / ".git/refs/heads/main.lock"
+    branch_lock.touch()
+    try:
+        assert not await git_tracking._reconcile_redundant_remote_changes(
+            home=home_repo, remote_ref="origin/main", turn_id="failed-reset", branch="main",
+        )
+    finally:
+        branch_lock.unlink()
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == local_head
+    recovery = {recovery_ref: local_head}
+    assert _recovery_refs(home_repo) == recovery
+
+    # The operator starts tracking the file; the next turn commits an update to it.
+    new_path = ".mimir/new.txt"
+    new_file = home_repo / new_path
+    new_file.write_text("operator controller file\n")
+    _repo_git(home_repo, "add", new_path)
+    _repo_git(home_repo, "commit", "-qm", "track new controller file")
+    new_file.write_text("controller update from turn\n")
+    (home_repo / "turn.txt").write_text("ordinary turn change\n")
+
+    # Keep the stale record through the successful turn to exercise overwrite.
+    cleanup_lock = home_repo / ".git" / f"{recovery_ref}.lock"
+    cleanup_lock.touch()
+    try:
+        await git_tracking.commit_turn_changes(turn_id="after-failed-reset", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+        cleanup_lock.unlink()
+    assert f"Could not clear {recovery_ref}" in caplog.text
+    assert _repo_git(home_repo, "show", "HEAD:turn.txt") == "ordinary turn change"
+    assert _repo_git(home_repo, "show", f"HEAD:{new_path}") == "controller update from turn"
+    assert _recovery_refs(home_repo) == recovery
+
+    assert await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="retry-same-target", branch="main",
+    )
+    assert _repo_git(home_repo, "rev-parse", "HEAD^") == target
+    assert _repo_git(home_repo, "show", f"HEAD:{new_path}") == "controller update from turn"
+    assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
+    assert _recovery_refs(home_repo) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["git-error", "timeout"])
+async def test_turn_aborts_and_keeps_reconcile_ref_on_lookup_failure(
+    home_repo: Path, locally_committed_controller_path: str, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, failure: str,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    target = _repo_git(home_repo, "rev-parse", "origin/main")
+    recovery_ref = f"refs/mimir/reconcile/{target}"
+    _repo_git(home_repo, "update-ref", recovery_ref, local_head)
+    _repo_git(home_repo, "reset", "--soft", target)
+    (home_repo / "README.md").write_text("uncommitted turn change\n")
+    real_git = git_tracking._git
+
+    async def fail_ref_lookup(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        if args[0] == "rev-parse" and args[-1] == recovery_ref:
+            if failure == "timeout":
+                raise asyncio.TimeoutError
+            raise git_tracking.GitError(128, "ref lookup failed", args)
+        return await real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_tracking, "_git", fail_ref_lookup)
+    try:
+        await git_tracking.commit_turn_changes(turn_id="failed-lookup", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == target
+    assert _repo_git(home_repo, "show", f":{locally_committed_controller_path}") == "local controller value"
+    assert _recovery_refs(home_repo) == {recovery_ref: local_head}
+    events = _read_events(tmp_path)
+    assert [(event["type"], event.get("stage")) for event in events] == [("git_commit_failed", "add")]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_aborts_and_keeps_ref_on_unexpected_diff_failure(
+    home_repo: Path, locally_committed_controller_path: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    target = _repo_git(home_repo, "rev-parse", "origin/main")
+    real_git = git_tracking._git
+
+    async def fail_diff(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        if args == ("diff", "--quiet", "--cached"):
+            raise git_tracking.GitError(128, "could not read index", args)
+        return await real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_tracking, "_git", fail_diff)
+    assert not await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="failed-diff", branch="main",
+    )
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == target
+    assert _repo_git(home_repo, "show", f":{locally_committed_controller_path}") == "local controller value"
+    assert _recovery_refs(home_repo) == {f"refs/mimir/reconcile/{target}": local_head}
 
 
 @pytest.mark.asyncio

@@ -240,6 +240,14 @@ Unignored, untracked embedded repositories elsewhere are skipped; when the set
 of skipped repositories changes, `git_embedded_repo_skipped` reports the total
 and up to 10 paths if any remain.
 
+Before a reconcile soft reset, Mimir saves the `.mimir/` staging baseline in
+`refs/mimir/reconcile/<target-commit-sha>` so an interrupted reconcile can
+preserve locally tracked controller files. Turns and retries use the ref keyed
+by current `HEAD` if it exists, or `HEAD` itself, and a retry records that
+baseline under its own reset target. Mimir clears the recovery namespace
+after a successful turn commit or reconcile; failed, cancelled, and no-op
+turns leave the refs in place.
+
 ```python
 # mimir/git_tracking.py (new module)
 
