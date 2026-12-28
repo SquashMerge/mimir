@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
-from io import BytesIO
+import fcntl
 import inspect
 import json
 import os
@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+from threading import Event
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -33,7 +34,7 @@ from mimir_cultivate.worklink.daemon_processes import _alive, _process, _signal
 from mimir_cultivate.worklink.daemon_service import read_json
 from mimir_cultivate.worklink.daemon_sessions import SessionController, session_environment, session_permissions
 from mimir_cultivate.worklink.lease_wait import BuilderLeaseCompute, LeaseRelay
-from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
+from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Worklink executor jobs")
@@ -127,6 +128,13 @@ def test_local_job_slot_reinitialization_mutation_killed(monkeypatch):
         test_local_job_slot_recovers_when_scheduler_dies_before_ready(monkeypatch)
 
 
+def startup_pipe(data=b""):
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "wb") as stream:
+        stream.write(data)
+    return os.fdopen(reader, "rb")
+
+
 def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypatch):
     transports = []
     def connection(*args):
@@ -138,7 +146,7 @@ def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypa
     errors = []
     def spawn(*args, **kwargs):
         assert kwargs["stderr"] == subprocess.PIPE
-        error = BytesIO(b"OSError: [Errno 24] Too many open files")
+        error = startup_pipe(b"OSError: [Errno 24] Too many open files")
         errors.append(error)
         return SimpleNamespace(pid=123, poll=lambda: 1, stderr=error)
 
@@ -151,6 +159,59 @@ def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypa
     assert len(transports) == len(errors) == 1
     assert errors[0].closed
     transports[0].close.assert_called_once()
+
+
+@pytest.mark.parametrize("first_status,ready_at,starts", [
+    (None, 7.0, [0.0]),  # Still starting well past the lost-bind grace period.
+    (0, 0.5, [0.0]),     # The winner becomes reachable.
+    (0, 1.25, [0.0, 1.0]),  # The winner is gone; the replacement serves.
+    (0, None, [0.0, 1.0]),  # The replacement stalls; the original deadline applies.
+])
+def test_local_job_slot_restarts_only_after_clean_exit_and_refused_connections(
+    monkeypatch, first_status, ready_at, starts,
+):
+    clock = 0.0
+    spawn_times = []
+    brokers = []
+
+    def wait(_seconds):
+        nonlocal clock
+        clock += 0.25
+        assert clock <= 8.0, "startup exceeded the original readiness deadline"
+
+    def spawn(key):
+        assert key == "same-cap"
+        status = first_status if not brokers else None
+        if brokers:
+            assert brokers[-1].stderr.closed
+        broker = SimpleNamespace(poll=lambda: status, stderr=startup_pipe())
+        brokers.append(broker)
+        spawn_times.append(clock)
+        return broker
+
+    def connect(endpoint):
+        assert endpoint == "\0wl-local-jobs-same-cap"
+        if ready_at is None or clock < ready_at:
+            raise ConnectionRefusedError
+
+    transport = Mock()
+    transport.connect.side_effect = connect
+    transport.makefile.return_value.readline.return_value = b"ready\n"
+    monkeypatch.setattr(jobs, "Event", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(jobs, "JOB_SERVICE_READY_HANG_GUARD_S", 8.0)
+    monkeypatch.setattr(jobs, "_start_local_scheduler", spawn)
+    monkeypatch.setattr(jobs.socket, "socket", lambda *_: transport)
+
+    if ready_at is None:
+        with pytest.raises(jobs._LocalSchedulerStartupError, match="socket not ready"):
+            jobs.LocalJobSlot("same-cap")
+        assert clock == 8.0
+    else:
+        with closing(jobs.LocalJobSlot("same-cap")):
+            assert clock == ready_at
+    assert spawn_times == starts
+    assert all(broker.stderr.closed for broker in brokers)
 
 
 @pytest.mark.parametrize("reply", [TimeoutError("scheduler admission timed out"), b"refused\n"],
@@ -178,6 +239,175 @@ def test_local_job_slot_unresponsive_owner_retries_without_bypassing_cap(monkeyp
         transport.connect.assert_called_once_with("\0wl-local-jobs-same-cap")
         transport.close.assert_called_once()
         stream.close.assert_called_once()
+
+
+def test_local_job_slot_cancellation_prevents_second_handshake(monkeypatch):
+    cancelled = Event()
+    transport = Mock()
+    stream = transport.makefile.return_value
+
+    def refuse(_limit):
+        cancelled.set()
+        return b""
+
+    stream.readline.side_effect = refuse
+    connect = Mock(return_value=transport)
+    monkeypatch.setattr(jobs.socket, "socket", connect)
+    token = jobs._LOCAL_SLOT_CANCEL.set(cancelled)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            jobs.LocalJobSlot("same-cap")
+    finally:
+        jobs._LOCAL_SLOT_CANCEL.reset(token)
+    connect.assert_called_once_with(socket.AF_UNIX)
+    stream.close.assert_called_once()
+    transport.close.assert_called_once()
+
+
+@pytest.mark.parametrize("cancel_again", [False, True])
+async def test_connect_job_slot_joins_cancelled_thread_and_closes_late_slot(monkeypatch, cancel_again):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    late_slot = Mock()
+
+    def connect(_key, _tier):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(HANG_GUARD_SECONDS)
+        return late_slot
+
+    monkeypatch.setattr(jobs, "LocalJobSlot", connect)
+    task = asyncio.create_task(jobs._connect_job_slot("late", "medium"))
+    try:
+        await asyncio.wait_for(started.wait(), HANG_GUARD_SECONDS)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "cancellation returned before the connector finished"
+        if cancel_again:
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "repeated cancellation abandoned the connector"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+        late_slot.close.assert_called_once_with()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_local_job_slot_close_wakes_a_pending_poll(monkeypatch):
+    connection, peer = socket.socketpair()
+    loop = asyncio.get_running_loop()
+    reading = asyncio.Event()
+
+    with connection, peer, connection.makefile("rwb", buffering=0) as stream:
+        def read_response(limit):
+            # Model the kernel's reference to the socket during a blocked read:
+            # closing the client fd does not release the in-flight reference.
+            with connection.dup() as inflight, inflight.makefile("rb", buffering=0) as reader:
+                loop.call_soon_threadsafe(reading.set)
+                return reader.readline(limit)
+
+        def connect(slot, _key):
+            slot.connection = connection
+            slot.stream = Mock(wraps=stream)
+            slot.stream.readline.side_effect = read_response
+
+        monkeypatch.setattr(jobs.LocalJobSlot, "_connect", connect)
+        with closing(jobs.LocalJobSlot("pending-poll")) as slot:
+            poll = asyncio.create_task(asyncio.to_thread(slot.poll))
+            try:
+                await asyncio.wait_for(reading.wait(), HANG_GUARD_SECONDS)
+                slot.close()
+                with pytest.raises(json.JSONDecodeError):  # The shutdown delivers EOF.
+                    await asyncio.wait_for(asyncio.shield(poll), HANG_GUARD_SECONDS)
+            finally:
+                peer.shutdown(socket.SHUT_RDWR)
+                await asyncio.gather(poll, return_exceptions=True)
+
+
+@pytest.fixture
+def scheduler_child(monkeypatch):
+    """Run the real launcher, optionally instrumenting the child interpreter."""
+    processes = []
+    popen = subprocess.Popen
+    monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [])
+
+    def instrument(prelude, *, pipe_size=None):
+        def launch(argv, **kwargs):
+            child = popen([*argv[:3], textwrap.dedent(prelude) + "\n" + argv[3], *argv[4:]], **kwargs)
+            processes.append(child)
+            if pipe_size is not None:
+                fcntl.fcntl(child.stderr, fcntl.F_SETPIPE_SZ, pipe_size)
+            return child
+
+        monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": launch}))
+
+    yield instrument
+    for child in processes:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+        child.stderr.close()
+
+
+def test_local_scheduler_startup_alarm_ends_child_stuck_importing_jobs(monkeypatch, scheduler_child):
+    monkeypatch.setattr(jobs, "JOB_SERVICE_READY_HANG_GUARD_S", 1.0)
+    scheduler_child("""
+        import builtins, signal
+        original_import = builtins.__import__
+        original_alarm = signal.alarm
+        alarms = []
+        def arm(seconds):
+            alarms.append(seconds)
+            return original_alarm(seconds)
+        def stall(name, *args, **kwargs):
+            if name == "mimir_cultivate.worklink.jobs":
+                assert alarms == [2], alarms
+                while True:
+                    signal.pause()
+            return original_import(name, *args, **kwargs)
+        signal.alarm = arm
+        builtins.__import__ = stall
+    """)
+    child = jobs._start_local_scheduler(os.urandom(16).hex())
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == -signal.SIGALRM, child.stderr.read()
+
+
+def test_local_scheduler_clears_startup_alarm_before_listening(scheduler_child):
+    scheduler_child("""
+        import asyncio, signal
+        original_start = asyncio.start_unix_server
+        async def start(*args, **kwargs):
+            assert signal.getitimer(signal.ITIMER_REAL) == (0, 0), "serving child still has an alarm"
+            return await original_start(*args, **kwargs)
+        asyncio.start_unix_server = start
+    """)
+    with closing(jobs.LocalJobSlot(os.urandom(16).hex())) as slot:
+        assert slot.poll()
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_local_job_slot_drains_startup_pipe_and_keeps_redacted_tail(scheduler_child, overflow):
+    # Even the in-limit case exceeds the real pipe's capacity. Its secret
+    # crosses the truncation boundary, so cropping before redaction leaks it.
+    padding = jobs._JOB_SERVICE_STARTUP_STDERR_BYTES if overflow else 8192
+    stderr = b"x" * padding + b"\ntoken=" + b"private-secret-" * 70 + b"\nImportError: final cause\n"
+    scheduler_child(f"""
+        import os
+        os.write(2, {stderr!r})
+        raise SystemExit(1)
+    """, pipe_size=4096)
+    with pytest.raises(jobs._LocalSchedulerStartupError, match="startup exited 1: ") as error:
+        jobs.LocalJobSlot(os.urandom(16).hex())
+    diagnostic = str(error.value).partition("startup exited 1: ")[2]
+    if overflow:
+        assert diagnostic == "<startup stderr exceeded capture limit>"
+    else:
+        assert len(diagnostic) == 768
+        assert diagnostic.endswith("ImportError: final cause")
+        assert "private-secret" not in diagnostic
 
 
 async def test_local_scheduler_bind_failure_is_not_silently_discarded(monkeypatch):
@@ -982,7 +1212,7 @@ async def scheduler_startup(tmp_path, monkeypatch):
 
     def spawn(endpoint_key):
         assert endpoint_key == key
-        broker = SimpleNamespace(status=None, stderr=BytesIO(b"OSError: bind failed token=private-token"))
+        broker = SimpleNamespace(status=None, stderr=startup_pipe(b"OSError: bind failed token=private-token"))
 
         def poll():
             if not broker.polled:
@@ -1023,7 +1253,7 @@ async def test_worklink_job_waits_past_old_scheduler_limit(scheduler_startup, tm
 
         scheduler = jobs.LocalScheduler()
         async with await asyncio.start_unix_server(scheduler.accept, jobs.address("wl-local-jobs-" + startup.key)):
-            result = await done(reference, job["id"])
+            result = await done(reference, job["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
     assert result["exit_code"] == 0 and result["log"] == "complete", result
     assert startup.attempts == [broker] and broker.stderr.closed
 
@@ -1042,7 +1272,9 @@ async def test_worklink_job_cancels_while_scheduler_is_starting(scheduler_startu
 async def test_worklink_job_scheduler_launch_error_keeps_os_message_private(scheduler_startup, tmp_path, monkeypatch):
     reference = scheduler_startup.reference
     monkeypatch.setattr(jobs, "_start_local_scheduler", Mock(side_effect=PermissionError("private-path")))
-    result = await done(reference, (await start_job(reference, tmp_path))["id"])
+    result = await done(
+        reference, (await start_job(reference, tmp_path))["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
     assert result["exit_code"] == 1 and "PermissionError" in result["log"]
     assert "private-path" not in result["log"]
     assert "private-path" not in (await jobs.rpc(reference, "active"))["service_error"]
@@ -1061,7 +1293,7 @@ async def test_worklink_job_next_admission_recovers_scheduler(scheduler_startup,
         else:
             broker.status = 1  # Keep the clock frozen: a real exit must report immediately.
             diagnostic = "local scheduler startup exited 1: OSError: bind failed"
-        failed = await done(reference, first["id"])
+        failed = await done(reference, first["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
         assert failed["exit_code"] == 1 and diagnostic in failed["log"]
         assert "this job can be started again" in failed["log"]
         assert "private-token" not in failed["log"]
@@ -1078,7 +1310,7 @@ async def test_worklink_job_next_admission_recovers_scheduler(scheduler_startup,
         second_broker = await startup.waiting.get()
         scheduler = jobs.LocalScheduler()
         async with await asyncio.start_unix_server(scheduler.accept, jobs.address("wl-local-jobs-" + startup.key)):
-            result = await done(reference, second["id"])
+            result = await done(reference, second["id"], timeout=SUBPROCESS_HANG_GUARD_SECONDS)
     assert result["exit_code"] == 0 and result["log"] == "complete", result
     assert startup.attempts == [broker, second_broker] and second_broker.stderr.closed
     assert await jobs.rpc(reference, "active") == {"active": False, "jobs": 2}

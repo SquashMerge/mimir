@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import ExitStack, asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import errno
@@ -96,6 +96,7 @@ def _start_local_scheduler(key: str) -> subprocess.Popen:
     # authority-bearing environment reach the admission broker.
     broker = subprocess.Popen(
         [sys.executable, "-I", "-c",
+         f"import signal; signal.alarm({int(2 * JOB_SERVICE_READY_HANG_GUARD_S)}); "
          "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
          "local_scheduler_main()", key],
         env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
@@ -107,6 +108,60 @@ def _start_local_scheduler(key: str) -> subprocess.Popen:
     if identity is not None:
         _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
     return broker
+
+
+class _LocalSchedulerStartup:
+    """Track one client's starter and readiness deadline across handshakes."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.deadline = time.monotonic() + JOB_SERVICE_READY_HANG_GUARD_S
+        self.broker: subprocess.Popen | None = None
+        self.captured = bytearray()
+
+    def close(self) -> None:
+        if self.broker is not None:
+            self.broker.stderr.close()
+            self.broker = None
+
+    def wait_for_socket(self, connection: socket.socket, endpoint: str, cancelled: Event) -> None:
+        retry_at = None
+        while not cancelled.is_set() and (now := time.monotonic()) < self.deadline:
+            if self.broker is None:
+                self.broker = _start_local_scheduler(self.key)
+                os.set_blocking(self.broker.stderr.fileno(), False)
+            status = self.broker.poll()
+            # Drain even after filling the capture buffer. A blocking pipe
+            # could otherwise keep the starter from listening or exiting.
+            chunk = self.broker.stderr.read(_JOB_SERVICE_STARTUP_STDERR_BYTES + 1)
+            if chunk:
+                remaining = _JOB_SERVICE_STARTUP_STDERR_BYTES + 1 - len(self.captured)
+                self.captured.extend(chunk[:remaining])
+            if status not in {None, 0}:
+                diagnostic = _startup_stderr(self.captured, [])
+                raise _LocalSchedulerStartupError(f"local scheduler startup exited {status}: {diagnostic}")
+            try:
+                connection.connect(endpoint)
+            except ConnectionRefusedError:
+                # A clean exit means another starter may have won the bind.
+                # Give that owner a chance to listen; it may have retired too.
+                if status == 0:
+                    if retry_at is None:
+                        retry_at = now + 1.0
+                    elif now >= retry_at:
+                        self.close()
+                        self.captured.clear()
+                        retry_at = None
+                        continue
+                if not chunk:
+                    cancelled.wait(0.01)
+            else:
+                return
+        if cancelled.is_set():
+            raise asyncio.CancelledError
+        raise _LocalSchedulerStartupError(
+            f"local scheduler socket not ready after {JOB_SERVICE_READY_HANG_GUARD_S:g}s"
+        )
 
 
 class LocalJobSlot:
@@ -133,8 +188,8 @@ class LocalJobSlot:
         # handshake with a NEW socket, not just connect on the failed transport.
         # Never change namespaces or kill an unresponsive owner: either could
         # admit extra work while that owner's existing slots are still in use.
-        broker = None
-        with ExitStack() as startup:
+        startup = None
+        with ExitStack() as cleanup:
             for attempt in range(2):
                 if cancelled.is_set():
                     raise asyncio.CancelledError
@@ -145,11 +200,9 @@ class LocalJobSlot:
                     try:
                         connection.connect(endpoint)
                     except ConnectionRefusedError:
-                        if broker is None:
-                            broker = _start_local_scheduler(key)
-                            startup.callback(broker.stderr.close)
-                            deadline = time.monotonic() + JOB_SERVICE_READY_HANG_GUARD_S
-                        self._wait_for_socket(connection, endpoint, broker, deadline, cancelled)
+                        if startup is None:
+                            startup = cleanup.enter_context(closing(_LocalSchedulerStartup(key)))
+                        startup.wait_for_socket(connection, endpoint, cancelled)
                     if cancelled.is_set():
                         raise asyncio.CancelledError
                     try:
@@ -165,29 +218,6 @@ class LocalJobSlot:
                         self.connection, self.stream = connection, stream
                         transport.pop_all()
                         return
-
-    @staticmethod
-    def _wait_for_socket(connection: socket.socket, endpoint: str, broker: subprocess.Popen,
-                         deadline: float, cancelled: Event) -> None:
-        while not cancelled.is_set():
-            status = broker.poll()
-            if status not in {None, 0}:
-                captured = bytearray(broker.stderr.read(_JOB_SERVICE_STARTUP_STDERR_BYTES + 1))
-                diagnostic = _startup_stderr(captured, [])
-                raise _LocalSchedulerStartupError(f"local scheduler startup exited {status}: {diagnostic}")
-            if time.monotonic() >= deadline:
-                raise _LocalSchedulerStartupError(
-                    f"local scheduler socket not ready after {JOB_SERVICE_READY_HANG_GUARD_S:g}s"
-                )
-            try:
-                connection.connect(endpoint)
-            except ConnectionRefusedError:
-                # Exit 0 may mean a concurrent starter won the bind. Wait for
-                # that same socket, without spawning a second contender.
-                cancelled.wait(0.01)
-            else:
-                return
-        raise asyncio.CancelledError
 
     def poll(self) -> bool:
         if self.closed:
@@ -232,12 +262,16 @@ async def _connect_job_slot(key: str, tier: str) -> LocalJobSlot:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
         cancelled.set()
-        try:
-            slot = await pending
-        except (asyncio.CancelledError, OSError, ValueError):
-            pass
-        else:
-            slot.close()
+        while not pending.cancelled():
+            try:
+                slot = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except (OSError, ValueError):
+                break
+            else:
+                slot.close()
+                break
         raise
 
 
@@ -279,7 +313,7 @@ async def repository_job_admission(environment: dict[str, str]) -> AsyncIterator
                 for expected in (b"queued\n", b"acquired\n"):
                     if await holder.stdout.readline() != expected:
                         raise RuntimeError("repository job heavy lease unavailable")
-        slot = LocalJobSlot(local_job_key(environment), tier)
+        slot = await _connect_job_slot(local_job_key(environment), tier)
         async with asyncio.timeout(float(lease_env.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
             await slot.acquire()
         environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
@@ -346,9 +380,11 @@ class LocalScheduler:
                 await writer.wait_closed()
 
 
-async def _serve_local_scheduler(key: str) -> None:
+async def _serve_local_scheduler(key: str, *, startup_alarm: bool = False) -> None:
     scheduler = LocalScheduler()
     try:
+        if startup_alarm:
+            signal.alarm(0)
         server = await asyncio.start_unix_server(scheduler.accept, "\0wl-local-jobs-" + key, limit=1024)
     except OSError as exc:
         # Concurrent first clients can both spawn; only the socket owner serves.
@@ -370,7 +406,7 @@ async def _serve_local_scheduler(key: str) -> None:
 
 def local_scheduler_main() -> None:
     try:
-        asyncio.run(_serve_local_scheduler(sys.argv[1]))
+        asyncio.run(_serve_local_scheduler(sys.argv[1], startup_alarm=True))
     except (OSError, ValueError) as exc:
         from mimir.redaction import redact_text
 
@@ -1017,7 +1053,7 @@ def _startup_stderr(captured: bytearray, sensitive: list[str]) -> str:
         text = text.replace(value, "<redacted>")
     text = redact_text(redact_url_userinfo(text))
     text = " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
-    return text[:768] or "<empty>"
+    return text[-768:] or "<empty>"
 
 
 async def start_service(controller: Path, session: str, *, policy: list[str], checkout: Path,

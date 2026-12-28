@@ -9374,11 +9374,14 @@ class RepoProjectTests:
 
         local_slot = None
         if _focused_rust(selected, legs):
-            from .worklink.jobs import LocalJobSlot, local_job_key
+            from .worklink.jobs import _connect_job_slot, local_job_key
 
             global _COMPILE_SCHEDULER_FAILURES
             try:
-                local_slot = LocalJobSlot(local_job_key(), legs[0].tier)
+                local_slot = await _connect_job_slot(local_job_key(), legs[0].tier)
+            except asyncio.CancelledError:
+                await _checkout_io(checkout.close)
+                raise
             except (OSError, ValueError) as exc:
                 scrubber.add_path(checkout.path)
                 try:
