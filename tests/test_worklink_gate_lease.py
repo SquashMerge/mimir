@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("mimir_cultivate")
 from mimir_cultivate.worklink import compute as cp, evidence as ev
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
-from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS, wait_until
 
 
 HANG_GUARD_SECONDS = 60
@@ -288,20 +288,22 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
             work_spec=spec(tmp_path, 0.1), compute=compute,
         ))
         try:
-            await queued(lease)
             if holder_tier == "medium":
-                # The waiter must release its second slot as well as its ticket.
+                # This reservation proves the waiter is queued and gives us
+                # a second slot to check for cleanup.
                 reserved_slot = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2")
-                async with asyncio.timeout(HANG_GUARD_SECONDS):
-                    while not reserved_slot.exists():
-                        await asyncio.sleep(0.01)
+                await wait_until(reserved_slot.exists)
+            else:
+                await queued(lease)
             if ending == "cancel":
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, HANG_GUARD_SECONDS)
             else:
                 waiter_observed.set()
-                result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+                # Verify the short lease deadline fires promptly; startup has
+                # already been observed and is outside this assertion.
+                result = await asyncio.wait_for(task, 5)
         finally:
             waiter_observed.set()
             if not task.done():
