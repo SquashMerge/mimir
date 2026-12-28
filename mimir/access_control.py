@@ -2716,6 +2716,8 @@ class _ShellReadOperandSlots:
     path_token_indexes: tuple[int, ...]
     explicit_paths: tuple[str, ...]
     effective_paths: tuple[str, ...]
+    recursive: bool
+    reads_content: bool
 
 
 def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
@@ -2738,6 +2740,7 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         arguments = arguments[1:]
 
     positional: list[tuple[int, str]] = []
+    flags: set[str] = set()
     options_ended = False
     index = 0
     while index < len(arguments):
@@ -2753,22 +2756,21 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
                 index += 2
                 continue
             if argument in spec.exact_options or argument.startswith(spec.option_prefixes):
+                flags.add(argument)
                 index += 1
                 continue
             return None
         positional.append((argument_offset + index, argument))
         index += 1
 
-    skipped = 0 if command == "rg" and "--files" in arguments else spec.positional_values_before_paths
+    lists_files = command == "rg" and "--files" in flags
+    skipped = 0 if lists_files else spec.positional_values_before_paths
     if len(positional) < skipped:
         return None
     paths = positional[skipped:]
     effective_paths = tuple(value for _index, value in paths)
-    if (
-        command == "grep"
-        and not effective_paths
-        and any(option in arguments for option in ("-r", "--recursive"))
-    ):
+    recursive_grep = command == "grep" and bool(flags & {"-r", "--recursive"})
+    if not effective_paths and recursive_grep:
         effective_paths = (".",)
     if not effective_paths and spec.default_path is not None:
         effective_paths = (spec.default_path,)
@@ -2778,6 +2780,8 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         tuple(index for index, _value in paths),
         tuple(value for _index, value in paths),
         effective_paths,
+        recursive=command == "rg" or recursive_grep,
+        reads_content=spec.reads_content and not lists_files,
     )
 
 
@@ -4336,10 +4340,8 @@ def _operator_read_execution_argv_with_diagnostics(
     except (OSError, RuntimeError, ValueError):
         return None, _OPERATOR_READ_REFUSAL, ServiceShellBindingRule.OPERATOR_READ_OPERAND_POLICY
 
-    recursive = command == "rg" or any(value in argv[1:] for value in ("-r", "--recursive"))
-    reads_content = command not in {"ls"} and not (
-        command == "rg" and "--files" in argv[1:]
-    )
+    recursive = slots.recursive
+    reads_content = slots.reads_content
     canonical: list[Path] = []
     for raw in slots.effective_paths:
         target = _operator_read_target(
@@ -4866,25 +4868,15 @@ def _service_shell_read_operand_refusal(
     """Apply the typed-read boundary, returning a bounded refusal reason."""
     from .read_policy import _memory_read_path_denied
 
-    operands = _shell_read_path_operands(argv)
-    if operands is None:
+    slots = _shell_read_operand_slots(argv)
+    if slots is None:
         return None
-    spec = _SHELL_READ_COMMAND_SPECS[argv[0]]
     base = Path(read_cwd) if read_cwd is not None else None
     if base is None and review_state is not None:
         review_root = getattr(review_state, "root", None)
         if isinstance(review_root, str) and review_root:
             base = Path(review_root)
-    if base is None:
-        home = os.environ.get("MIMIR_HOME", "").strip()
-        base = Path(home) if home else None
-
-    recursive = argv[0] == "rg" or (
-        argv[0] == "grep" and any(value in argv[1:] for value in ("-r", "--recursive"))
-    )
-    reads_content = spec.reads_content and not (
-        argv[0] == "rg" and "--files" in argv[1:]
-    )
+    reads_content = slots.reads_content
     include_hidden = argv[0] != "rg" or (
         "--hidden" in argv[1:]
         or argv[1:].count("-u") >= 2
@@ -4898,11 +4890,16 @@ def _service_shell_read_operand_refusal(
 
     entry_count = 0
     content_bytes = 0
-    for raw in operands:
+    # The effective paths are for preflight only; execution keeps the original argv.
+    for raw in slots.effective_paths:
         candidate = Path(raw)
         if not candidate.is_absolute():
             if base is None:
-                return "a relative filesystem operand has no authoritative execution cwd"
+                # Direct service execution inherits the process cwd when none is bound.
+                try:
+                    base = Path.cwd()
+                except OSError:
+                    return "a relative filesystem operand has no authoritative execution cwd"
             candidate = base / candidate
         try:
             resolved = candidate.resolve(strict=True)
@@ -4917,10 +4914,12 @@ def _service_shell_read_operand_refusal(
             service, tool_name, {"path": str(candidate)}, auth_context=auth_context,
             shell_roots=True,
         ):
+            if candidate == base:
+                return f"the filesystem operand {str(candidate)!r} is outside the read roots or withheld"
             return "a filesystem operand is outside the read roots or withheld"
         if not resolved.is_dir():
             continue
-        if not recursive:
+        if not slots.recursive:
             # Content readers do not accept directory operands unless their
             # admitted recursive mode can be checked entry by entry.
             if reads_content:
