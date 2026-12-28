@@ -1473,36 +1473,43 @@ async def test_transport_death_releases_prompt_blocked_on_update_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("mimir.acp.updates.UPDATE_CLOSE_TIMEOUT", 0.01)
+    # Only transport retirement should release the prompt in this test.
+    monkeypatch.setattr("mimir.acp.updates.UPDATE_DELIVERY_TIMEOUT", float("inf"))
     agent, client, _ = await _ready(tmp_path)
     session_id = (await agent.new_session("/one")).session_id
     generation = agent._generation
     original = client.session_update
     blocked = asyncio.Event()
+    release = asyncio.Event()
 
     async def stop_after_user_message(session: str, update: Any) -> None:
         if update.session_update != "user_message_chunk":
             blocked.set()
-            await asyncio.Event().wait()
+            await release.wait()
         await original(session, update)
 
     client.session_update = stop_after_user_message
     prompting = asyncio.create_task(
         agent.prompt(session_id, [sdk.TextContentBlock(type="text", text="hello")])
     )
-    await blocked.wait()
-    active = agent._active_prompts[session_id]
+    try:
+        await asyncio.wait_for(blocked.wait(), HANG_GUARD_SECONDS)
+        active = agent._active_prompts[session_id]
 
-    await asyncio.wait_for(
-        agent.on_transport_closed(generation),
-        1.0,  # short-timeout: The patched 0.01s close must beat the 2s default.
-    )
-    with pytest.raises(sdk.RequestError, match="Internal error"):
-        await asyncio.wait_for(prompting, HANG_GUARD_SECONDS)
+        await asyncio.wait_for(
+            agent.on_transport_closed(generation),
+            1.0,  # short-timeout: The patched 0.01s close must beat the 2s default.
+        )
+        with pytest.raises(sdk.RequestError, match="Internal error"):
+            await asyncio.wait_for(asyncio.shield(prompting), HANG_GUARD_SECONDS)
 
-    assert active.completed.is_set()
-    assert active.dispatcher._worker is None
-    assert session_id not in agent._active_prompts
-    assert agent._bundle.turn_event_bus._exact_turn_subscribers == {}
+        assert active.completed.is_set()
+        assert active.dispatcher._worker is None
+        assert session_id not in agent._active_prompts
+        assert agent._bundle.turn_event_bus._exact_turn_subscribers == {}
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(prompting, return_exceptions=True), HANG_GUARD_SECONDS)
 
 
 async def test_transport_death_terminalizes_provider_call_in_persisted_session(

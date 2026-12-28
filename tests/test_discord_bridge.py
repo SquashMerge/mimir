@@ -1321,10 +1321,12 @@ async def test_typing_hold_capped_at_timeout(bridge_with_fake_client):
 
     await bridge.send_typing_indicator("discord-1")
     task = bridge._typing_tasks["discord-1"]
-    # Task should exit on its own once the inner asyncio.sleep wakes.
-    assert await _wait_for(lambda: task.done(), timeout=1.0)
-    # And aexit has run.
-    assert getattr(channel, "typing_aexit_calls", 0) >= 1
+    try:
+        # The patched cap should end the task well before the default 600s cap.
+        assert await _wait_for(lambda: task.done())
+        assert getattr(channel, "typing_aexit_calls", 0) >= 1
+    finally:
+        await bridge.cancel_typing("discord-1")
 
 
 @pytest.mark.asyncio

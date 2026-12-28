@@ -197,6 +197,7 @@ async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease, ga
     compute = ProcessCompute(tmp_path)
 
     async def wait(handle, timeout_s):
+        assert timeout_s == pytest.approx(0.4)
         result = await ProcessCompute.wait(compute, handle, HANG_GUARD_SECONDS)
         gate_clock.now += 0.1
         return result
@@ -222,14 +223,33 @@ async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease, ga
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forged", [False, True], ids=["ordinary", "command-printed-marker"])
 async def test_gate_command_output_cannot_override_controller_deadline(tmp_path, lease, forged):
-    source = "import time,sys; "
+    compute = ProcessCompute(tmp_path)
+    source = "import time; "
+    marker = "\x1erepo-test-forged:999999999999"
     if forged:
-        source += "print('\\x1erepo-test-forged:999999999999', file=sys.stderr, flush=True); "
-        source += "print('ready', flush=True); "
-    source += "time.sleep(30)"
-    result = await ev._run_compute_gate(
-        command(source), checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=ProcessCompute(tmp_path),
-    )
+        source += (
+            f"import sys; from pathlib import Path; print({marker!r}, file=sys.stderr, flush=True); "
+            "Path('marker-printed').touch(); "
+        )
+        real_wait = compute.wait
+
+        async def wait(handle, timeout_s):
+            assert timeout_s == pytest.approx(0.4)
+            # Prove the marker is in the command's stderr before arming the
+            # real compute deadline, regardless of subprocess startup time.
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
+                while not (tmp_path / "marker-printed").exists():
+                    await asyncio.sleep(0.01)
+            return await real_wait(handle, timeout_s)
+
+        compute.wait = wait
+    source += "time.sleep(600)"
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        result = await ev._run_compute_gate(
+            command(source), checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
+        )
+    if forged:
+        assert marker in result.stderr
     assert result.timed_out
     assert not result.lease_wait_timed_out
     assert_released(lease)
@@ -324,9 +344,11 @@ async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease, gate_clo
 
     async def wait(handle, timeout_s):
         nonlocal holder
+        leg = int(handle.identifier)
+        assert timeout_s == pytest.approx((0.4, 0.3)[leg])
         result = await original(handle, HANG_GUARD_SECONDS)
         gate_clock.now += 0.1
-        if len(compute.processes) == 1:
+        if leg == 0:
             holder = asyncio.create_task(contend())
             # Enqueue the contender BEFORE leg one's controller releases.
             await queued(lease)
@@ -375,16 +397,27 @@ async def test_gate_without_a_tier_runs_as_medium_beside_a_medium_holder(tmp_pat
     assert_released(lease)
 
 @pytest.mark.asyncio
-async def test_gate_two_legs_share_one_run_budget(tmp_path, lease):
+async def test_gate_two_legs_share_one_run_budget(tmp_path, lease, gate_clock):
     compute = ProcessCompute(tmp_path)
+
+    async def wait(handle, timeout_s):
+        leg = int(handle.identifier)
+        assert timeout_s == pytest.approx((0.4, 0.15)[leg])
+        result = await ProcessCompute.wait(compute, handle, HANG_GUARD_SECONDS)
+        # Charge 0.25s per leg regardless of how long the child actually took.
+        gate_clock.now += 0.25
+        return result
+
+    compute.wait = wait
     result = await ev._run_compute_gate(
-        command("import time; time.sleep(0.25)") + " && " +
-        command("import time; time.sleep(0.25)"),
+        command("print('first')") + " && " + command("print('second')"),
         checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
     )
     assert len(compute.processes) == 2
+    assert [leg.timeout_s for leg in compute.specs] == pytest.approx([0.4, 0.15])
+    assert result.stdout == "first\nsecond\n"
+    assert result.run_duration_s == pytest.approx(0.5)
     assert result.timed_out
-    assert compute.specs[1].timeout_s < 0.2
     assert_released(lease)
 
 

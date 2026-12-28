@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -104,11 +105,11 @@ def lifecycle_backend(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
 
 
 async def hosted_router(
-    tmp_path: Path, *, approve_unconfined_for_lifecycle: bool = True,
+    tmp_path: Path, *, approve_unconfined_for_lifecycle: bool = True, timeout_seconds: int = 60,
 ) -> tuple[ProxyRouter, Writer, Writer, str, str]:
     client = Writer()
     daemon = Writer()
-    router = ProxyRouter(client, daemon, "secret")
+    router = ProxyRouter(client, daemon, "secret", timeout_seconds)
     if approve_unconfined_for_lifecycle:
         # Portable subprocess lifecycle tests explicitly model an operator who
         # accepts missing-backend risk. Available backends still must confine.
@@ -225,8 +226,8 @@ async def owned_process_reaped(pid: int) -> bool:
     async with asyncio.timeout(HANG_GUARD_SECONDS):
         while True:
             try:
-                (Path("/proc") / str(pid) / "stat").read_text()
-            except FileNotFoundError:
+                os.kill(pid, 0)
+            except ProcessLookupError:
                 return True
             await asyncio.sleep(0.01)
 
@@ -1349,11 +1350,12 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
     from mimir.acp.execution_scope import UNCONFINED_WARNING
 
     router, _, daemon, server_id, connection_id = await hosted_router(
-        tmp_path, approve_unconfined_for_lifecycle=False,
+        tmp_path, approve_unconfined_for_lifecycle=False, timeout_seconds=600,
     )
     acceptance = AsyncMock(return_value=True)
     router._provider._request_unconfined_permission = acceptance
     active_session_id = "session"
+    workers: set[asyncio.subprocess.Process] = set()
     try:
         async with asyncio.timeout(120):
             initial = await call_hosted_python(router, daemon, connection_id, 110, "value = 1")
@@ -1374,7 +1376,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     "params": {
                         "name": "python",
                         "arguments": {
-                            "code": "import pathlib,time\npathlib.Path('disconnect-entered').write_text('yes')\ntime.sleep(30)"
+                            "code": "import pathlib,time\npathlib.Path('disconnect-entered').write_text('yes')\ntime.sleep(600)"
                         },
                     },
                 },
@@ -1383,6 +1385,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                 while not (tmp_path / "disconnect-entered").exists():
                     await asyncio.sleep(0.01)
             worker = next(iter(router._provider._python_kernels._processes))
+            workers.add(worker)
             await router.route_daemon({
                 "jsonrpc": "2.0", "id": 119, "method": "mcp/message",
                 "params": {
@@ -1400,7 +1403,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
             await asyncio.wait_for(router.route_daemon({
                 "jsonrpc": "2.0", "id": 120, "method": "mcp/disconnect",
                 "params": {"connectionId": connection_id},
-            }), 2)  # short-timeout: Disconnect must interrupt the active call before its 30s sleep ends.
+            }), 2)  # short-timeout: Disconnect must promptly interrupt active execution.
             assert router._provider._python_kernels._processes == {}
             assert await owned_process_reaped(worker.pid)
             assert not any(
@@ -1445,6 +1448,8 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
             assert fresh_after_disconnect["kernel"] == "fresh"
             assert fresh_after_disconnect["value"] == "None"
 
+            cancel_worker = next(iter(router._provider._python_kernels._processes))
+            workers.add(cancel_worker)
             await router.route_daemon({
                 "jsonrpc": "2.0", "id": 115, "method": "mcp/message",
                 "params": {
@@ -1453,7 +1458,7 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     "params": {
                         "name": "python",
                         "arguments": {
-                            "code": "import pathlib,time\npathlib.Path('cancel-entered').write_text('yes')\ntime.sleep(30)"
+                            "code": "import pathlib,time\npathlib.Path('cancel-entered').write_text('yes')\ntime.sleep(600)"
                         },
                     },
                 },
@@ -1469,9 +1474,10 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                     "params": {"requestId": 115},
                 },
             })
-            async with asyncio.timeout(5):  # short-timeout: Cancellation must stop the call before its 30s sleep ends.
+            async with asyncio.timeout(5):  # short-timeout: Cancellation must promptly stop active execution.
                 while router._provider._python_kernels._processes:
                     await asyncio.sleep(0.01)
+            assert await owned_process_reaped(cancel_worker.pid)
             fresh = await call_hosted_python(router, daemon, second_connection, 116, "value = 8")
             assert fresh["kernel"] == "fresh"
             idle_worker = next(iter(router._provider._python_kernels._processes))
@@ -1484,7 +1490,20 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
             assert reused["kernel"] == "reused"
             assert reused["value"] == "8"
     finally:
-        await router.close()
+        # Keep handles even if the failed path already cleared the ownership map.
+        workers.update(router._provider._python_kernels._processes)
+        try:
+            for worker in workers:
+                if worker.returncode is None:
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        with suppress(ProcessLookupError):
+                            worker.kill()
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
+                await asyncio.gather(*(worker.wait() for worker in workers))
+        finally:
+            await router.close()
 
 
 @pytest.mark.asyncio
@@ -1494,30 +1513,58 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
     ids=["atexit", "sigterm", "sigint", "sighup"],
 )
 async def test_owned_child_cleans_on_atexit_and_each_supported_signal(
-    shutdown_signal: signal.Signals | None,
+    tmp_path: Path, shutdown_signal: signal.Signals | None,
 ) -> None:
-    source = """
+    journal = tmp_path / "child-groups"
+    source = r"""
 import asyncio, json, os, sys
+from pathlib import Path
 from mimir.acp.proxy import ProxyRouter, _ShutdownHooks
+
+cwd = Path(sys.argv[2])
+journal = cwd / 'child-groups'
+spawn = asyncio.create_subprocess_exec
+
+async def record_spawn(*args, **kwargs):
+ process = await spawn(*args, **kwargs)
+ with journal.open('a') as log:
+  print(process.pid, file=log)
+ return process
+
+asyncio.create_subprocess_exec = record_spawn
+
 class Writer:
  def write(self, data): pass
  async def drain(self): pass
+
 async def setup():
- router=ProxyRouter(Writer(),Writer(),'secret')
+ router=ProxyRouter(Writer(),Writer(),'secret',timeout_seconds=600)
  # Explicit operator consent for this portable process-lifecycle fixture.
  async def accept_unavailable_backend_risk(session_id): return True
  router._provider._request_unconfined_permission=accept_unavailable_backend_risk
- router._provider.bind_session('session',os.getcwd())
- await router._provider.execute_python(router._provider._sessions['session'],'value=1')
+ router._provider.bind_session('python',cwd)
+ router._provider.bind_session('shell',cwd)
+ python_session=router._provider._sessions['python']
+ worker_call=asyncio.create_task(router._provider.execute_python(
+  python_session,
+  "from pathlib import Path\nimport time\nPath('worker-entered').touch()\ntime.sleep(600)",
+ ))
+ while not (cwd / 'worker-entered').exists():
+  assert not worker_call.done(), worker_call.result()
+  await asyncio.sleep(0.01)
  worker=next(iter(router._provider._python_kernels._processes))
  hooks=_ShutdownHooks(router);hooks.install()
- session=router._provider._sessions['session']
- shell=asyncio.create_task(router._provider._shell(session,'sleep 30'))
- while not router._provider._processes: await asyncio.sleep(0)
+ session=router._provider._sessions['shell']
+ shell=asyncio.create_task(router._provider._shell(session,'exec sleep 600'))
+ while not router._provider._processes:
+  assert not shell.done(), shell.result()
+  await asyncio.sleep(0)
  shell_process=next(iter(router._provider._processes))
+ assert worker.returncode is None and shell_process.returncode is None
  pids=[worker.pid,shell_process.pid]
  print(json.dumps({'pids':pids,'pgids':[os.getpgid(pid) for pid in pids],
-                   'unconfined':session.scope.unconfined_approved}),flush=True)
+                    'unconfined':[python_session.scope.unconfined_approved,
+                                  session.scope.unconfined_approved]}),flush=True)
 loop=asyncio.new_event_loop();asyncio.set_event_loop(loop)
 loop.run_until_complete(setup())
 if sys.argv[1]=='wait': loop.run_forever()
@@ -1527,16 +1574,21 @@ if sys.argv[1]=='wait': loop.run_forever()
         "-c",
         source,
         "exit" if shutdown_signal is None else "wait",
+        str(tmp_path),
         cwd=Path(__file__).resolve().parents[1],
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
+    reaped = False
     try:
         # One hang guard covers readiness, signal delivery, exit and reaping;
         # the ownership marker, not a per-read deadline, orders the signal.
         async with asyncio.timeout(120):
             assert process.stdout is not None
-            ownership = json.loads(await process.stdout.readline())
+            ready = await process.stdout.readline()
+            assert ready, await process.stderr.read()
+            ownership = json.loads(ready)
             assert ownership["pgids"] == ownership["pids"]
             if shutdown_signal is not None:
                 process.send_signal(shutdown_signal)
@@ -1546,25 +1598,33 @@ if sys.argv[1]=='wait': loop.run_forever()
             )
             assert stdout == b""
             if shutdown_signal is not None:
-                if ownership["unconfined"]:
-                    # The accepted-risk audit is required; no shutdown errors or
-                    # arbitrary stderr are hidden by the portable consent fixture.
-                    assert json.loads(stderr) == {
-                        "type": "acp_permission_outcome",
-                        "wrapper_name": "hands_unconfined_execution",
-                        "path": "<unconfined>", "outcome": "approved",
-                        "resource_resolvable": False,
-                    }
-                else:
-                    assert stderr == b""
+                # Require an accepted-risk audit for each unconfined session;
+                # unexpected shutdown errors must still fail the test.
+                acceptance = {
+                    "type": "acp_permission_outcome",
+                    "wrapper_name": "hands_unconfined_execution",
+                    "path": "<unconfined>", "outcome": "approved",
+                    "resource_resolvable": False,
+                }
+                assert [json.loads(line) for line in stderr.splitlines()] == [
+                    acceptance
+                ] * sum(ownership["unconfined"])
             assert all(
                 await asyncio.gather(
                     *(owned_process_reaped(pid) for pid in ownership["pids"])
                 )
             )
+            reaped = True
     finally:
-        if process.returncode is None:
-            process.kill()
+        if not reaped:
+            # Retire any survivors independently of the router hooks. The
+            # journal also covers a setup failure before the readiness marker.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            if journal.exists():
+                for pgid in journal.read_text().splitlines():
+                    with suppress(ProcessLookupError):
+                        os.killpg(int(pgid), signal.SIGKILL)
             await process.communicate()
 
 

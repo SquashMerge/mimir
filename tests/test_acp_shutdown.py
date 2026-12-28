@@ -10,7 +10,7 @@ import signal
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -201,23 +201,29 @@ proxy.threading.Timer = JournalTimer
 
 
 async def _diagnostic_command(*argv: str) -> str:
+    # Leave time to reap this child and report the other tools' output before
+    # _shutdown_ceiling's overall diagnostic collection guard expires.
+    capture_timeout = 10
+    command = None
     try:
-        command = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
-    except Exception as exc:
-        return f"capture failed starting {argv[0]}: {type(exc).__name__}: {exc}"
-    try:
-        async with asyncio.timeout(HANG_GUARD_SECONDS):
+        async with asyncio.timeout(capture_timeout):
+            try:
+                command = await asyncio.create_subprocess_exec(
+                    *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                )
+            except Exception as exc:
+                return f"capture failed starting {argv[0]}: {type(exc).__name__}: {exc}"
             output, _ = await command.communicate()
     except TimeoutError:
-        command.kill()
-        try:
-            async with asyncio.timeout(HANG_GUARD_SECONDS):
-                await command.wait()
-        except TimeoutError:
-            pass
-        return f"capture failed: {' '.join(argv)} exceeded {HANG_GUARD_SECONDS}s"
+        return f"capture failed: {' '.join(argv)} exceeded {capture_timeout}s"
+    finally:
+        # Cancellation of the collector must retire the subprocess too.
+        if command is not None and command.returncode is None:
+            with suppress(ProcessLookupError):
+                command.kill()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(5):  # short-timeout: Leave time to report sibling diagnostics.
+                    await command.wait()
     text = output.decode(errors="replace").strip()
     if command.returncode:
         return f"capture failed ({command.returncode}): {' '.join(argv)}\n{text}"
@@ -286,17 +292,17 @@ async def _capture_expired_child(process: asyncio.subprocess.Process, progress: 
         sections.extend(await asyncio.to_thread(_capture_linux_process, process.pid))
     elif sys.platform == "darwin":
         pid = str(process.pid)
-        ps, sample, lsof = await asyncio.gather(
-            _diagnostic_command(
+        # Collection cancellation must wait for each command's kill/reap.
+        async with asyncio.TaskGroup() as tools:
+            ps = tools.create_task(_diagnostic_command(
                 "/bin/ps", "-o", "pid=,state=,wchan=,sig=,sigmask=", "-p", pid,
-            ),
-            _diagnostic_command("/usr/bin/sample", pid, "1", "1"),
-            _diagnostic_command("/usr/sbin/lsof", "-nP", "-p", pid),
-        )
+            ))
+            sample = tools.create_task(_diagnostic_command("/usr/bin/sample", pid, "1", "1"))
+            lsof = tools.create_task(_diagnostic_command("/usr/sbin/lsof", "-nP", "-p", pid))
         sections.extend((
-            "process signal masks and wait channel:\n" + ps,
-            "per-thread native stacks and syscalls:\n" + sample,
-            "open file descriptors:\n" + lsof,
+            "process signal masks and wait channel:\n" + ps.result(),
+            "per-thread native stacks and syscalls:\n" + sample.result(),
+            "open file descriptors:\n" + lsof.result(),
         ))
     else:
         sections.append(f"OS process-state capture unavailable on {sys.platform}")

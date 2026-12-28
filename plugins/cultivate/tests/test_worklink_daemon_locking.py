@@ -166,12 +166,12 @@ async def test_controller_lock_deadline_below_helper_timeout_is_transient(locked
     from mimir_cultivate.worklink.daemon_config import SESSION_HELPER_TIMEOUT_S
 
     state = locked_helper
-    assert 0.5 < SESSION_HELPER_TIMEOUT_S
+    assert 5 < SESSION_HELPER_TIMEOUT_S
     before = len(state.daemon.requests)
     with state.lock.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # This guard discriminates an unbounded wait, far below the helper timeout.
-        async with asyncio.timeout(0.5):
+        # The patched lock deadline must beat the 10s default and the helper's 120s limit.
+        async with asyncio.timeout(5):
             with pytest.raises(SessionTransportLostError, match="^controller_busy$"):
                 await state.worker.session_observe(state.handle)
         assert state.collisions > 1  # short non-busy retries, not an immediate failure
@@ -197,6 +197,7 @@ async def test_recovery_admission_still_returns_busy_without_waiting(locked_help
     monkeypatch.setattr(daemon_sessions, "CONTROLLER_LOCK_TIMEOUT_S", 5)
     with state.lock.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # Recovery must not wait out the patched 5s controller deadline.
         response = await asyncio.wait_for(daemon_sessions._executor_operation({
             **state.request, "opencode_session_id": None}), 0.5)
     assert response == {"admission_state": "busy"}
@@ -285,7 +286,8 @@ async def test_controller_busy_is_a_missed_poll_not_factory_epic_failure(locked_
                 claims=SimpleNamespace(heartbeat_issue=lambda *a, **kw: None),
                 backend=Factory(), compute=state.compute, factory_record=record,
                 test_cmd="pytest", runner=lambda *a, **kw: None, started_at=datetime.now(UTC)))
-            await asyncio.wait_for(state.busy.wait(), HANG_GUARD_SECONDS)
+            # Require the patched lock deadline, before the 10s default can report busy.
+            await asyncio.wait_for(state.busy.wait(), 5)
             assert not task.done()
             assert not state.observed.is_set()
             assert not any(method == "POST" and route.endswith("/interrupt")

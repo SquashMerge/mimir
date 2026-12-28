@@ -7,6 +7,7 @@ import importlib
 import inspect
 import io
 import json
+import tokenize
 from enum import Enum
 from importlib.metadata import version
 from pathlib import Path
@@ -106,25 +107,42 @@ def test_no_mimir_module_imports_private_acp_task() -> None:
 def test_acp_waits_avoid_short_hang_guards(name: str) -> None:
     path = Path(__file__).with_name(f"test_acp_{name}.py")
     source = path.read_text(encoding="utf-8")
-    lines = source.splitlines()
+    annotated_lines = {
+        token.start[0]
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT
+        and token.string.startswith("# short-timeout: ")
+        and token.string[len("# short-timeout: "):].strip()
+    }
+    # Check direct calls and literal values; aliases and expressions are not resolved.
     signatures = {"timeout": (0, "delay"), "wait_for": (1, "timeout"), "wait": (None, "timeout")}
     offenders = []
     for node in ast.walk(ast.parse(source, filename=str(path))):
         match node:
             case ast.Call(func=ast.Attribute(value=ast.Name(id="asyncio"), attr=method)) if method in signatures:
+                label = f"asyncio.{method}"
                 position, keyword = signatures[method]
+            case ast.Call(func=ast.Attribute(attr="result")):
+                label = ".result"
+                position, keyword = None, "timeout"
+            case ast.Assign(targets=targets, value=limit) if any(
+                isinstance(target, ast.Name) and target.id == "HANG_GUARD_SECONDS" for target in targets
+            ):
+                label = "HANG_GUARD_SECONDS"
+            case ast.AnnAssign(target=ast.Name(id="HANG_GUARD_SECONDS"), value=limit):
+                label = "HANG_GUARD_SECONDS"
             case _:
                 continue
-        if position is not None and len(node.args) > position:
-            limit = node.args[position]
-        else:
-            limit = next((kw.value for kw in node.keywords if kw.arg == keyword), None)
+        if isinstance(node, ast.Call):
+            if position is not None and len(node.args) > position:
+                limit = node.args[position]
+            else:
+                limit = next((kw.value for kw in node.keywords if kw.arg == keyword), None)
         if isinstance(limit, ast.Constant) and type(limit.value) in (int, float) and 0 <= limit.value <= 5:
-            reason = lines[limit.end_lineno - 1].partition("# short-timeout: ")[2].strip()
-            if not reason:
-                offenders.append(f"{path.name}:{limit.lineno}: asyncio.{method} uses {limit.value}s")
+            if label == "HANG_GUARD_SECONDS" or limit.end_lineno not in annotated_lines:
+                offenders.append(f"{path.name}:{limit.lineno}: {label} uses {limit.value}s")
     assert not offenders, (
-        "Use HANG_GUARD_SECONDS, or mark a timing assertion on the timeout argument "
+        "Use a loose HANG_GUARD_SECONDS, or mark a timing assertion on the timeout argument "
         "with '# short-timeout: <reason>':\n" + "\n".join(offenders)
     )
 
@@ -846,7 +864,7 @@ async def test_actual_runner_preserves_agent_router_and_generic_outer_ids() -> N
         while len(output.getvalue().splitlines()) < 3:
             await asyncio.sleep(0)
     reader.feed_eof()
-    await runner
+    await asyncio.wait_for(runner, HANG_GUARD_SECONDS)
     responses = [json.loads(line) for line in output.getvalue().splitlines()]
     assert responses == [
         {"jsonrpc": "2.0", "id": "auth-id", "result": {}},
@@ -1082,15 +1100,20 @@ async def test_dispatcher_stop_drains_buffered_requests_before_shutdown() -> Non
             )
         )
 
-    while started != [1]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1]:
+            await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    stop_started = loop.time()
     closing = asyncio.create_task(connection.close())
     await asyncio.sleep(0)
     assert not closing.done()
 
     gate.set()
     await asyncio.wait_for(closing, HANG_GUARD_SECONDS)
-    responses = [await transport.outgoing.get() for _ in range(3)]
+    # Consuming the end marker must finish well before the 30s dispatcher fallback.
+    assert loop.time() - stop_started < 5, "buffered drain waited for the dispatcher fallback"
+    responses = [transport.outgoing.get_nowait() for _ in range(3)]
     assert sorted(response["id"] for response in responses) == [0, 1, 2]
     assert queue._queue.empty()
 
@@ -1216,8 +1239,9 @@ async def test_authentication_waiters_do_not_consume_runner_slots() -> None:
     authentication = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": {},
     }))
-    while started != ["authenticate"]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != ["authenticate"]:
+            await asyncio.sleep(0)
     waiter = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {},
     }))
@@ -1257,8 +1281,9 @@ async def test_second_authentication_waits_for_first_without_runner_slot() -> No
     first = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": {},
     }))
-    while started != [1]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1]:
+            await asyncio.sleep(0)
     second = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 2, "method": "authenticate", "params": {},
     }))
@@ -1269,8 +1294,9 @@ async def test_second_authentication_waits_for_first_without_runner_slot() -> No
     first_gate.set()
     await asyncio.wait_for(first, HANG_GUARD_SECONDS)
     await asyncio.wait_for(second, HANG_GUARD_SECONDS)
-    while started != [1, 2]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1, 2]:
+            await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio

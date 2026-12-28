@@ -413,8 +413,9 @@ setup includes scheduling yields:
 
 - At 1588/1655 the 1s waits observe explicit failure signals, not assumed startup.
 - At 1621 the producer is now indefinite, not an expiring shell sleep.
-- `owned_process_reaped` (185) has a 5s polling guard; it is the reap helper,
-  not the hosted-reply helper. `hosted_router` (67), `call_hosted_python` (125),
+- `owned_process_reaped` has a 60s polling guard. The active shell and Python
+  fixtures sleep for 600s with 600s execution budgets, and the tests retain
+  independent teardown for survivors. `hosted_router` (67), `call_hosted_python` (125),
   and `connect_hosted` (153) supply setup/reply state observations.
 
 **c, yield limitation**, owned permission tasks: `start_scope_permission` (2116)
