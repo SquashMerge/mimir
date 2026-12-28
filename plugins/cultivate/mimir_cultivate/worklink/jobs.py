@@ -16,7 +16,6 @@ import errno
 import hashlib
 import hmac
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -35,17 +34,24 @@ from mimir.heavy_run.heavy_run import (
     small_execution_environment, small_run_limit,
 )
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
+from .job_listener import (
+    Listener, MAX_WAIT_S, RPC_CONNECT_TIMEOUT_S, SHORT_WAIT_S,
+    bounded_timeout, reply_timeout, reply_while_connected,
+)
 from .rust_environment import disable_rustup_auto_install
 from ..oom import oom_kill_delta, oom_report, read_oom_kill
 
 SOCKET_ENV = "WORKLINK_JOB_SOCKET"
 AUTH_ENV = "WORKLINK_JOB_AUTH"
 HOST_ENV = "WORKLINK_JOB_HOST_SOCKET"
-MAX_WAIT_S = 60.0  # Well below even the shortest supported backend shell cap.
+SHELL_TIMEOUT_ENV = "WORKLINK_JOB_SHELL_TIMEOUT_MS"
+SHELL_DEADLINE_ENV = "WORKLINK_JOB_SHELL_DEADLINE_MS"
+RECOVERY_TIMEOUT_S = 10
+# Leave room for the CLI, connection attempts, listener recovery and the reply.
+SHELL_WAIT_MARGIN_S = 25
 LOG_BYTES = 256 * 1024
 TAIL_BYTES = 16 * 1024
 MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
-RECOVERY_TIMEOUT_S = 10
 JOB_SERVICE_READY_HANG_GUARD_S = 60.0
 _JOB_SERVICE_STARTUP_STDERR_BYTES = 16 * 1024
 _LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
@@ -459,10 +465,28 @@ def address(value: str) -> str:
     return "\0" + value.removeprefix("@")
 
 
-def bounded_timeout(value: object) -> float:
-    if type(value) not in {int, float} or not math.isfinite(value) or value < 0:
-        raise ValueError("invalid wait timeout")
-    return min(float(value), MAX_WAIT_S)
+def shell_wait_limit(timeout_ms: str | None) -> float:
+    """Fit in the native shell's foreground timeout, when it was supplied."""
+    try:
+        timeout = int(timeout_ms)
+    except (TypeError, ValueError):
+        return SHORT_WAIT_S
+    if timeout <= 0:
+        # OpenCode sends 0 for a shell with no foreground timeout (e.g. Code Mode).
+        # Keep the short wait unless we know the enclosing tool's time budget.
+        return SHORT_WAIT_S
+    available = max(0, min(timeout, (MAX_WAIT_S + SHELL_WAIT_MARGIN_S) * 1000)
+                    / 1000 - SHELL_WAIT_MARGIN_S)
+    return MAX_WAIT_S if available >= MAX_WAIT_S else min(SHORT_WAIT_S, available)
+
+
+def shell_wait_remaining(deadline_ms: str | None) -> float | None:
+    try:
+        deadline = int(deadline_ms)
+    except (TypeError, ValueError):
+        return None
+    remaining_ms = deadline - time.time_ns() // 1_000_000 - SHELL_WAIT_MARGIN_S * 1000
+    return max(0, min(remaining_ms, MAX_WAIT_S * 1000)) / 1000
 
 
 @dataclass
@@ -477,16 +501,21 @@ class Job:
     task: asyncio.Task | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     left_queue: asyncio.Event = field(default_factory=asyncio.Event)
+    queued_at: float = field(default_factory=time.monotonic)
     queue_position: int = 0
     oom_killed: int = 0
+    lease_refused: bool = False
     env_overrides: Mapping[str, str | None] = field(default_factory=dict, repr=False)
     small_lease_auth: str | None = field(default=None, repr=False)
     focused_pytest: bool = False
 
-    def finish(self) -> None:
+    def finish(self, task: asyncio.Task) -> None:
+        # This also runs if cancellation prevented the coroutine from starting.
+        if task.cancelling():
+            self.exit_code = 130
         self.state = "done"
-        self.done.set()
         self.left_queue.set()
+        self.done.set()
 
 
 class JobService:
@@ -570,6 +599,7 @@ class JobService:
                   focused_pytest=focused and pytest_command_index(argv) is not None)
         self.jobs[job.identifier] = job
         job.task = asyncio.create_task(self.run(job))
+        job.task.add_done_callback(job.finish)
         return job
 
     async def run(self, job: Job) -> None:
@@ -611,6 +641,7 @@ class JobService:
                         expected = b"acquired " if job.tier == "small" else b"acquired\n"
                         response = await reader.readline()
                         if not response.startswith(expected):
+                            job.lease_refused = True
                             raise ValueError("controller refused heavy lease")
                         if job.tier == "small":
                             seconds = response.removeprefix(expected).decode("ascii").strip()
@@ -715,8 +746,6 @@ class JobService:
                                 continue
                     finally:
                         job.oom_killed = oom_kill_delta(oom_before)
-        except asyncio.CancelledError:
-            job.exit_code = 130
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
             if run_timeout is not None and run_timeout.expired() and not self.cleanup_error:
                 job.exit_code = SMALL_CAP_EXIT
@@ -740,13 +769,33 @@ class JobService:
             if pump is not None and not pump.done():
                 pump.cancel()
                 await asyncio.gather(pump, return_exceptions=True)
-            job.finish()
 
     def result(self, job: Job, tail: int = 80) -> dict:
         text = bytes(job.log[-TAIL_BYTES:]).decode("utf-8", "replace")
-        return {"id": job.identifier, "state": job.state, "tier": job.tier, "exit_code": job.exit_code,
-                "log": "\n".join(text.splitlines()[-tail:]) if tail else "",
-                "queue_position": job.queue_position, **oom_report(job.oom_killed)}
+        result = {"id": job.identifier, "state": job.state, "tier": job.tier,
+                  "exit_code": job.exit_code if job.state == "done" else None,
+                  "log": "\n".join(text.splitlines()[-tail:]) if tail else "",
+                  "queue_position": job.queue_position, **oom_report(job.oom_killed)}
+        if job.state == "queued":
+            result.update(queue_wait_s=round(max(0, time.monotonic() - job.queued_at), 3),
+                          queue_notice="The controller adds witnessed heavy-lease queue time to the "
+                                       "builder window, up to its cap.")
+        elif job.lease_refused:
+            result["queue_notice"] = (
+                "The heavy-lease request was refused. Only queue time already witnessed by the "
+                "controller is added to the builder window.")
+        return result
+
+    async def queue_result(self, job: Job, tail: int = 80) -> dict:
+        from .lease_wait import credit_status
+
+        if job.state != "queued":
+            return self.result(job, tail)
+        credit = await credit_status(self.environment)
+        result = self.result(job, tail)
+        if result["state"] == "queued":
+            result.update(credit)
+        return result
 
     async def dispatch(self, request: dict) -> dict:
         if (not isinstance(request, dict) or not isinstance(request.get("auth"), str)
@@ -789,26 +838,32 @@ class JobService:
         if job is None:
             raise ValueError("unknown session job")
         if op == "wait":
-            timeout = bounded_timeout(request.get("timeout", MAX_WAIT_S))
-            event = job.left_queue if job.state == "queued" else job.done
+            timeout = bounded_timeout(request.get("timeout", SHORT_WAIT_S))
+            if job.state == "queued":
+                # Queue waits in either lane return promptly when the job starts.
+                event = job.left_queue
+            else:
+                # Running jobs return completion or a bounded log update.
+                event = job.done
+                timeout = min(timeout, SHORT_WAIT_S)
             try:
-                await asyncio.wait_for(event.wait(), timeout)
+                async with asyncio.timeout(timeout):
+                    await event.wait()
             except TimeoutError:
                 pass
+            return await self.queue_result(job)
         elif op == "cancel":
             if not job.done.is_set():
                 if not job.task.cancelling():
                     job.task.cancel()
-                await asyncio.gather(job.task, return_exceptions=True)
-                job.exit_code = 130
-                job.finish()
+                await job.done.wait()
             if self.cleanup_error:
                 raise RuntimeError("job process cleanup unverified")
         elif op == "log":
             tail = request.get("tail", 80)
             if type(tail) is not int or not 0 <= tail <= 1000:
                 raise ValueError("invalid log tail")
-            return self.result(job, tail)
+            return await self.queue_result(job, tail)
         else:
             raise ValueError("unknown job operation")
         return self.result(job)
@@ -817,13 +872,20 @@ class JobService:
         task = asyncio.current_task()
         self.handlers.add(task)
         try:
-            request = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            response = await self.dispatch(request)
-        except JobServiceUnavailable as exc:
-            response = {"error": str(exc), "type": "job_service_unavailable"}
-        except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
-            response = {"error": "job request refused"}
-        try:
+            if self.stop.is_set():
+                return
+            try:
+                request = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                if isinstance(request, dict) and request.get("op") == "wait":
+                    response = await reply_while_connected(reader, self.dispatch(request))
+                    if response is None:
+                        return
+                else:
+                    response = await self.dispatch(request)
+            except JobServiceUnavailable as exc:
+                response = {"error": str(exc), "type": "job_service_unavailable"}
+            except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
+                response = {"error": "job request refused"}
             writer.write(json.dumps(response).encode() + b"\n")
             await writer.drain()
             if response.get("closed"):
@@ -832,19 +894,23 @@ class JobService:
             pass
         finally:
             writer.close()
-            await writer.wait_closed()
-            self.handlers.discard(task)
+            try:
+                with suppress(OSError):
+                    await writer.wait_closed()
+            finally:
+                self.handlers.discard(task)
 
     async def close_jobs(self) -> None:
         self.stopping = True
         for job in self.jobs.values():
             if not job.done.is_set() and not job.task.cancelling():
                 job.task.cancel()
-        await asyncio.gather(*(job.task for job in self.jobs.values()), return_exceptions=True)
-        for job in self.jobs.values():
-            if not job.done.is_set():
-                job.exit_code = 130
-                job.finish()
+        # A task can already be done while its finalization callback is pending.
+        await asyncio.gather(
+            *(job.task for job in self.jobs.values()),
+            *(job.done.wait() for job in self.jobs.values()),
+            return_exceptions=True,
+        )
         if self.cleanup_error:
             survivors = await terminate_descendants(self.command_descendants())
             if survivors:
@@ -863,21 +929,38 @@ class JobServiceUnavailable(RuntimeError):
     """Safe, typed transport failure; no payload or credential in diagnostics."""
 
 
+class JobWaitConnectionLost(JobServiceUnavailable):
+    def __init__(self) -> None:
+        super().__init__(
+            "Connection lost while waiting for a job. The job is unaffected by the disconnect; "
+            "retry worklink-job wait in a fresh shell call."
+        )
+
+
 async def _rpc(reference: dict, op: str, **arguments: object) -> dict:
     reader, writer = await asyncio.wait_for(
-        asyncio.open_unix_connection(address(reference["socket"]), limit=128 * 1024), 3)
+        asyncio.open_unix_connection(address(reference["socket"]), limit=128 * 1024), RPC_CONNECT_TIMEOUT_S)
     try:
-        writer.write((json.dumps({"auth": reference["auth"], "op": op, **arguments}) + "\n").encode())
+        request = {"auth": reference["auth"], "op": op, **arguments}
+        writer.write((json.dumps(request) + "\n").encode())
         await writer.drain()
-        response = json.loads(await asyncio.wait_for(reader.readline(), MAX_WAIT_S + 5))
+        reply = await asyncio.wait_for(reader.readline(), reply_timeout(request))
+        if op == "wait" and not reply:
+            raise JobWaitConnectionLost()
+        response = json.loads(reply)
         if "error" in response:
             if response.get("type") == "job_service_unavailable":
                 raise JobServiceUnavailable(response["error"])
             raise ValueError(response["error"])
         return response
+    except (ConnectionResetError, BrokenPipeError):
+        if op == "wait":
+            raise JobWaitConnectionLost() from None
+        raise
     finally:
         writer.close()
-        await writer.wait_closed()
+        with suppress(OSError):
+            await writer.wait_closed()
 
 
 async def rpc(reference: dict, op: str, **arguments: object) -> dict:
@@ -894,6 +977,8 @@ async def rpc(reference: dict, op: str, **arguments: object) -> dict:
             async with asyncio.timeout(RECOVERY_TIMEOUT_S):
                 await _rpc({**reference, "socket": recovery}, "recover")
             return await _rpc(reference, op, **arguments)
+        except JobWaitConnectionLost:
+            raise
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
             detail = str(exc) if isinstance(exc, JobServiceUnavailable) else failure_cause(exc)
             raise JobServiceUnavailable(
@@ -1125,7 +1210,6 @@ async def serve(config: dict, *, on_ready: Callable[[], None] | None = None) -> 
     # The lifetime host owns all job state/processes. A disposable public
     # listener forwards requests; replacing it cannot reset MAX_JOBS, lose a
     # running job, or require resubmitting a command.
-    from .job_listener import Listener
     listener = Listener(config["reference"], service.infrastructure, service.listener_lock)
     service.recover = listener.recover
     server = await asyncio.start_unix_server(
@@ -1144,12 +1228,15 @@ async def serve(config: dict, *, on_ready: Callable[[], None] | None = None) -> 
         pass
     finally:
         server.close()
-        await server.wait_closed()
+        service.stop.set()
         await service.close_jobs()
         await listener.retire()
-        for task in list(service.handlers):
+        pending = list(service.handlers)
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*service.handlers, return_exceptions=True)
+        await asyncio.gather(*pending, return_exceptions=True)
+        # Python 3.12+ waits for connected clients too.
+        await server.wait_closed()
         from .daemon_service import atomic_json
         atomic_json(Path(config["reference"]["finished"]), {"closed": True},
                     uid=os.geteuid(), gid=os.getegid(), mode=0o600)
@@ -1173,7 +1260,7 @@ def main() -> int:
         item = sub.add_parser(op)
         item.add_argument("id")
         if op == "wait":
-            item.add_argument("--timeout", type=float, default=MAX_WAIT_S)
+            item.add_argument("--timeout", type=float, help="request a shorter wait (seconds)")
         if op == "log":
             item.add_argument("--tail", type=int, default=80)
     args = vars(parser.parse_args())
@@ -1193,9 +1280,26 @@ def main() -> int:
     if op == "start-step" and args["selectors"][:1] == ["--"]:
         args["selectors"] = args["selectors"][1:]
     try:
+        no_wait_budget = False
+        if op == "wait":
+            limit = shell_wait_limit(os.environ.get(SHELL_TIMEOUT_ENV))
+            remaining = shell_wait_remaining(os.environ.get(SHELL_DEADLINE_ENV))
+            if remaining is not None:
+                # Clock skew or a backwards jump may overstate the remainder.
+                # Never wait longer than the original native timeout allows.
+                limit = min(limit, remaining)
+                no_wait_budget = limit == 0
+            requested = args["timeout"]
+            args["timeout"] = limit if requested is None else min(bounded_timeout(requested), limit)
         reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV],
                      "host_socket": os.environ.get(HOST_ENV)}
-        print(json.dumps(asyncio.run(rpc(reference, op, **args))))
+        result = asyncio.run(rpc(reference, op, **args))
+        if no_wait_budget and result["state"] != "done":
+            result["wait_notice"] = (
+                "Too little time remains in this shell call to wait. "
+                "Run worklink-job wait again in a fresh shell call."
+            )
+        print(json.dumps(result))
         return 0
     except JobServiceUnavailable as exc:
         print(f"worklink-job: {exc}", file=sys.stderr)

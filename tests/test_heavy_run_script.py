@@ -1861,6 +1861,53 @@ def test_host_memory_wait_reason_write_failure_does_not_abort_acquisition(
             os.close(fd)
 
 
+def test_small_wait_retries_failed_memory_marker_removal_on_next_poll(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    base = str(tmp_path / "heavy.lock")
+    gate = module.SmallMemoryGate(base, 25)
+    module._write_host_memory(gate.path, 1)
+    # Keep the slot busy after memory recovers so we can observe the same ticket.
+    slot = _slot(tmp_path, "small.lease")
+    _legacy_lease(slot, "small", "slot1")
+    queue = _slot(tmp_path, "small.queue")
+    polls = 0
+    removals = 0
+
+    def unlink(name, *args, **kwargs):
+        nonlocal removals
+        if name == "wait_reason":
+            removals += 1
+            if removals == 1:
+                raise PermissionError("transient marker removal failure")
+        return os.unlink(name, *args, **kwargs)
+
+    def advance(_):
+        nonlocal polls
+        polls += 1
+        ticket, = _tickets(queue)
+        marker = ticket / "wait_reason"
+        if polls == 1:
+            assert marker.read_text().strip() == "host_memory"
+            module._write_host_memory(gate.path, 25)
+        elif polls == 2:
+            assert removals == 1 and marker.exists()
+        else:
+            assert polls == 3
+            assert removals == 2 and not marker.exists()
+            shutil.rmtree(slot)
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+    _patch_lease_clock(module, monkeypatch, advance)
+    hb = module.Heartbeat()
+    try:
+        assert module._acquire_small(base, 1, 600, 1, hb, gate)
+        assert polls == 3
+    finally:
+        for path, fd in hb.held.items():
+            module._release(path, fd)
+            os.close(fd)
+
+
 @pytest.mark.parametrize("threshold", [None, "0"])
 @pytest.mark.parametrize("has_snapshot", [False, True])
 def test_host_memory_gate_is_off_at_zero_or_unset(tmp_path: Path, threshold, has_snapshot) -> None:
@@ -1945,15 +1992,15 @@ def memory_input(tmp_path: Path, request):
     module = _helper()
     if request.param == "marker":
         lease = module.Lease(tmp_path, 600)
-        return tmp_path / "wait_reason", b"host_memory\n", lease.waiting_for_memory, False
+        return module, tmp_path / "wait_reason", b"host_memory\n", lease.waiting_for_memory, False
     snapshot = _slot(tmp_path, "hostmem")
     record = tmp_path / "record"
     module._write_host_memory(record, 1)
-    return snapshot, record.read_bytes(), lambda: module._read_host_memory(snapshot), (None, "unreadable")
+    return module, snapshot, record.read_bytes(), lambda: module._read_host_memory(snapshot), (None, "unreadable")
 
 
 def test_memory_input_does_not_follow_a_symlink(tmp_path: Path, memory_input) -> None:
-    path, content, read, rejected = memory_input
+    _, path, content, read, rejected = memory_input
     target = tmp_path / "other"
     target.write_bytes(content)
     path.symlink_to(target)
@@ -1961,7 +2008,7 @@ def test_memory_input_does_not_follow_a_symlink(tmp_path: Path, memory_input) ->
 
 
 def test_memory_input_never_waits_on_or_reads_a_fifo(memory_input, monkeypatch) -> None:
-    path, content, read, rejected = memory_input
+    module, path, content, read, rejected = memory_input
     os.mkfifo(path)
     # Buffer an otherwise valid input so accepting a nonregular file is visible.
     reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -1975,7 +2022,7 @@ def test_memory_input_never_waits_on_or_reads_a_fifo(memory_input, monkeypatch) 
             return real_open(name, flags, dir_fd=dir_fd)
 
         with monkeypatch.context() as patch:
-            patch.setattr(os, "open", nonblocking_open)
+            patch.setattr(module, "os", SimpleNamespace(**{**vars(os), "open": nonblocking_open}))
             assert read() == rejected
     finally:
         os.close(reader)
@@ -1983,7 +2030,7 @@ def test_memory_input_never_waits_on_or_reads_a_fifo(memory_input, monkeypatch) 
 
 @pytest.mark.parametrize("failure", ["directory", "fdopen"])
 def test_rejected_memory_input_closes_all_descriptors(memory_input, monkeypatch, failure: str) -> None:
-    path, content, read, rejected = memory_input
+    module, path, content, read, rejected = memory_input
     if failure == "directory":
         path.mkdir()
     else:
@@ -2000,9 +2047,10 @@ def test_rejected_memory_input_closes_all_descriptors(memory_input, monkeypatch,
         raise OSError(errno.EIO, "fdopen failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "open", track_open)
+        helper_os = SimpleNamespace(**{**vars(os), "open": track_open})
         if failure == "fdopen":
-            patch.setattr(os, "fdopen", fail_fdopen)
+            helper_os.fdopen = fail_fdopen
+        patch.setattr(module, "os", helper_os)
         result = read()
 
     leaked = []
@@ -2429,6 +2477,9 @@ def test_focused_pytest_normalization_keeps_the_end_of_options_marker() -> None:
     (["python", "-W", "ignore", "-m", "pytest"], None),
     (["python", "-X", "dev", "-m", "pytest"], None),
     (["python", "-Im", "pytest"], None),
+    (["uv", "run", "python", "-m", "pytest"], 4),
+    (["uv", "run", "python", "-W", "ignore", "-m", "pytest"], 6),
+    (["uv", "run", "python", "-Im", "pytest"], 4),
     (["python", "test_runner.py", "-m", "pytest"], None),
 ])
 def test_focused_pytest_recognizes_value_free_interpreter_flags(prefix, index) -> None:
@@ -3327,7 +3378,8 @@ def test_exclusive_class_recovers_stale_holder(tmp_path: Path, slot: str) -> Non
     assert metric["wait_reason"] == "exclusive_class:rust-lib"
 
 
-def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("unlink_fails", [False, True])
+def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, monkeypatch, unlink_fails) -> None:
     module = _helper()
     base = str(tmp_path / "heavy.lock")
     leases = [module.Lease(_slot(tmp_path, slot), 600) for slot in ("lease", "lease2")]
@@ -3336,6 +3388,15 @@ def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, mon
     module._hold(fds[1], "medium", "slot2")
     queue = _slot(tmp_path, "queue")
     observed = []
+    removals = 0
+
+    def unlink(name, *args, **kwargs):
+        nonlocal removals
+        if name == "wait_reason":
+            removals += 1
+            if unlink_fails and removals == 1:
+                raise PermissionError("transient marker removal failure")
+        return os.unlink(name, *args, **kwargs)
 
     def sleep(_):
         ticket, = _tickets(queue)
@@ -3351,17 +3412,21 @@ def test_exclusive_class_clears_marker_when_only_slots_block(tmp_path: Path, mon
             os.close(fds[0])
             fds[0] = leases[0].try_take()
             module._hold(fds[0], "medium", "slot1")
+        elif unlink_fails and len(observed) == 3:
+            assert removals == 1 and marker.exists()
         else:
-            assert len(observed) == 3 and not marker.exists()
+            assert len(observed) == (4 if unlink_fails else 3) and not marker.exists()
+            assert removals == (2 if unlink_fails else 1)
             module._release(leases[0].path, fds[0])
             os.close(fds[0])
             fds[0] = None
 
+    monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
     _patch_lease_clock(module, monkeypatch, sleep)
     held = module.Heartbeat()
     try:
         module._acquire(base, "medium", 600, 1, held, exclusive_class="rust-lib")
-        assert len(observed) == 3
+        assert len(observed) == (4 if unlink_fails else 3)
         assert held.wait_reason == "exclusive_class:rust-lib"
     finally:
         remaining = list(held.held.items())
