@@ -6897,6 +6897,13 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
     from mimir import repo_test_jobs
     from unittest.mock import AsyncMock
 
+    # Checkout validation can yield to the job; keep it pending for this assertion.
+    finish_job = asyncio.Event()
+
+    async def run(_job):
+        await finish_job.wait()
+        return {"ok": True}
+
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     scope, lease = state.action_scope, state.checkout_lease
     queued_head = scope.observed_head_sha
@@ -6921,7 +6928,7 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
         head_sha="b" * 40 if case == "other_head" else queued_head,
         suite="other" if case == "other_suite" else "python", selectors=(),
         channel_id=auth.channel_id, starting_turn_id="queue-turn", auth=auth,
-        labels=auth.ifc_labels, run=AsyncMock(return_value={"ok": True}),
+        labels=auth.ifc_labels, run=run,
         grant_binding=SimpleNamespace(
             queue_grants=grants, lease_identity=(str(lease.path), lease.recovery_id),
         ),
@@ -6944,6 +6951,7 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
         assert len(registry.jobs) == 1
     finally:
         reset_current_turn(token)
+        finish_job.set()
         await registry.jobs[queued["job_id"]].task
 
 
@@ -7398,6 +7406,129 @@ async def test_repo_test_freezes_snapshot_before_queue_returns(tmp_path, monkeyp
         assert len(calls) == 2
         if mutation == "reclaim":
             assert job.grant_binding is None
+
+
+@pytest.mark.asyncio
+async def test_repo_test_cancelling_queue_publication_does_not_run_job(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mimir import access_control, repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    lease, scope = state.checkout_lease, state.action_scope
+    binding = access_control.RepoTestGrantBinding(
+        scope, frozenset(), (str(lease.path), lease.recovery_id),
+        state.git_expected_head, scope.observed_head_sha, None, None,
+    )
+    monkeypatch.setattr(access_control, "bind_repo_test_grant", lambda *args, **kwargs: binding)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="cancel-publication"))
+    runner = AsyncMock(side_effect=AssertionError("test execution started before queue publication"))
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+
+    publishing = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def publish(*_args):
+        loop.call_soon_threadsafe(publishing.set)
+        assert release.wait(timeout=10)
+
+    monkeypatch.setattr(repository, "_publish_attested_lease_result", publish)
+    call = asyncio.create_task(repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=5)
+        [job] = registry.jobs.values()
+        assert job.record["status"] == "queued"
+        assert registry.pending_for_scope(state.repo, state.pr_number) is job
+        assert job.grant_binding is binding
+        runner.assert_not_awaited()
+        with pytest.raises(
+            repository.ToolPolicyRefusal, match="a matching background test has not published its queue receipt",
+        ):
+            await asyncio.wait_for(
+                repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime), timeout=5,
+            )
+        assert not job.publication.done() and list(registry.jobs.values()) == [job]
+    finally:
+        call.cancel()
+        release.set()
+        await asyncio.gather(call, return_exceptions=True)
+        await asyncio.gather(*(job.task for job in registry.jobs.values()))
+    assert call.cancelled()
+    assert job.record["status"] == "cancelled"
+    runner.assert_not_awaited()
+    registry.on_complete.assert_not_awaited()
+    assert job.grant_binding is None
+    assert registry.pending_for_scope(state.repo, state.pr_number, include_completions=True) is None
+    recovered = repo_test_jobs.RepoTestJobRegistry(registry.directory, AsyncMock())
+    await recovered.recover(AsyncMock())
+    recovered.on_complete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_writable_repo_test_completion_waits_for_another_turn_off_loop(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mimir import access_control, repo_test_jobs
+    from mimir_cultivate import forge
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    lease, scope = state.checkout_lease, state.action_scope
+    binding = access_control.RepoTestGrantBinding(
+        scope, frozenset(), (str(lease.path), lease.recovery_id),
+        state.git_expected_head, scope.observed_head_sha, None, None,
+    )
+    monkeypatch.setattr(access_control, "bind_repo_test_grant", lambda *args, **kwargs: binding)
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: state.git_expected_head)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="completion-lock"))
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, checkout_factory=_test_checkout_factory,
+    ))
+    finish = asyncio.Event()
+
+    async def execute(*args, **kwargs):
+        await finish.wait()
+        return repository.ProjectTestResult(True, "tests_passed", 0)
+
+    monkeypatch.setattr(real, "execute_prepared", execute)
+    queued = await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+    job = registry.jobs[queued["job_id"]]
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    waiting_for_lock = asyncio.Event()
+    flock = fcntl.flock
+
+    def observe_lock(fd, operation):
+        if operation == fcntl.LOCK_SH:
+            assert threading.get_ident() != loop_thread, "completion blocked the loop acquiring the root lock"
+            loop.call_soon_threadsafe(waiting_for_lock.set)
+        return flock(fd, operation)
+
+    fd = os.open(lease.lease_root, os.O_RDONLY)
+    try:
+        flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(fcntl, "flock", observe_lock)
+        finish.set()
+        await asyncio.wait_for(waiting_for_lock.wait(), timeout=5)
+        assert not job.task.done()
+    finally:
+        os.close(fd)  # The other turn would release the lock on this same loop.
+        finish.set()
+        await asyncio.wait_for(job.task, timeout=5)
+    assert job.record["result"]["evidence"] is True
+    registry.on_complete.assert_awaited_once()
 
 
 @pytest.mark.asyncio

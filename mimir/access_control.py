@@ -20,6 +20,7 @@ New in chainlink #866:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import ipaddress
@@ -34,14 +35,15 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar, Token
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from urllib.parse import urlsplit, urlunsplit
 
@@ -87,6 +89,151 @@ if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
 
 log = logging.getLogger(__name__)
+
+_PRCheckResult = TypeVar("_PRCheckResult")
+
+
+@dataclass
+class _PRTrustWorker:
+    loop: asyncio.AbstractEventLoop
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    cancelled: bool = False
+    started: bool = False
+    in_flight: Future[str | None] | None = None
+
+
+_pr_trust_worker: ContextVar[_PRTrustWorker | None] = ContextVar(
+    "pr_trust_worker", default=None,
+)
+_pause_pr_search_deadline: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "pause_pr_search_deadline", default=None,
+)
+
+
+@contextmanager
+def pause_search_during_pr_trust(pause: Callable[[], AbstractContextManager[None]]) -> Iterator[None]:
+    token = _pause_pr_search_deadline.set(pause)
+    try:
+        yield
+    finally:
+        _pause_pr_search_deadline.reset(token)
+
+
+@contextmanager
+def live_pr_trust_check() -> Iterator[None]:
+    """Track just live author verification and the recording of its verdict."""
+    from .pollers import github_author_trust_cause
+
+    worker = _pr_trust_worker.get()
+    pause = _pause_pr_search_deadline.get()
+    with pause() if pause is not None else nullcontext():
+        if worker is None:
+            yield
+            return
+        with worker.lock:
+            raise_if_pr_check_cancelled()
+            in_flight = worker.in_flight = Future()
+        try:
+            yield
+        finally:
+            with worker.lock:
+                in_flight.set_result(github_author_trust_cause())
+                worker.in_flight = None
+
+
+def pr_trust_worker_loop() -> asyncio.AbstractEventLoop | None:
+    """The loop that owns telemetry for a check moved off it."""
+    worker = _pr_trust_worker.get()
+    return worker.loop if worker is not None else None
+
+
+def raise_if_pr_check_cancelled() -> None:
+    """Stop a synchronous tool before it can act on a cancelled trust check."""
+    worker = _pr_trust_worker.get()
+    if worker is not None and worker.cancelled:
+        raise asyncio.CancelledError
+
+
+async def run_pr_trust_check(
+    check: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """Await one live check (or a synchronous tool that performs such checks).
+
+    Let the worker settle before continuing or unwinding a checkout lock.
+    Invalidation and any following checks in the worker see the same turn
+    state. Copy back the task-local author cause, even when a check refuses
+    by raising.
+    """
+    return await _run_pr_worker(check, args, kwargs, wait_for_work=True)
+
+
+async def run_pr_file_work(
+    work: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """On cancellation, settle any in-flight trust verdict but drop file IO."""
+    return await _run_pr_worker(work, args, kwargs, wait_for_work=False)
+
+
+async def _run_pr_worker(
+    work: Callable[..., _PRCheckResult], args: tuple[Any, ...], kwargs: dict[str, Any],
+    *, wait_for_work: bool,
+) -> _PRCheckResult:
+    from .pollers import _github_author_trust_cause, github_author_trust_cause
+
+    loop = asyncio.get_running_loop()
+    state = _PRTrustWorker(loop)
+    cause = github_author_trust_cause()
+    provenance = _protected_result_provenance.get()
+
+    def run() -> _PRCheckResult:
+        nonlocal cause, provenance
+        token = _pr_trust_worker.set(state)
+        try:
+            with state.lock:
+                raise_if_pr_check_cancelled()
+                state.started = True
+            return work(*args, **kwargs)
+        finally:
+            cause = github_author_trust_cause()
+            provenance = _protected_result_provenance.get()
+            _pr_trust_worker.reset(token)
+
+    worker = loop.run_in_executor(None, copy_context().run, run)
+    try:
+        await asyncio.wait((worker,))
+    except asyncio.CancelledError:
+        with state.lock:
+            state.cancelled = True
+            started = state.started
+            in_flight = state.in_flight
+        if wait_for_work and started:
+            await _settle_pr_worker(worker)
+            _github_author_trust_cause.set(cause)
+        else:
+            if in_flight is not None:
+                verdict = asyncio.wrap_future(in_flight)
+                await _settle_pr_worker(verdict)
+                _github_author_trust_cause.set(verdict.result())
+            if not worker.cancel() and not worker.cancelled():
+                worker.exception()
+        raise
+    try:
+        return worker.result()
+    finally:
+        _github_author_trust_cause.set(cause)
+        _protected_result_provenance.set(provenance)
+
+
+async def _settle_pr_worker(worker: asyncio.Future) -> None:
+    while not worker.done():
+        try:
+            await asyncio.wait((worker,))
+        except asyncio.CancelledError:
+            # A repeated cancellation cannot release the enclosing lease early.
+            continue
+    if not worker.cancelled():
+        worker.exception()
+
 
 _MAX_REQUESTED_TARGET_LENGTH = 1024
 
@@ -10820,8 +10967,6 @@ class ToolRegistry:
         if not self._shadow_logging_enabled or not auth.would_block:
             return
         try:
-            import asyncio
-
             from .event_logger import log_event
             fields = auth.as_log_fields()
             service = auth.service_principal
@@ -10928,11 +11073,16 @@ class ToolRegistry:
                 ),
                 "service_principal": service.canonical if service else None,
             })
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(
-                log_event("shadow_tool_decision", **fields)
-            )
-            task.add_done_callback(_consume_task_exception)
+
+            def emit() -> None:
+                task = asyncio.get_running_loop().create_task(log_event("shadow_tool_decision", **fields))
+                task.add_done_callback(_consume_task_exception)
+
+            loop = pr_trust_worker_loop()
+            if loop is None:
+                emit()
+            else:
+                loop.call_soon_threadsafe(emit)
         except RuntimeError:
             log.debug("shadow decision logging skipped: no running event loop")
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import errno
 import json
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -580,6 +582,98 @@ async def test_repo_test_cancel_before_worker_start(tmp_path):
     run.assert_not_called()
     assert registry.jobs[queued["job_id"]].record["status"] == "cancelled"
     assert complete.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_repo_test_receipt_disk_failure_keeps_job_unpublished(tmp_path, monkeypatch):
+    complete, run, cleanup = AsyncMock(), AsyncMock(), AsyncMock()
+    wake = Mock()
+    registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
+    publication = asyncio.get_running_loop().create_future()
+    queued = enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
+    job = registry.jobs[queued["job_id"]]
+    job.deferred_reviews = True
+    record_path = tmp_path / f"{job.job_id}.json"
+    replace_path = Path.replace
+
+    def disk_full(path, target):
+        if target == record_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return replace_path(path, target)
+
+    try:
+        with monkeypatch.context() as disk_error:
+            disk_error.setattr(Path, "replace", disk_full)
+            with pytest.raises(OSError) as failure:
+                registry.publish_receipt(job.job_id, publication)
+        assert failure.value.errno == errno.ENOSPC
+        assert not publication.done()
+        assert job.record["publication_pending"] is True
+        assert json.loads(record_path.read_text())["publication_pending"] is True
+    finally:
+        # This is the originating tool's handoff when it cannot return a receipt.
+        if not publication.done():
+            publication.set_result(False)
+        await asyncio.wait_for(job.task, timeout=5)
+    assert job.record["status"] == "cancelled"
+    assert job.publication is None and job.grant_binding is None
+    run.assert_not_awaited()
+    cleanup.assert_awaited_once()
+    complete.assert_not_awaited()
+    wake.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_repo_test_retires_unpublished_job_without_waking_reviews(tmp_path):
+    complete, run = AsyncMock(), AsyncMock()
+    wake = Mock()
+    registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
+    publication = asyncio.get_running_loop().create_future()
+    queued = enqueue(registry, run, grant_binding=object(), publication_complete=publication)
+    job = registry.jobs[queued["job_id"]]
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is job
+
+    publication.set_result(False)
+    await asyncio.wait_for(job.task, timeout=5)
+
+    assert job.record["status"] == "cancelled"
+    assert job.publication is None
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is None
+    run.assert_not_awaited()
+    complete.assert_not_awaited()
+    wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "status"), [("cancel", "cancelled"), ("close", "interrupted")])
+async def test_repo_test_stops_before_first_step_with_open_receipt(tmp_path, operation, status):
+    from mimir.tools.refusals import ToolPolicyRefusal
+
+    complete, run, cleanup = AsyncMock(), AsyncMock(), AsyncMock()
+    wake = Mock()
+    registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
+    publication = asyncio.get_running_loop().create_future()
+    queued = enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
+    job = registry.jobs[queued["job_id"]]
+    job.deferred_reviews = True
+    # No yield since enqueue: even the worker's publication wait hasn't started.
+    assert not publication.done()
+    if operation == "cancel":
+        await registry.cancel(job.job_id)
+    else:
+        await registry.close()
+
+    assert publication.cancelled()
+    assert job.publication is None
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is None
+    with pytest.raises(ToolPolicyRefusal, match="cancelled before its queue receipt"):
+        registry.publish_receipt(job.job_id, publication)
+    record = json.loads((tmp_path / f"{job.job_id}.json").read_text())
+    assert record["status"] == status and record["publication_pending"] is True and not record["delivered"]
+    run.assert_not_awaited()
+    cleanup.assert_awaited_once()
+    complete.assert_not_awaited()
+    wake.assert_called_once_with()
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ import os
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from textwrap import dedent
@@ -896,6 +897,177 @@ def _make_request(
         state=None,
         runtime=Runtime(context=auth_context),
     )
+
+
+@pytest.mark.parametrize("source", ["request", "turn_registry", "repo_pr_tool", "ordinary"])
+def test_may_check_pr_trust_recognizes_pinned_turns_and_pr_tools(source):
+    from mimir.tools import budget_gate
+
+    auth = _untainted_ifc_auth()
+    turn = _ifc_turn(auth)
+    scope = SimpleNamespace(pinned_review=True)
+    tools = {}
+    name = "read_file"
+    if source == "request":
+        auth = replace(auth, repo_pr_action_scope=scope)
+    elif source == "turn_registry":
+        turn.auth_context = replace(auth, repo_pr_scope_registry=SimpleNamespace(
+            review_states=(SimpleNamespace(action_scope=scope),),
+        ))
+    elif source == "repo_pr_tool":
+        name = "repo_test"
+        tools[name] = SimpleNamespace(owner="cultivate", resource_scope="repo_pr")
+    token = set_current_turn(turn)
+    try:
+        assert budget_gate._may_check_pr_trust(
+            _make_request(name, auth_context=auth), SimpleNamespace(tools=tools),
+        ) is (source != "ordinary")
+    finally:
+        reset_current_turn(token)
+
+
+def test_concurrent_tool_budget_debits_are_atomic(monkeypatch):
+    from mimir.tools import budget_gate
+
+    class Budget:
+        tool_call_budget = 3
+        count = 0
+
+        @property
+        def tool_call_count(self):
+            count = self.count
+            time.sleep(0.005)  # Let other callers reach the read before this caller writes.
+            return count
+
+        @tool_call_count.setter
+        def tool_call_count(self, count):
+            self.count = count
+
+    budget = Budget()
+    entrants = threading.Barrier(8, timeout=5)
+    monkeypatch.setattr(budget_gate, "_emit_event_sync", lambda *args, **kwargs: None)
+
+    def debit(_number):
+        entrants.wait()
+        return _check_and_increment_or_deny("read_file", budget)
+
+    with ThreadPoolExecutor(max_workers=entrants.parties) as workers:
+        results = list(workers.map(debit, range(entrants.parties)))
+    assert results.count(None) == budget.tool_call_budget == budget.count
+    assert budget.tool_call_budget_denied_count == 5
+    assert budget.tool_call_budget_first_denied_at_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+async def test_file_mutation_review_runs_off_loop(tmp_path, monkeypatch, tool):
+    from mimir.tools import budget_gate
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(budget_gate, "_may_check_pr_trust", lambda *_: True)
+    caller = threading.get_ident()
+    review = budget_gate._prepare_tool_call_review
+    phases = []
+
+    def prepare(request):
+        assert threading.get_ident() != caller
+        phases.append("review")
+        return review(request)
+
+    async def handler(request):
+        phases.append("handler")
+        return ToolMessage(content="ok", tool_call_id=request.tool_call["id"])
+
+    monkeypatch.setattr(budget_gate, "_prepare_tool_call_review", prepare)
+    path = tmp_path / "memory" / "notes.md"
+    path.parent.mkdir()
+    path.write_text("before")
+    arguments = {"content": "after"} if tool == "write_file" else {
+        "old_string": "before", "new_string": "after",
+    }
+    result = await BudgetGateMiddleware().awrap_tool_call(
+        _make_request(tool, auth_context=_untainted_ifc_auth(), args={"file_path": str(path)} | arguments), handler,
+    )
+    assert result.status == "success", result.content
+    assert phases == ["review", "handler"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, ToolException("tool refusal"), RuntimeError("tool fault")])
+async def test_pr_worker_result_labels_and_tool_events_reach_the_loop(monkeypatch, failure):
+    from mimir import access_control
+    from mimir.tools import budget_gate
+
+    monkeypatch.setattr(budget_gate, "_may_check_pr_trust", lambda *_: True)
+    caller = threading.get_ident()
+    finish_exception = budget_gate._finish_tool_exception
+    finish_threads, events, label_updates = [], [], []
+    auth = _untainted_ifc_auth()
+    turn = _ifc_turn(auth)
+    turn.turn_event_emitter = SimpleNamespace(bind_information_flow=lambda labels, _: label_updates.append(
+        (threading.get_ident(), labels),
+    ))
+    source = SourceLabel("filesystem", "filesystem", "/example.txt", "test", sensitivity="internal")
+
+    def finish(*args):
+        finish_threads.append(threading.get_ident())
+        return finish_exception(*args)
+
+    async def handler(request):
+        access_control.publish_protected_result((source,))
+        if failure is not None:
+            raise failure
+        return ToolMessage(content="ok", tool_call_id=request.tool_call["id"])
+
+    monkeypatch.setattr(budget_gate, "_finish_tool_exception", finish)
+    monkeypatch.setattr(budget_gate, "emit_event_background",
+                        lambda kind, **fields: events.append((kind, fields, threading.get_ident())))
+    gate = BudgetGateMiddleware()
+    req = _make_request("read_file", auth_context=auth, args={"file_path": "example.txt"})
+    token = set_current_turn(turn)
+    try:
+        if isinstance(failure, RuntimeError):
+            with pytest.raises(RuntimeError, match="tool fault"):
+                await gate.awrap_tool_call(req, handler)
+        else:
+            result = await gate.awrap_tool_call(req, handler)
+            assert result.status == ("success" if failure is None else "error")
+    finally:
+        reset_current_turn(token)
+    assert len(finish_threads) == (0 if failure is None else 1)
+    assert caller not in finish_threads
+    [(fields, thread)] = [(fields, thread) for kind, fields, thread in events if kind == "tool_call"]
+    assert fields["tool"] == "read_file" and fields["ok"] is (failure is None)
+    assert thread == caller
+    [(thread, labels)] = label_updates
+    assert thread == caller and labels == turn.ifc_labels
+    if failure is None:
+        assert labels.sources == (source,)
+    else:
+        [fallback] = labels.sources
+        assert (fallback.domain, fallback.integrity) == ("filesystem", "untrusted")
+
+
+@pytest.mark.asyncio
+async def test_pr_worker_preserves_shadow_decision_on_loop(monkeypatch):
+    from mimir import event_logger
+    from mimir.access_control import run_pr_trust_check
+
+    caller = threading.get_ident()
+    emitted = asyncio.get_running_loop().create_future()
+
+    async def log_event(kind, **fields):
+        emitted.set_result((kind, fields, threading.get_ident()))
+
+    monkeypatch.setattr(event_logger, "log_event", log_event)
+    registry = ToolRegistry()
+    registry.enable_shadow_logging()
+    await run_pr_trust_check(registry._emit_shadow_decision, ToolAuthorization(
+        tool_name="example", decision=OperationDecision.ADMIN_REQUIRED,
+        allowed=True, would_block=True, is_shadow_decision=True,
+    ))
+    kind, fields, thread = await asyncio.wait_for(emitted, timeout=1)
+    assert (kind, fields["tool"], fields["would_block"], thread) == ("shadow_tool_decision", "example", True, caller)
 
 
 @pytest.fixture
