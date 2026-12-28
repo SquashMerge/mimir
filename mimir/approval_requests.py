@@ -46,13 +46,25 @@ def match_reply(content: str | None, pattern: re.Pattern[str] = _REPLY) -> re.Ma
     # Scan from the edit separator so even a command immediately after `:\n`
     # counts as a second command, before the regex trims leading edit whitespace.
     _, _, edit = text.partition(":")
-    for line in edit.splitlines()[1:]:
+    lines = edit.splitlines()[1:]
+    for index, line in enumerate(lines):
         line_text = _reply_text(line)
         if line_text is None:
             continue
+        if COMMITMENT_REPLY.fullmatch(line_text) is not None:
+            return None
+
         named = _REPLY.fullmatch(line_text)
-        if ((named is not None and named.group(2) is not None)
-                or COMMITMENT_REPLY.fullmatch(line_text) is not None):
+        if named is not None and named.group(2) is None and index + 1 < len(lines):
+            # The reply grammar allows a line break between a verb and its ID.
+            # For this form, require the next line to contain just the ID.
+            line_text = f"{line.strip()}\n{lines[index + 1].strip()}"
+            named = _REPLY.fullmatch(line_text)
+            if named is not None and named.group(3) is not None:
+                continue
+        if (named is not None and named.group(2) is not None
+                and (named.group(1).lower() in {"approve", "decline"}
+                     or _TRUST_REPLY.fullmatch(line_text) is not None)):
             return None
     return match
 

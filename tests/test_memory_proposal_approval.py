@@ -145,6 +145,8 @@ async def test_authenticated_preturn_stores_queued_bytes_once_without_model(setu
 @pytest.mark.parametrize("command,content,expected", [
     ("approve {id}:   edited text  ", "edited text", "approved"),
     ("approve {id}: First line\nKeep &lt; and &amp;", "First line\nKeep &lt; and &amp;", "approved"),
+    ("approve {id}: Rules\nKeep read-only: the config mount\nUse uv",
+     "Rules\nKeep read-only: the config mount\nUse uv", "approved"),
     ("decline {id}", None, "declined"),
     ("approve", "some fact", "approved"),
     ("decline", None, "declined"),
@@ -179,6 +181,9 @@ async def test_slack_memory_reply(setup, slack_message, command, content, expect
     pytest.param("`{command}: edited`\n`{other}`", id="second-command-after-wrapped-edit"),
     pytest.param("{command}: edited\n{other}", id="second-command-in-bare-edit"),
     pytest.param("`{command}: edited\n{other}`", id="second-command-in-wrapped-edit"),
+    pytest.param("{command}: edited\ndecline\n{id}", id="split-command-in-bare-edit"),
+    pytest.param("`{command}: edited\ndecline\n{id}`", id="split-command-in-wrapped-edit"),
+    pytest.param("{command}: edited\nkeep trust-abcd", id="trust-command-in-edit"),
     pytest.param("trust", id="plain-trust"),
     pytest.param("keep", id="plain-keep"),
 ])
@@ -187,7 +192,7 @@ async def test_slack_nonapproval_keeps_original_content(setup, slack_message, mo
     original_record = setup.record()
     pending = approval_requests.pending("slack-COPS")
     assert [entry.approval_id for entry in pending] == [proposal_id]
-    text = message.format(command=f"approve {proposal_id}", other=f"decline {proposal_id}")
+    text = message.format(command=f"approve {proposal_id}", other=f"decline {proposal_id}", id=proposal_id)
     seen = []
 
     def ordinary_turn(event, *args, **kwargs):

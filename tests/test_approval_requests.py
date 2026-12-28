@@ -72,6 +72,31 @@ def test_match_reply_rejects_named_command_after_edit_separator(line):
     assert requests.match_reply(f"approve mp-abcd:\n{line}\nMore text") is None
 
 
+@pytest.mark.parametrize("edit", [
+    pytest.param("decline mp-abcd", id="first-edit-line"),
+    pytest.param("Rules\ndecline", id="lone-verb"),
+    pytest.param("Example:\n```sh\nuv --version\n```", id="ordinary-code-block"),
+    pytest.param("Rules\nkeep trust-abcd: notes", id="trust-edit-suffix"),
+    pytest.param("Rules\nkeep\nread-only\nUse uv", id="split-keep-with-wrong-id"),
+    pytest.param("Rules\ndecline\nmp-abcd: notes", id="split-id-with-suffix"),
+    pytest.param("Rules\ndecline\n\nmp-abcd", id="nonadjacent-id"),
+])
+def test_match_reply_preserves_ordinary_edit_text(edit):
+    match = requests.match_reply(f"approve mp-abcd: {edit}")
+    assert match is not None
+    assert match.groups() == ("approve", "mp-abcd", edit)
+
+
+@pytest.mark.parametrize("edit", [
+    pytest.param("a\ndecline mp-abcd\nNote: x", id="colon-after-command"),
+    pytest.param("Example:\n```\ndecline mp-abcd\n```", id="command-in-code-block"),
+    pytest.param("Rules\nApprove one-time: codes", id="named-command-with-edit"),
+    pytest.param("Rules\nKeep\ntrust-abcd", id="split-trust-command"),
+])
+def test_match_reply_rejects_a_complete_command_on_later_edit_lines(edit):
+    assert requests.match_reply(f"approve mp-abcd: {edit}") is None
+
+
 @pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
 def test_is_bare_reply_requires_approve_or_decline_without_id(wrapper):
     assert requests.is_bare_reply(wrapper.format("APPROVE"))
