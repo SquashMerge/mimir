@@ -171,8 +171,9 @@ async def test_stored_channel_history_allows_memory_store(history_gate, bot_inte
         "channel_id", "limit",
     }
     admin, bot = json.loads(read.content)
+    platform_ts = datetime.fromtimestamp(float(SLACK_ID), tz=timezone.utc).isoformat()
     assert admin == repr(ChannelMessage(
-        SLACK_ID, STORED_TS, "slack-UADMIN", "Stored display name", False, "Stored text",
+        SLACK_ID, platform_ts, "slack-UADMIN", "Stored display name", False, "Stored text",
     ))
     assert BOT_ID in bot and "Stored bot reply" in bot and "is_bot=True" in bot
     assert "Platform" not in read.content and "BBOT" not in bot
@@ -186,6 +187,23 @@ async def test_stored_channel_history_allows_memory_store(history_gate, bot_inte
     case.store.assert_awaited_once()
     case.offer_trust.assert_not_called()
     case.request_trust.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stored_channel_history_uses_platform_bot_flag_for_external_bot(history_gate):
+    case = history_gate
+    await case.save(author="slack-BEXTERNAL", author_display="Stored bot name")
+    case.slack_history["CORIGIN"] = [_slack_message(user="UEXTERNAL", bot_id="BEXTERNAL")]
+    auth = _auth()
+
+    [read] = await case.invoke(auth, _call("fetch_channel_history", "read"))
+    [entry] = json.loads(read.content)
+    assert "is_bot=True" in entry
+    assert "slack-BEXTERNAL" in entry and "Stored bot name" in entry and "Stored text" in entry
+    assert "UEXTERNAL" not in entry and "Platform" not in entry
+    assert auth.ifc_state.current(auth.ifc_labels).sources == (
+        _source(auth, integrity="trusted", effect="informational"),
+    )
 
 
 @pytest.mark.asyncio
@@ -209,6 +227,9 @@ async def test_known_channel_history_keeps_the_independent_memory_sink_check(his
     pytest.param("1714768922.000300", {}, None, id="not-stored"),
     pytest.param("", {}, {}, id="missing-id"),
     pytest.param(SLACK_ID, {"edited": {}}, {}, id="edited"),
+    pytest.param(
+        SLACK_ID, {"subtype": "tombstone", "text": "This message was deleted."}, {}, id="tombstone",
+    ),
     pytest.param(SLACK_ID, {"files": [{"name": "file with no URL"}]}, {}, id="file"),
     pytest.param(SLACK_ID, {"attachments": [{"text": "attachment"}]}, {}, id="legacy-attachment"),
     pytest.param(SLACK_ID, {}, {"channel_id": OTHER_CHANNEL}, id="id-from-other-channel"),
@@ -228,7 +249,8 @@ async def test_one_unknown_history_message_blocks_memory_store(
     auth = replace(_auth(), enforcement_enabled=False)
     [read] = await case.invoke(auth, _call("fetch_channel_history", "read", channel_id=SLACK_CHANNEL))
     known, unknown = json.loads(read.content)
-    assert "Platform text" in unknown
+    assert platform_fields.get("text", "Platform text") in unknown
+    assert "Stored text" not in read.content
     assert "Entire multi-part reply" in known and "Last chunk" not in known
     assert auth.ifc_state.current(auth.ifc_labels).sources == (_source(auth),)
     await case.assert_write_blocked(auth)
@@ -255,6 +277,10 @@ async def test_earlier_part_of_bot_reply_is_unknown_in_history(history_gate):
 @pytest.mark.parametrize("fields", [
     pytest.param({"edited_at": datetime(2026, 12, 27, tzinfo=timezone.utc)}, id="edited"),
     pytest.param({"attachments": [SimpleNamespace(filename="Unavailable file")]}, id="attachment"),
+    pytest.param({
+        "attachments": [],
+        "message_snapshots": [SimpleNamespace(attachments=[SimpleNamespace(filename="Forwarded file")])],
+    }, id="forwarded-attachment"),
 ])
 async def test_discord_history_reports_edits_and_attachments_to_the_gate(history_gate, fields):
     case = history_gate
@@ -270,7 +296,7 @@ async def test_discord_history_reports_edits_and_attachments_to_the_gate(history
     await case.save("123", channel_id="discord-1", source="discord")
     auth = _auth("discord-1")
     [read] = await case.invoke(auth, _call("fetch_channel_history", "read"))
-    assert "Discord platform text" in read.content
+    assert "Discord platform text" in read.content and "Stored text" not in read.content
     assert auth.ifc_state.current(auth.ifc_labels).sources == (_source(auth),)
     await case.assert_write_blocked(auth)
 
@@ -365,6 +391,37 @@ async def test_history_gate_requires_the_current_calls_successful_comparison(his
         auth, _call("fetch_channel_history", "read"), around_result=substitute,
         current_channel=OTHER_CHANNEL if result_kind == "wrong-channel" else None,
     )
+    assert auth.ifc_state.current(auth.ifc_labels).sources == (_source(auth),)
+    await case.assert_write_blocked(auth)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("second_result", "expected"), [
+    pytest.param({"messages": [_slack_message("1714768922.000300")]}, "Platform text", id="unknown"),
+    pytest.param(
+        RuntimeError("history unavailable"), "fetch_channel_history failed: history unavailable", id="failed",
+    ),
+    pytest.param({"messages": []}, "[]", id="empty"),
+])
+async def test_history_gate_does_not_reuse_provenance_for_a_fallback_result(
+    history_gate, second_result, expected,
+):
+    case = history_gate
+    await case.save()
+    fetch = case.slack._app.client.conversations_history
+    fetch.side_effect = [{"messages": [_slack_message()]}, second_result]
+    auth = _auth()
+
+    async def retry(request, handler):
+        first = await handler(request)
+        assert "Stored text" in first.content
+        return await handler(request)
+
+    [read] = await case.invoke(
+        auth, _call("fetch_channel_history", "read"), around_result=retry,
+    )
+    assert fetch.await_count == 2
+    assert expected in read.content and "Stored text" not in read.content
     assert auth.ifc_state.current(auth.ifc_labels).sources == (_source(auth),)
     await case.assert_write_blocked(auth)
 

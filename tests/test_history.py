@@ -6,6 +6,7 @@ import asyncio
 import ast
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1276,6 +1277,58 @@ def test_adjacent_assistant_candidates_remain_independent_records(
     )
     assert candidates == [anchor, reply]
     assert reply.author is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"content": "Different text"},
+    {"author": "slack-UOTHER"},
+    {"author_display": "Different display name"},
+])
+async def test_platform_messages_by_id_excludes_conflicting_records(tmp_path, change):
+    buf = _make_buffer(tmp_path)
+    original = buf.make_message(
+        channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
+        kind="user_message", content="Original text", author="slack-U1", author_display="Alice",
+    )
+    unrelated = replace(original, msg_id="1714768921.000200")
+    await buf.append(original)
+    await buf.append(replace(original, **change))
+    await buf.append(original)
+    await buf.append(unrelated)
+
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {unrelated.msg_id: unrelated}
+
+
+@pytest.mark.asyncio
+async def test_platform_messages_by_id_keeps_repeated_deliveries(tmp_path):
+    buf = _make_buffer(tmp_path)
+    original = buf.make_message(
+        channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
+        kind="user_message", content="Original text", author="slack-U1", author_display="Alice",
+    )
+    await buf.append(original)
+    # The same delivery can be stored at different times.
+    repeated = replace(original, ts=_now_iso(1))
+    await buf.append(repeated)
+
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {repeated.msg_id: repeated}
+
+
+@pytest.mark.asyncio
+async def test_platform_messages_by_id_finds_global_records_after_channel_eviction(tmp_path):
+    buf = _make_buffer(tmp_path)
+    record = buf.make_message(
+        channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
+        kind="user_message", content="Original text",
+    )
+    await buf.append(record)
+    await buf.append(replace(record, channel_id="slack-C2", content="Other channel"))
+    await buf.append(replace(record, source="discord", content="Other bridge"))
+    assert buf.evict_channel("slack-C1")
+    assert buf.channel_count("slack-C1") == 0
+
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {record.msg_id: record}
 
 
 def test_message_buffer_consumer_inventory_is_closed() -> None:

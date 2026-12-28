@@ -366,15 +366,30 @@ class MessageBuffer:
         """Index buffered platform records for one exact channel and bridge.
 
         The persisted bridge name is ``source``. The public Slack stamp
-        describes visibility, so it is not a lookup key.
+        describes visibility, so it is not a lookup key. Omit IDs with
+        conflicting content or authorship.
         """
         # An idle channel's dedicated deque may have been evicted. Include
         # matching records still in the bounded global buffer as well.
-        return {
-            msg.msg_id: msg
-            for msg in chain(self._all, self._by_channel.get(channel_id, ()))
-            if msg.channel_id == channel_id and msg.source == bridge_name and msg.msg_id
-        }
+        by_id: dict[str, Message] = {}
+        conflicting_ids: set[str] = set()
+        for msg in chain(self._all, self._by_channel.get(channel_id, ())):
+            msg_id = msg.msg_id
+            if msg.channel_id != channel_id or msg.source != bridge_name or not msg_id:
+                continue
+            if msg_id in conflicting_ids:
+                continue
+            previous = by_id.get(msg_id)
+            if previous is not None and (
+                previous.content != msg.content
+                or previous.author != msg.author
+                or previous.author_display != msg.author_display
+            ):
+                conflicting_ids.add(msg_id)
+                del by_id[msg_id]
+            else:
+                by_id[msg_id] = msg
+        return by_id
 
     def channel_count(self, channel_id: str) -> int:
         ch = self._by_channel.get(channel_id)

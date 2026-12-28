@@ -1308,13 +1308,12 @@ async def react(
 
 def _render_channel_history_readback(
     history: list[ChannelMessage], channel_id: str, bridge_name: str,
-) -> str:
-    from ..access_control import ChannelHistoryReadback, publish_protected_result
+) -> tuple[str, tuple[Integrity, ...]]:
     from ..history import get_global_buffer
 
     buffer = get_global_buffer()
     if buffer is None:
-        return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+        return json.dumps(history, indent=2, ensure_ascii=False, default=str), ()
 
     stored_by_id = buffer.platform_messages_by_id(channel_id, bridge_name)
     entries: list[ChannelMessage] = []
@@ -1331,14 +1330,13 @@ def _render_channel_history_readback(
             entries.append(message)
             continue
 
-        # Rebuild the whole entry; even display names and platform extras can
-        # contain text that was never stored.
+        # Use stored text even for display names, and omit platform extras.
         entries.append(ChannelMessage(
             id=stored.msg_id,
-            ts=stored.ts,
+            ts=message.ts,
             author_id=stored.author,
             author_display=stored.author_display,
-            is_bot=stored.kind == "assistant_message",
+            is_bot=message.is_bot,
             content=stored.content,
         ))
         integrities.append(
@@ -1346,11 +1344,7 @@ def _render_channel_history_readback(
         )
 
     rendered = json.dumps(entries, indent=2, ensure_ascii=False, default=str)
-    if integrities and len(integrities) == len(entries):
-        publish_protected_result(
-            (), channel_history_readback=ChannelHistoryReadback(channel_id, tuple(integrities)),
-        )
-    return rendered
+    return rendered, tuple(integrities) if len(integrities) == len(entries) else ()
 
 
 @tool
@@ -1362,40 +1356,59 @@ async def fetch_channel_history(
 ) -> str:
     """Fetch recent messages from a channel.
 
-    Stored messages from the channel that triggered this turn are returned
-    from Mimir's own history and do not block later writes. The whole result
-    is treated as untrusted input if any message is unknown (including edits,
-    attachments, or missing IDs), there are no messages to compare, the
-    comparison is unavailable, or you read another channel.
+    Fully known history from the channel that triggered this turn is read
+    back from Mimir's stored messages and does not count as untrusted input.
+    Independent write checks still apply. The whole result is treated as
+    untrusted input if any message is unknown (including edits, attachments,
+    or missing IDs), there are no messages to compare, the comparison is
+    unavailable, or you read another channel.
 
     Args:
         channel_id: Channel to read. Defaults to current turn's.
         limit: Max messages to return (1-100, default 20).
     """
-    channels = _STATE["channel_registry"]
-    if channels is None:
-        return "fetch_channel_history failed: no channel registry"
-    cid = _channel_from_config_or_state(channel_id, config)
-    if not cid:
-        return "fetch_channel_history failed: no channel_id and no current"
+    from ..access_control import (
+        ChannelHistoryReadback,
+        invalidate_protected_result_capture,
+        publish_protected_result,
+    )
+
+    attested = False
     try:
-        k = max(1, min(int(limit), 100))
-    except (TypeError, ValueError):
-        k = 20
-    bridge = channels.find(cid)
-    if bridge is None or not hasattr(bridge, "fetch_history"):
-        return f"fetch_channel_history failed: bridge {cid!r} doesn't support history"
-    try:
-        history = await bridge.fetch_history(cid, limit=k)
-    except Exception as exc:
-        return f"fetch_channel_history failed: {exc}"
-    auth = runtime.context if runtime is not None else None
-    if isinstance(auth, AuthContext) and cid == auth.channel_id:
+        channels = _STATE["channel_registry"]
+        if channels is None:
+            return "fetch_channel_history failed: no channel registry"
+        cid = _channel_from_config_or_state(channel_id, config)
+        if not cid:
+            return "fetch_channel_history failed: no channel_id and no current"
         try:
-            return _render_channel_history_readback(history, cid, bridge.name)
-        except Exception:
-            log.warning("Stored channel history comparison failed", exc_info=True)
-    return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+            k = max(1, min(int(limit), 100))
+        except (TypeError, ValueError):
+            k = 20
+        bridge = channels.find(cid)
+        if bridge is None or not hasattr(bridge, "fetch_history"):
+            return f"fetch_channel_history failed: bridge {cid!r} doesn't support history"
+        try:
+            history = await bridge.fetch_history(cid, limit=k)
+        except Exception as exc:
+            return f"fetch_channel_history failed: {exc}"
+        auth = runtime.context if runtime is not None else None
+        if isinstance(auth, AuthContext) and cid == auth.channel_id:
+            try:
+                rendered, integrities = _render_channel_history_readback(history, cid, bridge.name)
+                if integrities:
+                    publish_protected_result(
+                        (), channel_history_readback=ChannelHistoryReadback(cid, integrities),
+                    )
+                    attested = True
+                return rendered
+            except Exception:
+                log.warning("Stored channel history comparison failed", exc_info=True)
+        return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+    finally:
+        # A retry in the same capture must not inherit proof from an earlier result.
+        if not attested:
+            invalidate_protected_result_capture()
 
 
 # The trusted view accepts only the current bridges' routing namespaces and
