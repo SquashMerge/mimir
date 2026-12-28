@@ -1163,7 +1163,8 @@ def test_jq_direct_exec_env_contains_only_non_secret_process_settings(
     else:
         assert env["PYTHONDONTWRITEBYTECODE"] == no_bytecode
     assert env["PATH"] == _shell_env._TRUSTED_PATH
-    assert env["HOME"] == "/safe/home"
+    # Service jq must not load a startup module from the ambient home.
+    assert env["HOME"] == overlay["HOME"] == os.devnull
     assert env["LANG"] == "en_US.UTF-8"
     assert env["LC_TIME"] == "C"
     assert env["TZ"] == "UTC"
@@ -1183,6 +1184,7 @@ def test_every_pinned_service_command_inherits_safe_default(
 
     monkeypatch.setenv("SERVICE_ENV_SENTINEL", "secret")
     monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    monkeypatch.setenv("HOME", "/safe/home")
 
     for command in access_control._MAINTENANCE_PINNED_EXECUTABLE_DEFAULTS:
         if command == "gh":
@@ -1196,6 +1198,8 @@ def test_every_pinned_service_command_inherits_safe_default(
                 "GIT_PAGER": "cat",
                 "GIT_OPTIONAL_LOCKS": "0",
             })
+        elif command == "jq":
+            expected["HOME"] = os.devnull
         assert "SERVICE_ENV_SENTINEL" not in env, command
         assert "GITHUB_TOKEN" not in env, command
         assert env == expected, (command, env)
