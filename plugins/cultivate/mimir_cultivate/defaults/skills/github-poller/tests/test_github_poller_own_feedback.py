@@ -6729,7 +6729,7 @@ def pending_ci_notice(review_only_changes, monkeypatch, capsys):
     return api, hint, cursor
 
 
-def _assert_ci_notice_receipts(hint, *, acknowledged):
+def _assert_notice_receipts(hint, *, acknowledged):
     for field in ("delivery_key", "triage_hint_key"):
         assert poller._delivery_receipt_exists(hint[field]) is acknowledged
 
@@ -6749,7 +6749,7 @@ async def test_pr_remediation_ci_green_rerun_reclaims_current_and_older_base_hin
 
     # The old base does not gain the right to start a turn while CI is red.
     await api.fire(original, expected=0)
-    _assert_ci_notice_receipts(original, acknowledged=False)
+    _assert_notice_receipts(original, acknowledged=False)
 
     api.now += 301
     api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
@@ -6760,15 +6760,124 @@ async def test_pr_remediation_ci_green_rerun_reclaims_current_and_older_base_hin
     await api.fire(replay, expected=0)
     assert not api.last_deliveries
     for hint in (original, current):
-        _assert_ci_notice_receipts(hint, acknowledged=True)
+        _assert_notice_receipts(hint, acknowledged=True)
     poller._emit_pending_triage_hints()
     assert not capsys.readouterr().out
     assert json.loads((api.persist / "pr-triage-hints.json").read_text()) == {}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["empty", "external_only", "older_green", "other_workflow"])
+async def test_pr_remediation_ci_listing_without_the_failure_does_not_settle(pending_ci_notice, monkeypatch, listing):
+    api, hint, _ = pending_ci_notice
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    failed_checks, failed_runs = api.checks[:], api.workflows[:]
+    api.checks.clear()
+    api.workflows.clear()
+    if listing == "external_only":
+        api.checks.append(_external_check_row(api))
+    elif listing == "older_green":
+        api.checks.append(_ci_job(api, 8, 27, 18, conclusion="success"))
+    elif listing == "other_workflow":
+        api.checks.append(_ci_job(api, 11, 29, 21, workflow=6, conclusion="success"))
+
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=False)
+
+    api.now += 301
+    api.checks[:], api.workflows[:] = failed_checks, failed_runs
+    event, _ = await api.fire(hint)
+    [binding] = event.repo_pr_action_scope
+    assert [job.check_id for job in binding.ci_jobs] == [failed_checks[0]["id"]]
+    _assert_notice_receipts(hint, acknowledged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ci", ["green", "cancelled", "red", "unavailable", "review_only"])
+async def test_pr_remediation_ci_observation_shared_across_base_tips_in_one_fire(pending_ci_notice, monkeypatch, ci):
+    api, original, _ = pending_ci_notice
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.now += 301
+    api.base_tip = "f" * 40
+    copies = [original]
+    for base in ("c" * 40, "d" * 40, api.base_tip):
+        copy = dict(original, base_sha=base)
+        copy["triage_hint_key"] = poller._remember_triage_hint(copy)
+        copies.append(copy)
+    assert len({hint["triage_hint_key"] for hint in copies}) == len(copies)
+
+    if ci in {"green", "cancelled", "review_only"}:
+        api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    if ci in {"cancelled", "review_only"}:
+        api.checks.append(_external_check_row(api, conclusion="cancelled" if ci == "cancelled" else "failure"))
+    if ci == "unavailable":
+        api.total_checks = len(api.checks) + 1
+
+    api.calls.clear()
+    await api.fire(original, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(original, acknowledged=ci == "green")
+    check_reads = sum("/check-runs?" in call for call in api.calls)
+    assert check_reads == (2 if ci == "green" else 1)
+
+    api.now += 301
+    api.calls.clear()
+    delivers = ci in {"red", "review_only"}
+    event, _ = await api.fire(copies, expected=int(delivers), hold=True)
+    assert sum("/check-runs?" in call for call in api.calls) == check_reads
+    if delivers:
+        [binding] = event.repo_pr_action_scope
+        assert binding.base_sha == api.base_tip
+        assert (binding.candidate_id is not None) == (ci == "red")
+    for hint in copies:
+        assert poller._delivery_receipt_exists(hint["triage_hint_key"]) == (
+            ci == "green" or ci == "red" and hint["base_sha"] == api.base_tip
+        )
+    assert poller._delivery_receipt_exists(original["delivery_key"]) == (ci in {"green", "red"})
+
+
+@pytest.mark.parametrize("target", ["other_pr", "other_base_ref"])
+def test_pr_remediation_ci_observation_is_bound_to_the_exact_pr_and_base_ref(pending_ci_notice, target):
+    from mimir import pollers as framework
+    from mimir_cultivate import forge
+
+    api, _, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    token = api.config.env["GITHUB_TOKEN"]
+    head = forge._read_live_remediation_pr(REPO, 372, token)[0].head
+    fire = framework._GithubFireAttestation()
+    assert framework._github_attest_in_fire(
+        fire, forge._observe_ci_notice, head, "main", token,
+    ) is forge.RemediationCINotice.RESOLVED
+
+    base_ref = "main"
+    if target == "other_pr":
+        # This PR shares the commit and base ref but has closed.
+        api.records[f"repos/{REPO}/pulls/373"] = dict(api.pr, number=373, state="closed")
+        head = replace(head, number=373)
+    else:
+        # The second observation cannot close against its expected base ref.
+        base_ref = "release"
+    assert framework._github_attest_in_fire(
+        fire, forge._observe_ci_notice, head, base_ref, token,
+    ) is forge.RemediationCINotice.DEFERRED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conclusion", ["skipped", "neutral", "cancelled", "stale"])
+async def test_pr_remediation_ci_passing_rerun_checks_external_conclusions(pending_ci_notice, conclusion):
+    api, hint, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    api.checks.append(_external_check_row(api, conclusion=conclusion))
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=conclusion in {"skipped", "neutral"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gap", [
-    "api_error", "budget", "check_page", "run_page", "job_page", "changed_checks", "moved_head",
+    "api_error", "budget", "check_page", "run_page", "job_page", "changed_checks", "changed_conclusion", "moved_head",
     "retargeted_pr", "closed_pr", "close_red_target",
 ])
 async def test_pr_remediation_ci_incomplete_notice_retries_without_a_turn(pending_ci_notice, monkeypatch, gap):
@@ -6777,6 +6886,8 @@ async def test_pr_remediation_ci_incomplete_notice_retries_without_a_turn(pendin
     api, hint, _ = pending_ci_notice
     if gap != "close_red_target":
         api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    if gap == "changed_conclusion":
+        api.checks.append(_external_check_row(api))
     check_reads = 0
 
     def read(endpoint, token, **kwargs):
@@ -6798,8 +6909,11 @@ async def test_pr_remediation_ci_incomplete_notice_retries_without_a_turn(pendin
             payload = dict(payload, total_count=len(api.workflows) + 1)
         if gap == "job_page" and "/attempts/2/jobs?" in endpoint:
             payload = dict(payload, total_count=2)
-        if gap == "changed_checks" and check_reads == 2 and "/check-runs?" in endpoint:
-            payload = dict(payload, check_runs=[*api.checks, _external_check_row(api)], total_count=3)
+        if check_reads == 2 and "/check-runs?" in endpoint:
+            if gap == "changed_checks":
+                payload = dict(payload, check_runs=[*api.checks, _external_check_row(api)], total_count=3)
+            if gap == "changed_conclusion":
+                payload = dict(payload, check_runs=[*api.checks[:-1], dict(api.checks[-1], conclusion="failure")])
         if check_reads == 2 and endpoint.endswith("/pulls/372"):
             if gap == "moved_head":
                 payload = dict(payload, head=dict(api.pr["head"], sha="f" * 40))
@@ -6815,10 +6929,10 @@ async def test_pr_remediation_ci_incomplete_notice_retries_without_a_turn(pendin
             check_reads = 0
             await api.fire(hint, expected=0)
             assert check_reads and not api.last_deliveries
-            _assert_ci_notice_receipts(hint, acknowledged=False)
+            _assert_notice_receipts(hint, acknowledged=False)
             api.now += 301
     await api.fire(hint, expected=int(gap == "close_red_target"))
-    _assert_ci_notice_receipts(hint, acknowledged=True)
+    _assert_notice_receipts(hint, acknowledged=True)
 
 
 @pytest.mark.asyncio
@@ -6829,7 +6943,7 @@ async def test_pr_remediation_ci_resolved_notice_must_be_bound(pending_ci_notice
     api, hint, _ = pending_ci_notice
     api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
     await api.fire(dict(hint, **changes), expected=0)
-    _assert_ci_notice_receipts(hint, acknowledged=False)
+    _assert_notice_receipts(hint, acknowledged=False)
 
 
 @pytest.mark.asyncio
@@ -6855,14 +6969,14 @@ async def test_pr_remediation_ci_rerun_waits_then_settles_or_delivers(
     for _ in range(2):
         await api.fire(hint, expected=0)
         assert not api.last_deliveries
-        _assert_ci_notice_receipts(hint, acknowledged=False)
+        _assert_notice_receipts(hint, acknowledged=False)
         api.now += 301
 
     conclusion = "success" if result == "success" else "failure"
     api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion=conclusion))
     if result == "success":
         await api.fire(hint, expected=0)
-        _assert_ci_notice_receipts(hint, acknowledged=True)
+        _assert_notice_receipts(hint, acknowledged=True)
     else:
         [new_hint], _, _ = _produce_ci_hints(api, monkeypatch, capsys, cursor)
         assert new_hint["delivery_key"] != hint["delivery_key"]
@@ -6870,8 +6984,8 @@ async def test_pr_remediation_ci_rerun_waits_then_settles_or_delivers(
         [binding] = event.repo_pr_action_scope
         assert (binding.candidate_id is not None) is (result == "repairable_failure")
         assert [job.check_id for job in binding.ci_jobs] == [10]
-        _assert_ci_notice_receipts(new_hint, acknowledged=True)
-        _assert_ci_notice_receipts(hint, acknowledged=False)
+        _assert_notice_receipts(new_hint, acknowledged=True)
+        _assert_notice_receipts(hint, acknowledged=False)
 
 
 @pytest.mark.asyncio
@@ -6893,7 +7007,7 @@ async def test_pr_remediation_ci_green_job_does_not_settle_other_checks_or_runs(
     else:
         [binding] = event.repo_pr_action_scope
         assert binding.candidate_id is None and binding.derived_version is None
-    _assert_ci_notice_receipts(hint, acknowledged=False)
+    _assert_notice_receipts(hint, acknowledged=False)
 
 
 @pytest.mark.asyncio
@@ -6906,7 +7020,7 @@ async def test_pr_remediation_ci_unmatched_failing_hint_has_no_receipt(pending_c
     event, auth = await api.fire(item)
     assert auth.repo_review_state.dispatch_binding.candidate_id is None
     assert "evidence could not be verified" in event.content
-    _assert_ci_notice_receipts(item, acknowledged=False)
+    _assert_notice_receipts(item, acknowledged=False)
     assert not (api.control / "triage-deliveries-v1.json").exists()
     assert read_pr_ledger(api.home) == before
 
@@ -7677,6 +7791,27 @@ def _own_pr_item(api, kind):
         "head_ref": api.pr["head"]["ref"], "base_ref": "main", "base_sha": api.pr["base"]["sha"],
         "pr_state": "open", "pr_remediation_review": True, "source_version": version,
     }
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_conflict_notice_from_an_older_base_has_no_turn_or_receipt(
+    review_only_changes, monkeypatch,
+):
+    api = review_only_changes
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    hint = _own_pr_item(api, "pr_mergeability_conflicting")
+    hint["triage_hint_key"] = poller._remember_triage_hint(hint)
+    hint["delivery_key"] = hint["triage_hint_key"]
+
+    api.base_tip = "d" * 40
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=False)
+
+    api.base_tip = hint["base_sha"]
+    event, _ = await api.fire(hint)
+    assert event.repo_pr_action_scope[0].candidate_id is not None
+    _assert_notice_receipts(hint, acknowledged=True)
 
 
 @pytest.fixture

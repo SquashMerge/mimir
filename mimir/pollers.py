@@ -613,6 +613,7 @@ class _GithubFireAttestation:
     base_ref_cache: dict[tuple[str, str], tuple[int, Any]] = dataclasses.field(
         default_factory=dict,
     )
+    ci_notice_cache: dict[tuple[GithubPRHead, str], Any] = dataclasses.field(default_factory=dict)
 
 
 _github_fire_attestation: contextvars.ContextVar[_GithubFireAttestation | None] = (

@@ -4357,6 +4357,26 @@ def _reviewed_diff_proof(
 def _observe_ci_notice(
     head: GithubPRHead, base_ref: str, token: str,
 ) -> _RemediationSource | RemediationCINotice | None:
+    """Share the bound CI observation across copies of a notice in this fire."""
+    from mimir.pollers import _github_fire_attestation
+
+    fire = _github_fire_attestation.get()
+    if fire is None:
+        return _read_ci_notice(head, base_ref, token)
+    # Settlement is bound to an open PR at this head and base ref. Copies
+    # from different base tips share that observation, not repair authority.
+    key = (head, base_ref)
+    if key not in fire.ci_notice_cache:
+        try:
+            fire.ci_notice_cache[key] = _read_ci_notice(head, base_ref, token)
+        except ForgeError:
+            fire.ci_notice_cache[key] = RemediationCINotice.DEFERRED
+    return fire.ci_notice_cache[key]
+
+
+def _read_ci_notice(
+    head: GithubPRHead, base_ref: str, token: str,
+) -> _RemediationSource | RemediationCINotice | None:
     """Bind a repairable failure, classify a no-turn notice, or leave a failure review-only."""
     generation = _live_remediation_ci(head, token)
     failed = generation.failed
@@ -4374,6 +4394,8 @@ def _observe_ci_notice(
         return None  # A failed run without jobs or an external failure is review-only.
     if not conclusions <= {"success", "neutral", "skipped"}:
         return RemediationCINotice.DEFERRED  # Pending, cancelled, or stale evidence is not a pass.
+    if not generation.listed_failures:
+        return RemediationCINotice.DEFERRED  # The listing doesn't show a failure was superseded.
 
     # Close the check observation too: a new external check or a rerun can
     # appear while we are reading the workflow inventory. The base tip can
