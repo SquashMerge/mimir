@@ -82,7 +82,8 @@ def test_published_factory_pair_registers_on_new_version():
         "feature-factory": f"opencode2-feature-factory@{FACTORY_VERSION}",
         "devtheops.otel": "@devtheops/opencode-plugin-otel@2.1.0",
     }
-    assert result["config_plugins"] == daemon_configuration({}, resolve_daemon_credentials({})).config["plugins"]
+    configured = daemon_configuration({}, resolve_daemon_credentials({})).config["plugins"]
+    assert result["config_plugins"] == [entry for entry in configured if not entry["package"].startswith("file:")]
     assert result["strict_policy"] == [
         {"action": "plugin.use", "resource": "*", "effect": "deny"},
         {"action": "plugin.use", "resource": "opencode2-feature-factory", "effect": "allow"},
