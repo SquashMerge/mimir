@@ -1441,17 +1441,14 @@ async def _reconcile_redundant_remote_changes(
     merged), refuse to guess.
     """
     try:
-        target = (
-            await _git("rev-parse", "--verify", "--end-of-options", f"{remote_ref}^{{commit}}", cwd=home)
-        ).stdout.strip()
         merge_base = (
             await _git(
-                "merge-base", "HEAD", target,
+                "merge-base", "HEAD", remote_ref,
                 cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
             )
         ).stdout.strip()
         changed = await _git(
-            "diff", "--name-only", merge_base, target,
+            "diff", "--name-only", merge_base, remote_ref,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         local_changed = await _git(
@@ -1465,7 +1462,7 @@ async def _reconcile_redundant_remote_changes(
     local_paths = {p for p in local_changed.stdout.splitlines() if p.strip()}
     mode = "remote_changes_already_local"
     for path in paths:
-        if await _blob_equal(home=home, left="HEAD", right=target, path=path):
+        if await _blob_equal(home=home, left="HEAD", right=remote_ref, path=path):
             continue
         if not _is_proposal_surface_path(path) or path not in local_paths:
             return False
@@ -1477,7 +1474,7 @@ async def _reconcile_redundant_remote_changes(
 
     try:
         await _git(
-            "reset", "--soft", target,
+            "reset", "--soft", remote_ref,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         if await _has_diff(home, "--cached") or await _has_diff(home):

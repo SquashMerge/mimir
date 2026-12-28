@@ -700,6 +700,9 @@ def home_repo(tmp_path: Path) -> Path:
     subprocess.run(
         ["git", "config", "commit.gpgsign", "false"], cwd=home, check=True,
     )
+    subprocess.run(
+        ["git", "config", "pull.rebase", "false"], cwd=home, check=True,
+    )
     # Land an initial commit so HEAD exists.
     (home / "README.md").write_text("seed\n")
     subprocess.run(["git", "add", "README.md"], cwd=home, check=True)
