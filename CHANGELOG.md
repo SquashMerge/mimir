@@ -8,6 +8,20 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc47] — 2026-12-28
+
+- Clarify which replies and web requests a Slack turn can make after `list_channels`, which forge tools still work outside Slack, and that listed channel IDs and people must stay out of all public destinations (#2541).
+
+- Apply the service shell read policy to the working directory when a command such as recursive `grep`, `rg`, or `ls` omits its path. When `cwd` is omitted, file commands such as `grep`, `rg`, and `ls` check relative paths against the actual process working directory rather than `MIMIR_HOME`. Commands that bind their own working directory (Git, Chainlink, and configured tests) keep doing so.
+
+- Give Cultivate setup's Docker builds two hours each and report which step timed out without exposing command output. A failed build or Ctrl-C before `docker compose up` restores the previous deployment files, even with `--force`. If the Codex login is missing, setup keeps the new files so you can log in and rerun setup. Retries reuse cached image layers (#2546).
+
+- Release Worklink's OpenCode session and leaf claim after a timed-out initial prompt when the daemon confirms the session stayed empty past the admission grace period (#2557).
+
+- Reuse a random, process-local Codex session ID across turns and model rebuilds so Codex Plus can reuse cached prompts (#2571).
+
+- CI: pull requests can no longer occupy every self-hosted macOS runner. One runner takes jobs only from the merge queue, so merges and releases no longer wait behind pull request tests.
+
 ## [1.0.0rc46] — 2026-12-28
 
 - Worklink builders and PR repairs now wait up to ten minutes per queued-job check, wake early when a job starts or ends, and see how much lease wait was credited to their builder window.
