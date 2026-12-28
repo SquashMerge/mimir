@@ -1746,6 +1746,32 @@ async def test_release_rechecks_for_input_landed_after_first_cancellation(tmp_pa
         assert daemon.sessions[sid].messages[0]["id"] == item["id"]
 
 
+async def test_release_preserves_input_landed_during_shell_read(tmp_path, monkeypatch, cleanup_clock):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)
+        sid = controller.record.opencode_session_id
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        assert await controller.cancel()
+        running_shells = client.running_shells
+        input_id = None
+
+        async def deliver_after_history(directory):
+            nonlocal input_id
+            shells = await running_shells(directory)
+            if input_id is None:
+                input_id = daemon.enqueue(sid, "late initial input")["id"]
+                daemon.deliver(sid, input_id)
+            return shells
+
+        monkeypatch.setattr(client, "running_shells", deliver_after_history)
+        await controller.release()
+
+        assert not controller.path.exists()
+        assert input_id is not None and controller.record.input_id == input_id
+        assert controller.record.execution_state == "interrupted"
+        assert daemon.sessions[sid].messages[0]["id"] == input_id
+
+
 async def test_uncertain_release_preserves_session_with_baseline_history(tmp_path, monkeypatch, cleanup_clock):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)

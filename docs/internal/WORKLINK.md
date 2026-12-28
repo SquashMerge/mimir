@@ -92,10 +92,11 @@ no baseline messages and no operator resume, and at least 180 seconds have passe
 since the persisted dispatch time (first cancellation if that time is missing).
 Cancellation verifies job closure and, after the grace period, interrupts the
 session before checking for an empty inbox and history, an unchanged log
-watermark, and no child sessions or running shells. Any landed input is
-adopted. Release repeats cancellation, deletes the verified empty session in
-OpenCode to refuse late prompts, and checks for running shells again before
-retiring the attempt record.
+watermark, and no child sessions or running shells. It rechecks the inbox and
+history after the shell read so a prompt that landed during the read is adopted.
+Release repeats cancellation, deletes the verified empty session in OpenCode to
+refuse late prompts, and checks for running shells again before retiring the
+attempt record.
 On retry, only an explicit session 404 for such a record after grace can
 replace the interrupt and history checks; fresh shell and job checks are still
 required. Failed deletion or inconclusive checks keep the record.

@@ -1068,7 +1068,14 @@ class SessionController:
             elif (not inbox and self.record.last_seq == self.record.baseline_seq
                   and self.record.execution_state in {"pending", "incomplete"}):
                 if check_empty:
-                    if not messages and not has_children:
+                    # The shell snapshot follows the first inbox/history read.
+                    # If input landed during that snapshot, let the next pass
+                    # reconcile it instead of deleting its session.
+                    if (not messages and not has_children
+                            and not await self._cleanup_call("opencode.inbox", self._inbox())
+                            and not await self._cleanup_call(
+                                "opencode.messages", self._messages(metadata_only=True),
+                            )):
                         self._verified_empty_session = True
                         return True
                 elif self.record.admission_state == "created" or uncertain_grace_elapsed:
