@@ -2718,6 +2718,7 @@ class _ShellReadOperandSlots:
     effective_paths: tuple[str, ...]
     recursive: bool
     reads_content: bool
+    positional_value: str | None
 
 
 def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
@@ -2782,6 +2783,7 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         effective_paths,
         recursive=command == "rg" or recursive_grep,
         reads_content=spec.reads_content and not lists_files,
+        positional_value=positional[0][1] if skipped else None,
     )
 
 
@@ -2789,6 +2791,55 @@ def _shell_read_path_operands(argv: list[str]) -> tuple[str, ...] | None:
     """Validate one filesystem reader and return only its path operands."""
     slots = _shell_read_operand_slots(argv)
     return slots.explicit_paths if slots is not None else None
+
+
+_JQ_CODE_TOKEN = re.compile(
+    r'#[^\r\n]*|[ \t]+|[A-Za-z_][A-Za-z_0-9]*|'
+    r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'
+    r'\.\.|\.[A-Za-z_][A-Za-z_0-9]*|[."@!?=;,:\[\]{}()|+*/%$<>\-]'
+)
+_JQ_STRING_TOKEN = re.compile(r'[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt(]|u[0-9a-fA-F]{4})|"')
+_JQ_CLOSING_TOKENS = {"(": ")", "[": "]", "{": "}", '"': '"'}
+_JQ_OBJECT_KEY_SEPARATOR = re.compile(r"[ \t]*:(?!:)")
+_JQ_FILTER_GUIDANCE = "Use an inline filter over checked inputs, such as `jq '.name' input.json`."
+
+
+def _jq_filter_refusal(program: str) -> str | None:
+    """Scan jq code, distinguishing field tokens and strings from executable names."""
+    expected: list[str] = []
+    offset = 0
+    while offset < len(program):
+        in_string = expected[-1:] == ['"']
+        lexer = _JQ_STRING_TOKEN if in_string else _JQ_CODE_TOKEN
+        match = lexer.match(program, offset)
+        if match is None:
+            break
+        token = match[0]
+        offset = match.end()
+        if in_string:
+            if token == r"\(":
+                # Interpolation switches back to code until its matching ')'.
+                expected.append(")")
+            elif token == '"':
+                expected.pop()
+        elif token in {"import", "include", "modulemeta"}:
+            # A bare key followed by ':' inside an object is a literal. jq
+            # requires parentheses around computed key expressions.
+            if expected[-1:] == ["}"] and _JQ_OBJECT_KEY_SEPARATOR.match(program, offset):
+                continue
+            return (
+                f"jq filter uses {token}, which can load modules or data outside "
+                f"the checked input operands. {_JQ_FILTER_GUIDANCE}"
+            )
+        elif token in _JQ_CLOSING_TOKENS:
+            expected.append(_JQ_CLOSING_TOKENS[token])
+        elif token in {")", "]", "}"}:
+            if not expected or expected.pop() != token:
+                break
+    else:
+        if not expected:
+            return None
+    return f"jq filter syntax could not be checked for module loading. {_JQ_FILTER_GUIDANCE}"
 
 
 def _target_matches_read_only_shell_command(argv: list[str]) -> bool:
@@ -2803,8 +2854,6 @@ def _target_matches_read_only_shell_command(argv: list[str]) -> bool:
 
     if command == "pwd":
         return set(arguments) <= {"-L", "-P"}
-    # jq filters are intentionally unconstrained. direct_exec_env() gives the
-    # child a minimal environment instead of trying to denylist its language.
     # rg requires --no-config so ambient configuration cannot inject --pre.
     if command in _READ_ONLY_SHELL_READ_COMMANDS:
         return _shell_read_path_operands(argv) is not None
@@ -4562,8 +4611,8 @@ def service_shell_argv_for_log(target: str) -> tuple[list[str], bool]:
     return redacted, truncated
 
 
-def _service_shell_git_subcommand(argv: list[str]) -> str | None:
-    """Find a display-safe Git subcommand past global options and their values."""
+def _service_shell_git_subcommand_index(argv: list[str]) -> int | None:
+    """Locate the Git subcommand past known global options and their values."""
     index = 1
     while index < len(argv):
         token = argv[index]
@@ -4575,16 +4624,25 @@ def _service_shell_git_subcommand(argv: list[str]) -> str | None:
         elif (token.startswith(("-C", "-c")) and len(token) > 2
               or token.startswith(("--git-dir=", "--work-tree=", "--namespace=",
                                    "--super-prefix=", "--config-env=", "--exec-path="))
-              or token in {"--no-pager", "--paginate", "--no-ext-diff",
-                           "--no-replace-objects", "--literal-pathspecs"}):
+               or token in {"--no-pager", "--no-optional-locks", "--paginate", "--no-ext-diff",
+                            "--no-replace-objects", "--literal-pathspecs"}):
             index += 1
         elif token.startswith("-"):
             # An unknown option may consume the next token; do not mistake its
             # value for a subcommand or disclose it in the refusal.
             return None
         else:
-            return token if token in _SERVICE_SHELL_DISPLAY_SUBCOMMANDS else "<value>"
+            return index
     return None
+
+
+def _service_shell_git_subcommand(argv: list[str]) -> str | None:
+    """Find a display-safe Git subcommand."""
+    index = _service_shell_git_subcommand_index(argv)
+    if index is None:
+        return None
+    token = argv[index]
+    return token if token in _SERVICE_SHELL_DISPLAY_SUBCOMMANDS else "<value>"
 
 
 def _service_shell_command_shape(argv: list[str], destination: str) -> str:
@@ -4987,6 +5045,77 @@ def _service_shell_read_operand_refusal(
     return None
 
 
+_SERVICE_GIT_DIFF_REVISION = r"[A-Za-z0-9_](?:[A-Za-z0-9_/-]|\.(?!\.))*(?:[~^][0-9]*)*"
+_SERVICE_GIT_DIFF_RANGE = rf"{_SERVICE_GIT_DIFF_REVISION}\.{{2,3}}{_SERVICE_GIT_DIFF_REVISION}"
+
+
+def _service_git_diff_execution_arguments(arguments: list[str]) -> list[str] | None:
+    """Allow a revision operand, and pathspecs only in a revision comparison."""
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    revisions = [
+        token for token in arguments[:separator] if token == "-" or not token.startswith("-")
+    ]
+    if len(revisions) > 1 or (
+        revisions and not re.fullmatch(
+            rf"(?:{_SERVICE_GIT_DIFF_RANGE}|{_SERVICE_GIT_DIFF_REVISION})", revisions[0],
+        )
+    ):
+        return None
+    if separator < len(arguments) and (
+        not revisions or not re.fullmatch(_SERVICE_GIT_DIFF_RANGE, revisions[0])
+    ):
+        return None
+
+    # In a repository, --no-walk is a revision option that does not affect
+    # diff output. The separate no-index parser rejects it before opening any
+    # files, even if repository discovery fails between admission and exec.
+    # A separator also forces Git to interpret everything before it as options
+    # or revisions, including a revision-shaped name that also exists on disk.
+    return ["--no-walk", *arguments, *(["--"] if separator == len(arguments) else [])]
+
+
+def _service_shell_reader_execution_argv(
+    argv: list[str], destination: str, service: ServicePrincipal,
+    *, auth_context: AuthContext | None, read_cwd: str | Path | None,
+) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+    """Constrain secondary file reads on the exact argv about to execute."""
+    executable = Path(argv[0]).name
+    if executable == "jq":
+        reader_argv = ["jq", *argv[1:]]
+        slots = _shell_read_operand_slots(reader_argv)
+        if slots is None or slots.positional_value is None:
+            refusal = f"jq needs a checked inline filter and input operands. {_JQ_FILTER_GUIDANCE}"
+        else:
+            refusal = _jq_filter_refusal(slots.positional_value)
+            if refusal is None:
+                refusal = _service_shell_read_operand_refusal(
+                    service, reader_argv, auth_context=auth_context, read_cwd=read_cwd,
+                )
+                if refusal is not None:
+                    refusal += f". {_JQ_FILTER_GUIDANCE}"
+        if refusal is not None:
+            return None, refusal, ServiceShellBindingRule.READ_OPERAND_POLICY
+    elif executable == "git":
+        index = _service_shell_git_subcommand_index(argv)
+        if index is not None and argv[index] == "diff":
+            arguments = _service_git_diff_execution_arguments(argv[index + 1:])
+            if arguments is not None:
+                return [*argv[:index + 1], *arguments], "", None
+        elif index is not None or "diff" not in argv[1:]:
+            return argv, "", None
+        # An unrecognized global option in a declared Git invocation can hide
+        # the subcommand. Don't pass it through if it could be a diff.
+        example = {
+            "scheduler_read_only": "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
+            "repo_review": "git diff HEAD~1..HEAD",
+        }.get(destination, "git -C <checkout> diff HEAD~1..HEAD")
+        return None, (
+            "git diff refuses file operands and ambiguous arguments. "
+            f"Use a single revision range, such as `{example}`, inside a repository."
+        ), ServiceShellBindingRule.READ_OPERAND_POLICY
+    return argv, "", None
+
+
 def parse_service_shell_argv_with_diagnostics(
     target: str, destination: str, *, review_state: Any = None,
     declared: tuple["DeclaredShellCommand", ...] = (),
@@ -4997,10 +5126,11 @@ def parse_service_shell_argv_with_diagnostics(
 ) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
     """Return the admitted argv, refusal reason, and stable rejecting rule.
 
-    The returned argv is both the authorization artifact and the execution
-    artifact. Callers must exec it directly with ``shell=False``; handing the
-    original string to a shell would reintroduce an expansion layer the profile
-    did not validate.
+    Without a service principal this checks the profile's argv shape. The
+    service binder supplies the principal and execution cwd to check secondary
+    reads and obtain the final argv. Callers must exec that argv directly with
+    ``shell=False``; handing the original string to a shell would reintroduce
+    an expansion layer the profile did not validate.
 
     On refusal the second element says why. It is produced at the same branch
     that refuses, so an explanation can never disagree with the decision it
@@ -5061,12 +5191,22 @@ def parse_service_shell_argv_with_diagnostics(
     if argv[0] == "/usr/local/bin/chainlink":
         argv[0] = "chainlink"
 
+    def admit(execution_argv: list[str]) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+        # The final service binder supplies the principal and authoritative
+        # cwd. Operator argv preparation uses the shape parser only.
+        if service is not None:
+            return _service_shell_reader_execution_argv(
+                execution_argv, destination, service,
+                auth_context=auth_context, read_cwd=read_cwd,
+            )
+        return execution_argv, "", None
+
     # Production cutover: no generic grant may bypass the typed repo/PR tools.
     # Return on both admission and refusal before project tests or declarations.
     if destination == "repo_review":
         git_argv = _repo_review_git_execution_argv(argv, review_state)
         if git_argv is not None:
-            return git_argv, "", None
+            return admit(git_argv)
         return (
             None,
             _service_shell_not_admitted_reason(argv, destination, service=service),
@@ -5082,15 +5222,24 @@ def parse_service_shell_argv_with_diagnostics(
                     f"configured project test refused: {test_reason}",
                     ServiceShellBindingRule.PROJECT_TEST_POLICY,
                 )
-            return test_argv, "", None
+            execution_argv, reason, rule = admit(test_argv)
+            if execution_argv is not None and execution_argv != test_argv:
+                # Rewriting argv would detach the command from the configured
+                # test runner, including its cwd and execution limits.
+                return None, (
+                    "configured project test refused: git diff must use the read-only "
+                    "Git forms admitted by this profile, such as `git diff "
+                    "--no-ext-diff --no-textconv HEAD~1..HEAD`."
+                ), ServiceShellBindingRule.PROJECT_TEST_POLICY
+            return execution_argv, reason, rule
 
     # Other profiles retain additive per-job grants before their dispatch.
     # repo_review is deliberately closed above, regardless of declarations.
     declared_argv = _declared_command_execution_argv(argv, declared)
     if declared_argv is not None:
-        return declared_argv, "", None
+        return admit(declared_argv)
 
-    if service is not None and _shell_read_path_operands(argv) is not None:
+    if service is not None and argv[0] != "jq" and _shell_read_path_operands(argv) is not None:
         read_refusal = _service_shell_read_operand_refusal(
             service, argv, auth_context=auth_context,
             read_cwd=read_cwd, review_state=review_state,
@@ -5119,7 +5268,7 @@ def parse_service_shell_argv_with_diagnostics(
                     _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return git_argv, "", None
+            return admit(git_argv)
         allowed = _target_matches_maintenance_shell_command(argv)
     elif destination == "session_boundary":
         allowed = _target_matches_session_boundary_shell_command(argv)
@@ -5132,7 +5281,7 @@ def parse_service_shell_argv_with_diagnostics(
                     _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return git_argv, "", None
+            return admit(git_argv)
         allowed = _target_matches_read_only_shell_command(argv) or (
             argv[0] == "uv"
             and argv[1:] in (["lock"], ["sync"])
@@ -5155,7 +5304,7 @@ def parse_service_shell_argv_with_diagnostics(
         )
     pinned, reason = _maintenance_pinned_execution_argv_with_reason(argv)
     return (
-        (pinned, "", None)
+        admit(pinned)
         if pinned is not None
         else (None, reason, ServiceShellBindingRule.EXECUTABLE_PIN)
     )
