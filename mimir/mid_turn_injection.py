@@ -259,9 +259,9 @@ def inject_authenticated_message(
         if not can_inject_authenticated_message(channel_id, event, resolver):
             return "principal_mismatch"
         from .agent import _initialize_ifc_labels
-        from .approval_requests import pending, resolve
+        from .approval_requests import is_bare_reply, pending, resolve
 
-        bare_mp_reply = ((event.content or "").strip().lower() in {"approve", "decline"}
+        bare_mp_reply = (is_bare_reply(event.content)
                          and any(entry.kind == "mp" for entry in pending(channel_id)))
         event_labels = _initialize_ifc_labels(event, resolver=resolver)
         reply_source = event_labels.sources[-1] if event_labels.sources else None

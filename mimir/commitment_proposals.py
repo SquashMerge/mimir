@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .approval_requests import mint_id
+from .approval_requests import match_reply, mint_id
 from .commitments.store import commitment_fingerprint, run_store_io
 from .memory_proposals import _safe_digest_field, ProposalRefusal
 from .redaction import redact_text
@@ -86,12 +86,12 @@ def queue_closure(home: Path, *, record: Any, action: str, evidence: str,
 
 
 def is_closure_reply(event: Any) -> bool:
-    return _REPLY.fullmatch((event.content or "").strip()) is not None
+    return match_reply(event.content, _REPLY) is not None
 
 
 async def handle_reply(home: Path, event: Any, resolver: Any) -> str | None:
     """Server ingress only. Never installed as a tool or a CLI decision command."""
-    match = _REPLY.fullmatch((event.content or "").strip())
+    match = match_reply(event.content, _REPLY)
     if match is None:
         return None
     from .operator_approval import _is_authenticated_operator

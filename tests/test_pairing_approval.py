@@ -39,12 +39,13 @@ def _setup(home: Path):
     ("approve", "discord-99", "stdin", "ops", None),
     ("approve", "discord-99", "discord", "other", None),
 ])
-async def test_reply_requires_operator_and_channel(tmp_path, decision, author, source, channel, approved):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+async def test_reply_requires_operator_and_channel(tmp_path, decision, author, source, channel, approved, wrapper):
     resolver, ids = _setup(tmp_path)
     request_id = ids["slack-U1"]
     sync_pending(tmp_path, "ops", resolver)
     event = AgentEvent(trigger="user_message", author=author, source=source,
-                       channel_id=channel, content=f"{decision} {request_id}")
+                       channel_id=channel, content=wrapper.format(f"{decision} {request_id}"))
     resolution = approval_requests.resolve(event, resolver)
     if approved is None:
         assert resolution.entry is None

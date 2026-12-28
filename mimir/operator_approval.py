@@ -252,10 +252,12 @@ def clear_channel(channel_id: str) -> None:
 def _is_authenticated_operator(
     event: "AgentEvent", resolver: "IdentityResolver | None", *, allow_web: bool = False,
 ) -> bool:
+    # Chat bridges can admit bot messages for conversation, never for approvals.
     if (
         resolver is None
         or event.trigger != "user_message"
         or not event.author
+        or event.extra.get("author_is_bot")
         or not (event.source or "").strip()
         or (event.source or "").strip().lower() in {"api", "stdin"}
         or ((event.source or "").strip().lower() == "web" and not allow_web)

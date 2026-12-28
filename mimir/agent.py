@@ -2429,7 +2429,7 @@ class Agent:
         from .memory_proposals import complete_reply, is_mp_reply, sync_pending
         from .pairing_approval import complete_reply as complete_pairing_reply, sync_pending as sync_pairings
         from .approval_requests import (
-            is_non_turn_bound_reply, pending as pending_approvals, resolve as resolve_approval,
+            is_bare_reply, is_non_turn_bound_reply, pending as pending_approvals, resolve as resolve_approval,
         )
         from .commitment_proposals import handle_reply as handle_closure_reply
         closure_notice = await handle_closure_reply(self._config.home, event, self._identity_resolver)
@@ -2573,7 +2573,7 @@ class Agent:
                     pass
                 raise
 
-        bare_reply = (event.content or "").strip().lower() in {"approve", "decline"}
+        bare_reply = is_bare_reply(event.content)
         named_reply = is_non_turn_bound_reply(event)
         # When no request is known, providers with preflight hooks still guard
         # turns that look like replies. Empty providers have no hook to invoke:

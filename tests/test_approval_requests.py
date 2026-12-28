@@ -65,23 +65,26 @@ def test_typed_ids_bare_ambiguity_and_named_resolution(registry):
     assert op.approval_id in ambiguous.message and mp.approval_id in ambiguous.message
     assert "op request" in ambiguous.message and "mp request" in ambiguous.message
     assert calls == []
-    assert requests.resolve(reply(f"approve {mp.approval_id}: revised"), identity, now=102).status == "granted"
-    assert calls == [("approve", "revised")]
+    edit = "revised `code`"
+    assert requests.resolve(reply(f"approve {mp.approval_id}: {edit}"), identity, now=102).status == "granted"
+    assert calls == [("approve", edit)]
     assert [e.approval_id for e in requests.pending("discord-1", now=102)] == [op.approval_id]
     assert requests.resolve(reply("approve"), identity, now=103).status == "granted"
     again = requests.resolve(reply(f"approve {mp.approval_id}"), identity, now=104)
     assert again.status == "already_resolved" and "already resolved" in again.message
-    assert calls == [("approve", "revised"), ("approve", None)]
+    assert calls == [("approve", edit), ("approve", None)]
 
 
-def test_unknown_expired_wrong_channel_and_no_id_reuse(registry):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_unknown_expired_wrong_channel_and_no_id_reuse(registry, wrapper):
     identity, calls, add = registry
     op = add("op", expires_at=101)
     mp = add("mp", expires_at=500)
-    assert requests.resolve(reply("approve op-aaaa"), identity, now=100).message == "no pending request op-aaaa"
-    expired = requests.resolve(reply(f"approve {op.approval_id}"), identity, now=102)
+    unknown = requests.resolve(reply(wrapper.format("approve unknown-aaaa")), identity, now=100)
+    assert unknown.message == "no pending request unknown-aaaa"
+    expired = requests.resolve(reply(wrapper.format(f"approve {op.approval_id}")), identity, now=102)
     assert expired.status == "no_pending_request" and expired.message == f"no pending request {op.approval_id}"
-    other = reply(f"approve {mp.approval_id}")
+    other = reply(wrapper.format(f"approve {mp.approval_id}"))
     other.channel_id = "discord-2"
     assert requests.resolve(other, identity, now=102).status == "no_pending_request"
     assert calls == []
@@ -138,14 +141,32 @@ def test_missing_resolver_cannot_authorize_named_reply(registry):
     {"author": "discord-98"}, {"author": "discord-97"},
     {"author": None}, {"source": "api"}, {"source": "web"},
     {"source": "stdin"}, {"source": ""}, {"trigger": "scheduled_tick"},
+    {"extra": {"author_is_bot": True}},
     {"extra": {HTTP_EVENT_INGRESS_EXTRA_KEY: HTTP_EVENT_INGRESS_EXTRA_VALUE}},
 ])
-def test_unauthenticated_ingress_cannot_resolve_named_request(registry, changes):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_unauthenticated_ingress_cannot_resolve_named_request(registry, changes, wrapper):
     identity, calls, add = registry
     mp = add("mp")
-    event = reply(f"approve {mp.approval_id}", **changes)
+    event = reply(wrapper.format(f"approve {mp.approval_id}"), **changes)
     assert requests.resolve(event, identity, now=101).status == "unauthenticated_operator"
     assert requests.pending("discord-1", now=101) == (mp,)
+    assert calls == []
+
+
+def test_wrapped_nontrust_reply_cannot_resolve_in_operators_web_channel(registry):
+    from mimir.bridges.web_chat import _web_channel_for
+
+    identity, calls, _ = registry
+    channel = _web_channel_for("operator")
+    entry = requests.register(
+        kind="op", channel_id=channel, description="request", now=100, expires_at=400,
+        resolver=lambda *args: calls.append(args) or "granted",
+    )
+    event = reply(f"`approve {entry.approval_id}`", source="web", author="operator")
+    event.channel_id = channel
+    assert requests.resolve(event, identity, now=101).status == "unauthenticated_operator"
+    assert requests.pending(channel, now=101) == (entry,)
     assert calls == []
 
 

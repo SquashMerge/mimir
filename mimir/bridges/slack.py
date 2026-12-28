@@ -924,6 +924,7 @@ class SlackBridge(Bridge):
             source="slack",
             slack_channel_type=channel_type,
             extra={
+                "author_is_bot": is_bot,
                 "bridge_instance": self.bridge_instance or (
                     "slack:" + hashlib.sha256(self.bot_token.encode()).hexdigest()[:16]
                 ),

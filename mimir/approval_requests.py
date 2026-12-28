@@ -17,7 +17,35 @@ if TYPE_CHECKING:
 _ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 _RECENT_SECONDS = 24 * 60 * 60
 _REPLY = re.compile(r"^(approve|decline|trust|keep)(?:\s+([a-z]+-[a-z2-7]{4})(?:\s*:\s*(.*))?)?$", re.I | re.S)
+_TRUST_REPLY = re.compile(r"^(trust|keep)\s+(trust-[a-z2-7]{4})$", re.I)
 Resolver = Callable[[str, str | None, "AgentEvent", "IdentityResolver | None", float, "AgentEvent | None", "SourceLabel | None"], str]
+
+
+def match_reply(content: str | None, pattern: re.Pattern[str] = _REPLY) -> re.Match[str] | None:
+    """Match a whole reply, optionally enclosed in exactly one pair of backticks."""
+    text = (content or "").strip()
+    if text.startswith("`"):
+        if not text.endswith("`") or text.count("`") != 2:
+            return None
+        text = text[1:-1].strip()
+    elif text.endswith("`") and text.count("`") == 1:
+        # An edit can contain inline code, but not a lone closing delimiter.
+        return None
+    return pattern.fullmatch(text)
+
+
+def match_trust_reply(content: str | None) -> re.Match[str] | None:
+    return match_reply(content, _TRUST_REPLY)
+
+
+def is_bare_reply(content: str | None) -> bool:
+    """Whether this is an approve/decline reply with no request ID."""
+    match = match_reply(content)
+    return (
+        match is not None
+        and match.group(2) is None
+        and match.group(1).lower() in {"approve", "decline"}
+    )
 
 
 @dataclass(frozen=True)
@@ -145,7 +173,7 @@ def is_non_turn_bound_reply(event: AgentEvent) -> bool:
     IDs are consumed with a registry refusal, never interpreted by the model.
     Authentication and channel binding are still enforced by ``resolve``.
     """
-    match = _REPLY.fullmatch((event.content or "").strip())
+    match = match_reply(event.content)
     if match is None or match.group(2) is None:
         return False
     with _LOCK:
@@ -161,12 +189,11 @@ def resolve(
     """Only authenticated bridge-origin operator events can resolve requests."""
     from .operator_approval import _is_authenticated_operator
 
-    trust_reply = re.fullmatch(r"(trust|keep)\s+trust-[a-z2-7]{4}",
-                               (event.content or "").strip(), re.I) is not None
+    trust_reply = match_trust_reply(event.content) is not None
     if not _is_authenticated_operator(event, identity_resolver, allow_web=trust_reply):
         return Resolution("unauthenticated_operator")
     now = time.monotonic() if now is None else now
-    match = _REPLY.fullmatch((event.content or "").strip())
+    match = match_reply(event.content)
     if match is None:
         return Resolution("not_an_approval_response")
     decision, named_id, edit = match.groups()

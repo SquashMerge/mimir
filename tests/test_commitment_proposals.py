@@ -5,11 +5,13 @@ import json
 import re
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mimir import _context, access_control as ac, commitment_proposals as cp
 from mimir.agent import Agent
+from mimir.bridges.slack import SlackBridge
 from mimir.commitments import CommitmentRecord, CommitmentsStore, make_commitment_id
 from mimir.config import Config
 from mimir.dispatcher import Dispatcher
@@ -27,7 +29,7 @@ async def env(tmp_path, monkeypatch):
     (tmp_path / "state").mkdir()
     (tmp_path / "state/identities.yaml").write_text('''people:
   - canonical: operator
-    aliases: [discord-99]
+    aliases: [discord-99, slack-U99]
     access: {roles: [admin]}
   - canonical: viewer
     aliases: [discord-98]
@@ -130,14 +132,30 @@ async def test_tainted_scheduled_review_to_authenticated_operator_reply(env, mon
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_consumes_approval_before_inflight_injection(env):
-    rec = await env.add()
-    pid = await env.queue(rec)
+@pytest.mark.parametrize("decision", ["approve", "decline"])
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+@pytest.mark.parametrize("count", [1, 2])
+async def test_dispatcher_consumes_slack_approval_before_inflight_injection(env, decision, wrapper, count):
+    records = [await env.add() for _ in range(count)]
+    ids = [await env.queue(record) for record in records]
+    cp.configure_approvals(env.home, "slack-COPS", env.store)
+    run_turn = AsyncMock()
+    env.dispatcher.set_run_turn(run_turn)
+    bridge = SlackBridge("xoxb-test", "xapp-test", env.dispatcher.enqueue)
     # Busy or not, dispatch handles this before queue/injection/model execution.
-    env.dispatcher._in_flight.add("discord-1")
-    assert await env.dispatcher.enqueue(env.event(f"approve {pid}"))
-    assert env.store.current_state()[rec.id].status == "completed"
-    assert any(f"Applied {pid}" in notice for notice in env.notices)
+    env.dispatcher._in_flight.add("slack-COPS")
+    try:
+        await bridge._on_message({
+            "channel": "COPS", "channel_type": "channel", "user": "U99", "ts": "1.000",
+            "text": wrapper.format(f"{decision} {' '.join(ids)}"),
+        })
+    finally:
+        await env.dispatcher.drain()
+    run_turn.assert_not_awaited()
+    status, notice = ("completed", "Applied") if decision == "approve" else ("pending", "Declined")
+    assert all(env.store.current_state()[record.id].status == status for record in records)
+    assert len(env.notices) == 1
+    assert all(f"{notice} {pid}" in env.notices[0] for pid in ids)
 
 
 @pytest.mark.asyncio
@@ -166,7 +184,7 @@ async def test_bulk_completes_only_explicit_id_required_for_dismissal(env):
     first, second = await env.add(), await env.add()
     done, dismiss = await env.queue(first), await env.queue(second, action="dismiss")
     batch = await env.digest()
-    notice = await cp.handle_reply(env.home, env.event(f"approve {batch}"), env.resolver)
+    notice = await cp.handle_reply(env.home, env.event(f"`approve {batch}`"), env.resolver)
     assert f"Applied {done}" in notice and f"Skipped {dismiss}" in notice
     assert env.store.current_state()[second.id].status == "pending"
     assert "Applied" in await cp.handle_reply(env.home, env.event(f"approve {dismiss}"), env.resolver)

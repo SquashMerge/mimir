@@ -1043,6 +1043,7 @@ async def test_on_message_skips_bot_unless_opted_in(bridge_with_fake_client):
     await bridge._on_message(msg)
     assert len(enqueued) == 1
     assert enqueued[0].author_id == "999"
+    assert enqueued[0].extra["author_is_bot"] is True
 
 
 @pytest.mark.asyncio
