@@ -1633,7 +1633,7 @@ async def test_release_retries_after_deletion_before_retirement(tmp_path, monkey
         ]
 
 
-@pytest.mark.parametrize("exclusion", ["before-grace", "baseline", "operator-resume"])
+@pytest.mark.parametrize("exclusion", ["before-grace", "baseline", "operator-resume", "advanced-log"])
 async def test_absent_session_does_not_retire_ineligible_record(tmp_path, monkeypatch, cleanup_clock, exclusion):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         # The epic tree read itself returns 404 when there is no session.
@@ -1645,12 +1645,29 @@ async def test_absent_session_does_not_retire_ineligible_record(tmp_path, monkey
             controller._persist(baseline_message_ids=["msg_retained"])
         elif exclusion == "operator-resume":
             controller._persist(admission_state="dispatching", operator_resume="dispatching")
+        elif exclusion == "advanced-log":
+            controller._persist(last_seq=controller.record.baseline_seq + 1)
         del daemon.sessions[sid]
 
         with pytest.raises(SessionOperationError) as refused:
             await controller.release()
         assert refused.value.status == 404
         assert controller.path.exists()
+
+
+async def test_absent_session_does_not_retire_with_recorded_processes(tmp_path, monkeypatch, cleanup_clock):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, kind="epic")
+        sid = controller.record.opencode_session_id
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        controller._persist(cleanup_processes=[[200, 100]])
+        del daemon.sessions[sid]
+
+        expire_after_unverified_pass(controller, monkeypatch)
+        with pytest.raises(SessionOperationError, match="recorded descendant processes: 1"):
+            await controller.release()
+        assert controller.path.exists()
+        assert controller.record.cleanup_processes == [[200, 100]]
 
 
 @pytest.mark.parametrize("failure", ["delete-failed", "delete-404", "daemon-http", "daemon-transport"])
@@ -1719,15 +1736,59 @@ async def test_empty_release_checks_shells_after_deletion(tmp_path, monkeypatch,
         assert controller.path.exists()
         assert not await client.session_exists(sid)
 
-        if failure == "late-shell":
-            with monkeypatch.context() as patch:
-                expire_after_unverified_pass(controller, patch)
-                with pytest.raises(SessionOperationError, match="cancellation deadline exceeded"):
-                    await controller.release()
-            assert controller.path.exists()
-            daemon.end_shell(shell)
+        before_retry = len(daemon.requests)
         await controller.release()
         assert not controller.path.exists()
+        if failure == "late-shell":
+            assert daemon.shells[shell]["status"] == "killed"
+            assert [(method, route) for method, route, _, _ in daemon.requests[before_retry:]] == [
+                ("GET", f"/api/session/{sid}"), ("GET", "/api/shell"),
+                ("DELETE", f"/api/shell/{shell}"),
+                ("GET", f"/api/session/{sid}"), ("GET", "/api/shell"),
+            ]
+
+
+@pytest.mark.parametrize(("action", "expected"), [
+    ("session_rearm", {"recovery": "fresh"}),
+    ("session_release_quiescent", {"released": True}),
+])
+@pytest.mark.parametrize("failure", ["failed-shell-read", "lost-delete-reply"])
+async def test_recover_epic_after_session_deleted(
+    tmp_path, monkeypatch, cleanup_clock, action, expected, failure,
+):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, kind="epic")
+        sid = controller.record.opencode_session_id
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+
+        with monkeypatch.context() as patch:
+            if failure == "lost-delete-reply":
+                daemon.faults[("DELETE", f"/api/session/{sid}")].append(SyntheticFault(disconnect=True, after=True))
+                operation = "delete_session"
+            else:
+                dispatch = daemon._dispatch
+
+                async def fail_shell_read_after_deletion(request, payload):
+                    if request.path == "/api/shell" and sid not in daemon.sessions:
+                        return daemon._fault(request, SyntheticFault(status=503))
+                    return await dispatch(request, payload)
+
+                patch.setattr(daemon, "_dispatch", fail_shell_read_after_deletion)
+                operation = "running_shells"
+            with pytest.raises(SessionOperationError, match=f"opencode.{operation}"):
+                await controller.release(tmpdir=scratch)
+
+        assert controller.path.exists() and scratch.exists()
+        assert not await client.session_exists(sid)
+        recovered = SessionController.recover(client, controller.path, generation="generation-1", checkout=tmp_path)
+        assert await recovered.recover_epic(issue=2125, attempt=1, action=action, tmpdir=scratch) == expected
+        assert not controller.path.exists() and not scratch.exists()
+        retired = SessionController.recover_owned(
+            client, controller.path, session_id=sid, generation="generation-1", checkout=tmp_path,
+        )
+        assert retired.record.cancellation_state == "verified"
 
 
 async def test_release_rechecks_for_input_landed_after_first_cancellation(tmp_path, monkeypatch, cleanup_clock):
@@ -1816,6 +1877,32 @@ async def test_uncertain_admission_adopts_prompt_delivered_during_recovery(tmp_p
         assert controller.record.execution_state == "interrupted"
         assert not daemon.sessions[sid].active
         assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == 1
+
+
+async def test_uncertain_admission_adopts_prompt_queued_during_shell_read(tmp_path, monkeypatch, cleanup_clock):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)
+        sid = controller.record.opencode_session_id
+        prompt, = [payload for _, route, _, payload in daemon.requests if route.endswith("/prompt")]
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        running_shells = client.running_shells
+        queued = None
+
+        async def enqueue_after_history(directory):
+            nonlocal queued
+            shells = await running_shells(directory)
+            if queued is None:
+                queued = daemon.enqueue(sid, prompt["text"])["id"]
+            return shells
+
+        monkeypatch.setattr(client, "running_shells", enqueue_after_history)
+        await controller.release()
+
+        assert queued is not None and controller.record.input_id == queued
+        assert controller.record.admission_state == "admitted"
+        assert controller.record.execution_state == "interrupted"
+        assert not controller.path.exists()
+        assert not daemon.sessions[sid].inbox and not daemon.sessions[sid].messages
 
 
 @pytest.mark.parametrize(("route", "operation", "fault"), [

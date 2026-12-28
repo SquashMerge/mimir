@@ -1030,6 +1030,11 @@ class SessionController:
             # the record. The job witness and a fresh shell read still apply.
             shells = await self._cleanup_call("opencode.running_shells", self._owned_shells())
             self._cleanup_shell_ids = {shell["id"] for shell in shells}
+            for shell in shells:
+                await self._cleanup_call(
+                    "opencode.delete_shell", self.client.delete_shell(shell["id"], self.record.checkout_path),
+                )
+            # A shell DELETE acknowledgement is not proof that it stopped.
             return not shells and not self.record.cleanup_processes
 
         # A baseline doesn't prevent ordinary uncertain cancellation, but
@@ -1336,6 +1341,10 @@ class SessionController:
             return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
         if action == "session_resume" and self.record.operator_resume != "none":
             raise DaemonClientError("retained_resume_already_dispatched")
+        if (action != "session_resume" and self._is_unresolved_initial_dispatch()
+                and not await self.client.session_exists(self.record.opencode_session_id)):
+            await self.release(tmpdir=tmpdir)
+            return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
         try:
             reason = await self.quiescence()
         except DaemonClientError as exc:

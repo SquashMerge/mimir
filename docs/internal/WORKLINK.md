@@ -96,10 +96,18 @@ watermark, and no child sessions or running shells. It rechecks the inbox and
 history after the shell read so a prompt that landed during the read is adopted.
 Release repeats cancellation, deletes the verified empty session in OpenCode to
 refuse late prompts, and checks for running shells again before retiring the
-attempt record.
+attempt record. OpenCode has no conditional session deletion. Worklink is giving
+up the order: if its prompt arrives after the final check but before deletion,
+the prompt is deleted with the session and deletion stops any work it started.
+
 On retry, only an explicit session 404 for such a record after grace can
-replace the interrupt and history checks; fresh shell and job checks are still
-required. Failed deletion or inconclusive checks keep the record.
+replace the interrupt and history checks; the log watermark must still match
+the baseline, and shell, job, and recorded process checks still apply.
+Failed deletion or inconclusive checks keep the record. `--confirm-quiescent`
+cannot override this requirement for daemon evidence. An `uncertain` record
+with baseline messages may be released after grace once cancellation is
+verified, without deleting its session. Newly created sessions currently have
+no baseline messages.
 
 Activation is runtime-selected trusted Cultivate **and** the root-owned image
 marker `/opt/cultivate-docker/opencode-enabled` set to `1`. Unselected/core and
