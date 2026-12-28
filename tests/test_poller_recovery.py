@@ -233,7 +233,7 @@ async def test_unclean_replay_actor_attestation_fails_closed(
 async def test_recovery_does_not_trust_empty_or_unattested_github_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, items: list[dict],
 ) -> None:
-    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: None)
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: (404, None))
     event = _make_event("sid-batch", channel_id="poller:github-activity", items=items)
     # _make_event uses its default item for an empty list; explicitly restore it.
     event.extra["items"] = items
@@ -298,10 +298,13 @@ async def test_recovery_mixed_batch_requires_every_item_to_attest(
 async def test_recovery_attestation_exception_fails_closed_and_clears_actor_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raising_helper: str,
 ) -> None:
-    framework = raising_helper == "_github_framework_trigger_is_trusted"
     item = {
         "repo": "acme/widget",
-        "event_type": "pr_mergeability_rebase" if framework else "issue_opened",
+        "event_type": (
+            "pr_mergeability_rebase"
+            if raising_helper == "_github_framework_trigger_is_trusted"
+            else "issue_opened"
+        ),
         "url": "https://github.com/acme/widget/issues/12",
         "actor": "stashed-actor", "author_is_trusted": True,
     }
@@ -324,18 +327,38 @@ async def test_recovery_attestation_exception_fails_closed_and_clears_actor_clai
         trust_source="github", github_token="server-token",
     )
     assert calls == [raising_helper]
-    if framework:
-        assert enqueue.calls == []
-        saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-exception"]
-        assert saved["pending_enqueue"] is True
-        assert saved["attempts"] == 0
-        return
-    [replayed] = enqueue.calls
-    assert replayed.ifc_labels.sources[0].integrity == "untrusted"
-    if not framework:
-        [replayed_item] = replayed.extra["items"]
-        assert replayed_item["actor"] is None
-        assert replayed_item["author_is_trusted"] is False
+    assert enqueue.calls == []
+    saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-exception"]
+    assert saved["pending_enqueue"] is True
+    assert saved["attempts"] == 0
+    if raising_helper != "_github_framework_trigger_is_trusted":
+        [item] = saved["event"]["extra"]["items"]
+        assert item["actor"] is None and item["author_is_trusted"] is False
+
+
+@pytest.mark.parametrize("transient", [False, True])
+async def test_github_feedback_hint_cannot_be_enqueued_by_generic_recovery(tmp_path: Path, transient: bool):
+    event = _make_event("sid-feedback", channel_id="poller:github-activity", items=[{
+        "repo": "acme/widget", "event_type": "pr_review",
+        "url": "https://github.com/acme/widget/pull/1#pullrequestreview-12",
+    }])
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, event, pending_enqueue=True, pending_github_feedback=True,
+    )
+    if transient:
+        # Even if a feedback hint acquires fields from an old retry entry,
+        # it cannot go through the generic replay path.
+        state = poller_recovery._load_state(tmp_path)
+        state["inflight"][event.source_id]["transient_due_at"] = _ts(10)
+        poller_recovery._save_state(tmp_path, state)
+    enqueue = _FakeEnqueue()
+    await poller_recovery.reconcile_failed_turns(
+        poller_name="github-activity", channel_id=event.channel_id,
+        persist_dir=tmp_path, events_path=tmp_path / "events.jsonl", enqueue=enqueue,
+    )
+    assert enqueue.calls == []
+    state = poller_recovery._load_state(tmp_path)
+    assert (event.source_id in state["inflight"]) is not transient
 
 
 # ── stash ────────────────────────────────────────────────────────────

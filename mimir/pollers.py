@@ -83,6 +83,7 @@ import contextvars
 import dataclasses
 import fcntl
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -612,6 +613,12 @@ class _GithubFireAttestation:
     base_ref_cache: dict[tuple[str, str], tuple[int, Any]] = dataclasses.field(
         default_factory=dict,
     )
+    actor_trust_cache: dict[tuple[str, str], bool] = dataclasses.field(default_factory=dict)
+    actor_trust_attempts: dict[tuple[str, str], int] = dataclasses.field(default_factory=dict)
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return self.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
 
 
 _github_fire_attestation: contextvars.ContextVar[_GithubFireAttestation | None] = (
@@ -789,6 +796,14 @@ def github_feedback_locator(item: dict) -> tuple[str, int] | None:
     if parsed.scheme == "https" and parsed.netloc in {"github.com", "www.github.com"} and match:
         return match[1].lower(), int(match[2])
     return None
+
+
+def _github_feedback_retry_hint(item: dict) -> dict:
+    # The durable entry is a locator for live binding, never part of a prompt.
+    return {key: item[key] for key in (
+        "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo",
+        "source_version", "delivery_key", "triage_hint_key",
+    ) if key in item}
 
 
 _PR_REFUSAL_NOTICES_FILE = ".pr-remediation-refusals.json"
@@ -1107,11 +1122,10 @@ def _github_api_attestation(
     """Read one GitHub API endpoint from the server process, failing closed."""
     _github_attestation_failure.set(None)
     fire = _github_fire_attestation.get()
-    if fire is not None:
-        if fire.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL:
-            _github_attestation_failure.set("budget")
-            note_unanswered("budget", {"X-RateLimit-Remaining": "0"})  # No answer either, and no use in waiting.
-            return None
+    if fire is not None and fire.budget_exhausted:
+        _github_attestation_failure.set("budget")
+        note_unanswered("budget", {"X-RateLimit-Remaining": "0"})  # No answer either, and no use in waiting.
+        return None
     started = time.monotonic()
     failed = True
     headers = {
@@ -1137,13 +1151,13 @@ def _github_api_attestation(
         try:
             raw = exc.read()
             payload = json.loads(raw) if raw else None
-        except (OSError, json.JSONDecodeError):
+        except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError):
             payload = None
         failed = exc.code != 404
         note_unanswered(exc.code, exc.headers)
         return exc.code, payload
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
-        if isinstance(exc, json.JSONDecodeError):
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
             reason = "malformed_payload"
         elif isinstance(exc, TimeoutError) or (
             isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
@@ -1255,6 +1269,9 @@ def _github_content_author(
 ) -> str | None:
     """Resolve a GitHub activity actor from GitHub, never poller output.
 
+    An unanswered read also sets ``_github_attestation_failure``; a definitive
+    answer with no attributable actor returns None without a failure.
+
     ``timeout`` bounds the attestation request; callers running under a
     wall-clock budget pass their remaining time so this transport cannot outlive
     it (chainlink #1433 — the poller's other transport is `gh api`, and bounding
@@ -1278,7 +1295,7 @@ def _github_content_author(
         or path[2] not in {"issues", "pull"}):
         return None
     number = path[3]
-    if not number.isdigit():
+    if not re.fullmatch(r"[0-9]{1,19}", number):
         return None
     if event_type not in _GITHUB_ACTOR_EVENT_TYPES:
         return None
@@ -1317,13 +1334,29 @@ def _github_content_author(
         endpoint = f"repos/{repo}/pulls/{number}"
     if endpoint is None:
         return None
+    _github_attestation_failure.set(None)
     attestation = _github_api_attestation(
         endpoint, token, **({} if timeout is None else {"timeout": timeout}),
     )
-    if (
-        attestation is None
-        or attestation[0] != 200
-    ):
+    if attestation is None or attestation[0] != 200:
+        if attestation is None:
+            failure = _github_attestation_failure.get()
+            cause = failure if failure in GITHUB_AUTHOR_FAILURE_CLASSES else "transport"
+        else:
+            status = attestation[0]
+            # As for framework triggers, 403 can be a rate limit. Other
+            # client rejections (except 429) and empty successes are answers.
+            if 200 <= status < 300 or (400 <= status < 500 and status not in {403, 429}):
+                return None
+            cause = f"http_{status}"
+        _github_attestation_failure.set(cause)
+        try:
+            get_logger().log_sync(
+                "github_actor_attestation_unavailable",
+                repository=repo, number=int(number), github_event_type=event_type, cause=cause,
+            )
+        except Exception:
+            pass  # Diagnostics must not affect deferral.
         return None
 
     payload = attestation[1]
@@ -1372,6 +1405,35 @@ def _github_content_author(
         user = payload.get("user") if isinstance(payload, dict) else None
     author = user.get("login") if isinstance(user, dict) else None
     return author if isinstance(author, str) and author else None
+
+
+def _github_actor_attestation(
+    fire: _GithubFireAttestation, repo: Any, extras: dict, token: str,
+) -> tuple[str | None, bool | None]:
+    """Resolve actor and trust together; an unanswered read leaves trust undecided."""
+    failure = _github_attestation_failure.set(None)
+    try:
+        author = _github_attest_in_fire(fire, _github_content_author, repo, extras, token)
+        if _github_attestation_failure.get() is not None:
+            return None, None
+        if author is None:
+            return None, False
+
+        key = (repo, author)
+        if key in fire.actor_trust_cache:
+            return author, fire.actor_trust_cache[key]
+        # Retry unanswered membership checks, within both the per-author and
+        # shared per-fire limits. Never cache an unavailable verdict.
+        attempts = fire.actor_trust_attempts.get(key, 0)
+        if attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE:
+            return author, None
+        fire.actor_trust_attempts[key] = attempts + 1
+        trusted = _github_attest_in_fire(fire, _github_author_is_trusted, repo, author, token)
+        if trusted is not None:
+            fire.actor_trust_cache[key] = trusted
+        return author, trusted
+    finally:
+        _github_attestation_failure.reset(failure)
 
 
 def _github_framework_trigger_is_trusted(
@@ -3684,6 +3746,24 @@ async def run_poller(
         # Discovery stamped this authority from the selected Cultivate manifest.
         from mimir_cultivate import forge as pr_review_backend
 
+    feedback_retry = None
+
+    def stage_github_feedback(source_id: str, event: Any) -> bool:
+        nonlocal feedback_retry
+        extra = event.get("extra") if isinstance(event, dict) else None
+        items = extra.get("items") if isinstance(extra, dict) else None
+        hint = items[0] if isinstance(items, list) and len(items) == 1 else None
+        event_type = hint.get("event_type") if isinstance(hint, dict) else None
+        if not isinstance(event_type, str) or event_type not in GITHUB_PR_FEEDBACK_TYPES:
+            return False
+        feedback_retry = {
+            "prompt": "Revalidate PR feedback.", "extras": _github_feedback_retry_hint(hint),
+            "batch_context": None, "context_omitted": 0, "prompt_omitted": 0,
+            "feedback_retry_source": source_id,
+            "feedback_retry_review_only": extra.get("feedback_review_only") is not False,
+        }
+        return True
+
     def review_in_fire(function, *args, fire=github_fire):
         # Scheduler callbacks need not have a turn policy installed. Select it
         # inside the worker so the scheduler and enqueue callback stay unscoped.
@@ -3711,6 +3791,7 @@ async def run_poller(
                 github_token=env.get("GITHUB_TOKEN", ""),
                 github_self_login=env.get("MIMIR_GITHUB_SELF_LOGIN", ""),
                 github_fire=github_fire,
+                stage_github_feedback=stage_github_feedback if pr_review_backend is not None else None,
                 trust_attestor=poller.hooks.trust_attestor if poller.hooks else None,
                 attestor_env=env,
                 attestation_redact=lambda text: _redact_poller_env_values(
@@ -4419,22 +4500,19 @@ async def run_poller(
         for group in groups.values()
         for i in range(0, len(group), batch_size)
     ]
+    if feedback_retry is not None:
+        # The producer can also re-offer the same unacknowledged hint.
+        hint = feedback_retry["extras"]
+        batches = [[feedback_retry]] + [
+            batch for batch in batches
+            if len(batch) != 1 or _github_feedback_retry_hint(batch[0]["extras"]) != hint
+        ]
     # Per-fire timestamp scoped to source_id — disambiguates events
     # across overlapping fires (manual fire racing a scheduled fire,
     # two scheduled ticks delivered out-of-order). ms granularity is
     # enough for any realistic fire cadence; no risk of collision in
     # practice.
     fire_ts_ms = int(time.time() * 1000)
-    github_trust_cache: dict[tuple[str, str], bool] = {}
-    # chainlink #1441 review: an unresolved attestation is retryable, but the retry
-    # must be BOUNDED. This loop runs after the subprocess drains, so
-    # POLLER_TIMEOUT_SECONDS does not cover it and scheduler.py awaits run_poller()
-    # without wait_for while holding a poller semaphore slot. Unbounded, a large
-    # same-author batch under a GitHub outage or rate limit turns into O(items)
-    # attestation calls at up to 2 x 10s each, pinning that slot. One retry per
-    # (repo, author) per fire keeps the #1441 requirement -- a later event does
-    # re-resolve -- while capping the amplification at a constant.
-    github_trust_attempts: dict[tuple[str, str], int] = {}
 
     def attest_in_fire(function, *args):
         return _github_attest_in_fire(github_fire, function, *args)
@@ -4444,6 +4522,7 @@ async def run_poller(
     rejected_count = 0
     triage_presentations: dict[str, _PrTriagePresentation] | None = None
     review_rechecks = []
+    finished_feedback_retry = None
 
     async def acknowledge_producer(keys: list[object]) -> None:
         for key in keys:
@@ -4593,6 +4672,7 @@ async def run_poller(
         remediation_receipt = None
         start_offer = None
         retry_source = batch[0].get("remediation_retry") if len(batch) == 1 else None
+        feedback_retry_source = batch[0].get("feedback_retry_source") if len(batch) == 1 else None
         for item in batch:
             item_extras = item["extras"]
             retrying_new_base = False
@@ -4626,55 +4706,44 @@ async def run_poller(
                         retry_source is not None,
                     )
                     retrying_new_base = item_extras.get("base_sha") != previous_base
-                    if trusted is None:
-                        attestation_deferred = True
                 elif event_type in _GITHUB_ACTOR_EVENT_TYPES:
-                    author = await run_in_pool(
+                    author, trusted = await run_in_pool(
                         _ATTESTATION_POOL,
-                        attest_in_fire,
-                        _github_content_author,
+                        _github_actor_attestation,
+                        github_fire,
                         repo,
                         item_extras,
                         env.get("GITHUB_TOKEN", ""),
                     )
-                    cache_key = (
-                        repo if isinstance(repo, str) else "",
-                        author if isinstance(author, str) else "",
-                    )
-                    if cache_key in github_trust_cache:
-                        trusted = github_trust_cache[cache_key]
-                    elif (
-                        github_trust_attempts.get(cache_key, 0)
-                        >= GITHUB_TRUST_ATTEMPTS_PER_FIRE
-                    ):
-                        # Budget spent for this key in this fire. Fail closed
-                        # without another request; the next fire starts fresh.
-                        trusted = None
-                    else:
-                        github_trust_attempts[cache_key] = (
-                            github_trust_attempts.get(cache_key, 0) + 1
-                        )
-                        resolved_trust = await run_in_pool(
-                            _ATTESTATION_POOL,
-                            attest_in_fire,
-                            _github_author_is_trusted,
-                            repo,
-                            author,
-                            env.get("GITHUB_TOKEN", ""),
-                        )
-                        # Unknown still fails closed for this event, but is not a
-                        # durable verdict: a later event in the fire may retry,
-                        # up to GITHUB_TRUST_ATTEMPTS_PER_FIRE.
-                        trusted = resolved_trust
-                        if resolved_trust is not None:
-                            github_trust_cache[cache_key] = resolved_trust
                     # Replace any subprocess claims with the server-attested
                     # actor and verdict consumed by PR scope authorization.
                     item_extras["actor"] = author
                     item_extras["author_is_trusted"] = trusted is True
+                    if trusted is None:
+                        item["actor_attestation_deferred"] = True
+                if trusted is None:
+                    attestation_deferred = True
                 recipient = env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
                 if pr_review_backend is not None and github_pr_review_candidate(item_extras):
                     remediation_batch = True
+                    if trusted is None:
+                        if (event_type in GITHUB_PR_FEEDBACK_TYPES
+                                and retry_source is None and feedback_retry_source is None):
+                            # Some feedback is emitted only once. Retry its
+                            # locator through live binding, never its prose.
+                            hint = _redact_poller_payload(
+                                _github_feedback_retry_hint(item_extras), env, explicit_env_redact_keys,
+                            )
+                            digest = hashlib.sha256(json.dumps(hint).encode()).hexdigest()
+                            await poller_recovery.stash_enqueued_event(
+                                persist_dir, AgentEvent(
+                                    trigger="poller", channel_id=channel_id, source="poller",
+                                    source_id=f"{POLLER_CHANNEL_PREFIX}{poller.name}:feedback:{digest}",
+                                    content="", extra={"items": [hint], "feedback_review_only": len(batch) != 1},
+                                ),
+                                pending_enqueue=True, pending_github_feedback=True,
+                            )
+                        continue
                     verified = None
                     if trusted is True:
                         try:
@@ -4687,6 +4756,11 @@ async def run_poller(
                             )
                         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                    if (feedback_retry_source is not None and trusted is True
+                            and verified is None and github_fire.budget_exhausted):
+                        continue  # There was no budget left to bind the live feedback.
+                    if feedback_retry_source is not None:
+                        finished_feedback_retry = feedback_retry_source
                     if verified is not None:
                         # Keep transport receipts, but do not forward subprocess
                         # prose, context, or presentation fields for this route.
@@ -4704,7 +4778,8 @@ async def run_poller(
                         duplicate_delivery = len(batch) == 1 and binding.source_stale
                         reservation = None
                         # Filtering refusals must not turn a mixed batch into a candidate.
-                        if len(batch) == 1 and binding.candidate_id is not None:
+                        if (len(batch) == 1 and not item.get("feedback_retry_review_only")
+                                and binding.candidate_id is not None):
                             transport = f"github-pr-triage:{uuid4().hex}"
                             start_offer = watch_remediation_offer(transport)
                             try:
@@ -4768,10 +4843,13 @@ async def run_poller(
                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
             continue
 
-        # A deferred remediation batch must be re-attested as a whole; even
-        # ordinary items in it must not be enqueued or stashed for replay.
+        # Never stash the prose or shared context from a deferred remediation
+        # batch. Ordinary unresolved actor items still need their own retry.
         if attestation_deferred and remediation_batch:
-            continue
+            deliverable_items = [item for item in deliverable_items if item.get("actor_attestation_deferred")]
+            for item in deliverable_items:
+                item["batch_context"] = None
+                item["context_omitted"] = 0
         batch = deliverable_items
         if not batch:
             continue
@@ -4938,6 +5016,10 @@ async def run_poller(
 
     for dispatch in review_rechecks:
         await dispatch_batch(*dispatch)
+    if finished_feedback_retry is not None:
+        await asyncio.to_thread(
+            poller_recovery.finish_pending_github_feedback, persist_dir, finished_feedback_retry,
+        )
 
     # ``events_emitted`` counts AgentEvents enqueued (= batches that
     # the dispatcher accepted). Pre-batching it counted parsed JSONL

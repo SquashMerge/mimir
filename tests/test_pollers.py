@@ -3751,11 +3751,14 @@ def test_pr_opened_url_resolves_owner_despite_repository_case(monkeypatch):
     assert calls == ["repos/JasonCarreira/feature-factory/issues/404"]
 
 
-def test_pr_opened_url_from_another_repository_cannot_resolve_author(monkeypatch):
-    api = Mock(side_effect=AssertionError("foreign URL must not reach GitHub"))
+@pytest.mark.parametrize("path", [
+    "/acme/other/pull/404", "/acme/widget/pull/²", "/acme/widget/pull/" + "1" * 20,
+])
+def test_pr_opened_invalid_locator_cannot_resolve_author(monkeypatch, path):
+    api = Mock(side_effect=AssertionError("invalid URL must not reach GitHub"))
     monkeypatch.setattr("mimir.pollers._github_api_attestation", api)
     assert _github_content_author("acme/widget", {
-        "event_type": "pr_opened", "url": "https://github.com/acme/other/pull/404",
+        "event_type": "pr_opened", "url": f"https://github.com{path}",
     }, "token") is None
     api.assert_not_called()
 
@@ -3891,7 +3894,7 @@ print(json.dumps({"poller": "x", "prompt": "untrusted", "event_type": "issue_ope
 @pytest.mark.parametrize(
     ("verdicts", "expected_integrities", "expected_calls"),
     [
-        ([None, True], ["untrusted", "trusted"], 2),
+        ([None, True], ["trusted"], 2),
         ([False, True], ["untrusted", "untrusted"], 1),
     ],
 )
@@ -3935,7 +3938,7 @@ for number in (1, 2):
 
     await run_poller(cfg, enqueue=enq)
 
-    assert len(enq.events) == 2
+    assert len(enq.events) == len(expected_integrities)
     assert [
         next(iter(event.ifc_labels.sources)).integrity
         for event in enq.events
@@ -11746,7 +11749,7 @@ async def test_github_poller_bounds_unresolved_author_trust_attempts_per_fire(
     POLLER_TIMEOUT_SECONDS does not bound it, and scheduler.py awaits run_poller()
     without wait_for while holding a poller semaphore slot. Five same-author items
     with the attestation permanently unavailable must spend the fire's attempt
-    budget and stop calling out, while every event still fails closed.
+    budget and stop calling out, while every event waits for another fire.
     """
     skill_dir = tmp_path / "skill"
     _install_script(skill_dir, "poller.py", """
@@ -11778,18 +11781,14 @@ for number in (1, 2, 3, 4, 5):
 
     await run_poller(cfg, enqueue=enq)
 
-    assert len(enq.events) == 5
+    assert enq.events == []
     # The cap, not the item count, decides how many times we call GitHub.
     assert len(calls) == GITHUB_TRUST_ATTEMPTS_PER_FIRE
-    assert len(calls) < len(enq.events)
-    # Every event still fails closed, including those that never triggered a call.
-    integrities = [
-        source.integrity
-        for event in enq.events
-        for source in event.ifc_labels.sources
-        if source.domain == "channel"
-    ]
-    assert integrities == ["untrusted"] * 5
+    pending = poller_recovery._load_state(cfg.resolved_persist_dir())["inflight"]
+    assert len(pending) == 5
+    assert all(entry["pending_enqueue"] and entry["attempts"] == 0 for entry in pending.values())
+
+
 @pytest.mark.parametrize("name", ["github-activity", "github-ci-watch", "worklink-ready-queue"])
 def test_named_pollers_have_no_static_service_grant(name: str, tmp_path: Path) -> None:
     from mimir.pollers import PollerConfig

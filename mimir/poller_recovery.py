@@ -297,6 +297,7 @@ async def stash_enqueued_event(
     *,
     enqueued_at: str | None = None,
     pending_enqueue: bool = False,
+    pending_github_feedback: bool = False,
 ) -> None:
     """Record an enqueued poller ``AgentEvent`` as in-flight, keyed by its
     ``source_id``, so a later failed turn can re-enqueue it.
@@ -307,7 +308,9 @@ async def stash_enqueued_event(
     reconciliation watermark has a safe lower scan bound.
 
     ``pending_enqueue`` records a fresh event held by scheduler headroom or
-    unavailable remediation attestation. Neither consumes a delivery receipt.
+    unavailable GitHub attestation. Neither consumes a delivery receipt.
+    ``pending_github_feedback`` records a locator that must be rebound by live
+    dispatch before it can be delivered.
     Existing entries belong to reconciliation and must not be overwritten by
     its budget callback. Pending delivery is independent of failed-turn opt-in.
 
@@ -342,11 +345,22 @@ async def stash_enqueued_event(
     )
     if pending_enqueue:
         state["inflight"][event.source_id]["pending_enqueue"] = True
+        if pending_github_feedback:
+            state["inflight"][event.source_id]["pending_github_feedback"] = True
         await _bound_pending_enqueue(
             state["inflight"], event.channel_id.removeprefix("poller:"),
             event.channel_id,
         )
     await asyncio.to_thread(_save_state, persist_dir, state)
+
+
+def finish_pending_github_feedback(persist_dir: Path, source_id: str) -> None:
+    """Retire a feedback hint once its normal live dispatch path resolved it."""
+    state = _load_state(persist_dir)
+    entry = state["inflight"].get(source_id)
+    if isinstance(entry, dict) and entry.get("pending_github_feedback") is True:
+        del state["inflight"][source_id]
+        _save_state(persist_dir, state)
 
 
 async def _bound_pending_enqueue(
@@ -602,7 +616,7 @@ async def _reattest_tracker_event(
 
 
 class _AttestationUnavailable(Exception):
-    """Retry live remediation attestation without consuming the recovery entry."""
+    """Retry live GitHub attestation without consuming the recovery entry."""
 
 
 async def _restore_event(
@@ -621,6 +635,8 @@ async def _restore_event(
     attestation_redact: Callable[[str], str] | None = None,
 ) -> AgentEvent | None:
     """Rebuild a stashed event and re-attest its service integrity from live state."""
+    if entry.get("pending_github_feedback") is True:
+        return None  # Only the live dispatch path can bind a feedback hint.
     event = _event_from_stash(entry.get("event"))
     if event is None:
         return None
@@ -647,9 +663,8 @@ async def _restore_event(
             _GITHUB_ACTOR_EVENT_TYPES,
             _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES,
             _GithubFireAttestation,
+            _github_actor_attestation,
             _github_attest_in_fire,
-            _github_author_is_trusted,
-            _github_content_author,
             _github_framework_trigger_is_trusted,
         )
 
@@ -679,21 +694,19 @@ async def _restore_event(
                             # Clear stashed claims even if the live lookup raises.
                             item["actor"] = None
                             item["author_is_trusted"] = False
-                            author = await attest(
-                                _github_content_author, repo, item, github_token,
+                            author, item_trusted = await asyncio.to_thread(
+                                _github_actor_attestation, github_fire, repo, item, github_token,
                             )
-                            item_trusted = await attest(
-                                _github_author_is_trusted, repo, author, github_token,
-                            ) is True
                             # Poller-writable actor and verdict claims are not authority.
                             item["actor"] = author
-                            item["author_is_trusted"] = item_trusted
+                            item["author_is_trusted"] = item_trusted is True
                     except Exception as exc:  # noqa: BLE001 - attestation fails closed
                         log.warning(
                             "poller recovery: GitHub attestation failed (%s)",
                             type(exc).__name__,
                         )
-                        if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
+                        if (event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES
+                                or event_type in _GITHUB_ACTOR_EVENT_TYPES):
                             item_trusted = None
                     if item_trusted is None:
                         raise _AttestationUnavailable
@@ -826,6 +839,7 @@ async def reconcile_failed_turns(
     github_token: str = "",
     github_self_login: str = "",
     github_fire: Any = None,
+    stage_github_feedback: Callable[[str, Any], bool] | None = None,
     trust_attestor: TrustAttestor | None = None,
     attestor_env: Mapping[str, str] | None = None,
     attestation_redact: Callable[[str], str] | None = None,
@@ -871,6 +885,10 @@ async def reconcile_failed_turns(
     Before either replay path, an optional source-owned ``relevance_check`` can
     reject a subject that is no longer actionable. ``False`` drops it as stale;
     ``True`` or ``None`` preserves normal recovery. Exceptions also fail open.
+
+    ``stage_github_feedback`` takes the next pending feedback locator for live
+    binding after the subprocess. It returns False for an invalid locator
+    record, which recovery drops instead of replaying it as an ordinary event.
 
     Returns a ``{reenqueued, completed, gave_up, deferred, expired, dropped,
     stale_dropped}`` summary (for the ``poller_recovery`` log event + tests).
@@ -1284,6 +1302,20 @@ async def reconcile_failed_turns(
                 or entry.get("unclean_replayed_at") == restart_iso
             ):
                 continue
+            if github_fire is not None and github_fire.budget_exhausted:
+                summary["deferred"] += 1
+                break  # Keep entries that had no budget ahead of those just tried.
+            if pending_enqueue and entry.get("pending_github_feedback") is True:
+                # A writable feedback hint cannot go through generic recovery.
+                # Give the next hint a chance in live dispatch, ahead of fresh
+                # batches, with whatever request budget remains for this fire.
+                if stage_github_feedback is not None:
+                    if stage_github_feedback(source_id, entry.get("event")):
+                        inflight[source_id] = inflight.pop(source_id)
+                        break
+                    del inflight[source_id]
+                    summary["dropped"] += 1
+                continue
             attempts = int(entry.get("attempts", 0)) + 1
             try:
                 event = await _restore_event(
@@ -1302,7 +1334,13 @@ async def reconcile_failed_turns(
                 )
             except _AttestationUnavailable:
                 summary["deferred"] += 1
-                break  # Pending entry and retry attempts are unchanged.
+                if not pending_enqueue:
+                    break
+                # Initial deliveries have no outcome watermark to preserve.
+                # Try the rest of the queue, then retry this entry behind them
+                # on the next fire. The ledger preserves insertion order.
+                inflight[source_id] = inflight.pop(source_id)
+                continue
             if event is not None and await _is_stale(event, relevance_check):
                 del inflight[source_id]
                 summary["stale_dropped"] += 1

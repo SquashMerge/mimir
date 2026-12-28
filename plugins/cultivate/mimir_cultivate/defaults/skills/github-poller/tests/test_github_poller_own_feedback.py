@@ -2060,6 +2060,183 @@ async def test_pr_remediation_attestation_defers_entire_batch(fork_review, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result", [
+    "collaborator", "outsider", "outsider-budget", "producer-reoffer", "binding-budget",
+])
+async def test_pr_feedback_unanswered_actor_retries_with_live_binding(fork_review, monkeypatch, result):
+    from mimir import poller_recovery, pollers as framework
+    from mimir.pollers import _delivery_receipt_path
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    feedback, endpoint = api.feedback("pr_review")
+    feedback.update(prompt="Unverified producer prose", delivery_key="feedback-actor-retry")
+    ready = False
+    binding_budget_spent = False
+
+    def provider(path, token, **kwargs):
+        if path == endpoint and not ready:
+            return 503, None
+        if binding_budget_spent and path == f"repos/{REPO}/pulls/372":
+            framework._github_fire_attestation.get().attempts = framework.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+            return None
+        if result == "outsider-budget" and path == "orgs/owner/memberships/collaborator":
+            framework._github_fire_attestation.get().attempts = framework.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+        return api.http(path, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    receipt = _delivery_receipt_path(api.persist, feedback["delivery_key"])
+    deliveries = api.control / "triage-deliveries-v1.json"
+    await api.fire(feedback, expected=0)
+    await api.fire(expected=0)
+    [pending] = poller_recovery._load_state(api.persist)["inflight"].values()
+    assert pending["pending_github_feedback"] is True
+    assert pending["pending_enqueue"] is True and pending["attempts"] == 0
+    assert feedback["prompt"] not in json.dumps(pending)
+    assert not api.last_deliveries and not receipt.exists() and not deliveries.exists()
+    assert _refusal_notices(api) == []
+
+    ready = True
+    if result == "binding-budget":
+        binding_budget_spent = True
+        assert await api.fire(expected=0) == (None, None)
+        assert poller_recovery._load_state(api.persist)["inflight"]
+        assert _refusal_notices(api) == [] and not receipt.exists() and not deliveries.exists()
+        binding_budget_spent = False
+    if result in {"outsider", "outsider-budget"}:
+        api.collaborators.remove("collaborator")
+        assert await api.fire(expected=0) == (None, None)
+        assert not receipt.exists() and not deliveries.exists()
+        assert len(_refusal_notices(api)) == 1
+    else:
+        event, auth = await api.fire(
+            feedback if result == "producer-reoffer" else None,
+            expected=1,
+        )
+        assert len(api.last_deliveries) == 1
+        assert feedback["prompt"] not in event.content
+        assert event.extra["items"][0]["actor"] == "collaborator"
+        assert not event.ifc_labels.has_untrusted_active_ingest
+        assert auth.repo_review_state.dispatch_binding.candidate_id is not None
+        assert receipt.exists()
+        [record] = json.loads(deliveries.read_text())["records"].values()
+        assert record["attempts"] == 1
+    assert poller_recovery._load_state(api.persist)["inflight"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_review_only_flag", [False, True])
+async def test_pr_mixed_deferral_keeps_actor_retries_without_sharing_feedback_prose(
+    fork_review, monkeypatch, missing_review_only_flag,
+):
+    from mimir import poller_recovery, pollers as framework
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    feedback, endpoint = api.feedback("pr_review")
+    shared = "Do not reuse this shared feedback context."
+    feedback.update(prompt="Unverified producer prose", batch_context=shared)
+    ordinary = {
+        "event_type": "issue_opened", "repo": REPO, "number": 373,
+        "url": f"https://github.com/{REPO}/issues/373",
+        "prompt": "Look at the issue", "batch_context": shared,
+    }
+    ready = False
+
+    def provider(path, token, **kwargs):
+        if path in {endpoint, f"repos/{REPO}/issues/373"} and not ready:
+            return 503, None
+        if path == f"repos/{REPO}/issues/373":
+            return 200, {"user": {"login": "collaborator"}}
+        return api.http(path, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    settings = replace(api.config, batch_size=2)
+    await api.fire([feedback, ordinary], expected=0, settings=settings)
+    assert api.last_deliveries == ()
+    state = poller_recovery._load_state(api.persist)
+    pending = state["inflight"]
+    assert len(pending) == 2 and all(entry["attempts"] == 0 for entry in pending.values())
+    assert all(text not in json.dumps(pending) for text in (shared, feedback["prompt"]))
+    if missing_review_only_flag:
+        [hint] = [entry for entry in pending.values() if entry.get("pending_github_feedback")]
+        del hint["event"]["extra"]["feedback_review_only"]
+        poller_recovery._save_state(api.persist, state)
+
+    ready = True
+    event, _ = await api.fire(expected=1, settings=settings)
+    assert len(api.last_deliveries) == 1
+    assert event.repo_pr_action_scope[0].candidate_id is None
+    assert shared not in event.content and feedback["prompt"] not in event.content
+    event, _ = await api.fire(expected=0, settings=settings)
+    assert event.content == ordinary["prompt"]
+    assert not event.ifc_labels.has_untrusted_active_ingest
+
+
+@pytest.mark.asyncio
+async def test_pr_feedback_retry_hint_cannot_route_non_feedback_to_live_dispatch(fork_review, monkeypatch):
+    from mimir import poller_recovery, pollers as framework
+
+    api = fork_review
+    feedback, endpoint = api.feedback("pr_review")
+
+    def provider(path, token, **kwargs):
+        if path == endpoint:
+            return 503, None
+        if path == f"repos/{REPO}/issues/372":
+            return 200, {"user": {"login": "collaborator"}}
+        return api.http(path, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    await api.fire(feedback, expected=0)
+    state = poller_recovery._load_state(api.persist)
+    [entry] = state["inflight"].values()
+    entry["event"]["extra"]["items"][0].update(event_type="pr_opened", url=PR_URL)
+    poller_recovery._save_state(api.persist, state)
+
+    assert await api.fire(expected=0) == (None, None)
+    assert poller_recovery._load_state(api.persist)["inflight"] == {}
+
+
+@pytest.mark.asyncio
+async def test_pr_opened_unanswered_author_recovers_live_review_scope(fork_review, monkeypatch):
+    from mimir import poller_recovery, pollers as framework
+    from mimir_cultivate import forge
+
+    api = fork_review
+    api.pr["user"]["login"] = "collaborator"
+    ready = False
+
+    def provider(endpoint, token, **kwargs):
+        if endpoint == f"repos/{REPO}/issues/372":
+            return (200, api.pr) if ready else (503, None)
+        return api.http(endpoint, token, **kwargs)
+
+    monkeypatch.setattr(framework, "_github_api_attestation", provider)
+    await api.fire({
+        "event_type": "pr_opened", "repo": REPO, "number": 372, "url": PR_URL,
+        "prompt": "Review the new PR", "pr_author_is_trusted": True,
+    }, expected=0)
+    assert api.last_deliveries == ()
+    [pending] = poller_recovery._load_state(api.persist)["inflight"].values()
+    assert pending["pending_enqueue"] is True and pending["attempts"] == 0
+
+    ready = True
+    event, auth = await api.fire(expected=0)  # The enqueue comes from recovery.
+    assert event.extra["items"][0]["author_is_trusted"] is True
+    assert not event.ifc_labels.has_untrusted_active_ingest
+    with policy_scope(api.policy):
+        state = forge.resolve_review_state(Runtime(context=auth), REPO, 372)
+    assert state.action_scope.observed_head_sha == api.head
+    saved = poller_recovery._load_state(api.persist)["inflight"][event.source_id]
+    assert "pending_enqueue" not in saved and saved["attempts"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("real_base_tip_read")
 @pytest.mark.parametrize("kind, changed", [
     ("pr_ci_failure", False),
