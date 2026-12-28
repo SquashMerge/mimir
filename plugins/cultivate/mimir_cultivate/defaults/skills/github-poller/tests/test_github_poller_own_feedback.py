@@ -6719,37 +6719,308 @@ async def test_pr_remediation_ci_inconclusive_generation_does_not_settle(fork_re
     assert pending["delivery"] == binding.delivery_id
 
 
+@pytest.fixture
+def pending_ci_notice(review_only_changes, monkeypatch, capsys):
+    api = review_only_changes
+    api.review_rows = []
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = api.review_rows
+    api.checks = [_ci_job(api)]
+    [hint], cursor, _ = _produce_ci_hints(api, monkeypatch, capsys)
+    return api, hint, cursor
+
+
+def _assert_notice_receipts(hint, *, acknowledged):
+    for field in ("delivery_key", "triage_hint_key"):
+        assert poller._delivery_receipt_exists(hint[field]) is acknowledged
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observation", ["green", "new_failure", "partial_jobs"])
-async def test_pr_remediation_ci_unreconciled_hint_has_no_receipt(fork_review, monkeypatch, observation):
+async def test_pr_remediation_ci_green_rerun_reclaims_current_and_older_base_hints(
+    pending_ci_notice, monkeypatch, capsys,
+):
+    api, original, cursor = pending_ci_notice
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.now += 301
+    api.base_tip = "d" * 40
+    [current], _, _ = _produce_ci_hints(api, monkeypatch, capsys, cursor)
+    assert current["base_sha"] == api.base_tip != original["base_sha"]
+    assert original["delivery_key"] == current["delivery_key"]
+    assert original["triage_hint_key"] != current["triage_hint_key"]
+
+    # The old base does not gain the right to start a turn while CI is red.
+    await api.fire(original, expected=0)
+    _assert_notice_receipts(original, acknowledged=False)
+
+    api.now += 301
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    api.checks.append(_external_check_row(api, conclusion="neutral"))
+    poller._emit_pending_triage_hints()
+    replay = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {row["triage_hint_key"] for row in replay} == {original["triage_hint_key"], current["triage_hint_key"]}
+    await api.fire(replay, expected=0)
+    assert not api.last_deliveries
+    for hint in (original, current):
+        _assert_notice_receipts(hint, acknowledged=True)
+    poller._emit_pending_triage_hints()
+    assert not capsys.readouterr().out
+    assert json.loads((api.persist / "pr-triage-hints.json").read_text()) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["empty", "external_only", "older_green", "other_workflow"])
+async def test_pr_remediation_ci_listing_without_the_failure_does_not_settle(pending_ci_notice, monkeypatch, listing):
+    api, hint, _ = pending_ci_notice
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    failed_checks, failed_runs = api.checks[:], api.workflows[:]
+    api.checks.clear()
+    api.workflows.clear()
+    if listing == "external_only":
+        api.checks.append(_external_check_row(api))
+    elif listing == "older_green":
+        api.checks.append(_ci_job(api, 8, 27, 18, conclusion="success"))
+    elif listing == "other_workflow":
+        api.checks.append(_ci_job(api, 11, 29, 21, workflow=6, conclusion="success"))
+
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=False)
+
+    api.now += 301
+    api.checks[:], api.workflows[:] = failed_checks, failed_runs
+    event, _ = await api.fire(hint)
+    [binding] = event.repo_pr_action_scope
+    assert [job.check_id for job in binding.ci_jobs] == [failed_checks[0]["id"]]
+    _assert_notice_receipts(hint, acknowledged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ci", ["green", "cancelled", "red", "unavailable", "review_only"])
+async def test_pr_remediation_ci_observation_shared_across_base_tips_in_one_fire(pending_ci_notice, monkeypatch, ci):
+    api, original, _ = pending_ci_notice
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.now += 301
+    api.base_tip = "f" * 40
+    copies = [original]
+    for base in ("c" * 40, "d" * 40, api.base_tip):
+        copy = dict(original, base_sha=base)
+        copy["triage_hint_key"] = poller._remember_triage_hint(copy)
+        copies.append(copy)
+    assert len({hint["triage_hint_key"] for hint in copies}) == len(copies)
+
+    if ci in {"green", "cancelled", "review_only"}:
+        api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    if ci in {"cancelled", "review_only"}:
+        api.checks.append(_external_check_row(api, conclusion="cancelled" if ci == "cancelled" else "failure"))
+    if ci == "unavailable":
+        api.total_checks = len(api.checks) + 1
+
+    api.calls.clear()
+    await api.fire(original, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(original, acknowledged=ci == "green")
+    check_reads = sum("/check-runs?" in call for call in api.calls)
+    assert check_reads == (2 if ci == "green" else 1)
+
+    api.now += 301
+    api.calls.clear()
+    delivers = ci in {"red", "review_only"}
+    event, _ = await api.fire(copies, expected=int(delivers), hold=True)
+    assert sum("/check-runs?" in call for call in api.calls) == check_reads
+    if delivers:
+        [binding] = event.repo_pr_action_scope
+        assert binding.base_sha == api.base_tip
+        assert (binding.candidate_id is not None) == (ci == "red")
+    for hint in copies:
+        assert poller._delivery_receipt_exists(hint["triage_hint_key"]) == (
+            ci == "green" or ci == "red" and hint["base_sha"] == api.base_tip
+        )
+    assert poller._delivery_receipt_exists(original["delivery_key"]) == (ci in {"green", "red"})
+
+
+@pytest.mark.parametrize("target", ["other_pr", "other_base_ref"])
+def test_pr_remediation_ci_observation_is_bound_to_the_exact_pr_and_base_ref(pending_ci_notice, target):
+    from mimir import pollers as framework
     from mimir_cultivate import forge
+
+    api, _, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    token = api.config.env["GITHUB_TOKEN"]
+    head = forge._read_live_remediation_pr(REPO, 372, token)[0].head
+    fire = framework._GithubFireAttestation()
+    assert framework._github_attest_in_fire(
+        fire, forge._observe_ci_notice, head, "main", token,
+    ) is forge.RemediationCINotice.RESOLVED
+
+    base_ref = "main"
+    if target == "other_pr":
+        # This PR shares the commit and base ref but has closed.
+        api.records[f"repos/{REPO}/pulls/373"] = dict(api.pr, number=373, state="closed")
+        head = replace(head, number=373)
+    else:
+        # The second observation cannot close against its expected base ref.
+        base_ref = "release"
+    assert framework._github_attest_in_fire(
+        fire, forge._observe_ci_notice, head, base_ref, token,
+    ) is forge.RemediationCINotice.DEFERRED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conclusion", ["skipped", "neutral", "cancelled", "stale"])
+async def test_pr_remediation_ci_passing_rerun_checks_external_conclusions(pending_ci_notice, conclusion):
+    api, hint, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    api.checks.append(_external_check_row(api, conclusion=conclusion))
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=conclusion in {"skipped", "neutral"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [
+    "api_error", "budget", "check_page", "run_page", "job_page", "changed_checks", "changed_conclusion", "moved_head",
+    "retargeted_pr", "closed_pr", "close_red_target",
+])
+async def test_pr_remediation_ci_incomplete_notice_retries_without_a_turn(pending_ci_notice, monkeypatch, gap):
+    from mimir import pollers as framework
+
+    api, hint, _ = pending_ci_notice
+    if gap != "close_red_target":
+        api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    if gap == "changed_conclusion":
+        api.checks.append(_external_check_row(api))
+    check_reads = 0
+
+    def read(endpoint, token, **kwargs):
+        nonlocal check_reads
+        if "/check-runs?" in endpoint:
+            check_reads += 1
+            if gap == "api_error":
+                return 503, None
+            if gap == "budget":
+                fire = framework._github_fire_attestation.get()
+                fire.attempts = framework.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+                return _READ_GITHUB(endpoint, token, **kwargs)
+        if gap == "close_red_target" and check_reads and endpoint.endswith("/pulls/372"):
+            return 503, None
+        status, payload = api.http(endpoint, token, **kwargs)
+        if gap == "check_page" and "/check-runs?" in endpoint:
+            payload = dict(payload, total_count=len(api.checks) + 1)
+        if gap == "run_page" and "/actions/runs?" in endpoint:
+            payload = dict(payload, total_count=len(api.workflows) + 1)
+        if gap == "job_page" and "/attempts/2/jobs?" in endpoint:
+            payload = dict(payload, total_count=2)
+        if check_reads == 2 and "/check-runs?" in endpoint:
+            if gap == "changed_checks":
+                payload = dict(payload, check_runs=[*api.checks, _external_check_row(api)], total_count=3)
+            if gap == "changed_conclusion":
+                payload = dict(payload, check_runs=[*api.checks[:-1], dict(api.checks[-1], conclusion="failure")])
+        if check_reads == 2 and endpoint.endswith("/pulls/372"):
+            if gap == "moved_head":
+                payload = dict(payload, head=dict(api.pr["head"], sha="f" * 40))
+            if gap == "retargeted_pr":
+                payload = dict(payload, base=dict(api.pr["base"], ref="release"))
+            if gap == "closed_pr":
+                payload = dict(payload, state="closed")
+        return status, payload
+
+    with monkeypatch.context() as patch:
+        patch.setattr(framework, "_github_api_attestation", read)
+        for _ in range(2):
+            check_reads = 0
+            await api.fire(hint, expected=0)
+            assert check_reads and not api.last_deliveries
+            _assert_notice_receipts(hint, acknowledged=False)
+            api.now += 301
+    await api.fire(hint, expected=int(gap == "close_red_target"))
+    _assert_notice_receipts(hint, acknowledged=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"head_sha": "f" * 40}, {"base_sha": "unknown"},
+], ids=["other_head", "invalid_base"])
+async def test_pr_remediation_ci_resolved_notice_must_be_bound(pending_ci_notice, changes):
+    api, hint, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    await api.fire(dict(hint, **changes), expected=0)
+    _assert_notice_receipts(hint, acknowledged=False)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_ci_resolution_only_acknowledges_valid_hint_keys(pending_ci_notice):
+    api, hint, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    unrelated_key = "not-a-triage-hint"
+    await api.fire(dict(hint, triage_hint_key=unrelated_key), expected=0)
+    assert poller._delivery_receipt_exists(hint["delivery_key"])
+    assert not poller._delivery_receipt_exists(unrelated_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+@pytest.mark.parametrize("result", ["success", "repairable_failure", "review_only_failure"])
+async def test_pr_remediation_ci_rerun_waits_then_settles_or_delivers(
+    pending_ci_notice, monkeypatch, capsys, status, result,
+):
+    api, hint, cursor = pending_ci_notice
+    if result == "repairable_failure":
+        monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.workflows[0].update(status=status, conclusion=None, run_attempt=2)
+    for _ in range(2):
+        await api.fire(hint, expected=0)
+        assert not api.last_deliveries
+        _assert_notice_receipts(hint, acknowledged=False)
+        api.now += 301
+
+    conclusion = "success" if result == "success" else "failure"
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion=conclusion))
+    if result == "success":
+        await api.fire(hint, expected=0)
+        _assert_notice_receipts(hint, acknowledged=True)
+    else:
+        [new_hint], _, _ = _produce_ci_hints(api, monkeypatch, capsys, cursor)
+        assert new_hint["delivery_key"] != hint["delivery_key"]
+        event, _ = await api.fire(new_hint)
+        [binding] = event.repo_pr_action_scope
+        assert (binding.candidate_id is not None) is (result == "repairable_failure")
+        assert [job.check_id for job in binding.ci_jobs] == [10]
+        _assert_notice_receipts(new_hint, acknowledged=True)
+        _assert_notice_receipts(hint, acknowledged=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining", ["failed_run_without_jobs", "failed_external_check", "pending_external_check"])
+async def test_pr_remediation_ci_green_job_does_not_settle_other_checks_or_runs(pending_ci_notice, remaining):
+    api, hint, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2, conclusion="success"))
+    if remaining == "failed_run_without_jobs":
+        _ci_job(api, 11, 29, 21, workflow=6, conclusion="startup_failure")
+        api.records[f"repos/{REPO}/actions/runs/29/attempts/1/jobs?per_page=100"] = {"jobs": [], "total_count": 0}
+    elif remaining == "failed_external_check":
+        api.checks.append(_external_check_row(api, conclusion="failure"))
+    else:
+        api.checks.append(_external_check_row(api, status="queued", conclusion=None, completed_at=None))
+    pending = remaining == "pending_external_check"
+    event, _ = await api.fire(hint, expected=0 if pending else 1)
+    if pending:
+        assert not api.last_deliveries
+    else:
+        [binding] = event.repo_pr_action_scope
+        assert binding.candidate_id is None and binding.derived_version is None
+    _assert_notice_receipts(hint, acknowledged=False)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_ci_unmatched_failing_hint_has_no_receipt(pending_ci_notice):
     from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
-    api = fork_review
-    api.pr["user"]["login"] = BOT
-    api.pr["head"]["repo"]["full_name"] = REPO
-    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
-    original = _ci_job(api)
-    if observation == "partial_jobs":
-        _ci_job(api, 12, 28, 22, name="unlisted sibling")
-        api.checks = [original]
-    else:
-        api.checks = [
-            original, _ci_job(api, 10, 29, 20, suite=43,
-                              conclusion="success" if observation == "green" else "failure"),
-        ]
-    hint = "github-pr-triage-hint:" + "a" * 64
-    item = dict(
-        event_type="pr_ci_failure", repo=REPO, number=372, url=PR_URL, author=BOT,
-        prompt="Old failure", head_sha=api.head, head_repo=REPO, head_remote="origin",
-        head_ref=api.pr["head"]["ref"], base_ref="main", base_sha=api.alternate,
-        source_version=forge.remediation_check_version([original]), triage_hint_key=hint, delivery_key=hint,
-    )
+    api, item, _ = pending_ci_notice
+    api.checks.append(_ci_job(api, 10, 28, 20, attempt=2))
     before = read_pr_ledger(api.home)
     event, auth = await api.fire(item)
     assert auth.repo_review_state.dispatch_binding.candidate_id is None
     assert "evidence could not be verified" in event.content
-    assert not (api.persist / ".delivery-receipts" / hashlib.sha256(hint.encode()).hexdigest()).exists()
+    _assert_notice_receipts(item, acknowledged=False)
     assert not (api.control / "triage-deliveries-v1.json").exists()
     assert read_pr_ledger(api.home) == before
 
@@ -7471,6 +7742,7 @@ async def test_pr_remediation_review_ci_preflight_does_not_remint(fork_review, c
     api = fork_review
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
+    api.checks = [_ci_job(api)]
     item = {
         "prompt": "A check failed on the exact observed head", "repo": REPO, "number": 372,
         "event_type": "pr_ci_failure", "url": PR_URL, "author": BOT,
@@ -7481,7 +7753,6 @@ async def test_pr_remediation_review_ci_preflight_does_not_remint(fork_review, c
     scope = auth.repo_pr_action_scope
     assert scope and scope.pinned_review and scope.event_type == "pr_ci_failure"
     assert {source.integrity for source in event.ifc_labels.sources} == {"trusted"}
-    api.checks = [{"name": "tests", "status": "completed", "conclusion": "failure"}]
     with policy_scope(api.policy):
         runtime = Runtime(context=auth)
         assert repository.checkout_scoped_pr(REPO, 372, runtime)["head_sha"] == api.head
@@ -7545,6 +7816,27 @@ def _own_pr_item(api, kind):
         "head_ref": api.pr["head"]["ref"], "base_ref": "main", "base_sha": api.pr["base"]["sha"],
         "pr_state": "open", "pr_remediation_review": True, "source_version": version,
     }
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_conflict_notice_from_an_older_base_has_no_turn_or_receipt(
+    review_only_changes, monkeypatch,
+):
+    api = review_only_changes
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    hint = _own_pr_item(api, "pr_mergeability_conflicting")
+    hint["triage_hint_key"] = poller._remember_triage_hint(hint)
+    hint["delivery_key"] = hint["triage_hint_key"]
+
+    api.base_tip = "d" * 40
+    await api.fire(hint, expected=0)
+    assert not api.last_deliveries
+    _assert_notice_receipts(hint, acknowledged=False)
+
+    api.base_tip = hint["base_sha"]
+    event, _ = await api.fire(hint)
+    assert event.repo_pr_action_scope[0].candidate_id is not None
+    _assert_notice_receipts(hint, acknowledged=True)
 
 
 @pytest.fixture
@@ -7792,7 +8084,10 @@ async def test_queued_pr_event_whose_drift_changed_reads_like_a_new_event(fork_r
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_base_tip_read")
-async def test_queued_ci_event_whose_checks_change_during_the_look_is_dropped(fork_review, queued_turn, monkeypatch):
+@pytest.mark.parametrize("conclusion", ["failure", "success"])
+async def test_queued_ci_event_whose_checks_change_during_the_look_is_dropped(
+    fork_review, queued_turn, monkeypatch, conclusion,
+):
     from mimir import pollers
     from mimir_cultivate import forge
 
@@ -7801,8 +8096,9 @@ async def test_queued_ci_event_whose_checks_change_during_the_look_is_dropped(fo
     [offered] = event.repo_pr_action_scope
     api.head = _push(api)
     api.workflows.clear()
-    api.checks = [_ci_job(api, check_id=10, run_id=29, job_id=20)]
-    assert forge._live_remediation_ci(replace(offered.head, head_sha=api.head), "offline-provider-token").failed
+    api.checks = [_ci_job(api, check_id=10, run_id=29, job_id=20, conclusion=conclusion)]
+    generation = forge._live_remediation_ci(replace(offered.head, head_sha=api.head), "offline-provider-token")
+    assert bool(generation.failed) is (conclusion == "failure")
     monkeypatch.setattr(pollers, "_github_framework_trigger_is_trusted", lambda *_: True)  # Read just before.
     result = await queued_turn(event)
     assert result.turns == [] and [row["reason"] for row in result.dropped] == ["not_confirmed_at_current_head"]
