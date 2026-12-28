@@ -1140,6 +1140,32 @@ def _worklink_target(_name: str, _arguments: dict, _context: object) -> tuple[st
     return (str(target) if target else None,)
 
 
+def _matches_pr_remediation_checkout(
+    checkout: Path, repository: str, canonical_binding: tuple[str, str],
+) -> bool:
+    """Match a resolved checkout without changing the PR scope's repository binding."""
+    from yaml import YAMLError
+
+    from mimir.access_control import _repository_inventory
+
+    from .repository import dedicated_worklink_base
+
+    if checkout == Path(canonical_binding[0]):
+        return True
+
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    try:
+        inventory = _repository_inventory(home) if home else None
+    except YAMLError as exc:
+        raise ValueError("invalid repository inventory YAML") from exc
+    record = inventory.repository(repository) if inventory is not None else None
+    return (
+        record is not None
+        and (str(record.root), record.origin) == canonical_binding
+        and checkout == dedicated_worklink_base(inventory, record)
+    )
+
+
 def pr_remediation_repo_target(repository: str) -> bool | None:
     """Match the configured Worklink checkout to the server-resolved repository."""
     from yaml import YAMLError
@@ -1157,9 +1183,10 @@ def pr_remediation_repo_target(repository: str) -> bool | None:
     if resolution.binding is None:
         return None
     try:
-        return Path(target).resolve(strict=True) == Path(resolution.binding[0])
+        checkout = Path(target).resolve(strict=True)
     except (OSError, RuntimeError):
         return None
+    return _matches_pr_remediation_checkout(checkout, repository, resolution.binding)
 
 
 def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path) -> RepoReviewState | None:
@@ -1180,7 +1207,10 @@ def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path
                 and binding.expires_at is not None and binding.expires_at > time.time()
                 and scope.pinned_review and not state.pinned_checkout_refused and target
                 and Path(binding.home).resolve() == home.resolve()
-                and Path(target).resolve(strict=True) == Path(scope.canonical_root)):
+                and _matches_pr_remediation_checkout(
+                    Path(target).resolve(strict=True), scope.canonical_repo,
+                    (scope.canonical_root, scope.canonical_origin),
+                )):
             return state
     return None
 
