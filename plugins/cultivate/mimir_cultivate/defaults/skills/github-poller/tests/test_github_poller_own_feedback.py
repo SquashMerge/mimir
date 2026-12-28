@@ -7603,6 +7603,7 @@ async def test_pr_remediation_review_ci_preflight_does_not_remint(fork_review, c
     api = fork_review
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
+    api.checks = [_ci_job(api)]
     item = {
         "prompt": "A check failed on the exact observed head", "repo": REPO, "number": 372,
         "event_type": "pr_ci_failure", "url": PR_URL, "author": BOT,
@@ -7613,7 +7614,6 @@ async def test_pr_remediation_review_ci_preflight_does_not_remint(fork_review, c
     scope = auth.repo_pr_action_scope
     assert scope and scope.pinned_review and scope.event_type == "pr_ci_failure"
     assert {source.integrity for source in event.ifc_labels.sources} == {"trusted"}
-    api.checks = [{"name": "tests", "status": "completed", "conclusion": "failure"}]
     with policy_scope(api.policy):
         runtime = Runtime(context=auth)
         assert repository.checkout_scoped_pr(REPO, 372, runtime)["head_sha"] == api.head
