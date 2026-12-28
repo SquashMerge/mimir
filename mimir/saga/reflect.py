@@ -43,9 +43,9 @@ BoundarySynthFn = Callable[[list[dict], dict | None], dict]
 @dataclass
 class ReflectResult:
     session_id: str
-    #: ``True`` if a new sessions row was written this call; ``False`` if
-    #: a row already existed (idempotent re-run; no fields are changed).
+    #: Whether this call persisted a synthesized boundary.
     session_summary_written: bool = False
+    closed_without_summary: bool = False
 
 
 def _utc_now_iso() -> str:
@@ -102,7 +102,7 @@ def reflect(
     *,
     channel_id: str | None,
     embed_fn,
-    boundary_synth_fn: BoundarySynthFn,
+    boundary_synth_fn: BoundarySynthFn | None,
     expected_embedding_dim: int | None = None,
     boundary_context: dict | None = None,
     agent_id: str = "default",
@@ -130,12 +130,19 @@ def reflect(
     (recent sessions to chain from, the agent's running emotional_state).
     Passed through to ``boundary_synth_fn`` so the synthesis can stitch
     sessions together coherently.
-    """
-    atoms = _session_atoms(conn, session_id, agent_id=agent_id)
 
+    With no synthesizer, close only an atom-free session and leave
+    ``summary`` and ``reflected_at`` null. This records the boundary
+    without taking up a slot in recent session summaries.
+    """
     # ─── Synthesize boundary fields ───────────────────────────────
-    fields = boundary_synth_fn(atoms, boundary_context)
-    summary = (fields.get("summary") or "").strip()
+    atoms = []
+    fields = {}
+    summary = None
+    if boundary_synth_fn is not None:
+        atoms = _session_atoms(conn, session_id, agent_id=agent_id)
+        fields = boundary_synth_fn(atoms, boundary_context)
+        summary = (fields.get("summary") or "").strip()
     topics = fields.get("topics_discussed") or []
     decisions = fields.get("decisions_made") or []
     unfinished = fields.get("unfinished") or []
@@ -169,18 +176,20 @@ def reflect(
             )
 
     now = _utc_now_iso()
+    reflected_at = now if boundary_synth_fn is not None else None
 
     # ─── Write sessions row ───────────────────────────────────────
     try:
         conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             "SELECT channel_id, reflected_at, owner_principal, origin_channel, "
-            "origin_domain FROM sessions WHERE id = ?",
+            "origin_domain, ended_at, summary FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
         expected_owner = owner_principal or "legacy_admin"
         if existing is not None:
-            existing_channel, reflected_at, existing_owner, existing_origin, existing_domain = existing
+            (existing_channel, existing_reflected_at, existing_owner, existing_origin,
+             existing_domain, existing_ended_at, existing_summary) = existing
             if (
                 existing_owner != expected_owner
                 or existing_domain != origin_domain
@@ -188,12 +197,29 @@ def reflect(
                 or existing_origin != origin_channel
             ):
                 raise PermissionError("session write denied")
-            if reflected_at is not None:
+            if existing_reflected_at is not None:
+                conn.commit()
+                return ReflectResult(session_id=session_id)
+
+        if boundary_synth_fn is None:
+            # Check in the write transaction so an atom cannot land between
+            # the eligibility check and the closure.
+            if conn.execute("""
+                SELECT 1 FROM atoms WHERE session_id = ?
+                UNION ALL
+                SELECT 1 FROM access_events WHERE session_id = ?
+                LIMIT 1
+            """, (session_id, session_id)).fetchone():
+                conn.commit()
+                return ReflectResult(session_id=session_id)
+            if existing is not None and (existing_ended_at is not None or existing_summary is not None):
                 conn.commit()
                 return ReflectResult(
                     session_id=session_id,
-                    session_summary_written=False,
+                    closed_without_summary=existing_ended_at is not None and existing_summary is None,
                 )
+
+        if existing is not None:
             conn.execute("""
                 UPDATE sessions SET
                     ended_at = ?, summary = ?, reflected_at = ?,
@@ -202,7 +228,7 @@ def reflect(
                     embedding_dim = ?
                 WHERE id = ? AND reflected_at IS NULL
             """, (
-                now, summary, now, json.dumps(topics), json.dumps(decisions),
+                now, summary, reflected_at, json.dumps(topics), json.dumps(decisions),
                 json.dumps(unfinished), emotional_state, json.dumps(closed_since),
                 emb_bytes, emb_dim, session_id,
             ))
@@ -217,7 +243,7 @@ def reflect(
             """, (
                 session_id, channel_id,
                 atoms[0]["created_at"] if atoms else now,
-                now, summary, now, json.dumps(topics), json.dumps(decisions),
+                now, summary, reflected_at, json.dumps(topics), json.dumps(decisions),
                 json.dumps(unfinished), emotional_state, json.dumps(closed_since),
                 emb_bytes, emb_dim, expected_owner, origin_channel, origin_domain,
                 visibility or "legacy_admin", json.dumps(provenance or {}),
@@ -229,7 +255,8 @@ def reflect(
 
     return ReflectResult(
         session_id=session_id,
-        session_summary_written=True,
+        session_summary_written=boundary_synth_fn is not None,
+        closed_without_summary=boundary_synth_fn is None,
     )
 
 

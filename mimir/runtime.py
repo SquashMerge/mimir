@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -41,37 +41,63 @@ async def dispatch_session_synthesis(
     config: Any,
     dispatcher: Any,
     log_event_fn: Callable[..., Awaitable[None]],
+    saga_client: SagaClient | None = None,
 ) -> bool:
-    """Enqueue synthesis only when the session has at least one trusted turn."""
-    from .access_control import builtin_trigger_service_principal
-    from .agent import _filter_session_turns
-    from .models import AgentEvent
+    """Handle a closed session; return whether synthesis was enqueued."""
+    from ._jsonl_tail import JsonlReadStatus
+    from .access_control import builtin_trigger_service_principal, can_write_saga, create_auth_context
+    from .agent import _filter_session_turns, _initialize_ifc_labels, _read_session_turns
+    from .models import AgentEvent, Integrity
+    from .plugins.core import policy_scope
+    from .session_boundary_log import is_inactive_poller_turn, session_boundary_ownership
 
-    trusted_turns = await asyncio.to_thread(
-        _filter_session_turns,
-        config.turns_log,
-        session.saga_session_id,
-        channel_id=session.channel_id,
-        idle_minutes=config.saga_session_idle_minutes,
-    )
-    if not trusted_turns:
-        event_type = (
-            "saga_synthesis_skipped_no_turns"
-            if session.channel_id.startswith(("scheduler:", "poller:"))
-            else "saga_synthesis_empty_window"
-        )
-        await log_event_fn(
-            event_type,
-            saga_session_id=session.saga_session_id,
+    turn_count = getattr(session, "turn_count", 0)
+    inactive = False
+    unreadable = False
+    if turn_count > 0 and session.channel_id.startswith("poller:"):
+        read_status = JsonlReadStatus()
+        turns = await asyncio.to_thread(
+            _read_session_turns,
+            config.turns_log,
+            session.saga_session_id,
             channel_id=session.channel_id,
-            reason="no trusted turns in session window",
+            idle_minutes=config.saga_session_idle_minutes,
+            read_status=read_status,
         )
+        # Retention and torn lines can hide earlier turns or the current one.
+        # Require as many distinct records as the session manager counted.
+        turn_ids = {
+            turn["turn_id"] for turn in turns
+            if isinstance(turn.get("turn_id"), str) and turn["turn_id"]
+        }
+        unreadable = read_status.degraded
+        inactive = (
+            not unreadable
+            and len(turns) == turn_count
+            and len(turn_ids) == turn_count
+            and all(is_inactive_poller_turn(turn) for turn in turns)
+        )
+        has_trusted_turns = any(turn.get("integrity") == Integrity.TRUSTED for turn in turns)
+    else:
+        has_trusted_turns = bool(await asyncio.to_thread(
+            _filter_session_turns,
+            config.turns_log,
+            session.saga_session_id,
+            channel_id=session.channel_id,
+            idle_minutes=config.saga_session_idle_minutes,
+        ))
+
+    # Missing records only rule out a direct close. An I/O error can
+    # hide trusted records, so enqueue even if the read found none.
+    should_enqueue = has_trusted_turns or unreadable
+    if not (should_enqueue or inactive):
+        await _log_no_synthesis_turn(session, log_event_fn)
         return False
 
     manager = getattr(config, "plugin_manager", None)
+    policy = manager.policy if manager is not None else None
     authority = builtin_trigger_service_principal(
-        "session-boundary", Path("."),
-        **({"policy": manager.policy} if manager is not None else {}),
+        "session-boundary", Path("."), policy=policy,
     )
     synth_event = AgentEvent(
         trigger="saga_session_end",
@@ -85,6 +111,40 @@ async def dispatch_session_synthesis(
         # state must not propagate one turn's taint into this new turn.
         ifc_labels=None,
     )
+    if inactive and saga_client is not None:
+        # Use the same session-bound service authority and source ACL as
+        # the synthesis tool; the blank closure contains no turn content.
+        closed = False
+        try:
+            with policy_scope(policy):
+                auth = replace(
+                    create_auth_context(
+                        synth_event, enforce=config.access_control_enforced, policy=policy,
+                        ifc_labels=_initialize_ifc_labels(synth_event, policy=policy),
+                    ),
+                    saga_session_id=session.saga_session_id,
+                )
+                if can_write_saga(auth, "saga_end_session"):
+                    result = await saga_client.end_session(
+                        session.saga_session_id, None,
+                        auth_context=auth,
+                        **session_boundary_ownership(auth),
+                    )
+                    closed = result.get("closed_without_summary") is True
+        except Exception:  # noqa: BLE001 — fall back to synthesis if storage fails
+            log.exception("Direct closure failed for SAGA session %s", session.saga_session_id)
+        if closed:
+            await log_event_fn(
+                "saga_session_closed_without_summary",
+                saga_session_id=session.saga_session_id,
+                channel_id=session.channel_id,
+                reason="no_activity",
+            )
+            return False
+
+    if not should_enqueue:
+        await _log_no_synthesis_turn(session, log_event_fn)
+        return False
     accepted = await dispatcher.enqueue(synth_event)
     if not accepted:
         await log_event_fn(
@@ -94,6 +154,19 @@ async def dispatch_session_synthesis(
             reason="dispatcher_rejected",
         )
     return accepted
+
+
+async def _log_no_synthesis_turn(
+    session: Any, log_event_fn: Callable[..., Awaitable[None]],
+) -> None:
+    await log_event_fn(
+        "saga_synthesis_skipped_no_turns"
+        if session.channel_id.startswith(("scheduler:", "poller:"))
+        else "saga_synthesis_empty_window",
+        saga_session_id=session.saga_session_id,
+        channel_id=session.channel_id,
+        reason="no trusted turns in session window",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +680,7 @@ async def create_agent_runtime(
                 config=config,
                 dispatcher=adapters.dispatcher,
                 log_event_fn=log_event,
+                saga_client=saga_client,
             )
 
         on_injected = agent.on_message_injected
