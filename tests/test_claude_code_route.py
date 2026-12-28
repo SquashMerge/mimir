@@ -60,11 +60,17 @@ async def test_a_turn_of_four_steps_runs_on_one_process(agent, claude):  # noqa:
         [text("finished")],
     ]
     api = claude.script(lambda body: answers[len(results(body))])
+    agent._config.turn_timeout_seconds = 3600
     agent._turn_timeout_display_clock = itertools.count(100, 5).__next__  # five seconds pass per look
     record = await agent.run_turn(asked("go"))
 
     assert record.error is None and record.output == "finished"
     assert len(api.requests) == 4 and len(claude.pids) == 1 and not claude.running()
+    first_message = api.requests[0]["messages"][0]
+    assert "Turn timeout: 3600 s for the model stream" in json.dumps(first_message)
+    for request in api.requests:
+        assert request["messages"][0] == first_message
+        assert " s elapsed" not in json.dumps(request)
     assert not events(agent, "claude_code_turn")
     assert "alpha" in results(api.requests[-1])["t2"]
     called = [(e["type"], e["name"]) for e in record.events if e["type"].startswith("tool_")]
@@ -284,7 +290,9 @@ async def test_the_graph_shortens_a_long_turn_and_claude_code_does_not(agent, cl
 
     monkeypatch.setattr(budget_gate, "_live_untrusted_active_ingest", lambda *_args: False)
     monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000")  # Claude Code would start at about 70,000 tokens
+    agent._config.turn_timeout_seconds = 3600
     notice = budget_gate._INGEST_TRUST_CLEARED_INSTRUCTION
+    limit = "Turn timeout: 3600 s for the model stream, counted from the start of this turn."
     ran, used, steps = [], [], []
 
     async def answer(q, runtime):
@@ -312,17 +320,13 @@ async def test_the_graph_shortens_a_long_turn_and_claude_code_does_not(agent, cl
     assert record.error is None and record.output == "done" and ran == ["0", "1", "2", "3", "4"]
     assert steps == [(False, True, False)] * 4 + [(True, False, False), (True, False, True)]
     assert record.usage["input_tokens"] == sum(used)  # each step once; no route counts the summary
-
-
-def test_the_turn_clock_does_not_go_stale(tmp_path):
-    from mimir.prompts import TurnTimeoutDisplay
-
-    now = iter([10.0, 99.0])
-    display = TurnTimeoutDisplay(3600, 0.0, "m", 0, 0, lambda: next(now), live=False)
-    first = display.render()
-    assert first == display.render()
-    assert "3600 s for the model stream, counted from the start of this turn" in first and "elapsed" not in first
-    assert TurnTimeoutDisplay(0, 0.0, "m", 0, 0, lambda: 5.0, live=False).render() == "Turn timeout: disabled."
+    for body in api.requests:
+        sent = json.dumps(body)
+        if "Respond ONLY with the extracted context" in sent:
+            continue
+        assert sent.count(limit) == 1
+        assert " s elapsed" not in sent
+        assert (limit in json.dumps(body["system"])) == ("SHORTENED" in sent)
 
 
 @pytest.mark.parametrize("used_up", [True, False])
