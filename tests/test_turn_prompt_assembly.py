@@ -238,7 +238,8 @@ async def test_turn_timeout_preserves_model_request_prefix(tmp_path, monkeypatch
         assert "Skill for cache checks" in serialized and body["tools"]
         assert ("a follow-up while tools run" in serialized) == (index >= 1)
         assert ("3/4 model steps" in serialized) == (index == 2)
-        assert sum(item.get("type") == "function_call_output" for item in items) == index
+        outputs = [item["output"] for item in items if item.get("type") == "function_call_output"]
+        assert outputs == ["Updated todo list to []"] * index
         if previous is not None:
             prefix = {**body, "input": items[:len(previous["input"])]}
             assert json.dumps(previous) == json.dumps(prefix)
@@ -256,6 +257,71 @@ async def test_turn_timeout_preserves_model_request_prefix(tmp_path, monkeypatch
         assert usage.startswith(f"## Resource usage\n\nTurn timeout: {limit}")
         assert turn_prompt.count("Turn timeout:") == 1
         assert ("Usage figures" in usage) == show_usage
+
+
+async def test_summary_request_ends_with_its_instruction(monkeypatch):
+    from deepagents import create_deep_agent
+    from deepagents.backends import StateBackend
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_openai import ChatOpenAI
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.prompts import TurnTimeoutDisplay, TurnTimeoutDisplayMiddleware
+
+    payloads = []
+    replies = iter(["Compacted earlier conversation", "done"])
+
+    async def generate(self, messages, run_manager=None, **kwargs):
+        payloads.append(self._get_request_payload(messages, **kwargs))
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=next(replies)))])
+
+    monkeypatch.setattr(ChatOpenAI, "_agenerate", generate)
+    model = ChatOpenAI(
+        model="gpt-5.4", api_key="test-key", base_url="https://api.openai.com/v1",
+        use_responses_api=True, disable_streaming=True,
+    )
+    backend = StateBackend()
+    # Trigger the real shared-prompt summarization with a short history.
+    summarization = SummarizationMiddleware(
+        model, backend=backend, trigger=("messages", 3), keep=("messages", 1),
+    )
+    graph = create_deep_agent(
+        model=model, backend=backend, middleware=[summarization, TurnTimeoutDisplayMiddleware()],
+    )
+    turn_message = HumanMessage(content="Continue the task", id="current-turn")
+    ctx = _make_ctx(AgentEvent(trigger="user_message", channel_id="web:clock"))
+    display = TurnTimeoutDisplay(
+        limit_s=77, started_at=100.0, message_id=turn_message.id, usage_offset=0,
+        stable_prefix_chars=0, clock=lambda: 100.0 + 5 * len(payloads),
+    )
+    ctx.turn_timeout_display = display
+    token = set_current_turn(ctx)
+    try:
+        result = await graph.ainvoke({
+            "messages": [
+                HumanMessage(content="Earlier question"),
+                AIMessage(content="Earlier answer"),
+                turn_message,
+            ],
+        })
+    finally:
+        reset_current_turn(token)
+
+    assert result["messages"][-1].content == "done"
+    summary_request, regular_request = payloads
+    assert "Turn clock:" not in json.dumps(summary_request)
+    summary_items = summary_request["input"]
+    assert summary_items[-1]["role"] == "user"
+    assert summary_items[-1]["content"].startswith("Pause the task for this one reply:")
+    assert summary_items[-2]["content"] == f"## Resource usage\n\n{display.render_limit()}\n\n{turn_message.content}"
+
+    regular_items = regular_request["input"]
+    assert "Compacted earlier conversation" in json.dumps(regular_items)
+    assert regular_items[-2] == summary_items[-2]
+    assert regular_items[-1]["role"] == "user"
+    assert regular_items[-1]["content"] == "Turn clock: 5 s elapsed in the model stream."
 
 
 def test_plugin_prompt_registry_section_inventory_is_closed() -> None:

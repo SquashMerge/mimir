@@ -21,6 +21,7 @@ from typing import Awaitable, Callable, Iterable, Mapping
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables.config import ensure_config
 
 from .history import Message, render_identity_context, render_recent_activity
 from .core_blocks import CoreBlock, render_core_section
@@ -88,9 +89,12 @@ class TurnTimeoutDisplayMiddleware(AgentMiddleware):
         if display is None:
             return await handler(request)
         request = self._with_limit(request, display)
+        # DeepAgents reuses the agent prompt for summarization. Its instruction
+        # must remain last because the model's reply replaces older history.
+        metadata = ensure_config().get("metadata") or {}
         # Anthropic's top-level cache marker follows the last message.
         # OpenAI can still cache the prefix before the changing tail.
-        if _supports_elapsed_tail(request.model):
+        if metadata.get("lc_source") != "summarization" and _supports_elapsed_tail(request.model):
             request = request.override(messages=[
                 *request.messages, HumanMessage(content=display.render_elapsed()),
             ])
