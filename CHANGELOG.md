@@ -8,6 +8,17 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc48] — 2026-12-28
+
+- Keep live GitHub PR trust checks off the agent event loop so slow responses no longer stall review tools, chat, or health checks.
+- Cap pinned-review `ls` and `grep` searches at 30 seconds including GitHub checks, keeping their separate 10-second filesystem budget. Non-admin `ls`, `glob`, and `grep` log up to ten per-file denials per reason and call, then summarize any additional denials.
+
+- Keep Worklink session checks and job waits from loading Cultivate's LangChain tools (#2559).
+
+- Precompile third-party Python packages in both PyPI-mode Cultivate environments at image build time, so Worklink helpers reuse bytecode at startup.
+
+- Let OpenAI models reuse the cached conversation across model calls in a turn by keeping the time limit fixed and putting the elapsed clock last on regular requests. Summarization requests keep their summary instruction last (#2575).
+
 ## [1.0.0rc47] — 2026-12-28
 
 - Clarify which replies and web requests a Slack turn can make after `list_channels`, which forge tools still work outside Slack, and that listed channel IDs and people must stay out of all public destinations (#2541).
