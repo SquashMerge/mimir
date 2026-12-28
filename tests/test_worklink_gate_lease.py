@@ -269,7 +269,8 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
         ))
         try:
             if holder_tier == "medium":
-                # The waiter must release its second slot as well as its ticket.
+                # This reservation proves the waiter is queued and gives us
+                # a second slot to check for cleanup.
                 reserved_slot = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2")
                 await wait_until(reserved_slot.exists)
             else:
