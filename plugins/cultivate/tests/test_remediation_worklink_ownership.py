@@ -3147,9 +3147,13 @@ async def test_force_push_during_a_batch_build_keeps_the_review_that_is_still_va
     [shared_build] = case.builds
     assert [review["provider_id"] for review in _review_brief(shared_build)["reviews"]] == [101, 102]
     assert not case.pushes
+    replacement_head = case.provider.head()
 
     case.builder.hook = _repair_notes
     await _publish_and_settle_review(case)
+    _, retry_build = case.builds
+    assert retry_build.spec.base_ref == replacement_head
+    assert [review["provider_id"] for review in _review_brief(retry_build)["reviews"]] == [101]
     assert _review_statuses(case, "delivery-1", second.order_id) == ["consumed", "stale"]
 
 
@@ -6779,6 +6783,7 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
     sends = _unknown_first_push(case, monkeypatch)
     assert await case.drain() == "publishing"
     [prior] = sends
+    mirror = pr_publish.mirror_path(case.home, _SLUG)
     base = _advance_base(case, "app.py", "value = 4\n")
     case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
     retire = ExactPRCheckout.retire
@@ -6813,9 +6818,13 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
             assert waiting["result"]["pending_refusal"]["code"] == "checkout_retire_failed"
         first_ref = waiting["result"]["candidate_ref"]
         if fails_twice:
+            refs_before_retry = _mirror_refs(mirror, "candidate")
+            assert first_ref in refs_before_retry
             assert await case.drain() == "refused:checkout_retire_failed"
             assert failed_retirements == 2
-            assert case.row()["result"]["checkout_retirement"]["candidate_ref"] != first_ref
+            refs_after_retry = _mirror_refs(mirror, "candidate")
+            [second_ref] = refs_after_retry.keys() - refs_before_retry.keys()
+            assert case.row()["result"]["checkout_retirement"]["candidate_ref"] == second_ref
         else:
             _land_late(case, prior, case.reviewed)
             record_stage = pr_publish._record_stage
@@ -6840,7 +6849,7 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
     ref = retirement["candidate_ref"]
     assert retirement["refused"] == "checkout_retire_failed"
     expected_value = 6 if fails_twice else 5
-    assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == f"value = {expected_value}"
+    assert _sh(mirror, "show", f"{ref}:app.py") == f"value = {expected_value}"
     assert sends == [prior]
 
 
