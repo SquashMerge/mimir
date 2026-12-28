@@ -974,6 +974,31 @@ print('live PyPI pair, protocol and health proof passed')
 '''
 
 
+PYPI_THIRD_PARTY_BYTECODE_PROOF = r'''
+from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.util import MAGIC_NUMBER, cache_from_source
+from pathlib import Path
+import struct
+import sysconfig
+
+# Resolve packaging.version without executing either it or its parent package.
+site = sysconfig.get_path('purelib')
+package = PathFinder.find_spec('packaging', [site])
+assert package and package.submodule_search_locations, f'packaging missing from {site}'
+module = PathFinder.find_spec('packaging.version', package.submodule_search_locations)
+assert module and isinstance(module.loader, SourceFileLoader), f'packaging.version source missing from {site}'
+source = Path(module.origin)
+cache = Path(cache_from_source(str(source)))
+source_stat = source.stat()
+# CPython's 16-byte timestamp header stores the mtime and size modulo 2**32.
+expected = struct.pack('<4sIII', MAGIC_NUMBER, 0,
+                       int(source_stat.st_mtime) & 0xffffffff, source_stat.st_size & 0xffffffff)
+with cache.open('rb') as stream:
+    header = stream.read(len(expected))
+assert header == expected, f'invalid timestamp bytecode header in {cache}: {header.hex()} != {expected.hex()}'
+'''
+
+
 PYPI_READONLY_IMPORT_PROOF = r'''
 import os
 from pathlib import Path
@@ -1008,6 +1033,9 @@ def prove_pypi_runtime(pair: dict) -> None:
     def check(affected: str = '') -> None:
         docker_exec(python, '-c', PYPI_RUNTIME_PROOF, expected, affected, user='mimir')
 
+    docker_exec(python, '-I', '-B', '-c', PYPI_THIRD_PARTY_BYTECODE_PROOF, user='mimir')
+    docker_exec('/opt/mimir-worklink/venv/bin/python', '-I', '-B', '-c',
+                PYPI_THIRD_PARTY_BYTECODE_PROOF, user='worklink')
     docker_exec(python, '-c', PYPI_READONLY_IMPORT_PROOF, user='mimir')
     check()
     mutations = [('/home/mimir/venv/controller-install-identity.json', b'{}', 'controller'),

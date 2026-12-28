@@ -263,6 +263,30 @@ def _run_instructions(text: str) -> list[str]:
     return programs
 
 
+def test_pypi_compiles_third_party_as_each_venv_owner_before_identity() -> None:
+    root = DOCKERFILE.read_text()
+    programs = _run_instructions(root)
+    controller, = (p for p in programs if "--compile-third-party" in p)
+    assert 'if [ "$MIMIR_INSTALL_MODE" = pypi ]; then' in controller
+    assert 'sh /opt/cultivate-docker/executor.sh --compile-third-party "$VIRTUAL_ENV"' in controller
+    assert "ENV VIRTUAL_ENV=/home/mimir/venv" in root
+    last_optional_install, = (p for p in programs if "$MIMIR_AGENT_WHEEL[claude-code]" in p)
+    position = root.index("RUN " + controller)
+    assert root.index(last_optional_install) < position < root.index("controller_identity()")
+    assert root[:position].rsplit("\nUSER ", 1)[-1].splitlines()[0] == "mimir"
+
+    executor, = (p for p in programs if "sh /opt/cultivate-docker/executor.sh;" in p)
+    assert root[:root.index("RUN " + executor)].rsplit("\nUSER ", 1)[-1].splitlines()[0] == "root"
+    script = (ROOT / "plugins/cultivate/mimir_cultivate/docker/executor.sh").read_text()
+    _, pypi = script.split('if [ "${MIMIR_INSTALL_MODE:-}" = pypi ]; then\n', 1)
+    pypi, source = pypi.split("\nfi\n", 1)
+    compile_step = "compile_third_party /opt/mimir-worklink/venv"
+    install = pypi.index('"/opt/mimir-worklink/wheels/$MIMIR_CULTIVATE_WHEEL"')
+    assert install < pypi.index(compile_step) < pypi.index("executor_identity()")
+    assert pypi.index("executor_identity()") < pypi.index("chmod -R go-w /opt/mimir-worklink")
+    assert compile_step not in source
+
+
 @pytest.mark.parametrize("valid", [True, False])
 def test_wheel_preinstall_run_fails_closed_on_hash_mismatch(tmp_path, valid) -> None:
     import hashlib
