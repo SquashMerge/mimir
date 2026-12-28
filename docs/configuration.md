@@ -483,8 +483,7 @@ small waiter doesn't publish its memory threshold, a current helper can see
 the memory hold only once the older waiter writes `host_memory` to its
 `wait_reason` file, typically at the head of the small queue. Until then, a
 focused step behind it can still hold up a large job and leave main slots
-idle. Older focused helpers that only read thresholds can miss the memory
-hold entirely. Jobs also serialize within each repair session, so a queued
+idle. Jobs also serialize within each repair session, so a queued
 medium step in that session can hold up a focused step submitted after it.
 
 Set `MIMIR_HEAVY_LOCK_FILE`, `MIMIR_HEAVY_SMALL_SLOTS`,
@@ -497,15 +496,16 @@ credited to the builder deadline. Its payload gets `nice +10` and
 `UV_CONCURRENT_BUILDS` capped at four. With or without a shared lease,
 focused pytest commands run serially when invoked as `pytest` or `py.test`,
 as `uv run pytest` or `uv run py.test` (including with `uv run` options or a
-`--` separator before the executable), or as `python`, `python3`, or
-`python3.<minor>` with optional supported no-operand flags (such as `-I`, `-u`, `-B`,
-or `-IB`) followed by separate `-m pytest` arguments. Worklink does not
-recognize `python -W ignore -m pytest`, `python -X dev -m pytest`, or the
-compact `python -Im pytest` form. For recognized commands, Worklink removes xdist
-execution options from their arguments and `PYTEST_ADDOPTS`, clears ini
-addopts, and preserves explicit xdist plugin loads for fixtures. Leased
-wrappers also get the cleaned `PYTEST_ADDOPTS` and cleared ini addopts; a
-wrapper can still pass its own xdist options to pytest.
+`--` separator before the executable), or as `uv run python -m pytest`,
+`uv run python -W ignore -m pytest`, or `uv run python -Im pytest`. Without
+`uv run`, `python`, `python3`, and `python3.<minor>` are recognized with
+optional supported no-operand flags (such as `-I`, `-u`, `-B`, or `-IB`)
+followed by separate `-m pytest` arguments. The direct forms with `-W ignore`,
+`-X dev`, or compact `-Im pytest` are not recognized. For recognized commands,
+Worklink removes xdist execution options from their arguments and
+`PYTEST_ADDOPTS`, clears ini addopts, and preserves explicit xdist plugin loads
+for fixtures. Leased wrappers also get the cleaned `PYTEST_ADDOPTS` and cleared
+ini addopts; a wrapper can still pass its own xdist options to pytest.
 Queue time is separate from the run cap. A capped step exits `125`; retry the
 configured step with fewer selectors and report a single selector that still
 exceeds the cap to the operator. The relay releases the shared small lease at

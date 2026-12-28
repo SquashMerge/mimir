@@ -9,11 +9,13 @@ files (which are writable by participants) are trusted as timing evidence.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -34,6 +36,45 @@ _SMALL_LEASE_SETTINGS = ("MIMIR_HEAVY_SMALL_SLOTS", "MIMIR_HEAVY_SMALL_MIN_FREE_
 # allows two seconds for the output pump. Leave time for reaping and socket I/O.
 SMALL_LEASE_CLEANUP_S = 5
 logger = logging.getLogger(__name__)
+
+
+async def credit_status(environment: Mapping[str, str]) -> dict:
+    """Read a session credit snapshot without joining the lease queue."""
+    if SOCKET_ENV not in environment:
+        return {"lease_extension_status": "unavailable", "lease_extension_s": 0,
+                "queue_notice": "No controller lease credit is available for this session."}
+    try:
+        async with asyncio.timeout(1):
+            reader, writer = await asyncio.open_unix_connection(environment[SOCKET_ENV], limit=1024)
+            try:
+                request = {"auth": environment[AUTH_ENV], "op": "credit"}
+                writer.write(json.dumps(request).encode() + b"\n")
+                await writer.drain()
+                waited, credited, cap = json.loads(await reader.readline())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        if any(type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0
+               for seconds in (waited, credited, cap)) or credited > min(waited, cap):
+            raise ValueError("invalid lease credit snapshot")
+    except (KeyError, OSError, TypeError, ValueError, OverflowError, TimeoutError):
+        return {"lease_extension_status": "unavailable",
+                "queue_notice": "The controller refused or could not report lease credit; "
+                                "do not assume this queue time extends the builder window."}
+
+    capped = credited == cap
+    notice = (
+        f"The builder window has been extended by {credited:.1f}s of {waited:.1f}s "
+        "in the controller's heavy-lease queue across this session."
+    )
+    if capped:
+        notice += f" The extension is capped at {cap:.1f}s; further queue time is not credited."
+    else:
+        notice += " Only time in the controller's heavy-lease queue is added to the builder window."
+    return {"lease_extension_status": "capped" if capped else "available",
+            "lease_wait_s": round(waited, 3), "lease_extension_s": round(credited, 3),
+            "lease_extension_cap_s": cap, "queue_notice": notice}
+
 
 if TYPE_CHECKING:
     from .compute import WorkSpec, ComputeResult
@@ -91,6 +132,7 @@ class LeaseRelay:
         self.started = time.monotonic()
         self.total = 0.0
         self.queued_since: float | None = None
+        self.closing = False
         self.tasks: set[asyncio.Task] = set()
         self.lock = asyncio.Lock()
 
@@ -108,9 +150,9 @@ class LeaseRelay:
             os.chmod(self.path, 0o666)
         except BaseException:
             if hasattr(self, "server"):
-                self.server.close()
-                await self.server.wait_closed()
-            self.directory.cleanup()
+                await self.close()
+            else:
+                self.directory.cleanup()
             raise
 
     @property
@@ -132,9 +174,19 @@ class LeaseRelay:
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
+            if self.closing:
+                return  # The server accepted this connection before shutdown stopped it.
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            if (not isinstance(request, dict) or request.keys() - {"auth", "tier", "exclusive_class"}
-                    or not isinstance(request.get("auth"), str)
+            if not isinstance(request, dict) or not isinstance(request.get("auth"), str):
+                return
+            if request.keys() == {"auth", "op"} and request["op"] == "credit":
+                if not hmac.compare_digest(request["auth"], self.token):
+                    return
+                waited = self.wait_s
+                writer.write(json.dumps([waited, min(waited, self.cap), self.cap]).encode() + b"\n")
+                await writer.drain()
+                return
+            if (request.keys() - {"auth", "tier", "exclusive_class"}
                     or not isinstance(request.get("tier"), str)
                     or request["tier"] not in {"small", "medium", "large"}):
                 return
@@ -262,11 +314,14 @@ class LeaseRelay:
             self.queued_since = None
 
     async def close(self) -> None:
+        self.closing = True
         self.server.close()
-        await self.server.wait_closed()
-        for task in list(self.tasks):
+        pending = tuple(self.tasks)
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*pending, return_exceptions=True)
+        # On Python 3.12+, this also waits for open client connections.
+        await self.server.wait_closed()
         self.directory.cleanup()
 
     def timeout_at(self, now: float, *, ceiling: bool = False) -> BuilderTimeout:
