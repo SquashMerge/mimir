@@ -1191,6 +1191,8 @@ def _resolve_model(
         from ._langchain_codex_plus_patches import (
             install_codex_plus_transient_retry_patch,
         )
+        from ._codex_session import codex_session_headers
+
         install_codex_plus_transient_retry_patch(ChatCodexPlus)
         model_name = spec.split(":", 1)[1]
         # An unset effort lets the model apply its own default. Explicit
@@ -1199,6 +1201,7 @@ def _resolve_model(
             model=model_name,
             reasoning_effort=_validate_effort("codex-plus", reasoning_effort),
             rate_limit_callback=rate_limit_callback,
+            extra_headers=codex_session_headers("agent"),
         )
     # langchain ``init_chat_model`` resolves provider extras at call time
     # (``anthropic:`` → langchain-anthropic, ``openai:`` → langchain-openai).

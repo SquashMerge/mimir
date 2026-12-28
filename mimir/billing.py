@@ -905,6 +905,7 @@ async def run_codex_quota_canary(
 ) -> None:
     """Make one minimal generation call; raise unchanged on refusal."""
     from langchain_codex_plus import ChatCodexPlus  # type: ignore[import-untyped]
+    from ._codex_session import codex_session_headers
     from .config import model_spec_at_call_time
 
     provider, separator, model_name = model_spec_at_call_time().partition(":")
@@ -913,6 +914,7 @@ async def run_codex_quota_canary(
         **({"model": model_name.strip()} if configured_codex else {}),
         auth_file_path=auth_path,
         rate_limit_callback=make_codex_plus_rate_limit_callback(store),
+        extra_headers=codex_session_headers("billing"),
     )
     if not configured_codex:
         # Other providers may drive the main agent while Saga/Worklink uses
