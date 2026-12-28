@@ -5,6 +5,8 @@ import os
 import stat
 import subprocess
 import sys
+import venv
+from importlib.util import cache_from_source
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -21,6 +23,63 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "plugins/cultivate/mimir_cultivate/docker"
 SCRIPT_NAMES = ("base.sh", "users.sh", "executor.sh", "controller.sh", "bootstrap.sh", "service.sh",
                 "worklink-opencode-service", "worklink-daemon-gate", "worklink-opencode-login")
+
+
+@pytest.mark.parametrize("valid_dependency", [True, False])
+def test_compile_third_party_bytecode(tmp_path: Path, valid_dependency: bool) -> None:
+    target = tmp_path / "venv"
+    venv.create(target)
+    python = target / "bin/python"
+    site = Path(subprocess.check_output(
+        [python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True,
+    ).strip())
+    first_party = [site / "mimir/__init__.py", site / "mimir_cultivate/nested/module.py"]
+    third_party = [site / "example_module.py", site / "example_package/mimir/helpers.py"]
+    template = site / "example_package/template.py"
+    template.parent.mkdir()
+    template.write_text("def version_specific(:\n")
+    for source in first_party + (third_party if valid_dependency else []):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("value = 'original'\n")
+        source.chmod(0o664)
+    startup = tmp_path / "startup-ran"
+    hook = site / "test_startup.pth"
+    hook.write_text(f"import pathlib; pathlib.Path({str(startup)!r}).touch()\n")
+
+    result = subprocess.run(
+        ["sh", "-c", 'umask 002; exec sh "$@"', "compile",
+         str(SCRIPTS / "executor.sh"), "--compile-third-party", str(target)],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "SOURCE_DATE_EPOCH": "1",
+             "PYTHONPYCACHEPREFIX": str(tmp_path / "redirected-cache")},
+        capture_output=True, text=True,
+    )
+    assert not startup.exists()
+    assert not list((site / "mimir").rglob("*.pyc"))
+    assert not list((site / "mimir_cultivate").rglob("*.pyc"))
+    assert not Path(cache_from_source(str(template))).exists()
+    assert "template.py" in result.stderr
+    if not valid_dependency:
+        assert result.returncode != 0
+        assert "No third-party Python files compiled" in result.stderr
+        return
+
+    assert result.returncode == 0, result.stderr
+    for source in third_party:
+        cache = Path(cache_from_source(str(source)))
+        assert cache.stat().st_uid == source.stat().st_uid
+        assert cache.stat().st_mode & 0o022 == 0
+        assert cache.parent.stat().st_mode & 0o022 == 0
+        assert cache.read_bytes()[4:8] == b"\0" * 4, "expected timestamp-based invalidation"
+
+    # Changing only the timestamp and content (not size) invalidates the cache.
+    hook.unlink()
+    module = third_party[0]
+    mtime = module.stat().st_mtime
+    module.write_text("value = 'modified'\n")
+    os.utime(module, (mtime + 2, mtime + 2))
+    assert subprocess.check_output(
+        [python, "-I", "-B", "-c", "import example_module; print(example_module.value)"], text=True,
+    ).strip() == "modified"
 
 
 def _candidate(*, name: str = "cultivate", distribution: str = "mimir-cultivate",
@@ -260,8 +319,9 @@ def daemon_packages(tmp_path: Path):
                        cwd=ROOT, env=env, check=True, capture_output=True, text=True)
     wheels = {package: next(tmp_path.glob(package.replace("-", "_") + "-*.whl"))
               for package in ("mimir-agent", "mimir-cultivate")}
-    resources = [("mimir-agent", f"mimir/docker_context/deploy/s6-overlay/s6-rc.d/{name}",
-                  f"deploy/s6-overlay/s6-rc.d/{name}") for name in _S6_FILES]
+    resources = [("mimir-agent", "mimir/docker_context/Dockerfile", "Dockerfile")]
+    resources += [("mimir-agent", f"mimir/docker_context/deploy/s6-overlay/s6-rc.d/{name}",
+                   f"deploy/s6-overlay/s6-rc.d/{name}") for name in _S6_FILES]
     resources += [("mimir-cultivate", f"mimir_cultivate/docker/{name}",
                    f"plugins/cultivate/mimir_cultivate/docker/{name}") for name in _CONTEXT_SCRIPTS]
     version = wheels["mimir-agent"].name.split("-")[1]

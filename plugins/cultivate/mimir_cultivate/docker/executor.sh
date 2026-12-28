@@ -1,5 +1,49 @@
 #!/bin/sh
 set -eu
+compile_third_party() (
+    # Keep newly created caches owner-writable only, even under a shared umask.
+    umask 022
+    # Skip interpreter startup hooks and compile with the target venv's Python.
+    "$1/bin/python" -I -S -B - "$1" <<'PY'
+import os
+import py_compile
+import sys
+import sysconfig
+
+# Before Python 3.14, -S leaves sys.prefix pointing at the base interpreter.
+paths = sysconfig.get_paths(vars={"base": sys.argv[1], "platbase": sys.argv[1]})
+compiled = 0
+for site in sorted({paths["purelib"], paths["platlib"]}):
+    for directory, dirs, files in os.walk(site):
+        if directory == site:
+            # The installed wheel identity rejects bytecode in these trees.
+            dirs[:] = [name for name in dirs if name not in {"mimir", "mimir_cultivate"}]
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            try:
+                py_compile.compile(
+                    os.path.join(directory, name),
+                    doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+                )
+            except py_compile.PyCompileError as exc:
+                # Some wheels bundle templates or tests for other Python versions.
+                print(exc, file=sys.stderr)
+            else:
+                compiled += 1
+if not compiled:
+    raise SystemExit(f"No third-party Python files compiled in {sys.argv[1]}")
+print(f"Compiled {compiled} third-party Python files in {sys.argv[1]}")
+PY
+)
+
+# The Dockerfile uses this entry point as the controller venv's owner.
+if [ "${1:-}" = --compile-third-party ]; then
+    compile_third_party "$2"
+    exit 0
+fi
+
 install_pytest_guard() {
     # Both exact wheels carry these assets, including in source-free PyPI
     # images. Never execute the builder checkout's helper or startup hook.
@@ -42,6 +86,7 @@ if [ "${MIMIR_INSTALL_MODE:-}" = pypi ]; then
         --python /opt/mimir-worklink/venv/bin/python \
         "/opt/mimir-worklink/wheels/$MIMIR_AGENT_WHEEL[${MIMIR_EXTRAS}]" \
         "/opt/mimir-worklink/wheels/$MIMIR_CULTIVATE_WHEEL"
+    compile_third_party /opt/mimir-worklink/venv
     /opt/mimir-worklink/venv/bin/python -c 'from mimir_cultivate.install_identity import write_startup_hooks, EXECUTOR_HOOKS, executor_identity; write_startup_hooks(EXECUTOR_HOOKS); executor_identity()'
     install_pytest_guard
     chown -R root:root /opt/mimir-worklink
