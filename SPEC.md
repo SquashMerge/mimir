@@ -569,7 +569,9 @@ Cap-value tradeoff: a lower cap means more frequent synthesis turns on slow chan
 
 **On idle timeout** — the session manager drops the in-memory session and logs `saga_session_ended` with `duration_s` and `turn_count`. Session close normally uses an **LLM-driven synthesis turn** to produce the structured fields for the session-boundary write in `mimir/saga/reflect.py`.
 
-**Quiet poller exception.** A `poller:` session can close without synthesis only when its log has exactly one distinct, complete record per counted turn and every record shows a quiet poller turn: no output, tool activity (including denials), errors, injected inputs, or SAGA atom IDs. The event list may be empty or contain only `reasoning` events from `model_thinking_block`. SAGA also checks, in the closure transaction, that no atoms were created or accessed in the session. A successful direct close records `ended_at` without a summary, reflection, or embedding, so it does not use a slot in recent summaries or session search. It emits `saga_session_closed_without_summary` with `reason="no_activity"`. Missing or inconclusive evidence does not qualify for this exception; the normal synthesis dispatch rules apply, and only trusted records can supply prompt content.
+**Quiet poller exception.** A `poller:` session can close without synthesis only when its log is read without errors, has exactly one distinct, complete record per counted turn, and every record shows a quiet poller turn: no output, tool activity (including denials), errors, injected inputs, or SAGA atom IDs. The event list may be empty or contain only `reasoning` events from `model_thinking_block`. SAGA also checks, in the closure transaction, that no atoms were created or accessed in the session. A successful direct close records `ended_at` without a summary, reflection, or embedding, so it does not use a slot in recent summaries or session search. It emits `saga_session_closed_without_summary` with `reason="no_activity"`.
+
+Missing records or inconclusive turn evidence rule out a direct close. If the read was not degraded (including when the log was empty or absent), the normal dispatch rule applies: enqueue a synthesis turn only if there is a trusted record. If an I/O error prevents or interrupts reading a counted poller session's log, enqueue synthesis even if no trusted record was recovered. Only trusted records can supply prompt content.
 
 The synthesized boundary takes these fields:
 
@@ -1158,7 +1160,7 @@ Event types ported from open-strix (`open-strix-base/docs/events.md`):
 | `slack_message` / `discord_message` | `channel_id, content, source_id, author, author_id, author_is_bot?, channel_name?, channel_conversation_type, channel_visibility, attachment_names?` — same shape as `web_message`, one type per in-process bridge (§7.2.1) |
 | `bridge_connecting` / `bridge_ready` / `bridge_error` | `bridge, source, error?` — bridge lifecycle |
 | `bridge_stub_called` | `bridge, channel_id, method` — stubbed bridges (§15 Phase 6.3) log instead of sending |
-| `saga_session_started` / `saga_session_ended` | `channel_id, saga_session_id, duration_s?, turn_count?, synthesis_ok?, feedback_count?, memory_writes?` — per-channel session lifecycle (§5.6) |
+| `saga_session_started` / `saga_session_ended` | `channel_id, saga_session_id, duration_s?, turn_count?` — per-channel session lifecycle (§5.6) |
 | `saga_session_closed_without_summary` | `channel_id, saga_session_id, reason` — successful direct closure of a quiet poller session (`reason="no_activity"`; §5.6) |
 | `saga_consolidate_ok` / `saga_consolidate_error` | `dry_run, max_clusters?, error?, result.dedup{candidates_scanned, clusters_formed, canonicals_kept, duplicates_tombstoned, threshold}` — daily cron, two-pass dedup + thematic (§5.6) |
 | `poller_stderr` / `poller_nonzero_exit` | `poller, exit_code, stderr` — pollers (§7.2.2) |

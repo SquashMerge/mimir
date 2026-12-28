@@ -53,7 +53,7 @@ async def dispatch_session_synthesis(
 
     turn_count = getattr(session, "turn_count", 0)
     inactive = False
-    missing_records = False
+    unreadable = False
     if turn_count > 0 and session.channel_id.startswith("poller:"):
         read_status = JsonlReadStatus()
         turns = await asyncio.to_thread(
@@ -70,10 +70,13 @@ async def dispatch_session_synthesis(
             turn["turn_id"] for turn in turns
             if isinstance(turn.get("turn_id"), str) and turn["turn_id"]
         }
-        missing_records = (
-            read_status.degraded or len(turns) != turn_count or len(turn_ids) != turn_count
+        unreadable = read_status.degraded
+        inactive = (
+            not unreadable
+            and len(turns) == turn_count
+            and len(turn_ids) == turn_count
+            and all(is_inactive_poller_turn(turn) for turn in turns)
         )
-        inactive = not missing_records and all(is_inactive_poller_turn(turn) for turn in turns)
         has_trusted_turns = any(turn.get("integrity") == Integrity.TRUSTED for turn in turns)
     else:
         has_trusted_turns = bool(await asyncio.to_thread(
@@ -84,10 +87,9 @@ async def dispatch_session_synthesis(
             idle_minutes=config.saga_session_idle_minutes,
         ))
 
-    # Missing poller records require the usual synthesis prompt; its reader
-    # still admits only trusted records. A readable untrusted window remains
-    # ineligible to supply content to a model.
-    should_enqueue = has_trusted_turns or missing_records
+    # Missing records only rule out a direct close. An I/O error can
+    # hide trusted records, so enqueue even if the read found none.
+    should_enqueue = has_trusted_turns or unreadable
     if not (should_enqueue or inactive):
         await _log_no_synthesis_turn(session, log_event_fn)
         return False

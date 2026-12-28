@@ -1380,6 +1380,58 @@ async def test_dispatcher_and_session_callback_parity_and_order(
 
 
 @pytest.mark.asyncio
+async def test_runtime_idle_callback_closes_quiet_poller_session_in_saga(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import mimir.saga_client
+    from mimir.event_logger import log_event
+    from mimir.session_manager import ChannelSession
+
+    make_saga_client = mimir.saga_client.make_saga_client
+    events: list[tuple[str, Any]] = []
+    _patch_factory(monkeypatch, events)
+    monkeypatch.setattr(mimir.saga_client, "make_saga_client", make_saga_client)
+    event_log = AsyncMock(spec=log_event)
+    monkeypatch.setattr("mimir.event_logger.log_event", event_log)
+
+    config = _config(tmp_path)
+    config.access_control_enforced = True
+    session = ChannelSession(
+        saga_session_id="quiet-session", channel_id="poller:github-activity",
+        started_at=0, last_message_at=0, turn_count=1,
+    )
+    config.turns_log.parent.mkdir(parents=True)
+    config.turns_log.write_text(json.dumps({
+        "turn_id": "quiet-turn", "ts": "2026-12-28T00:00:00+00:00",
+        "saga_session_id": session.saga_session_id, "channel_id": session.channel_id,
+        "integrity": "trusted", "trigger": "poller", "tool_call_count": 0,
+        "output": "", "events": [], "error": None, "saga_atom_ids": [],
+        "injected_inputs": [], "events_partial": False,
+    }) + "\n")
+
+    bundle = await runtime.create_agent_runtime(config, _core(tmp_path), _adapters(events))
+    try:
+        await bundle.sessions.on_idle(session)
+
+        event_log.assert_any_await(
+            "saga_session_closed_without_summary",
+            saga_session_id=session.saga_session_id,
+            channel_id=session.channel_id,
+            reason="no_activity",
+        )
+        assert not any(kind == "enqueue" for kind, _ in events)
+        row = bundle.saga_client.connection().execute(
+            "SELECT ended_at, summary FROM sessions WHERE id = ?", (session.saga_session_id,),
+        ).fetchone()
+        assert row is not None
+        ended_at, summary = row
+        assert ended_at is not None
+        assert summary is None
+    finally:
+        await bundle.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("platform,author,channel", [
     ("discord", "discord-123", "dm-discord-123"),
     ("slack", "slack-U123", "dm-slack-D123"),
