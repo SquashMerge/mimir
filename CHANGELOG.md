@@ -8,6 +8,20 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc46] — 2026-12-28
+
+- Worklink builders and PR repairs now wait up to ten minutes per queued-job check, wake early when a job starts or ends, and see how much lease wait was credited to their builder window.
+
+- Keep channel notes, configured secrets, and core-memory writes protected across alternate path casing.
+
+- Bound Python `grep` and `ls` on slow filesystems and report incomplete results. Ripgrep keeps its per-root timeout, shows matches on long lines, and retains verified matches when surrounding context is unavailable. File tools support names containing `..`, such as `a..b`, and `grep` returns an error when it refuses an outside-root or protected search path. `ls /` still shows configured roots when the home listing fails. Internal skill discovery loads the full allowed catalog independently of the file tools' deadlines and worker pool.
+
+- Start admitted changes-requested repairs on the published PR head without waiting for hosted CI, and skip repeat deliveries of feedback a repair already addressed (#2529).
+
+- Keep PR checkouts available until same-step subagents and shell calls using them finish. Preserve the checkout if a same-step subagent task fails.
+
+- Run the macOS tests on one Python version for pull requests. The merge queue still runs all three versions. `scripts/ci_verify.sh` only counts the checks of runs that a push to its own branch started, so checks of a pull request on the same commit can't replace them.
+
 ## [1.0.0rc45] — 2026-12-27
 
 - Keep verified Worklink PR remediation receipts from blocking checkout cleanup and PR acknowledgments in the same turn (#2480).

@@ -1,1 +1,0 @@
-- Run the macOS tests on one Python version for pull requests. The merge queue still runs all three versions. `scripts/ci_verify.sh` only counts the checks of runs that a push to its own branch started, so checks of a pull request on the same commit can't replace them.
