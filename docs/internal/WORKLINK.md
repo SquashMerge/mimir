@@ -86,6 +86,29 @@ Unverified cancellation retains checkout/controller state; it never kills or
 vacuums the shared daemon. Historical active V1 handles must be safely parked
 and recovered by an operator into a fresh session, never guessed PID resumption.
 
+Worklink treats a leaf or epic's initial dispatch as never started only if it
+is still `uncertain` or `dispatching` under the attempt lock, has no input ID,
+no baseline messages and no operator resume, and at least 180 seconds have passed
+since the persisted dispatch time (first cancellation if that time is missing).
+Cancellation verifies job closure and, after the grace period, interrupts the
+session before checking for an empty inbox and history, an unchanged log
+watermark, and no child sessions or running shells. It rechecks the inbox and
+history after the shell read so a prompt that landed during the read is adopted.
+Release repeats cancellation, deletes the verified empty session in OpenCode to
+refuse late prompts, and checks for running shells again before retiring the
+attempt record. OpenCode has no conditional session deletion. Worklink is giving
+up the order: if its prompt arrives after the final check but before deletion,
+the prompt is deleted with the session and deletion stops any work it started.
+
+On retry, only an explicit session 404 for such a record after grace can
+replace the interrupt and history checks; the log watermark must still match
+the baseline, and shell, job, and recorded process checks still apply.
+Failed deletion or inconclusive checks keep the record. `--confirm-quiescent`
+cannot override this requirement for daemon evidence. An `uncertain` record
+with baseline messages may be released after grace once cancellation is
+verified, without deleting its session. Newly created sessions currently have
+no baseline messages.
+
 Activation is runtime-selected trusted Cultivate **and** the root-owned image
 marker `/opt/cultivate-docker/opencode-enabled` set to `1`. Unselected/core and
 marker-0 images bypass daemon/login requirements; invalid markers or enabled

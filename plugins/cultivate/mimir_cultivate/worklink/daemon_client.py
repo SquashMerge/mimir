@@ -399,6 +399,10 @@ class OpenCodeDaemonClient:
             raise DaemonClientError("session identity mismatch")
         return True
 
+    async def delete_session(self, session_id: str) -> None:
+        """Remove the session and its descendants from OpenCode."""
+        await self._request("DELETE", f"/api/session/{_identifier(session_id, 'ses')}", status=204)
+
     async def session_info(self, session_id: str) -> dict[str, Any]:
         result = _object(await self._request("GET", f"/api/session/{_identifier(session_id, 'ses')}"))
         data = _object(result.get("data"))

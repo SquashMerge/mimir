@@ -1593,10 +1593,11 @@ async def test_worklink_job_tier_directory_and_argument_guards(service, tmp_path
 
 @pytest.fixture
 def builder_clock(monkeypatch):
-    clock = SimpleNamespace(now=0.0, observed=asyncio.Event())
+    clock = SimpleNamespace(now=0.0, observed=asyncio.Event(), reader=None)
 
     def monotonic():
-        clock.observed.set()
+        if clock.reader is None or asyncio.current_task() is clock.reader:
+            clock.observed.set()
         return clock.now
 
     # Replace only this module's clock, not asyncio's or the helper processes'.
@@ -1643,10 +1644,13 @@ async def test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(
         result = await jobs.rpc(builder.reference, "wait", id=builder.job["id"], timeout=0.03)
         assert result["state"] == "queued" and result["exit_code"] is None
         # Cross the uncredited deadline while still holding the real lease.
-        # Only relay.wait samples this clock here; observe its deadline check
-        # before asserting that the queued job survived.
+        # The job service can read this clock for credit, but only the builder
+        # wait task should acknowledge its deadline check.
+        builder_clock.reader = waiting
         builder_clock.observed.clear()
         builder_clock.now = queued_time
+        _ = relay.wait_s
+        assert not builder_clock.observed.is_set()
         await asyncio.wait_for(builder_clock.observed.wait(), 8)
         assert not cancelled.is_set(), "queued time exhausted the builder deadline"
         assert not waiting.done()
