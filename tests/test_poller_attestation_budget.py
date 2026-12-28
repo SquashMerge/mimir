@@ -99,12 +99,13 @@ def _actor_poller(tmp_path, items, *, batch_size=1):
     ("pr_opened", 503, "http_503", True),
     ("pr_opened", 429, "http_429", False),
     ("pr_opened", 403, "http_403", True),
+    ("pr_opened", 408, "http_408", True),
     ("pr_opened", "budget", "budget", True),
     ("pr_opened", "invalid-json", "malformed_payload", True),
     ("pr_opened", "invalid-utf8", "malformed_payload", True),
     ("pr_opened", "incomplete-read", "transport", True),
-    ("pr_opened", "collaborator-check", None, True),
-    ("pr_opened", "membership-check", None, False),
+    ("pr_opened", "collaborator-check", "collaborator_timeout", True),
+    ("pr_opened", "membership-check", "membership_transport", False),
 ])
 async def test_unanswered_github_actor_attestation_waits_without_charging(
     tmp_path, monkeypatch, event_type, failure, cause, trusted,
@@ -160,6 +161,7 @@ async def test_unanswered_github_actor_attestation_waits_without_charging(
         return True
 
     persist = cfg.resolved_persist_dir()
+    started = []
     for _ in range(2):
         assert await pollers.run_poller(cfg, enqueue=enqueue, home=tmp_path) == 0
         assert delivered == []
@@ -168,6 +170,8 @@ async def test_unanswered_github_actor_attestation_waits_without_charging(
         assert entry["pending_enqueue"] is True
         assert entry["attempts"] == 0
         assert not (persist / ".delivery-receipts").exists()
+        started.append(entry["unanswered_since"])
+    assert started[0] == started[1]
 
     first_calls = {
         "budget": 0, "collaborator-check": 2, "membership-check": 3,
@@ -175,14 +179,12 @@ async def test_unanswered_github_actor_attestation_waits_without_charging(
     assert len(calls) == 2 * first_calls
     notices = [record for record in map(json.loads, log_path.read_text().splitlines())
                if record["type"] == "github_actor_attestation_unavailable"]
-    if cause is not None:
-        assert len(notices) == (1 if failure == "budget" else 2)
-        assert {(row["repository"], row["number"], row["github_event_type"], row["cause"])
-                for row in notices} == {("acme/widget", 11, event_type, cause)}
-        assert "server-token" not in json.dumps(notices)
-        assert item["prompt"] not in json.dumps(notices)
-    else:
-        assert notices == []
+    assert len(notices) == (1 if failure == "budget" else 2)
+    assert {(row["repository"], row["number"], row["github_event_type"], row["cause"])
+            for row in notices} == {("acme/widget", 11, event_type, cause)}
+    assert "server-token" not in json.dumps(notices)
+    assert "private network error" not in json.dumps(notices)
+    assert item["prompt"] not in json.dumps(notices)
 
     unavailable = False
     calls.clear()
@@ -197,6 +199,7 @@ async def test_unanswered_github_actor_attestation_waits_without_charging(
     assert event.ifc_labels.has_untrusted_active_ingest is not trusted
     saved = poller_recovery._load_state(persist)["inflight"][source_id]
     assert "pending_enqueue" not in saved
+    assert "unanswered_since" not in saved
     assert saved["attempts"] == 0
     assert len(calls) == (2 if trusted else 3)
     assert (persist / ".delivery-receipts" / hashlib.sha256(item["delivery_key"].encode()).hexdigest()).exists()
@@ -316,11 +319,12 @@ async def test_github_actor_recovery_rotates_past_budget_spenders_in_large_batch
 
     # The early reads always time out. Each pending event must nevertheless
     # get a chance before any of those still-unanswered reads go round again.
+    recovery_share = ceiling // 2
     tried_in_recovery = []
-    for _ in range((last + ceiling - 1) // ceiling):
+    for _ in range((last + recovery_share - 1) // recovery_share):
         calls.clear()
         await pollers.run_poller(cfg, enqueue=enqueue, home=tmp_path)
-        assert sum(number != last for number in calls) <= ceiling
+        assert sum(number != last for number in calls) <= recovery_share
         tried_in_recovery.extend(calls)
         if delivered:
             break
@@ -508,6 +512,7 @@ async def test_framework_unavailable_defers_without_receipt_then_retries(
     [source_id] = before["inflight"]
     entry = before["inflight"][source_id]
     assert entry["pending_enqueue"] is True
+    assert entry["unanswered_since"]
     assert entry["attempts"] == 0
     assert not (persist / ".delivery-receipts").exists()
     notices = [json.loads(line) for line in logs.read_text().splitlines()
@@ -543,12 +548,16 @@ async def test_framework_unavailable_defers_without_receipt_then_retries(
         assert (persist / ".delivery-receipts" / digest).exists()
 
 
-@pytest.mark.parametrize("path", ["pending", "failed", "transient", "unclean"])
+@pytest.mark.parametrize("path", ["pending", "failed", "transient", "quota", "unclean"])
+@pytest.mark.parametrize("queue_recovers_first", [False, True], ids=["expires", "reset"])
 async def test_framework_recovery_unavailable_preserves_entry_and_cursor(
-    tmp_path, monkeypatch, path,
+    tmp_path, monkeypatch, path, queue_recovers_first,
 ):
-    init_logger(tmp_path / "diagnostics.jsonl", session_id="recovery-attestation")
+    diagnostics = tmp_path / "diagnostics.jsonl"
+    init_logger(diagnostics, session_id="recovery-attestation")
     now = datetime.now(timezone.utc)
+    clock = now
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock)
     old = (now - timedelta(minutes=2)).isoformat()
     outcome_at = (now - timedelta(minutes=1)).isoformat()
     event = AgentEvent(
@@ -560,8 +569,10 @@ async def test_framework_recovery_unavailable_preserves_entry_and_cursor(
     )
     state = poller_recovery._load_state(tmp_path)
     state["last_reconciled"] = old
-    if path == "transient":
+    if path in {"transient", "quota"}:
         state["inflight"][event.source_id]["transient_due_at"] = outcome_at
+        if path == "quota":
+            state["inflight"][event.source_id]["quota_waiting"] = True
     poller_recovery._save_state(tmp_path, state)
     events = tmp_path / "outcomes.jsonl"
     record = {
@@ -569,27 +580,103 @@ async def test_framework_recovery_unavailable_preserves_entry_and_cursor(
         "timestamp": outcome_at, "channel_id": event.channel_id, "source_id": event.source_id,
     }
     events.write_text(json.dumps(record) + "\n" if path in {"failed", "unclean"} else "")
-    monkeypatch.setattr(pollers.urllib.request, "urlopen", lambda *a, **kw: (_ for _ in ()).throw(
-        TimeoutError("unavailable"),
-    ))
-    delivered = []
+    unavailable = True
+    offers = []
+
+    def urlopen(request, *, timeout):
+        if unavailable:
+            raise TimeoutError("unavailable")
+        return _response(_live(_item()) if "/pulls/" in request.full_url else _base())
+
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
 
     async def enqueue(event):
-        delivered.append(event)
-        return True
+        offers.append(event)
+        return False
 
-    for _ in range(2):
-        summary = await poller_recovery.reconcile_failed_turns(
+    async def reconcile():
+        return await poller_recovery.reconcile_failed_turns(
             poller_name="budget-test", channel_id=event.channel_id,
             persist_dir=tmp_path, events_path=events, enqueue=enqueue,
             trust_source="github", github_self_login="mimir-bot",
+            max_defer_seconds=10 * 3600,
         )
+
+    for elapsed in (0, 47):
+        clock = now + timedelta(hours=elapsed)
+        summary = await reconcile()
         assert summary["deferred"] == 1
         assert summary["reenqueued"] == summary["dropped"] == summary["gave_up"] == 0
-        assert delivered == []
+        assert not offers
         saved = poller_recovery._load_state(tmp_path)
         assert saved["last_reconciled"] == old
+        assert saved["inflight"][event.source_id].pop("unanswered_since") == now.isoformat()
         if path == "failed":
             assert saved["inflight"][event.source_id].pop("last_outcome_at") == outcome_at
             saved["inflight"][event.source_id].pop("quota_waiting", None)
         assert saved["inflight"] == state["inflight"]
+
+    if queue_recovers_first:
+        unavailable = False
+        summary = await reconcile()
+        assert summary["queue_full"] is True
+        assert len(offers) == 1
+        assert "unanswered_since" not in poller_recovery._load_state(tmp_path)["inflight"][event.source_id]
+        clock = now + timedelta(hours=49)
+        summary = await reconcile()
+        assert summary["queue_full"] is True and summary["gave_up"] == 0
+        assert len(offers) == 2
+        unavailable = True
+        await reconcile()
+        [entry] = poller_recovery._load_state(tmp_path)["inflight"].values()
+        assert entry["unanswered_since"] == clock.isoformat()
+    else:
+        clock = now + timedelta(hours=49)
+        assert (await reconcile())["gave_up"] == 1
+        assert (await reconcile())["gave_up"] == 0
+        assert not offers and not poller_recovery._load_state(tmp_path)["inflight"]
+        [notice] = [row for row in map(json.loads, diagnostics.read_text().splitlines())
+                    if row["type"] == "poller_turn_gave_up"]
+        assert notice["source_id"] == event.source_id
+        assert "GitHub attestation remained unanswered" in notice["detail"]
+
+
+async def test_fresh_framework_events_keep_read_budget_during_recovery(tmp_path, monkeypatch):
+    init_logger(tmp_path / "events.jsonl", session_id="fresh-attestation")
+    fresh = [
+        _item(number) | {"event_type": event_type}
+        for number, event_type in enumerate(sorted(pollers._GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES), 11)
+    ]
+    cfg = _actor_poller(tmp_path, fresh)
+    cfg.env["MIMIR_GITHUB_SELF_LOGIN"] = "mimir-bot"
+    persist = cfg.resolved_persist_dir()
+    for number in range(1, 10):
+        await poller_recovery.stash_enqueued_event(
+            persist, AgentEvent(
+                trigger="poller", channel_id=cfg.channel_id(), content="Waiting for GitHub",
+                source_id=f"waiting-{number}", source="poller", extra={"items": [_actor_item(number=number)]},
+            ), pending_enqueue=True,
+        )
+    backlog_reads = []
+    delivered = []
+
+    def urlopen(request, *, timeout):
+        endpoint = request.full_url.removeprefix("https://api.github.com/")
+        if "/issues/" in endpoint:
+            backlog_reads.append(endpoint)
+            raise TimeoutError()
+        if "/pulls/" in endpoint:
+            number = int(endpoint.rsplit("/", 1)[1])
+            return _response(_live(next(item for item in fresh if item["number"] == number)))
+        assert endpoint == "repos/acme/widget/git/ref/heads/main"
+        return _response(_base())
+
+    async def enqueue(event):
+        delivered.extend(event.extra["items"])
+        assert not event.ifc_labels.has_untrusted_active_ingest
+        return True
+
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
+    assert await pollers.run_poller(cfg, enqueue=enqueue, home=tmp_path) == len(fresh)
+    assert len(backlog_reads) == pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL // 2
+    assert [item["event_type"] for item in delivered] == [item["event_type"] for item in fresh]

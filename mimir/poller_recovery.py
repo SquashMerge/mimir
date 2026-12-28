@@ -11,12 +11,15 @@ with **no live state to reconcile against** (gmail, github
 issue/comment turns) this module closes it generically via the event
 log:
 
-* At every accepted enqueue or scheduler headroom rejection, the framework
-  stashes the ``AgentEvent`` keyed by its ``source_id``. Headroom rejections
-  carry ``pending_enqueue`` and wait for budgeted delivery independently of
-  failed-turn recovery opt-in. They bypass the abandoned-turn TTL (#310), but
-  a separate 1,000-entry per-poller pending cap bounds growth. Overflow retires
-  the oldest pending entries with an operator-visible give-up signal.
+* The framework stashes accepted or deferred events by ``source_id``.
+  Initial deliveries held by queue headroom or unanswered GitHub attestation
+  carry ``pending_enqueue``, independently of failed-turn recovery opt-in.
+  Pending feedback stores only a locator for live binding. The pending
+  backlog has a per-poller cap; queue backpressure alone does not start a TTL.
+* Unanswered GitHub lookups in delivery or replay rotate behind other work
+  and give up after the stash TTL measured from the first unanswered lookup.
+  A definitive answer clears this timer even if the queue is full. Recovery
+  uses at most half the failed/slow-read budget so fresh events can progress.
 * Turn outcomes are logged with that ``source_id``
   (``turn_failed`` / ``turn_completed``, #517). Each poll cycle the
   framework reads outcomes since the last reconcile and, per stashed
@@ -62,7 +65,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 from ._atomic import atomic_write_json
-from ._jsonl_tail import tail_jsonl_records
+from ._jsonl_tail import JsonlReadStatus, tail_jsonl_records
 from .access_control import (
     HTTP_EVENT_INGRESS_EXTRA_KEY,
     POLLER_RECOVERY_REPLAY_EXTRA_KEY,
@@ -230,14 +233,14 @@ def _load_state(persist_dir: Path) -> dict:
     }
 
 
-def _save_state(persist_dir: Path, state: dict) -> None:
+def _save_state(persist_dir: Path, state: dict) -> bool:
     unreadable_path = state.get("_unreadable_path")
     if unreadable_path:
         log.warning(
             "poller recovery: refusing to overwrite unreadable state at %s",
             unreadable_path,
         )
-        return
+        return False
     try:
         persist_dir.mkdir(parents=True, exist_ok=True)
         # Atomic write (#329): a crash mid-write must not corrupt
@@ -246,6 +249,8 @@ def _save_state(persist_dir: Path, state: dict) -> None:
         atomic_write_json(_state_path(persist_dir), state)
     except OSError as exc:  # best-effort — never break the poll cycle
         log.warning("poller recovery: state save failed for %s: %s", persist_dir, exc)
+        return False
+    return True
 
 
 def _event_to_stash(event: AgentEvent) -> dict[str, Any]:
@@ -298,7 +303,8 @@ async def stash_enqueued_event(
     enqueued_at: str | None = None,
     pending_enqueue: bool = False,
     pending_github_feedback: bool = False,
-) -> None:
+    unanswered_since: str | None = None,
+) -> bool:
     """Record an enqueued poller ``AgentEvent`` as in-flight, keyed by its
     ``source_id``, so a later failed turn can re-enqueue it.
 
@@ -314,14 +320,14 @@ async def stash_enqueued_event(
     Existing entries belong to reconciliation and must not be overwritten by
     its budget callback. Pending delivery is independent of failed-turn opt-in.
 
-    No-op when the event has no ``source_id`` — without it the outcome event
-    can't be correlated back, so it isn't recoverable this way.
+    Return whether the event is durably stashed. Without a ``source_id`` the
+    outcome cannot be correlated, so the event is not recoverable this way.
     """
     if not event.source_id:
-        return
+        return False
     state = await asyncio.to_thread(_load_state, persist_dir)
     if pending_enqueue and event.source_id in state["inflight"]:
-        return
+        return True
     stashed_dt = _utc_now()
     stashed_at = stashed_dt.isoformat()
     state["inflight"][event.source_id] = {
@@ -347,11 +353,14 @@ async def stash_enqueued_event(
         state["inflight"][event.source_id]["pending_enqueue"] = True
         if pending_github_feedback:
             state["inflight"][event.source_id]["pending_github_feedback"] = True
+        if unanswered_since is not None:
+            state["inflight"][event.source_id]["unanswered_since"] = unanswered_since
         await _bound_pending_enqueue(
             state["inflight"], event.channel_id.removeprefix("poller:"),
             event.channel_id,
         )
-    await asyncio.to_thread(_save_state, persist_dir, state)
+    saved = await asyncio.to_thread(_save_state, persist_dir, state)
+    return saved and event.source_id in state["inflight"]
 
 
 def finish_pending_github_feedback(persist_dir: Path, source_id: str) -> None:
@@ -361,6 +370,23 @@ def finish_pending_github_feedback(persist_dir: Path, source_id: str) -> None:
     if isinstance(entry, dict) and entry.get("pending_github_feedback") is True:
         del state["inflight"][source_id]
         _save_state(persist_dir, state)
+
+
+def record_github_feedback_answer(
+    persist_dir: Path, source_id: str, *, unanswered: bool,
+) -> None:
+    """Update the wait clock without replacing or resolving a feedback locator."""
+    state = _load_state(persist_dir)
+    entry = state["inflight"].get(source_id)
+    if not isinstance(entry, dict) or entry.get("pending_github_feedback") is not True:
+        return
+    if unanswered:
+        if _unanswered_since(entry) is not None:
+            return
+        entry["unanswered_since"] = _utc_now_iso()
+    elif entry.pop("unanswered_since", None) is None:
+        return
+    _save_state(persist_dir, state)
 
 
 async def _bound_pending_enqueue(
@@ -475,10 +501,11 @@ def _gc_expired_inflight(
             del inflight[source_id]
             dropped += 1
             continue
-        if entry.get("pending_enqueue") is True or entry.get("quota_waiting") is True:
-            continue  # Intentional budget/quota waiting is not an abandoned turn.
+        if (entry.get("pending_enqueue") is True or entry.get("quota_waiting") is True
+                or _unanswered_since(entry) is not None):
+            continue  # These waits have their own lifetime.
         dt = _parse_iso(entry.get("stashed_at"))
-        if dt is None:
+        if dt is None or dt.tzinfo is None:
             entry["stashed_at"] = now_dt.isoformat()  # backfill; GC next window
             continue
         if (now_dt - dt).total_seconds() > cutoff_secs:
@@ -489,6 +516,7 @@ def _gc_expired_inflight(
 
 def _read_outcomes_since(
     events_path: Path, channel_id: str, since_iso: str, *, additional_types: tuple[str, ...] = (),
+    raise_on_error: bool = False,
 ) -> list[dict]:
     """Turn-outcome records (``turn_completed`` / ``turn_failed``) for
     ``channel_id`` strictly newer than ``since_iso``, returned oldest-first.
@@ -506,8 +534,6 @@ def _read_outcomes_since(
     by more than ``_OUTCOME_SCAN_GRACE_SECONDS`` (skip-not-break inside the
     window), so bounded disorder no longer leaks turns.
     """
-    if not events_path.exists():
-        return []
     since_dt = _parse_iso(since_iso) if since_iso else None
     cutoff_floor = (
         since_dt - timedelta(seconds=_OUTCOME_SCAN_GRACE_SECONDS)
@@ -515,8 +541,9 @@ def _read_outcomes_since(
         else None
     )
     out: list[dict] = []
+    status = JsonlReadStatus()
     try:
-        for rec in tail_jsonl_records(events_path):
+        for rec in tail_jsonl_records(events_path, read_status=status):
             ts = rec.get("timestamp")
             if not isinstance(ts, str):
                 continue
@@ -531,7 +558,11 @@ def _read_outcomes_since(
             if rec.get("channel_id") != channel_id:
                 continue
             out.append(rec)
+        if status.error is not None:
+            raise status.error
     except OSError as exc:
+        if raise_on_error:
+            raise
         log.warning("poller recovery: outcome read failed for %s: %s", events_path, exc)
         return []
     out.reverse()  # oldest-first so attempts increment in turn order
@@ -630,6 +661,7 @@ async def _restore_event(
     github_token: str,
     github_self_login: str,
     github_fire: Any = None,
+    github_read_limit: int | None = None,
     trust_attestor: TrustAttestor | None = None,
     attestor_env: Mapping[str, str] | None = None,
     attestation_redact: Callable[[str], str] | None = None,
@@ -674,6 +706,7 @@ async def _restore_event(
         async def attest(function, *args):
             return await asyncio.to_thread(
                 _github_attest_in_fire, github_fire, function, *args,
+                read_limit=github_read_limit,
             )
 
         items = event.extra.get("items") if isinstance(event.extra, dict) else None
@@ -696,6 +729,7 @@ async def _restore_event(
                             item["author_is_trusted"] = False
                             author, item_trusted = await asyncio.to_thread(
                                 _github_actor_attestation, github_fire, repo, item, github_token,
+                                read_limit=github_read_limit,
                             )
                             # Poller-writable actor and verdict claims are not authority.
                             item["actor"] = author
@@ -735,7 +769,9 @@ async def _restore_event(
     return event
 
 
-async def _emit_gave_up(poller_name: str, channel_id: str, entry: dict, source_id: str) -> None:
+async def _emit_gave_up(
+    poller_name: str, channel_id: str, entry: dict, source_id: str, *, reason: str | None = None,
+) -> None:
     """Emit the one-shot wedge-guard signal. ``poller_turn_gave_up`` ends
     in ``_gave_up`` so ``feedback.classify`` (#515) maps it to a negative
     ``gave_up`` algedonic signal; ``detail`` gives the renderer a target."""
@@ -759,6 +795,8 @@ async def _emit_gave_up(poller_name: str, channel_id: str, entry: dict, source_i
         if not reasons:
             reasons = [str(entry.get("outcome_reason") or "hard_boundary_refusal")[:240]]
         detail += f"; hard refusal: {', '.join(dict.fromkeys(reasons))}"
+    if reason is not None:
+        detail += f"; {reason}"
     await log_event(
         "poller_turn_gave_up",
         poller=poller_name,
@@ -768,6 +806,18 @@ async def _emit_gave_up(poller_name: str, channel_id: str, entry: dict, source_i
         detail=detail,
         items=items,
     )
+
+
+def _unanswered_since(entry: dict) -> datetime | None:
+    started = _parse_iso(entry.get("unanswered_since"))
+    return started if started is not None and started.tzinfo is not None else None
+
+
+def _clear_unanswered(entry: dict, now_iso: str) -> None:
+    if entry.pop("unanswered_since", None) is not None:
+        # A restart replay or provider retry that was deliberately waiting
+        # must not be GC'd as abandoned if the queue now refuses it.
+        entry["stashed_at"] = now_iso
 
 
 def _refusal_key(entry: dict, source_id: str) -> str:
@@ -886,7 +936,7 @@ async def reconcile_failed_turns(
     reject a subject that is no longer actionable. ``False`` drops it as stale;
     ``True`` or ``None`` preserves normal recovery. Exceptions also fail open.
 
-    ``stage_github_feedback`` takes the next pending feedback locator for live
+    ``stage_github_feedback`` takes at most one pending feedback locator for live
     binding after the subprocess. It returns False for an invalid locator
     record, which recovery drops instead of replaying it as an ordinary event.
 
@@ -903,10 +953,17 @@ async def reconcile_failed_turns(
         "deferred": 0, "expired": 0, "dropped": 0,
         "stale_dropped": 0,
         "unclean_reenqueued": 0,
+        "queue_full": False,
     }
     state = await asyncio.to_thread(_load_state, persist_dir)
     summary["state_unreadable"] = state.get("_unreadable_path", "")
     inflight: dict = state["inflight"]
+    # A producer re-offer must not bypass live dispatch of a pending locator,
+    # including a locator that expires during this reconciliation.
+    summary["pending_feedback_sources"] = {
+        source_id for source_id, entry in inflight.items()
+        if isinstance(entry, dict) and entry.get("pending_github_feedback") is True
+    }
     settled = state.setdefault("settled_refusals", {})
     if not isinstance(settled, dict):
         settled = state["settled_refusals"] = {}
@@ -925,9 +982,50 @@ async def reconcile_failed_turns(
 
     watermark = state.get("last_reconciled", "")
     scan_cutoff = watermark or _oldest_inflight_timestamp(inflight)
-    outcomes = await asyncio.to_thread(
-        _read_outcomes_since, events_path, channel_id, scan_cutoff,
-    ) if inflight else []
+    outcomes_unread = False
+    try:
+        outcomes = await asyncio.to_thread(
+            _read_outcomes_since, events_path, channel_id, scan_cutoff, raise_on_error=True,
+        ) if inflight else []
+    except OSError as exc:
+        log.warning("poller recovery: outcome read failed for %s: %s", events_path, exc)
+        outcomes = []
+        outcomes_unread = True
+
+    feedback_staged = False
+
+    def read_limit() -> int | None:
+        if github_fire is None:
+            return None
+        # Reserve a slot for the staged locator's later live dispatch.
+        return github_fire.recovery_read_limit - int(feedback_staged)
+
+    def recovery_share_used() -> bool:
+        return github_fire is not None and (
+            github_fire.recovery_share_used
+            or (feedback_staged and github_fire.attempts + 1 >= github_fire.recovery_read_limit)
+        )
+
+    async def restore(entry: dict) -> AgentEvent | None:
+        event = await _restore_event(
+            entry, poller_name=poller_name, channel_id=channel_id,
+            service_principal=service_principal, service_authority=service_authority,
+            trust_source=trust_source, github_token=github_token,
+            github_self_login=github_self_login, github_fire=github_fire,
+            github_read_limit=read_limit(), trust_attestor=trust_attestor,
+            attestor_env=attestor_env, attestation_redact=attestation_redact,
+        )
+        _clear_unanswered(entry, now_iso)
+        return event
+
+    def defer_unanswered(source_id: str, entry: dict) -> None:
+        if _unanswered_since(entry) is None:
+            entry["unanswered_since"] = now_iso
+        # Preserve insertion order across fires so one unanswered lookup
+        # cannot starve other pending or replayable entries.
+        inflight[source_id] = inflight.pop(source_id)
+        summary["deferred"] += 1
+
     # A poller can be suppressed for longer than the stash TTL during a
     # plan outage. Observe quota outcomes before GC so that deliberate wait
     # cannot be mistaken for a vanished turn on the first recovery cycle.
@@ -945,6 +1043,19 @@ async def reconcile_failed_turns(
     summary["expired"], summary["dropped"] = _gc_expired_inflight(
         inflight, stash_ttl_hours, now_dt,
     )
+    unanswered_cutoff = now_dt - timedelta(hours=stash_ttl_hours)
+    for source_id, entry in list(inflight.items()):
+        started = _unanswered_since(entry)
+        if started is not None and started <= unanswered_cutoff:
+            del inflight[source_id]
+            summary["gave_up"] += 1
+            try:
+                await _emit_gave_up(
+                    poller_name, channel_id, entry, source_id,
+                    reason="GitHub attestation remained unanswered",
+                )
+            except Exception as exc:  # noqa: BLE001 - notice is best-effort
+                log.warning("poller recovery: give-up notice failed (%s)", type(exc).__name__)
 
     # Pending entries have a separate count ceiling, including legacy ledgers
     # that grew before this bound existed. Run before any replay can defer.
@@ -1104,23 +1215,15 @@ async def reconcile_failed_turns(
                         watermark = max(watermark, ts)
                     continue
                 attempts = int(entry.get("attempts", 0)) + 1
-                try:
-                    event = await _restore_event(
-                        entry,
-                        poller_name=poller_name,
-                        channel_id=channel_id,
-                        service_principal=service_principal,
-                        service_authority=service_authority,
-                        trust_source=trust_source,
-                        github_token=github_token,
-                        github_self_login=github_self_login,
-                        github_fire=github_fire,
-                        trust_attestor=trust_attestor,
-                        attestor_env=attestor_env,
-                        attestation_redact=attestation_redact,
-                    )
-                except _AttestationUnavailable:
+                if recovery_share_used():
                     summary["deferred"] += 1
+                    outcomes_unread = True
+                    break
+                try:
+                    event = await restore(entry)
+                except _AttestationUnavailable:
+                    defer_unanswered(source_id, entry)
+                    outcomes_unread = True
                     break  # Leave this outcome before the recovery watermark.
                 if event is not None and await _is_stale(event, relevance_check):
                     del inflight[source_id]
@@ -1193,6 +1296,8 @@ async def reconcile_failed_turns(
                             # advancing the watermark past this outcome so
                             # it's retried next cycle (#305).
                             summary["deferred"] += 1
+                            summary["queue_full"] = True
+                            outcomes_unread = True
                             break
         if isinstance(ts, str):
             # Outcomes are processed in append order, which the #316
@@ -1217,46 +1322,6 @@ async def reconcile_failed_turns(
                 del inflight[source_id]
                 summary["stale_dropped"] += 1
 
-    # Scheduled retries are durable, independent of the outcome watermark.
-    # Do not sleep inside a poll cycle or count an enqueue rejected by headroom.
-    for source_id, entry in list(inflight.items()):
-        if not isinstance(entry, dict):
-            continue
-        due_at = _parse_iso(entry.get("transient_due_at"))
-        if due_at is None or due_at.tzinfo is None or due_at > now_dt:
-            continue
-        try:
-            event = await _restore_event(
-                entry, poller_name=poller_name, channel_id=channel_id,
-                service_principal=service_principal, service_authority=service_authority,
-                trust_source=trust_source, github_token=github_token,
-                github_self_login=github_self_login, github_fire=github_fire,
-                trust_attestor=trust_attestor, attestor_env=attestor_env,
-                attestation_redact=attestation_redact,
-            )
-        except _AttestationUnavailable:
-            summary["deferred"] += 1
-            continue
-        if event is None or await _is_stale(event, relevance_check):
-            del inflight[source_id]
-            summary["dropped" if event is None else "stale_dropped"] += 1
-            continue
-        try:
-            accepted = await enqueue(event)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("poller recovery: transient enqueue raised (%s)", type(exc).__name__)
-            accepted = False
-        if accepted:
-            entry["transient_retries"] = int(entry.get("transient_retries", 0)) + 1
-            entry.pop("transient_due_at", None)
-            entry.pop("transient_reason", None)
-            entry["enqueued_at"] = _utc_now_iso()
-            if entry.pop("quota_waiting", False):
-                entry["stashed_at"] = entry["enqueued_at"]
-            summary["reenqueued"] += 1
-        else:
-            summary["deferred"] += 1
-
     # An accepted event whose latest enqueue predates the durable startup
     # marker, with no outcome after that enqueue, was consumed from the poller
     # but lost with the previous process's in-memory dispatcher queue. Replay it
@@ -1268,8 +1333,10 @@ async def reconcile_failed_turns(
     # forward. The outcome watermark is unsafe here: it may pass a marker whose
     # replay was deferred. Keep that marker discoverable on the next cycle.
     restart_enqueues = []
-    if not summary["deferred"]:
+    if not summary["queue_full"] and not outcomes_unread:
         for entry in inflight.values():
+            if entry.get("pending_enqueue") is True or entry.get("transient_due_at"):
+                continue
             enqueued_dt = _parse_iso(entry.get("enqueued_at") or entry.get("stashed_at"))
             outcome_dt = _parse_iso(entry.get("last_outcome_at"))
             if enqueued_dt is not None and (
@@ -1283,69 +1350,55 @@ async def reconcile_failed_turns(
         if restart_enqueues else ""
     )
     restart_dt = _parse_iso(restart_iso)
-    # Pending initial deliveries need neither a restart nor a failed outcome.
-    # Both paths use the same identity restore and budgeted enqueue callback.
-    if not summary["deferred"]:
+    # Initial deliveries and scheduled provider retries do not depend on a
+    # complete outcome scan. Scan all waiting entries in ledger order so
+    # rotating an unanswered entry also makes room for the other retry paths.
+    if not summary["queue_full"]:
         for source_id in list(inflight):
             entry = inflight.get(source_id)
             if not isinstance(entry, dict):
                 continue
             pending_enqueue = entry.get("pending_enqueue") is True
-            enqueued_iso = entry.get("enqueued_at") or entry.get("stashed_at")
-            enqueued_dt = _parse_iso(enqueued_iso)
-            outcome_dt = _parse_iso(entry.get("last_outcome_at"))
-            if not pending_enqueue and (
-                restart_dt is None
-                or enqueued_dt is None
-                or enqueued_dt >= restart_dt
-                or (outcome_dt is not None and outcome_dt >= enqueued_dt)
-                or entry.get("unclean_replayed_at") == restart_iso
-            ):
+            due_at = _parse_iso(entry.get("transient_due_at"))
+            provider_retry = due_at is not None and due_at.tzinfo is not None
+            if provider_retry:
+                if due_at > now_dt:
+                    continue
+            elif not pending_enqueue:
+                enqueued_dt = _parse_iso(entry.get("enqueued_at") or entry.get("stashed_at"))
+                outcome_dt = _parse_iso(entry.get("last_outcome_at"))
+                if (restart_dt is None or enqueued_dt is None or enqueued_dt >= restart_dt
+                        or (outcome_dt is not None and outcome_dt >= enqueued_dt)
+                        or entry.get("unclean_replayed_at") == restart_iso):
+                    continue
+            feedback_locator = (
+                not provider_retry and pending_enqueue and entry.get("pending_github_feedback") is True
+            )
+            if feedback_locator and (feedback_staged or stage_github_feedback is None):
                 continue
-            if github_fire is not None and github_fire.budget_exhausted:
+            if recovery_share_used():
                 summary["deferred"] += 1
                 break  # Keep entries that had no budget ahead of those just tried.
-            if pending_enqueue and entry.get("pending_github_feedback") is True:
+            if feedback_locator:
                 # A writable feedback hint cannot go through generic recovery.
-                # Give the next hint a chance in live dispatch, ahead of fresh
-                # batches, with whatever request budget remains for this fire.
-                if stage_github_feedback is not None:
-                    if stage_github_feedback(source_id, entry.get("event")):
-                        inflight[source_id] = inflight.pop(source_id)
-                        break
+                if stage_github_feedback(source_id, entry.get("event")):
+                    inflight[source_id] = inflight.pop(source_id)
+                    feedback_staged = True
+                else:
                     del inflight[source_id]
                     summary["dropped"] += 1
                 continue
             attempts = int(entry.get("attempts", 0)) + 1
             try:
-                event = await _restore_event(
-                    entry,
-                    poller_name=poller_name,
-                    channel_id=channel_id,
-                    service_principal=service_principal,
-                    service_authority=service_authority,
-                    trust_source=trust_source,
-                    github_token=github_token,
-                    github_self_login=github_self_login,
-                    github_fire=github_fire,
-                    trust_attestor=trust_attestor,
-                    attestor_env=attestor_env,
-                    attestation_redact=attestation_redact,
-                )
+                event = await restore(entry)
             except _AttestationUnavailable:
-                summary["deferred"] += 1
-                if not pending_enqueue:
-                    break
-                # Initial deliveries have no outcome watermark to preserve.
-                # Try the rest of the queue, then retry this entry behind them
-                # on the next fire. The ledger preserves insertion order.
-                inflight[source_id] = inflight.pop(source_id)
+                defer_unanswered(source_id, entry)
                 continue
             if event is not None and await _is_stale(event, relevance_check):
                 del inflight[source_id]
                 summary["stale_dropped"] += 1
                 continue
-            if not pending_enqueue and attempts > max_attempts:
+            if not pending_enqueue and not provider_retry and attempts > max_attempts:
                 try:
                     await _emit_gave_up(poller_name, channel_id, entry, source_id)
                 except Exception as exc:  # noqa: BLE001
@@ -1365,15 +1418,21 @@ async def reconcile_failed_turns(
                 accepted = await enqueue(event)
             except Exception as exc:  # noqa: BLE001
                 log.warning(
-                    "poller recovery: unclean re-enqueue raised for %s: %s",
-                    source_id, exc,
+                    "poller recovery: waiting enqueue raised (%s)", type(exc).__name__,
                 )
                 accepted = False
             if not accepted:
                 summary["deferred"] += 1
+                summary["queue_full"] = True
                 break
             entry["enqueued_at"] = enqueued_at
-            if pending_enqueue:
+            if provider_retry:
+                entry["transient_retries"] = int(entry.get("transient_retries", 0)) + 1
+                entry.pop("transient_due_at", None)
+                entry.pop("transient_reason", None)
+                if entry.pop("quota_waiting", False):
+                    entry["stashed_at"] = enqueued_at
+            elif pending_enqueue:
                 entry.pop("pending_enqueue")
                 # Start the abandoned-turn TTL only after initial delivery.
                 entry["stashed_at"] = enqueued_at
@@ -1383,11 +1442,10 @@ async def reconcile_failed_turns(
                 summary["unclean_reenqueued"] += 1
             summary["reenqueued"] += 1
 
-    if summary["deferred"]:
-        # We stopped on back-pressure. Persist the watermark exactly where
-        # it is (before the deferred outcome) — do NOT fall back to now_iso,
-        # which would advance past the un-handled outcome and lose the retry
-        # (#305).
+    if outcomes_unread or summary["queue_full"]:
+        # Preserve the scan boundary on an incomplete read or queue rejection.
+        # In particular, falling back to now_iso could skip an unhandled outcome
+        # and lose its retry (#305).
         state["last_reconciled"] = watermark
     else:
         # No outcomes seen → keep advancing so we don't rescan history; any

@@ -11787,6 +11787,11 @@ for number in (1, 2, 3, 4, 5):
     pending = poller_recovery._load_state(cfg.resolved_persist_dir())["inflight"]
     assert len(pending) == 5
     assert all(entry["pending_enqueue"] and entry["attempts"] == 0 for entry in pending.values())
+    assert all(entry["unanswered_since"] for entry in pending.values())
+    notices = [row for row in _read_events(home)
+               if row["type"] == "github_actor_attestation_unavailable"]
+    assert [(row["repository"], row["number"], row["github_event_type"], row["cause"])
+            for row in notices] == [("acme/widget", n, "issue_opened", "author_trust") for n in range(1, 6)]
 
 
 @pytest.mark.parametrize("name", ["github-activity", "github-ci-watch", "worklink-ready-queue"])

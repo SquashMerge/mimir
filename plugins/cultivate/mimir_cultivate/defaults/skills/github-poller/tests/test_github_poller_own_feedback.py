@@ -2025,7 +2025,7 @@ async def test_pr_remediation_attestation_defers_entire_batch(fork_review, monke
     api.pr["head"]["repo"]["full_name"] = REPO
     monkeypatch.setenv("WORKLINK_REPO", str(api.source))
     feedback, _ = api.feedback("pr_review")
-    feedback["delivery_key"] = "verified-feedback"
+    feedback.update(delivery_key="verified-feedback", prompt="Unverified producer prose")
     unavailable = {
         "prompt": "Check base drift", "repo": REPO, "number": 373,
         "event_type": "pr_mergeability_rebase", "url": f"https://github.com/{REPO}/pull/373",
@@ -2047,16 +2047,25 @@ async def test_pr_remediation_attestation_defers_entire_batch(fork_review, monke
     assert unavailable_reads == [f"repos/{REPO}/pulls/373"]
     assert not (api.persist / ".delivery-receipts").exists()
     recovery = api.persist / RECOVERY_STATE_FILE
-    assert not recovery.exists() or not json.loads(recovery.read_text())["inflight"]
+    [locator, waiting] = json.loads(recovery.read_text())["inflight"].values()
+    assert locator["pending_github_feedback"] and locator["event"]["content"] == ""
+    assert locator["event"]["extra"]["feedback_review_only"]
+    assert "unanswered_since" not in locator  # The feedback lookup answered.
+    assert waiting["pending_enqueue"] and waiting["event"]["content"] == ordinary["prompt"]
+    assert feedback["prompt"] not in recovery.read_text()
     deliveries = api.control / "triage-deliveries-v1.json"
     assert not deliveries.exists()
 
-    # The verified feedback can still obtain its first attempt.
-    event, _ = await api.fire(feedback)
-    [binding] = event.repo_pr_action_scope
-    assert binding.candidate_id is not None
-    [record] = json.loads(deliveries.read_text())["records"].values()
-    assert record["attempts"] == 1
+    # An ordinary item and a review-only feedback turn arrive once each,
+    # even if the producer re-offers the verified feedback by itself.
+    await api.fire(feedback)
+    ordinary_event, feedback_event = api.last_deliveries
+    assert ordinary_event.content == ordinary["prompt"]
+    [binding] = feedback_event.repo_pr_action_scope
+    assert binding.candidate_id is None
+    assert feedback["prompt"] not in feedback_event.content
+    assert not deliveries.exists()
+    assert await api.fire(expected=0) == (None, None)
 
 
 @pytest.mark.asyncio
