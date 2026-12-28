@@ -22,6 +22,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -360,6 +361,20 @@ class MessageBuffer:
         )
 
     # ---- read paths --------------------------------------------------------
+
+    def platform_messages_by_id(self, channel_id: str, bridge_name: str) -> dict[str, Message]:
+        """Index buffered platform records for one exact channel and bridge.
+
+        The persisted bridge name is ``source``. The public Slack stamp
+        describes visibility, so it is not a lookup key.
+        """
+        # An idle channel's dedicated deque may have been evicted. Include
+        # matching records still in the bounded global buffer as well.
+        return {
+            msg.msg_id: msg
+            for msg in chain(self._all, self._by_channel.get(channel_id, ()))
+            if msg.channel_id == channel_id and msg.source == bridge_name and msg.msg_id
+        }
 
     def channel_count(self, channel_id: str) -> int:
         ch = self._by_channel.get(channel_id)

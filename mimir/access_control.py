@@ -52,6 +52,8 @@ from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
+    Integrity,
+    IntegrityEffect,
     NormalizedPullRequestSnapshot,
     SourceKind,
 )
@@ -12631,12 +12633,21 @@ def _lease_head_is_author_attested(
 
 
 @dataclass(frozen=True)
+class ChannelHistoryReadback:
+    """Exact fetched channel and stored integrity of every rendered entry."""
+
+    channel_id: str
+    integrities: tuple[Integrity, ...]
+
+
+@dataclass(frozen=True)
 class ProtectedResultProvenance:
     """Non-model-visible provenance for exact sources or a fixed tool result."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
 
 
 @dataclass
@@ -12649,6 +12660,7 @@ class _ProtectedResultCapture:
     invalid: bool = False
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -12669,6 +12681,7 @@ def begin_protected_result_capture() -> Token[_ProtectedResultState]:
 def publish_protected_result(
     sources: tuple["SourceLabel", ...], *, content_free_error: str | None = None,
     pr_remediation_receipt: str | None = None,
+    channel_history_readback: ChannelHistoryReadback | None = None,
 ) -> None:
     """Accumulate exact sources and any fixed result attestation in this capture."""
     from .models import SourceLabel
@@ -12689,13 +12702,17 @@ def publish_protected_result(
                 capture.content_free_error = content_free_error
             if pr_remediation_receipt is not None:
                 capture.pr_remediation_receipt = pr_remediation_receipt
+            if channel_history_readback is not None:
+                capture.channel_history_readback = channel_history_readback
             for source in sources:
                 if source not in capture.seen:
                     capture.seen.add(source)
                     capture.sources.append(source)
         return
     _protected_result_provenance.set(
-        ProtectedResultProvenance(sources, content_free_error, pr_remediation_receipt),
+        ProtectedResultProvenance(
+            sources, content_free_error, pr_remediation_receipt, channel_history_readback,
+        ),
     )
 
 
@@ -12721,6 +12738,7 @@ def end_protected_result_capture(
             result = (
                 ProtectedResultProvenance(
                     tuple(captured.sources), captured.content_free_error, captured.pr_remediation_receipt,
+                    captured.channel_history_readback,
                 )
                 if captured.published and not captured.invalid
                 else None
@@ -14009,6 +14027,10 @@ def classify_protected_result(
                 tool_name=tool_name, auth_context=auth_context,
             )
 
+    # History read-back is attested by the execution capture alone.
+    history_readback = provenance.channel_history_readback if (
+        tool_name == "fetch_channel_history" and provenance is not None
+    ) else None
     artifact = getattr(result, "artifact", None)
     if isinstance(artifact, ProtectedResultProvenance) and (
         provenance is None or not provenance.sources and artifact.sources
@@ -14202,6 +14224,16 @@ def classify_protected_result(
             integrity="untrusted",
             integrity_effect="active_ingest",
         )
+        if (
+            not failed and history_readback is not None
+            and history_readback.channel_id == getattr(auth_context, "channel_id", None)
+        ):
+            labels = InformationFlowLabels()
+            for integrity in history_readback.integrities:
+                labels = labels.with_source(replace(
+                    source, integrity=integrity, integrity_effect=IntegrityEffect.INFORMATIONAL,
+                ))
+            return labels
         return InformationFlowLabels().with_source(source)
 
     if tool_name in _ACP_HANDS_RESULT_TOOLS:

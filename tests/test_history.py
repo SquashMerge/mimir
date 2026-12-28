@@ -1281,6 +1281,7 @@ def test_adjacent_assistant_candidates_remain_independent_records(
 def test_message_buffer_consumer_inventory_is_closed() -> None:
     root = Path(__file__).parents[1] / "mimir"
     read_methods = {
+        "platform_messages_by_id",
         "recent_for_channel",
         "recent_in_channel",
         "cross_author_messages",
@@ -1370,6 +1371,8 @@ def test_message_buffer_consumer_inventory_is_closed() -> None:
         ("mimir/runtime.py", "_install_runtime_globals", "set_global_buffer"),
         ("mimir/runtime.py", "create_agent_runtime", "message_buffer.replay"),
         ("mimir/runtime.py", "create_agent_runtime.on_channel_idle", "message_buffer.evict_channel"),
+        ("mimir/tools/registry.py", "_render_channel_history_readback", "buffer.platform_messages_by_id"),
+        ("mimir/tools/registry.py", "_render_channel_history_readback", "get_global_buffer"),
         ("mimir/tools/registry.py", "_resolve_recent_message_id", "buf.recent_for_channel"),
         ("mimir/tools/registry.py", "_resolve_recent_message_id", "get_global_buffer"),
         ("mimir/tools/registry.py", "send_message", "_buf.append"),

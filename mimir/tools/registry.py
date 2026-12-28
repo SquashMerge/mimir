@@ -50,6 +50,7 @@ from ..bridges._directives import (
     ReactDirective,
     resolve_react_target,
 )
+from ..bridges._history import ChannelMessage
 from ..billing import PRIORITY_LEVELS
 from ..env import env_int_floor1 as _env_int_floor1
 from ..poller_budget import aggregate_poller_turn_usage
@@ -1305,13 +1306,67 @@ async def react(
     return f"react ok: channel={cid} emoji={emoji} message_id={message_id}"
 
 
+def _render_channel_history_readback(
+    history: list[ChannelMessage], channel_id: str, bridge_name: str,
+) -> str:
+    from ..access_control import ChannelHistoryReadback, publish_protected_result
+    from ..history import get_global_buffer
+
+    buffer = get_global_buffer()
+    if buffer is None:
+        return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+
+    stored_by_id = buffer.platform_messages_by_id(channel_id, bridge_name)
+    entries: list[ChannelMessage] = []
+    integrities: list[Integrity] = []
+    for message in history:
+        if (
+            not isinstance(message, ChannelMessage)
+            or message.edited is not False or message.has_attachments is not False
+        ):
+            entries.append(message)
+            continue
+        stored = stored_by_id.get(message.id)
+        if stored is None:
+            entries.append(message)
+            continue
+
+        # Rebuild the whole entry; even display names and platform extras can
+        # contain text that was never stored.
+        entries.append(ChannelMessage(
+            id=stored.msg_id,
+            ts=stored.ts,
+            author_id=stored.author,
+            author_display=stored.author_display,
+            is_bot=stored.kind == "assistant_message",
+            content=stored.content,
+        ))
+        integrities.append(
+            Integrity.TRUSTED if stored.integrity == Integrity.TRUSTED else Integrity.UNTRUSTED
+        )
+
+    rendered = json.dumps(entries, indent=2, ensure_ascii=False, default=str)
+    if integrities and len(integrities) == len(entries):
+        publish_protected_result(
+            (), channel_history_readback=ChannelHistoryReadback(channel_id, tuple(integrities)),
+        )
+    return rendered
+
+
 @tool
 async def fetch_channel_history(
     channel_id: Optional[str] = None,
     limit: int = 20,
     config: Annotated[RunnableConfig | None, InjectedToolArg] = None,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> str:
     """Fetch recent messages from a channel.
+
+    Stored messages from the channel that triggered this turn are returned
+    from Mimir's own history and do not block later writes. The whole result
+    is treated as untrusted input if any message is unknown (including edits,
+    attachments, or missing IDs), there are no messages to compare, the
+    comparison is unavailable, or you read another channel.
 
     Args:
         channel_id: Channel to read. Defaults to current turn's.
@@ -1334,6 +1389,12 @@ async def fetch_channel_history(
         history = await bridge.fetch_history(cid, limit=k)
     except Exception as exc:
         return f"fetch_channel_history failed: {exc}"
+    auth = runtime.context if runtime is not None else None
+    if isinstance(auth, AuthContext) and cid == auth.channel_id:
+        try:
+            return _render_channel_history_readback(history, cid, bridge.name)
+        except Exception:
+            log.warning("Stored channel history comparison failed", exc_info=True)
     return json.dumps(history, indent=2, ensure_ascii=False, default=str)
 
 

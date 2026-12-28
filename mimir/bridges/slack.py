@@ -733,6 +733,8 @@ class SlackBridge(Bridge):
                 content=str(m.get("text", "") or ""),
                 attachment_urls=attachment_urls,
                 extra={"thread_ts": m.get("thread_ts")} if m.get("thread_ts") else {},
+                edited="edited" in m,
+                has_attachments=bool(attachments or m.get("attachments")),
             ))
         return out
 
