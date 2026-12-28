@@ -682,6 +682,8 @@ be an absolute non-symlink regular file outside every service-writable root, and
 (`python -c`, `node -e`, `sh -c`, etc.) are rejected. The model may append 0–32
 ASCII relative selectors (each `<= 256` chars, `<= 4,096` bytes total; no
 traversal, absolute paths, options, metacharacters, response files, or `--`).
+The admitted test argv is an operator grant, so the built-in profile checks on
+`jq` filters and `git diff` operands do not apply.
 Execution runs synchronously with `shell=False` (`project_test_async_refused` in
 async mode), a 60-second timeout (`project_test_timeout`), and capped stdout/stderr
 (4,000 / 2,000 chars).
@@ -815,7 +817,9 @@ A scheduled job or poller outside `repo_review` may declare additional shell
 commands **additively on top of** its shell profile (`repo_review` returns
 before declarations are consulted). Because both `<home>/scheduler.yaml` and
 poller manifests are operator-owned and outside every agent-writable root, a
-declaration is an operator grant rather than a self-grant.
+declaration is an operator grant rather than a self-grant. The built-in profile
+checks on `jq` filters and `git diff` operands do not apply to declared
+commands, so declare these only for jobs where reading any file is acceptable.
 
 #### Scheduled jobs (`<home>/scheduler.yaml`)
 

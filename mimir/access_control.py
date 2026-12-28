@@ -2794,7 +2794,7 @@ def _shell_read_path_operands(argv: list[str]) -> tuple[str, ...] | None:
 
 
 _JQ_CODE_TOKEN = re.compile(
-    r'#[^\r\n]*|[ \t]+|[A-Za-z_][A-Za-z_0-9]*|'
+    r'#[^\r\n]*|[ \t]+|\$?[A-Za-z_][A-Za-z_0-9]*|'
     r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'
     r'\.\.|\.[A-Za-z_][A-Za-z_0-9]*|[."@!?=;,:\[\]{}()|+*/%$<>\-]'
 )
@@ -5045,25 +5045,10 @@ def _service_shell_read_operand_refusal(
     return None
 
 
-_SERVICE_GIT_DIFF_REVISION = r"[A-Za-z0-9_](?:[A-Za-z0-9_/-]|\.(?!\.))*(?:[~^][0-9]*)*"
-_SERVICE_GIT_DIFF_RANGE = rf"{_SERVICE_GIT_DIFF_REVISION}\.{{2,3}}{_SERVICE_GIT_DIFF_REVISION}"
-
-
 def _service_git_diff_execution_arguments(arguments: list[str]) -> list[str] | None:
-    """Allow a revision operand, and pathspecs only in a revision comparison."""
+    """Require repository diff semantics and revisions before the separator."""
     separator = arguments.index("--") if "--" in arguments else len(arguments)
-    revisions = [
-        token for token in arguments[:separator] if token == "-" or not token.startswith("-")
-    ]
-    if len(revisions) > 1 or (
-        revisions and not re.fullmatch(
-            rf"(?:{_SERVICE_GIT_DIFF_RANGE}|{_SERVICE_GIT_DIFF_REVISION})", revisions[0],
-        )
-    ):
-        return None
-    if separator < len(arguments) and (
-        not revisions or not re.fullmatch(_SERVICE_GIT_DIFF_RANGE, revisions[0])
-    ):
+    if any(token == "-" or token.startswith(("/", "./", "../")) for token in arguments[:separator]):
         return None
 
     # In a repository, --no-walk is a revision option that does not affect
@@ -5078,7 +5063,7 @@ def _service_shell_reader_execution_argv(
     argv: list[str], destination: str, service: ServicePrincipal,
     *, auth_context: AuthContext | None, read_cwd: str | Path | None,
 ) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
-    """Constrain secondary file reads on the exact argv about to execute."""
+    """Constrain secondary file reads on the execution argv of built-in profiles."""
     executable = Path(argv[0]).name
     if executable == "jq":
         reader_argv = ["jq", *argv[1:]]
@@ -5091,8 +5076,6 @@ def _service_shell_reader_execution_argv(
                 refusal = _service_shell_read_operand_refusal(
                     service, reader_argv, auth_context=auth_context, read_cwd=read_cwd,
                 )
-                if refusal is not None:
-                    refusal += f". {_JQ_FILTER_GUIDANCE}"
         if refusal is not None:
             return None, refusal, ServiceShellBindingRule.READ_OPERAND_POLICY
     elif executable == "git":
@@ -5103,15 +5086,15 @@ def _service_shell_reader_execution_argv(
                 return [*argv[:index + 1], *arguments], "", None
         elif index is not None or "diff" not in argv[1:]:
             return argv, "", None
-        # An unrecognized global option in a declared Git invocation can hide
-        # the subcommand. Don't pass it through if it could be a diff.
+        # Fail closed if the execution argv could be a diff but its subcommand
+        # could not be located.
         example = {
             "scheduler_read_only": "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
             "repo_review": "git diff HEAD~1..HEAD",
         }.get(destination, "git -C <checkout> diff HEAD~1..HEAD")
         return None, (
             "git diff refuses file operands and ambiguous arguments. "
-            f"Use a single revision range, such as `{example}`, inside a repository."
+            f"Use repository revisions, for example `{example}`."
         ), ServiceShellBindingRule.READ_OPERAND_POLICY
     return argv, "", None
 
@@ -5191,7 +5174,9 @@ def parse_service_shell_argv_with_diagnostics(
     if argv[0] == "/usr/local/bin/chainlink":
         argv[0] = "chainlink"
 
-    def admit(execution_argv: list[str]) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+    def admit_builtin(
+        execution_argv: list[str],
+    ) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
         # The final service binder supplies the principal and authoritative
         # cwd. Operator argv preparation uses the shape parser only.
         if service is not None:
@@ -5206,7 +5191,7 @@ def parse_service_shell_argv_with_diagnostics(
     if destination == "repo_review":
         git_argv = _repo_review_git_execution_argv(argv, review_state)
         if git_argv is not None:
-            return admit(git_argv)
+            return admit_builtin(git_argv)
         return (
             None,
             _service_shell_not_admitted_reason(argv, destination, service=service),
@@ -5222,22 +5207,13 @@ def parse_service_shell_argv_with_diagnostics(
                     f"configured project test refused: {test_reason}",
                     ServiceShellBindingRule.PROJECT_TEST_POLICY,
                 )
-            execution_argv, reason, rule = admit(test_argv)
-            if execution_argv is not None and execution_argv != test_argv:
-                # Rewriting argv would detach the command from the configured
-                # test runner, including its cwd and execution limits.
-                return None, (
-                    "configured project test refused: git diff must use the read-only "
-                    "Git forms admitted by this profile, such as `git diff "
-                    "--no-ext-diff --no-textconv HEAD~1..HEAD`."
-                ), ServiceShellBindingRule.PROJECT_TEST_POLICY
-            return execution_argv, reason, rule
+            return test_argv, "", None
 
     # Other profiles retain additive per-job grants before their dispatch.
     # repo_review is deliberately closed above, regardless of declarations.
     declared_argv = _declared_command_execution_argv(argv, declared)
     if declared_argv is not None:
-        return admit(declared_argv)
+        return declared_argv, "", None
 
     if service is not None and argv[0] != "jq" and _shell_read_path_operands(argv) is not None:
         read_refusal = _service_shell_read_operand_refusal(
@@ -5268,7 +5244,7 @@ def parse_service_shell_argv_with_diagnostics(
                     _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return admit(git_argv)
+            return admit_builtin(git_argv)
         allowed = _target_matches_maintenance_shell_command(argv)
     elif destination == "session_boundary":
         allowed = _target_matches_session_boundary_shell_command(argv)
@@ -5281,7 +5257,7 @@ def parse_service_shell_argv_with_diagnostics(
                     _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return admit(git_argv)
+            return admit_builtin(git_argv)
         allowed = _target_matches_read_only_shell_command(argv) or (
             argv[0] == "uv"
             and argv[1:] in (["lock"], ["sync"])
@@ -5304,7 +5280,7 @@ def parse_service_shell_argv_with_diagnostics(
         )
     pinned, reason = _maintenance_pinned_execution_argv_with_reason(argv)
     return (
-        admit(pinned)
+        admit_builtin(pinned)
         if pinned is not None
         else (None, reason, ServiceShellBindingRule.EXECUTABLE_PIN)
     )

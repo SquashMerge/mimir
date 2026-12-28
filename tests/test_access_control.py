@@ -16625,12 +16625,19 @@ def test_service_shell_jq_refuses_unchecked_filters(
 
 
 @pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
-def test_service_shell_jq_allows_quoted_words_and_fields(
+@pytest.mark.parametrize(("program", "expected"), [
+    (
+        r'[{"include": "the word \"import\"", modulemeta: .import}, "length: \((.import | length))"]',
+        [{"include": 'the word "import"', "modulemeta": "field"}, "length: 5"],
+    ),
+    (". as $include | $include.name", "ordinary"),
+], ids=["quoted-words-and-fields", "include-variable"])
+def test_service_shell_jq_allows_ordinary_filters(
     turn_kind: str, shell_reader_home: Path, real_service_jq: Path | None,
+    program: str, expected: list | str,
 ) -> None:
     cwd = shell_reader_home / "state"
-    (cwd / "input.json").write_text('{"import": "field"}\n', encoding="utf-8")
-    program = r'[{"include": "the word \"import\"", modulemeta: .import}, "length: \((.import | length))"]'
+    (cwd / "input.json").write_text('{"import": "field", "name": "ordinary"}\n', encoding="utf-8")
     command = shlex.join(["jq", "-c", program, "input.json"])
 
     result = _call_service_shell_read_gate(
@@ -16639,9 +16646,7 @@ def test_service_shell_jq_allows_quoted_words_and_fields(
 
     assert result.status == "success", result.content
     if real_service_jq is not None:
-        assert json.loads(result.content.split("stdout:\n", 1)[1]) == [
-            {"include": 'the word "import"', "modulemeta": "field"}, "length: 5",
-        ]
+        assert json.loads(result.content.split("stdout:\n", 1)[1]) == expected
 
 
 def test_service_shell_jq_still_checks_explicit_input_paths(shell_reader_home: Path) -> None:
@@ -16653,6 +16658,7 @@ def test_service_shell_jq_still_checks_explicit_input_paths(shell_reader_home: P
 
     assert result.status == "error"
     assert "outside the read roots or withheld" in result.content
+    assert "jq '.name' input.json" not in result.content
 
 
 @pytest.mark.parametrize("directory_module", [False, True], ids=["file", "directory"])
@@ -16712,7 +16718,7 @@ def shell_reader_checkout(shell_reader_home: Path, turn_kind: str) -> Path:
 
 
 @pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
-def test_service_shell_git_diff_refuses_file_comparisons(
+def test_service_shell_git_diff_refuses_clear_file_operands(
     turn_kind: str, shell_reader_home: Path, shell_reader_checkout: Path,
 ) -> None:
     reserved = shell_reader_home / "state" / "ci-job-logs" / "x.log"
@@ -16721,7 +16727,7 @@ def test_service_shell_git_diff_refuses_file_comparisons(
     git = ["git"] if turn_kind == "custom" else ["git", "-C", str(cwd)]
     diff = [*git, "diff", "--no-ext-diff", "--no-textconv"]
     service = _shell_read_service(turn_kind, shell_reader_home)
-    for operands in (["/dev/null", str(reserved)], ["abcd", "ef01"], [str(reserved)]):
+    for operands in (["-"], ["/dev/null", str(reserved)], ["./first"], ["../first"], [str(reserved)]):
         result = _call_service_shell_read_gate(service, shlex.join([*diff, *operands]), cwd)
 
         assert result.status == "error"
@@ -16731,8 +16737,9 @@ def test_service_shell_git_diff_refuses_file_comparisons(
 
 
 @pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
+@pytest.mark.parametrize("operands", ["HEAD~1 HEAD", "HEAD~1..HEAD"])
 def test_service_shell_git_diff_allows_revision_comparisons(
-    turn_kind: str, shell_reader_home: Path, shell_reader_checkout: Path,
+    turn_kind: str, operands: str, shell_reader_home: Path, shell_reader_checkout: Path,
 ) -> None:
     cwd = shell_reader_checkout
     service = _shell_read_service(turn_kind, shell_reader_home)
@@ -16740,25 +16747,74 @@ def test_service_shell_git_diff_allows_revision_comparisons(
         ["git", "diff", "--no-ext-diff", "--no-textconv"] if turn_kind == "custom"
         else ["git", "-C", str(cwd), "diff"]
     )
-    pathspecs = ([], ["--", "sample.txt"]) if turn_kind == "custom" else ([],)
-    for pathspec in pathspecs:
-        command = shlex.join([*diff, "HEAD~1..HEAD", *pathspec])
-        result = _call_service_shell_read_gate(service, command, cwd, execute=True)
+    command = shlex.join([*diff, *shlex.split(operands)])
+    result = _call_service_shell_read_gate(service, command, cwd, execute=True)
 
-        assert result.status == "success", result.content
+    assert result.status == "success", result.content
+    assert "exit=0" in result.content
+    assert "+after" in result.content
+
+
+@pytest.mark.parametrize("turn_kind", ["custom"])
+def test_service_shell_git_diff_allows_explicit_pathspecs_and_revision_ranges(
+    turn_kind: str, shell_reader_home: Path, shell_reader_checkout: Path,
+) -> None:
+    cwd = shell_reader_checkout
+    sample = cwd / "sample.txt"
+    other = cwd / "other.txt"
+    sample.write_text("staged\n", encoding="utf-8")
+    other.write_text("staged elsewhere\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(cwd), "add", "sample.txt", "other.txt"],
+        env=access_control._maintenance_git_probe_env(), check=True,
+    )
+    sample.write_text("worktree\n", encoding="utf-8")
+    other.write_text("worktree elsewhere\n", encoding="utf-8")
+    service = _shell_read_service(turn_kind, shell_reader_home)
+
+    for operands, removed, added in (
+        ("HEAD -- sample.txt", "-after", "+worktree"),
+        ("-- sample.txt", "-staged", "+worktree"),
+        ("--cached -- sample.txt", "-after", "+staged"),
+        ("HEAD^ HEAD -- sample.txt", "-before", "+after"),
+        ("HEAD~1..HEAD -- sample.txt", "-before", "+after"),
+        ("HEAD~1..", "-before", "+after"),
+        ("@~1..@", "-before", "+after"),
+    ):
+        result = _call_service_shell_read_gate(
+            service, f"git diff --no-ext-diff --no-textconv {operands}", cwd, execute=True,
+        )
+        assert result.status == "success", (operands, result.content)
         assert "exit=0" in result.content
-        assert "+after" in result.content
+        assert {removed, added} <= set(result.content.splitlines())
+        assert "other.txt" not in result.content
 
 
-def test_service_shell_git_diff_refuses_pathspecs_without_a_range(shell_reader_home: Path) -> None:
-    cwd = shell_reader_home / "state"
-    service = _shell_read_service("custom", shell_reader_home)
-    diff = "git diff --no-ext-diff --no-textconv"
+@pytest.mark.parametrize("turn_kind", ["custom"])
+@pytest.mark.parametrize("in_repository", [False, True], ids=["outside-repo", "inside-repo"])
+def test_service_shell_git_diff_does_not_fall_back_to_file_comparison(
+    turn_kind: str, in_repository: bool, shell_reader_home: Path, shell_reader_checkout: Path,
+) -> None:
+    cwd = shell_reader_checkout if in_repository else shell_reader_home / "state"
+    (cwd / "ci-job-logs").mkdir(exist_ok=True)
+    for name in ("first", "second", "HEAD", "HEAD~1", "ci-job-logs/x.log"):
+        (cwd / name).write_text(f"raw file fixture: {name}\n", encoding="utf-8")
+    service = _shell_read_service(turn_kind, shell_reader_home)
+    cases = [
+        "first second", "first second --", "-- first second", "first -- second",
+        "-- /dev/null ci-job-logs/x.log",
+    ]
+    if not in_repository:
+        cases.append("HEAD~1 HEAD")
 
-    for operands in ("-- HEAD~1..HEAD sample.txt", "HEAD -- sample.txt"):
-        result = _call_service_shell_read_gate(service, f"{diff} {operands}", cwd)
-        assert result.status == "error"
-        assert "git diff refuses file operands" in result.content
+    for operands in cases:
+        result = _call_service_shell_read_gate(
+            service, f"git diff --no-ext-diff --no-textconv {operands}", cwd, execute=True,
+        )
+        assert "exit=" in result.content, (operands, result.content)
+        assert "raw file fixture:" not in result.content, (operands, result.content)
+        if not in_repository:
+            assert result.status == "error", (operands, result.content)
 
 
 def test_service_shell_git_diff_pathspec_cannot_fall_back_to_file_comparison(
@@ -16777,33 +16833,50 @@ def test_service_shell_git_diff_pathspec_cannot_fall_back_to_file_comparison(
     assert "fixture" not in result.content
 
 
-@pytest.mark.parametrize(("pin", "arguments", "options", "refusal"), [
+@pytest.mark.parametrize(("pin", "arguments", "options", "unmatched", "refusal"), [
     (
-        "jq", ["--slurpfile", "data", "input.json", "."], ("--slurpfile",),
-        "jq needs a checked inline filter and input operands",
+        "jq", ["--arg", "name", "n", "."], ("--arg",),
+        """jq --null-input 'include "fixture"; .'""", "jq filter uses include",
     ),
     (
-        "git", ["--bare", "diff", "/dev/null", "input.json"], ("--bare",),
-        "git diff refuses file operands",
+        "git", ["diff", "HEAD~1", "HEAD"], (),
+        "git diff --no-ext-diff --no-textconv ./first", "git diff refuses file operands",
     ),
-])
-def test_declared_service_shell_readers_still_use_operand_policy(
-    pin: str, arguments: list[str], options: tuple[str, ...], refusal: str,
-    shell_reader_home: Path, maintenance_pinned_executables: dict[str, Path],
+], ids=["jq", "git"])
+def test_declared_service_shell_readers_keep_argv_and_pass_env(
+    pin: str, arguments: list[str], options: tuple[str, ...], unmatched: str, refusal: str,
+    shell_reader_home: Path, monkeypatch: pytest.MonkeyPatch,
+    maintenance_pinned_executables: dict[str, Path],
 ) -> None:
+    executable = maintenance_pinned_executables[pin]
+    cwd = shell_reader_home / "state"
+    monkeypatch.setenv("READER_PASS_ENV", "declared environment fixture")
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda *_args, **_kwargs: None)
     service = replace(
         _shell_read_service("custom", shell_reader_home),
         declared_shell_commands=(access_control.DeclaredShellCommand(
-            executable=pin, path=maintenance_pinned_executables[pin],
+            executable=pin, path=executable,
             subcommands=(tuple(arguments[:1]),), options=options,
+            pass_env=("READER_PASS_ENV",),
         ),),
     )
+
+    def run(argv, *, timeout, cwd, env):
+        assert argv == [str(executable), *arguments]
+        assert env["READER_PASS_ENV"] == "declared environment fixture"
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr("mimir.tools.extra._run_shell_command", run)
     result = _call_service_shell_read_gate(
-        service, shlex.join([pin, *arguments]), shell_reader_home / "state",
+        service, shlex.join([pin, *arguments]), cwd, execute=True,
     )
 
+    assert result.status == "success", result.content
+    assert "exit=0" in result.content
+    result = _call_service_shell_read_gate(service, unmatched, cwd)
     assert result.status == "error"
     assert refusal in result.content
+    assert "binding_rule=read_operand_policy" in result.content
 
 
 @pytest.mark.parametrize("turn_kind", ["custom"])
@@ -16821,23 +16894,32 @@ def test_service_shell_git_diff_does_not_resolve_a_revision_as_a_worktree_file(
     assert "uncommitted fixture" not in result.content
 
 
-def test_service_shell_git_diff_cannot_rewrite_a_configured_project_test(
+def test_service_shell_git_diff_keeps_configured_project_test_binding(
     shell_reader_home: Path,
     monkeypatch: pytest.MonkeyPatch, maintenance_pinned_executables: dict[str, Path],
 ) -> None:
     git = maintenance_pinned_executables["git"]
-    arguments = ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]
+    arguments = ["diff", "HEAD~1", "HEAD"]
     project = shell_reader_home.parent / "project"
     project.mkdir()
     _configure_project_test(
         monkeypatch, executable=git, repo=project, fixed_arguments=arguments,
     )
+    expected_argv = [str(git), *arguments]
+
+    def run(argv, *, cwd, timeout, env):
+        assert argv == expected_argv
+        assert cwd == project
+        return subprocess.CompletedProcess(argv, 0, b"bounded test runner\n", b"")
+
+    monkeypatch.setattr("mimir.tools.extra._run_bounded_project_test", run)
     result = _call_service_shell_read_gate(
-        _shell_read_service("custom", shell_reader_home), shlex.join([str(git), *arguments]), project,
+        _shell_read_service("custom", shell_reader_home), shlex.join(expected_argv),
+        shell_reader_home / "state", execute=True,
     )
 
-    assert result.status == "error"
-    assert "configured project test refused: git diff" in result.content
+    assert result.status == "success", result.content
+    assert "bounded test runner" in result.content
 
 
 @pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
