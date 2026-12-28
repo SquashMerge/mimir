@@ -1,0 +1,5 @@
+{
+  "name": "worklink-job-wait-shell",
+  "private": true,
+  "exports": "./index.mjs"
+}
