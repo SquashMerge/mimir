@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2529-review-repair-settlement"
+GITHUB_POLLER_RELEASE = "pr-572-review-regression-tests"
 CI_WATCH_RELEASE = "2466-worklink-trigger-priority"
 TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
 ORCHESTRATOR_RELEASE = "2521-pr-drain-ledger-contention"

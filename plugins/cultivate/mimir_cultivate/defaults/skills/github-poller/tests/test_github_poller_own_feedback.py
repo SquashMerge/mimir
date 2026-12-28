@@ -7439,6 +7439,31 @@ async def test_pr_remediation_review_revalidates_retained_proof(fork_review, cha
 
 
 @pytest.mark.asyncio
+async def test_pr_remediation_review_revokes_lease_after_inconclusive_handoff(fork_review):
+    from mimir_cultivate import repository
+
+    api = fork_review
+    await api.fire()
+    api.now += 10
+    item, endpoint = api.feedback(actor="assigner", tag=True)
+    _, auth = await api.fire(item)
+    assert auth.repo_pr_action_scope.pr_handoff is not None
+    state = auth.repo_review_state
+
+    with policy_scope(api.policy):
+        repository.checkout_scoped_pr(REPO, 372, Runtime(context=auth))
+        lease = state.checkout_lease
+        assert lease.pinned_review and lease.is_active
+        api.now += 10
+        api.records[endpoint] = {}
+
+        # Read the lease directly: a second checkout could revoke it on its own.
+        assert lease.is_active is False
+        assert lease.revoked
+        assert state.pinned_checkout_refused
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["green", "moved_during_checks"])
 async def test_pr_remediation_review_ci_preflight_does_not_remint(fork_review, change):
     from mimir_cultivate import repository

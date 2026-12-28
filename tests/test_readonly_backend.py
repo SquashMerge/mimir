@@ -1435,6 +1435,79 @@ async def test_async_file_results_publish_once_off_loop_and_return_context(tmp_p
     assert publisher != caller
 
 
+def test_traversal_budget_remaining_is_capped_after_github_check(traversal_clock):
+    budget = readonly_backend._TraversalBudget(traversal_clock.deadline)
+    with budget.pause():
+        traversal_clock.now += 29
+
+    assert budget.deadline - traversal_clock.now > 1
+    assert budget.remaining() == 1
+
+
+def test_traversal_budget_refuses_to_pause_at_github_deadline(traversal_clock):
+    budget = readonly_backend._TraversalBudget(traversal_clock.deadline)
+    traversal_clock.now += 30
+
+    with pytest.raises(readonly_backend._GitHubSearchDeadlineExceeded):
+        with budget.pause():
+            pytest.fail("started a GitHub check at the search deadline")
+
+
+def test_traversal_worker_wait_reports_github_deadline_when_pool_is_full(tmp_path, monkeypatch, traversal_clock):
+    budget = readonly_backend._TraversalBudget(traversal_clock.deadline)
+    with budget.pause():
+        traversal_clock.now += 29
+
+    def acquire(*, timeout):
+        # Simulate a saturated pool waiting out the last second.
+        assert timeout == 1
+        traversal_clock.now += timeout
+        return False
+
+    slots = SimpleNamespace(acquire=acquire, release=Mock())
+    monkeypatch.setattr(readonly_backend, "_traversal_worker_slots", lambda root: slots)
+    work = Mock()
+
+    with pytest.raises(readonly_backend._GitHubSearchDeadlineExceeded):
+        readonly_backend._run_before_traversal_deadline(tmp_path, budget, work)
+
+    work.assert_not_called()
+    slots.release.assert_not_called()
+
+
+def test_traversal_worker_reports_github_deadline_while_file_read_is_blocked(tmp_path, monkeypatch, traversal_clock):
+    budget = readonly_backend._TraversalBudget(traversal_clock.deadline)
+    with budget.pause():
+        traversal_clock.now += 29
+    target = tmp_path / "note.txt"
+    target.write_text("needle\n")
+    reading = threading.Event()
+    release = threading.Event()
+    worker_futures = []
+    wait_for = budget.wait_for
+
+    def read_file():
+        reading.set()
+        assert release.wait(timeout=10)
+        return target.read_text()
+
+    def wait_at_deadline(future):
+        worker_futures.append(future)
+        assert reading.wait(timeout=5)
+        traversal_clock.now += 1
+        return wait_for(future)
+
+    monkeypatch.setattr(budget, "wait_for", wait_at_deadline)
+    try:
+        with pytest.raises(readonly_backend._GitHubSearchDeadlineExceeded):
+            readonly_backend._run_before_traversal_deadline(tmp_path, budget, read_file)
+        [future] = worker_futures
+        assert not future.done()
+    finally:
+        release.set()
+        assert not wait(worker_futures, timeout=5).not_done
+
+
 @pytest.mark.parametrize("operation", ["ls", "grep"])
 def test_many_live_checks_reach_wall_clock_search_limit(tmp_path, monkeypatch, traversal_clock, operation):
     for number in range(50):
