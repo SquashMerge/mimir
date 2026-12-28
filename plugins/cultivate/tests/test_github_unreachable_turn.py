@@ -709,6 +709,23 @@ async def test_full_recovery_queue_holds_staged_feedback_and_filters_producer_co
 
 
 @pytest.mark.asyncio
+async def test_filtered_producer_copy_keeps_its_batch_review_only(fork_review, monkeypatch):
+    api = fork_review
+    api.pr["user"]["login"], api.pr["head"]["repo"]["full_name"] = BOT, REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    waiting, _ = api.feedback("pr_review", actor="assigner", event_id=102)
+    feedback, _ = api.feedback("pr_review")
+    api.unavailable.add("assigner")
+    await api.fire(waiting, expected=0)
+
+    await api.fire([waiting, feedback], expected=1, settings=replace(api.config, batch_size=2))
+    [review] = api.last_deliveries
+    [scope] = review.repo_pr_action_scope
+    assert scope.feedback_id == 101
+    assert scope.candidate_id is None
+
+
+@pytest.mark.asyncio
 async def test_waiting_recovery_reserves_a_read_for_staged_feedback(fork_review, monkeypatch):
     api = fork_review
     api.pr["user"]["login"], api.pr["head"]["repo"]["full_name"] = BOT, REPO
