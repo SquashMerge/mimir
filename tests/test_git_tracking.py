@@ -709,8 +709,9 @@ def home_repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovering", [False, True], ids=["normal", "recovering"])
 @pytest.mark.parametrize("pre_staged", [False, True])
-async def test_auto_commit_excludes_new_and_tracked_social_outboxes(home_repo, pre_staged):
+async def test_auto_commit_excludes_new_and_tracked_social_outboxes(home_repo, pre_staged, recovering):
     def git(*args):
         return subprocess.run(["git", *args], cwd=home_repo, check=True,
                               capture_output=True, text=True).stdout.strip()
@@ -718,6 +719,11 @@ async def test_auto_commit_excludes_new_and_tracked_social_outboxes(home_repo, p
     root = home_repo / "state/social-outbox/feed"
     root.mkdir(parents=True)
     approved = root / "outbox-approved.yaml"
+    if recovering:
+        approved.write_text("pre-reconcile value\n")
+        git("add", "-A")
+        git("commit", "-qm", "pre-reconcile outbox")
+        git("update-ref", "refs/mimir/reconcile", "HEAD")
     approved.write_text("approved\n")
     git("add", "-A")
     git("commit", "-qm", "operator merged outbox")
@@ -828,6 +834,34 @@ async def test_auto_commit_succeeds_with_ignored_controller_directory(
 
 
 @pytest.mark.asyncio
+async def test_auto_commit_excludes_untracked_controller_symlink(
+    home_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (home_repo / ".mimir").symlink_to("README.md")
+    assert _repo_git(home_repo, "ls-files", "--others", "--exclude-standard", "--", ".mimir") == ".mimir"
+    (home_repo / "README.md").write_text("ordinary turn change\n")
+
+    home_commit_git = git_tracking._home_commit_git
+
+    async def check_staging(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        result = await home_commit_git(*args, **kwargs)
+        if args[:2] == ("add", "-A"):
+            # Check before the controller reset can remove an incorrectly staged symlink.
+            assert _repo_git(home_repo, "ls-files", "--", ".mimir") == ""
+        return result
+
+    monkeypatch.setattr(git_tracking, "_home_commit_git", check_staging)
+    try:
+        await git_tracking.commit_turn_changes(turn_id="controller-symlink", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
+    assert _repo_git(home_repo, "ls-files", "--", ".mimir") == ""
+    assert _repo_git(home_repo, "ls-tree", "HEAD", "--", ".mimir") == ""
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pre_staged", [False, True])
 async def test_auto_commit_stages_tracked_controller_deletions_but_not_new_files(
     home_repo: Path, tmp_path: Path, pre_staged: bool,
@@ -854,6 +888,9 @@ async def test_auto_commit_stages_tracked_controller_deletions_but_not_new_files
 
     (home_repo / "README.md").write_text("other change\n")
     (home_repo / ".mimir-not-controller").write_text("also eligible\n")
+    nested = home_repo / "sub" / ".mimir" / "file"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("nested file\n")
     try:
         await git_tracking.commit_turn_changes(turn_id="mixed", trigger="test", home=home_repo)
     finally:
@@ -861,6 +898,7 @@ async def test_auto_commit_stages_tracked_controller_deletions_but_not_new_files
 
     assert _repo_git(home_repo, "show", "HEAD:README.md") == "other change"
     assert _repo_git(home_repo, "show", "HEAD:.mimir-not-controller") == "also eligible"
+    assert _repo_git(home_repo, "show", "HEAD:sub/.mimir/file") == "nested file"
     deleted = _repo_git(home_repo, "diff", "--name-only", "--diff-filter=D", previous, "HEAD")
     assert set(deleted.splitlines()) == {relative, old_gitlink}
     assert _repo_git(home_repo, "ls-tree", "-r", "--name-only", "HEAD", "--", ".mimir") == ""
@@ -2802,11 +2840,8 @@ async def test_reconcile_commits_tracked_controller_only_change(home_repo: Path)
     assert _repo_git(home_repo, "status", "--porcelain") == ""
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("other_change", [False, True], ids=["controller-only", "with-other-change"])
-async def test_reconcile_preserves_locally_committed_controller_file(
-    home_repo: Path, other_change: bool,
-) -> None:
+@pytest.fixture
+def locally_committed_controller_path(home_repo: Path) -> str:
     _repo_git(home_repo, "branch", "upstream-squash")
     for content in ("first change", "final change"):
         (home_repo / "README.md").write_text(f"{content}\n")
@@ -2814,8 +2849,7 @@ async def test_reconcile_preserves_locally_committed_controller_file(
     _repo_git(home_repo, "switch", "-q", "upstream-squash")
     _repo_git(home_repo, "merge", "--squash", "main")
     _repo_git(home_repo, "commit", "-qm", "squashed ordinary changes")
-    remote_head = _repo_git(home_repo, "rev-parse", "HEAD")
-    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", remote_head)
+    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     _repo_git(home_repo, "switch", "-q", "main")
 
     controller_path = ".mimir/operator.txt"
@@ -2824,7 +2858,15 @@ async def test_reconcile_preserves_locally_committed_controller_file(
     controller.write_text("local controller value\n")
     _repo_git(home_repo, "add", "--", controller_path)
     _repo_git(home_repo, "commit", "-qm", "track controller file locally")
-    expected_paths = {controller_path}
+    return controller_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_change", [False, True], ids=["controller-only", "with-other-change"])
+async def test_reconcile_preserves_locally_committed_controller_file(
+    home_repo: Path, locally_committed_controller_path: str, other_change: bool,
+) -> None:
+    expected_paths = {locally_committed_controller_path}
     if other_change:
         (home_repo / "local.txt").write_text("other local change\n")
         _repo_git(home_repo, "add", "local.txt")
@@ -2835,11 +2877,101 @@ async def test_reconcile_preserves_locally_committed_controller_file(
         home=home_repo, remote_ref="origin/main", turn_id="reconcile-squash", branch="main",
     )
 
-    assert _repo_git(home_repo, "rev-parse", "HEAD^") == remote_head
-    assert _repo_git(home_repo, "show", f"HEAD:{controller_path}") == "local controller value"
+    assert _repo_git(home_repo, "rev-parse", "HEAD^") == _repo_git(home_repo, "rev-parse", "origin/main")
+    assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
     committed_paths = _repo_git(home_repo, "diff", "--name-only", "HEAD^", "HEAD").splitlines()
     assert set(committed_paths) == expected_paths
     assert _repo_git(home_repo, "status", "--porcelain") == ""
+    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_blocked", [False, True], ids=["clear-ref", "locked-ref"])
+async def test_noop_reconcile_succeeds_with_existing_ref(home_repo: Path, cleanup_blocked: bool) -> None:
+    head = _repo_git(home_repo, "rev-parse", "HEAD")
+    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", head)
+    _repo_git(home_repo, "update-ref", "refs/mimir/reconcile", head)
+    if cleanup_blocked:
+        (home_repo / ".git" / "refs" / "mimir" / "reconcile.lock").touch()
+
+    assert await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="reconcile-noop", branch="main",
+    )
+
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == head
+    remaining_ref = _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile")
+    assert remaining_ref == ("refs/mimir/reconcile" if cleanup_blocked else "")
+
+
+@pytest.mark.asyncio
+async def test_turn_recovers_controller_file_after_reconcile_hook_failure(
+    home_repo: Path, locally_committed_controller_path: str,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    remote_head = _repo_git(home_repo, "rev-parse", "origin/main")
+    hook = home_repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    _repo_git(home_repo, "config", "core.hooksPath", ".git/hooks")
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+
+    # A failed retry must keep the original baseline even though HEAD is already remote.
+    for turn_id in ("reconcile-refused", "reconcile-retry-refused"):
+        assert not await git_tracking._reconcile_redundant_remote_changes(
+            home=home_repo, remote_ref="origin/main", turn_id=turn_id, branch="main",
+        )
+        assert _repo_git(home_repo, "rev-parse", "HEAD") == remote_head
+        assert _repo_git(home_repo, "rev-parse", "refs/mimir/reconcile") == local_head
+
+    hook.unlink()
+    (home_repo / "README.md").write_text("ordinary turn change\n")
+    try:
+        await git_tracking.commit_turn_changes(turn_id="after-refusal", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
+    assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
+    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
+
+
+@pytest.mark.asyncio
+async def test_turn_recovers_controller_file_after_reconcile_cancellation(
+    home_repo: Path, locally_committed_controller_path: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    remote_head = _repo_git(home_repo, "rev-parse", "origin/main")
+    real_git = git_tracking._git
+
+    async def cancel_after_reset(*args: str, **kwargs: Any) -> git_tracking.GitResult:
+        result = await real_git(*args, **kwargs)
+        if args[:2] == ("reset", "--soft"):
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git_tracking, "_git", cancel_after_reset)
+        task = asyncio.create_task(git_tracking._reconcile_redundant_remote_changes(
+            home=home_repo, remote_ref="origin/main", turn_id="reconcile-cancelled", branch="main",
+        ))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert _repo_git(home_repo, "rev-parse", "HEAD") == remote_head
+    assert _repo_git(home_repo, "rev-parse", "refs/mimir/reconcile") == local_head
+    git_tracking.reset_module_state()
+    (home_repo / "README.md").write_text("ordinary turn change\n")
+    try:
+        await git_tracking.commit_turn_changes(turn_id="after-cancellation", trigger="test", home=home_repo)
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
+    assert _repo_git(home_repo, "show", f"HEAD:{locally_committed_controller_path}") == "local controller value"
+    assert _repo_git(home_repo, "for-each-ref", "--format=%(refname)", "refs/mimir/reconcile") == ""
 
 
 @pytest.mark.asyncio

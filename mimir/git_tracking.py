@@ -856,6 +856,24 @@ async def _cleanup_resolved_proposal_branches(*, home: Path, turn_id: str) -> No
 # A literal exclusion makes git add reject an ignored .mimir directory as if
 # it were explicitly named for staging. Wildcards cover the entry and its contents.
 _NON_CONTROLLER_PATHS = (".", ":(top,exclude)[.]mimir", ":(top,exclude)[.]mimir/*")
+_RECONCILE_REF = "refs/mimir/reconcile"
+
+
+async def _reconcile_ref_exists(home: Path) -> bool:
+    try:
+        await _git("rev-parse", "--verify", "--quiet", _RECONCILE_REF, cwd=home)
+    except GitError as exc:
+        if exc.returncode == 1:
+            return False
+        raise
+    return True
+
+
+async def _clear_reconcile_ref(home: Path) -> None:
+    try:
+        await _git("update-ref", "-d", _RECONCILE_REF, cwd=home)
+    except (GitError, asyncio.TimeoutError, OSError) as exc:
+        log.warning("Could not clear %s in %s: %s", _RECONCILE_REF, home, _short_err(exc))
 
 
 async def _embedded_repo_exclusions(
@@ -904,7 +922,10 @@ async def _stage_home_changes(
 
     await add("-A", "--", *broad_paths, *embedded)
     # Restore locally tracked controller entries for -u, unstaging new files.
-    # This also unstages all outbox changes for turns without touching the worktree.
+    # Turn outboxes always come from current HEAD, even during recovery.
+    if for_turn and controller_ref != "HEAD":
+        await _git("reset", "-q", "HEAD", "--", *outbox, cwd=home)
+        outbox = ()
     await _git("reset", "-q", controller_ref, "--", ".mimir", *outbox, cwd=home)
     await add("-u", "--", ".", *outbox_exclusions)
 
@@ -1002,7 +1023,11 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
 
     # 2. Stage eligible new paths and tracked changes.
     try:
-        await _stage_home_changes(home=home, turn_id=turn_id, for_turn=True, controller_ref="HEAD")
+        recovering = await _reconcile_ref_exists(home)
+        await _stage_home_changes(
+            home=home, turn_id=turn_id, for_turn=True,
+            controller_ref=_RECONCILE_REF if recovering else "HEAD",
+        )
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="add", turn_id=turn_id, exc=exc,
@@ -1052,6 +1077,8 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
             home=home, stage="commit", turn_id=turn_id, exc=exc,
         )
         return False
+    if recovering:
+        await _clear_reconcile_ref(home)
     await _recover_index_lock_episode(home=home, turn_id=turn_id)
     await _clear_commit_failures(home)
     return True
@@ -1474,17 +1501,17 @@ async def _reconcile_redundant_remote_changes(
         mode = "remote_changes_superseded_locally"
 
     try:
-        # The remote may not track controller files that were committed locally.
-        local_head = (await _git("rev-parse", "HEAD", cwd=home)).stdout.strip()
+        # Retain the pre-reset controller baseline across failures and process exit.
+        # An empty old value makes this a create-only update.
+        if not await _reconcile_ref_exists(home):
+            await _git("update-ref", _RECONCILE_REF, "HEAD", "", cwd=home)
         await _git(
             "reset", "--soft", remote_ref,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
-        has_cached = await _has_diff(home, "--cached")
-        has_worktree = await _has_diff(home)
-        if has_cached or has_worktree:
+        if await _has_diff(home, "--cached") or await _has_diff(home):
             await _stage_home_changes(
-                home=home, turn_id=turn_id, for_turn=False, controller_ref=local_head,
+                home=home, turn_id=turn_id, for_turn=False, controller_ref=_RECONCILE_REF,
             )
             await _git(
                 "commit", "-m",
@@ -1497,6 +1524,7 @@ async def _reconcile_redundant_remote_changes(
     except (GitError, asyncio.TimeoutError, OSError):
         return False
 
+    await _clear_reconcile_ref(home)
     await log_event(
         "git_pull_reconciled",
         mode=mode,
@@ -1534,9 +1562,9 @@ async def _has_diff(home: Path, *args: str) -> bool:
         await _git("diff", "--quiet", *args, cwd=home, timeout=COMMAND_TIMEOUT_SECONDS)
         return False
     except GitError as exc:
-        return exc.returncode == 1
-    except (asyncio.TimeoutError, OSError):
-        return True
+        if exc.returncode == 1:
+            return True
+        raise
 
 
 async def _has_origin_remote(home: Path) -> bool:
