@@ -869,7 +869,11 @@ jobs:
     # and ci_verify. Admission is the repository setting, not this file: fork
     # pull-request workflows need maintainer approval for every external
     # contributor, and an approved fork run produces the required checks here.
-    runs-on: [self-hosted, macOS, mimir-local]
+    #
+    # GitHub hands waiting jobs to a free runner in no fixed order. Every runner has the
+    # ``mimir-queue`` label, but one of them doesn't have ``mimir-local``, so pull request
+    # jobs can't occupy all runners while the merge queue waits.
+    runs-on: [self-hosted, macOS, "${{ github.event_name == 'merge_group' && 'mimir-queue' || 'mimir-local' }}"]
     # 240: on the shared self-hosted runner the core suite first waits for the
     # host's heavy-run lease (MIMIR_HEAVY_LOCK_TIMEOUT=14400 bounds wait plus run),
     # so the job budget covers queueing, not just the ~11-22m suite.

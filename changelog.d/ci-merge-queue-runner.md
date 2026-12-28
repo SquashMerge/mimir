@@ -1,0 +1,1 @@
+- CI: pull requests can no longer occupy every self-hosted macOS runner. One runner takes jobs only from the merge queue, so merges and releases no longer wait behind pull request tests.
