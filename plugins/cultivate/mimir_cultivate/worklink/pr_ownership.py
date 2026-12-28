@@ -1454,7 +1454,7 @@ def review_inputs_mutable(row: dict[str, Any]) -> bool:
     """A fresh build may change membership only without a send or settlement to finish."""
     cas = row["cas"]
     result = row["result"] or {}
-    return (not (result.get("published") or result.get("pending_refusal"))
+    return (not result.get("published") and "pending_refusal" not in result
             and (cas is None or (cas.get("stage") in {"rejected", "withdrawn", "not_landed"}
                                  and not cas.get("priors"))))
 
@@ -1463,7 +1463,7 @@ def review_can_recheck_bindings(row: dict[str, Any]) -> bool:
     cas = row["cas"] or {}
     result = row["result"] or {}
     return (review_inputs_mutable(row)
-            or bool(result.get("published") and not result.get("pending_refusal") and (
+            or bool(result.get("published") and "pending_refusal" not in result and (
                 cas.get("stage") == "acknowledged"
                 or (cas.get("stage") in {"rejected", "withdrawn", "not_landed"} and not cas.get("priors"))
             )))
@@ -1495,8 +1495,8 @@ def isolate_review_inputs(
         if not remaining:
             retained = {key: row[key] for key in ("charged", "result", "cas")}
             _advance_owner(state, row, covered=(), now=int(time.time()))
-            notify = row["phase"] == "terminal" or outcomes.get(row["owner_id"]) != "attached"
-            if not notify and set(inputs) == {row["owner_id"], *row["members"]}:
+            notify = row["phase"] == "terminal" or any(verdict != "attached" for verdict in outcomes.values())
+            if row["phase"] == "queued" and set(inputs) == {row["owner_id"], *row["members"]}:
                 row.update(retained)  # The same inputs are waiting for proof, not starting a new repair.
         else:
             lead, *members = remaining

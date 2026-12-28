@@ -2660,6 +2660,33 @@ async def test_review_batch_builds_on_the_verified_advanced_base(review_case):
 
 
 @pytest.mark.asyncio
+async def test_changed_base_branch_splits_a_batch_before_building(review_case, monkeypatch):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    _retarget_base(case, monkeypatch)
+
+    assert await case.drain() == "refused:base_branch_changed"
+    row = case.row()
+    assert (row["phase"], row["members"], row["charged"]) == ("queued", [], 0)
+    assert _review_statuses(case, "delivery-1", "second") == ["queued", "attached"]
+    assert not case.builds and not case.gate.commands and not case.pushes
+    deliveries = ownership.read_pr_ledger(case.home)["deliveries"]
+    assert all(deliveries[delivery_id]["standalone"] for delivery_id in ("delivery-1", "second"))
+
+    def repair(work, prepared):
+        [review] = _review_brief(prepared)["reviews"]
+        (work / "notes.txt").write_text(f"Fixed review {review['provider_id']}.\n")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = "green"
+    for _ in range(2):
+        assert await case.drain() == "parked_ci"
+    assert await case.drain() is None
+    assert _review_statuses(case, "delivery-1", "second") == ["consumed", "consumed"]
+
+
+@pytest.mark.asyncio
 async def test_review_batch_waits_for_the_live_pr_ref_before_starting(review_case, monkeypatch):
     case = review_case
     assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
@@ -2845,7 +2872,26 @@ async def test_recovery_refuses_malformed_cas_refusal_payloads(review_case, inva
     assert not case.provider.posted
 
 
-@pytest.mark.parametrize("recorded", ["cas", "result", "rejected_with_prior"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [None, {}, {"code": "builder_incomplete", "message": "incomplete", "retryable": 1}])
+async def test_malformed_pending_refusal_does_not_poison_the_drain(review_case, monkeypatch, payload):
+    case = review_case
+    other = _queue_second_pr(case, monkeypatch)
+    monkeypatch.setattr(case.provider, "head_tip", lambda _, ref: _sh(case.origin, "rev-parse", ref))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["prs"][f"{_SLUG}#31"]["result"] = {"pending_refusal": payload}
+    assert case.row()["result"]["pending_refusal"] == payload
+    case.builder.hook = lambda *_: False
+
+    assert await case.drain() == "refused:builder_incomplete"
+    state = ownership.read_pr_ledger(case.home)
+    assert case.row()["phase"] == "terminal" and case.row()["result"] == {"refused": "invalid_pending_refusal"}
+    assert state["deliveries"]["delivery-1"]["status"] == "stale"
+    assert state["prs"][f"{_SLUG}#{other.pr_number}"]["result"] == {"refused": "builder_incomplete"}
+    assert [prepared.work_order.issue_id for prepared in case.builds] == [other.pr_number]
+
+
+@pytest.mark.parametrize("recorded", ["cas", "result", "rejected_with_prior", "not_landed_with_prior"])
 def test_recorded_review_batch_cannot_claim_new_feedback_on_retry(review_case, recorded):
     case = review_case
     second = _second_review(case)
@@ -2856,8 +2902,11 @@ def test_recorded_review_batch_cannot_claim_new_feedback_on_retry(review_case, r
         return ownership.try_arm_pr(case.home, _SLUG, 31, claims=claims, cap=1, controller_identity={"pid": 1})
 
     running = arm()
-    if recorded == "rejected_with_prior":
-        checkpoint = {"cas": {"expected": case.reviewed, "stage": "rejected", "priors": [{"expected": case.reviewed}]}}
+    if recorded.endswith("_with_prior"):
+        checkpoint = {"cas": {
+            "expected": case.reviewed, "stage": recorded.removesuffix("_with_prior"),
+            "priors": [{"expected": case.reviewed}],
+        }}
     elif recorded == "cas":
         checkpoint = {"cas": {"expected": case.reviewed, "stage": "superseded"}}
     else:
@@ -3000,7 +3049,7 @@ async def test_review_batch_does_not_attach_across_head_branches(review_case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("binding", ["member_head", "member_base", "foreign_principal", "live_base_branch"])
+@pytest.mark.parametrize("binding", ["member_head", "member_base", "foreign_principal", "live_head_branch"])
 async def test_review_batch_checks_each_binding_before_starting(review_case, monkeypatch, binding):
     case = review_case
     second = case.make_order("second", _second_review(case))
@@ -3013,10 +3062,10 @@ async def test_review_batch_checks_each_binding_before_starting(review_case, mon
         case.provider.updater = "outsider"
     else:
         read = case.provider.live_pr
-        monkeypatch.setattr(case.provider, "live_pr", lambda *args: {**read(*args), "base_ref": "refs/heads/other"})
+        monkeypatch.setattr(case.provider, "live_pr", lambda *args: {**read(*args), "head_ref": "refs/heads/other"})
 
     assert _admit_review_order(case, second) == "attached"
-    if binding == "live_base_branch":
+    if binding == "live_head_branch":
         assert await case.drain() == "refused:pr_branch_changed"
         assert not case.builds and not case.pushes
         assert _review_statuses(case, "delivery-1", second.order_id) == ["stale", "stale"]
@@ -3100,8 +3149,9 @@ async def test_held_back_reviews_do_not_wake_the_ready_queue(review_case, monkey
         review = {**_second_review(case), "id": provider_id}
         assert _admit_review_order(case, case.make_order(str(provider_id), review)) == "attached"
     key = f"{_SLUG}#31"
+    checkpoint = {"stage": "rejected", "expected": case.reviewed}
     with ownership.pr_ledger_transaction(case.home) as state:
-        state["prs"][key].update(charged=2, result={"candidate_ref": "refs/worklink/retained"})
+        state["prs"][key].update(charged=2, result={"candidate_ref": "refs/worklink/retained"}, cas=checkpoint)
     _collaborator_push(case)
     monkeypatch.setattr(case.provider, "ref_updater", lambda *_: None)
     notifications = []
@@ -3112,6 +3162,7 @@ async def test_held_back_reviews_do_not_wake_the_ready_queue(review_case, monkey
         row = case.row()
         assert (row["phase"], row["launch_generation"], row["charged"]) == ("queued", generation, 2)
         assert row["result"]["candidate_ref"] == "refs/worklink/retained"
+        assert row["cas"] == checkpoint
     assert not notifications and not case.builds
     if count > 1:
         lead = ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]
@@ -3122,14 +3173,65 @@ async def test_held_back_reviews_do_not_wake_the_ready_queue(review_case, monkey
 def test_review_isolation_notifies_when_the_slot_is_really_released(review_case, monkeypatch, successor):
     case = review_case
     armed = _arm_review(case)
+    key = f"{_SLUG}#31"
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["prs"][key].update(
+            charged=2, result={"candidate_ref": "refs/worklink/retained"},
+            cas={"stage": "rejected", "expected": case.reviewed},
+        )
     if successor:
         assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
     notifications = []
     monkeypatch.setattr(ownership, "_notify_slot_released", notifications.append)
     outcome = "attached" if successor else "stale"
-    assert ownership.isolate_review_inputs(case.home, f"{_SLUG}#31", armed, {"delivery-1": outcome}) is None
+    assert ownership.isolate_review_inputs(case.home, key, armed, {"delivery-1": outcome}) is None
+    assert notifications == ([] if successor else [case.home])
+    row = case.row()
+    assert row["phase"] == ("queued" if successor else "terminal")
+    if successor:
+        assert (row["owner_id"], row["charged"], row["result"], row["cas"]) == ("second", 0, None, None)
+
+
+@pytest.mark.parametrize("settled", ["stale", "consumed"])
+def test_isolation_wakes_for_a_settled_member_even_when_the_same_lead_waits(review_case, monkeypatch, settled):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    armed = _arm_review(case)
+    key = f"{_SLUG}#31"
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["prs"][key].update(
+            charged=2, result={"candidate_ref": "refs/worklink/retained"},
+            cas={"stage": "not_landed", "expected": case.reviewed},
+        )
+    notifications = []
+    monkeypatch.setattr(ownership, "_notify_slot_released", notifications.append)
+
+    assert ownership.isolate_review_inputs(case.home, key, armed, {"delivery-1": "attached", "second": settled}) is None
     assert notifications == [case.home]
-    assert case.row()["phase"] == ("queued" if successor else "terminal")
+    assert _review_statuses(case, "delivery-1", "second") == ["queued", settled]
+    row = case.row()
+    assert (row["owner_id"], row["members"], row["charged"], row["result"], row["cas"]) == (
+        "delivery-1", [], 0, None, None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_unproven_standalone_reviews_take_turns_without_waking_the_queue(review_case, monkeypatch):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    with ownership.pr_ledger_transaction(case.home) as state:
+        for delivery_id in ("delivery-1", "second"):
+            state["deliveries"][delivery_id]["standalone"] = True
+    _collaborator_push(case)
+    monkeypatch.setattr(case.provider, "ref_updater", lambda *_: None)
+    notifications = []
+    monkeypatch.setattr(ownership, "_notify_slot_released", notifications.append)
+
+    for next_owner in ("second", "delivery-1") * 3:
+        assert await case.drain() == "deferred"
+        row = case.row()
+        assert (row["phase"], row["owner_id"], row["members"]) == ("queued", next_owner, [])
+    assert not notifications and not case.builds
 
 
 @pytest.mark.asyncio
@@ -3378,6 +3480,85 @@ async def test_permanent_destination_denial_stops_the_review_batch(review_case, 
     assert not case.builds and not case.pushes
     assert _review_statuses(case, "delivery-1", "second") == ["stale", "stale"]
     assert "Reviews stopped: pr_review #101, pr_review #102." in case.provider.posted[0]
+
+
+@pytest.mark.parametrize(("stage", "retryable", "retries"), [
+    ("rejected", True, True), ("rejected", False, False), ("withdrawn", True, False),
+])
+def test_settle_retries_destination_denial_only_for_a_retryable_rejection(review_case, stage, retryable, retries):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    armed = _arm_review(case)
+    key = f"{_SLUG}#31"
+    gen = pr_publish._Generation(case.runtime, key, armed, case.order, case.origin)
+    gen.update("publishing", cas={"stage": stage, "expected": case.reviewed})
+
+    pr_publish._settle(gen, pr_publish.PRPublishRefused("destination_not_authorized", "push denied", retryable=retryable))
+    row = case.row()
+    assert (row["phase"], row["charged"]) == (("queued", 1) if retries else ("terminal", 0))
+    assert _review_statuses(case, "delivery-1", "second") == (["queued", "queued"] if retries else ["stale", "stale"])
+
+
+@pytest.mark.parametrize(("batch", "code", "charged"), [
+    (False, "builder_incomplete", 1), (True, "destination_not_authorized", 0),
+])
+def test_settle_keeps_previous_result_and_waits_for_open_send(review_case, batch, code, charged):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    if batch:
+        assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    armed = _arm_review(case)
+    key = f"{_SLUG}#31"
+    prior = {"expected": case.reviewed, "candidate": "a" * 40, "deadline": int(time.time()) + 30}
+    cas = {"kind": "push", "stage": "not_landed", "expected": case.reviewed, "priors": [prior]}
+    previous = {"published": case.reviewed, "gate": {"tree": "b" * 40}}
+    gen = pr_publish._Generation(case.runtime, key, armed, case.order, case.origin, priors=[prior])
+    gen.update("publishing", cas=cas, result=previous)
+
+    pr_publish._settle(gen, pr_publish.PRPublishRefused(code, "repair refused"))
+    row = case.row()
+    assert (row["phase"], row["charged"], row["cas"]) == ("queued", charged, cas)
+    assert row["result"] == {
+        **previous, "refused": code, "pending_refusal": {"code": code, "message": "repair refused", "retryable": False},
+    }
+    assert row["members"] == (["second"] if batch else [])
+    assert not case.provider.posted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_settle_after_red_ci_keeps_publication_until_a_batch_splits(review_case, batch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    if batch:
+        assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    previous = case.row()["result"]
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    moved = _collaborator_push(case)
+    case.builder.hook = lambda *_: False
+
+    assert await case.drain() == "refused:builder_incomplete"
+    row = case.row()
+    if batch:
+        assert row["phase"] == "queued" and row["charged"] == 2 and row["members"] == ["second"]
+        assert row["result"] == {**previous, "refused": "builder_incomplete"}
+        assert await case.drain() == "refused:builder_incomplete"
+        row = case.row()
+        assert (row["phase"], row["charged"], row["members"], row["cas"]) == ("queued", 0, [], None)
+        assert row["result"] == {"refused": "builder_incomplete"}
+        assert "will repair the reviews individually" in case.provider.posted[-1]
+    else:
+        assert row["phase"] == "terminal" and row["result"]["published"] == published
+        [stop] = [text for text in case.provider.posted if "stopped this PR remediation" in text]
+        assert f"after publishing `{published}`" in stop and moved not in stop
+    assert len(case.pushes) == 1
 
 
 @pytest.mark.asyncio
@@ -4962,6 +5143,17 @@ def _advance_base(case, path="base.txt", text="base change\n"):
     return _sh(case.source, "rev-parse", "HEAD")
 
 
+def _retarget_base(case, monkeypatch):
+    new_base = "refs/heads/retargeted"
+    _sh(case.origin, "update-ref", new_base, case.order.base_oid)
+    live_pr = case.provider.live_pr
+
+    def retargeted(*args):
+        return {**live_pr(*args), "base_ref": new_base, "base_oid": case.order.base_oid}
+
+    monkeypatch.setattr(case.provider, "live_pr", retargeted)
+
+
 def _collaborator_push(case, text="collaborator\n"):
     _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
     _sh(case.source, "checkout", "-q", "FETCH_HEAD")
@@ -5945,6 +6137,133 @@ def _unknown_first_push(case, monkeypatch, *, resend_code=None, later=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", [False, True])
+async def test_missing_send_candidate_after_mirror_rebuild_does_not_hold_the_pr(review_case, monkeypatch, earlier):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    send = case.row()["cas"]
+    if earlier:
+        _advance_base(case)
+        case.runtime.clock = lambda: send["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1
+
+        async def fail_gate(*_):
+            raise pr_publish.PRPublishRefused("gate_failed", "replacement failed the gate")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pr_publish, "_gate", fail_gate)
+            assert await case.drain() == "refused:gate_failed"
+        assert case.row()["cas"]["stage"] == "superseded" and ownership.pr_send_pending(case.row())
+
+    moved = _collaborator_push(case)
+    followup = case.make_order("followup", _second_review(case), head=moved)
+    assert _admit_review_order(case, followup) == "attached"
+    mirror = pr_publish.mirror_path(case.home, _SLUG)
+    mirror.rename(mirror.with_suffix(".old"))
+    pr_publish.ensure_mirror(case.runtime, case.order)
+    case.runtime.clock = lambda: send["deadline"] + pr_publish.SEND_SETTLE_SECONDS + 1
+
+    def fail_fetch(*_):
+        raise pr_publish.PRPublishDeferred("the moved pull ref could not be fetched")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_publish, "fetch_pr_head", fail_fetch)
+        assert await case.drain() == ("deferred" if earlier else None)
+    assert ownership.pr_send_pending(case.row()) and sends == [send["candidate"]] and len(case.builds) == 1
+
+    if earlier:
+        assert await case.drain() == "refused:gate_failed"
+        assert _review_statuses(case, "delivery-1", "followup") == ["stale", "queued"]
+    assert await case.drain() == "parked_ci"
+    _, repaired = case.builds
+    assert [review["provider_id"] for review in _review_brief(repaired)["reviews"]][-1] == 102
+    assert case.row()["result"]["published"] == case.provider.head()
+    assert sends == [send["candidate"], case.provider.head()]
+    assert subprocess.run(
+        ["git", "-C", str(mirror), "cat-file", "-e", send["candidate"]], capture_output=True,
+    ).returncode == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_commit_moves", [False, True])
+async def test_batch_resend_allows_a_new_base_branch_but_rechecks_the_gated_commit(
+    review_case, monkeypatch, base_commit_moves,
+):
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    earlier = case.row()["cas"]
+    _retarget_base(case, monkeypatch)
+    case.runtime.clock = lambda: earlier["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1
+    if base_commit_moves:
+        real_capture = safe_git.ControllerGitPublication.capture
+
+        def capture(*args):
+            publication = real_capture(*args)
+            _advance_base(case, "late.txt", "base moved during resend preparation\n")
+            return publication
+
+        monkeypatch.setattr(safe_git.ControllerGitPublication, "capture", capture)
+
+    assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+    row = case.row()
+    assert len(case.builds) == len(case.gate.commands) == 1 and row["members"] == ["second"] and row["charged"] == 0
+    if base_commit_moves:
+        assert sends == [earlier["candidate"]] and case.provider.head() == case.reviewed
+        assert (row["phase"], row["cas"]) == ("queued", {**earlier, "stage": "superseded"})
+    else:
+        assert sends == [earlier["candidate"]] * 2
+        assert row["phase"] == "parked_ci" and row["result"]["published"] == earlier["candidate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False], ids=["batch", "standalone-with-prior"])
+async def test_refused_resend_keeps_recovering_a_batch_or_a_standalone_with_priors(review_case, monkeypatch, batch):
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = review_case
+    if batch:
+        assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    sends = _unknown_first_push(case, monkeypatch, resend_code=safe_git.ExistingPRPushCode.PUSH_FAILED)
+    assert await case.drain() == "publishing"
+    first = case.row()["cas"]
+    clock = [first["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    if not batch:
+        _advance_base(case)
+        assert await case.drain() == "publishing"
+        assert case.row()["cas"]["priors"] == [{**first, "stage": "superseded"}]
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+    before = case.row()
+
+    with monkeypatch.context() as patch:
+        if batch:
+            push_target = case.provider.push_target
+
+            def wrong_destination(*args):
+                target, credential = push_target(*args)
+                return replace(target, head_ref="refs/heads/another"), credential
+
+            patch.setattr(case.provider, "push_target", wrong_destination)
+        else:
+            live_pr = case.provider.live_pr
+            patch.setattr(case.provider, "live_pr", lambda *args: {**live_pr(*args), "head_ref": "refs/heads/another"})
+        assert await pr_publish.recover_orphaned_owners(case.runtime) == []
+    assert case.row() == before
+    assert len(sends) == (1 if batch else 2) and not case.provider.posted
+
+    _land_late(case, first["candidate"], first["expected"])
+    assert await case.drain() is None
+    assert case.row()["phase"] == "parked_ci" and case.row()["result"]["published"] == first["candidate"]
+    assert len(case.provider.posted) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("failure", "resolution"), [
     ("builder_incomplete", "expires"), ("gate_failed", "expires"), ("gate_failed", "lands"),
 ])
@@ -6074,8 +6393,11 @@ async def test_invalid_prior_reviews_do_not_block_a_current_review(review_case, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("crash_at", [None, "recording_the_denial", "releasing_the_fence"])
-async def test_denied_standalone_waits_for_its_prior_only_until_the_deadline(review_case, monkeypatch, crash_at):
+@pytest.mark.parametrize(("crash_at", "resolution"), [
+    (None, "expires"), ("recording_the_denial", "expires"), ("releasing_the_fence", "expires"),
+    (None, "lands"), ("recording_the_denial", "lands"),
+])
+async def test_denied_standalone_waits_for_its_prior_only_until_the_deadline(review_case, monkeypatch, crash_at, resolution):
     from mimir_cultivate.worklink import pr_publish, safe_git
 
     case = review_case
@@ -6103,6 +6425,17 @@ async def test_denied_standalone_waits_for_its_prior_only_until_the_deadline(rev
         assert await case.drain() == "refused:destination_not_authorized"
     assert case.row()["cas"]["stage"] == "rejected" and ownership.pr_send_pending(case.row())
     assert not case.provider.posted
+    if resolution == "lands":
+        _land_late(case, prior["candidate"], prior["expected"])
+        if crash_at:
+            assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+        else:
+            assert await case.drain() == "parked_ci"
+        assert case.row()["result"]["published"] == prior["candidate"]
+        assert len(sends) == 2
+        [report] = case.provider.posted
+        assert "Worklink published" in report and prior["candidate"] in report
+        return
     assert await case.drain() == "deferred"
     assert len(sends) == 2
     assert _admit_review_order(case, case.make_order("followup", _second_review(case))) == "attached"
@@ -6129,7 +6462,8 @@ async def test_denied_standalone_waits_for_its_prior_only_until_the_deadline(rev
 
 
 @pytest.mark.asyncio
-async def test_unapplied_batch_send_falls_back_to_singles_at_its_deadline(review_case, monkeypatch):
+@pytest.mark.parametrize("after_crash", ["unapplied", "landed", "ancestor"])
+async def test_recovery_rechecks_batch_send_at_its_deadline_before_splitting(review_case, monkeypatch, after_crash):
     from mimir_cultivate.worklink import pr_publish
 
     case = review_case
@@ -6152,6 +6486,31 @@ async def test_unapplied_batch_send_falls_back_to_singles_at_its_deadline(review
             await case.drain()
     assert case.row()["cas"]["stage"] == "not_landed"
     assert sends == [prior["candidate"]]
+
+    if after_crash != "unapplied":
+        before = case.row()
+        _land_late(case, prior["candidate"], prior["expected"])
+        with monkeypatch.context() as patch:
+            if after_crash == "ancestor":
+                _collaborator_push(case)
+
+                def fail_fetch(*_):
+                    raise pr_publish.PRPublishDeferred("the descendant could not be fetched")
+
+                patch.setattr(pr_publish, "fetch_pr_head", fail_fetch)
+            else:
+                patch.setattr(case.provider, "observable", False)
+            assert await pr_publish.recover_orphaned_owners(case.runtime) == []
+            assert case.row() == before and not case.provider.posted
+        assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+        row = case.row()
+        assert (row["phase"], row["cas"]["stage"], row["members"]) == ("parked_ci", "acknowledged", ["second"])
+        assert row["result"]["published"] == prior["candidate"]
+        assert _review_statuses(case, "delivery-1", "second") == ["queued", "queued"]
+        assert sends == [prior["candidate"]] and len(case.builds) == 1
+        [report] = case.provider.posted
+        assert "Worklink published" in report and prior["candidate"] in report
+        return
 
     def repair(work, prepared):
         [review] = _review_brief(prepared)["reviews"]
@@ -6340,7 +6699,8 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_case, monkeypatch):
+@pytest.mark.parametrize("landing", ["during_retirement", "after_pending_refusal"])
+async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_case, monkeypatch, landing):
     from mimir_cultivate.worklink import pr_publish
     from mimir_cultivate.worklink.checkout import ExactPRCheckout
 
@@ -6361,15 +6721,38 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_c
     def retire_after_prior_lands(checkout):
         if not checkout.remediation:
             return retire(checkout)
-        _land_late(case, prior, case.reviewed)
+        if landing == "during_retirement":
+            _land_late(case, prior, case.reviewed)
         raise PermissionError("cannot retire the new checkout")
 
     case.builder.hook = resolve
     monkeypatch.setattr(ExactPRCheckout, "retire", retire_after_prior_lands)
     assert await case.drain() == "refused:checkout_retire_failed"
+    if landing == "after_pending_refusal":
+        waiting = case.row()
+        assert waiting["phase"] == "queued" and ownership.pr_send_pending(waiting)
+        assert waiting["result"]["pending_refusal"]["code"] == "checkout_retire_failed"
+        ref = waiting["result"]["candidate_ref"]
+        _land_late(case, prior, case.reviewed)
+        record_stage = pr_publish._record_stage
+
+        def crash_after_acknowledgment(gen, cas, stage, **fields):
+            record = record_stage(gen, cas, stage, **fields)
+            if stage == "acknowledged":
+                raise _Crash
+            return record
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pr_publish, "_record_stage", crash_after_acknowledgment)
+            with pytest.raises(_Crash):
+                await case.drain()
+        assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+        assert case.row()["result"]["checkout_retirement"]["candidate_ref"] == ref
+
     row = case.row()
     assert (row["phase"], row["ci"]["head"], row["result"]["published"]) == ("parked_ci", prior, prior)
     retirement = row["cas"]["checkout_retirement"]
+    assert row["result"]["checkout_retirement"] == retirement
     ref = retirement["candidate_ref"]
     assert retirement["refused"] == "checkout_retire_failed"
     assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 5"

@@ -363,13 +363,8 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
                     if cas.get("stage") in {"rejected", "not_landed"} and "refusal" in cas:
-                        _, landed = _refresh_priors(gen, row)
-                        if landed is not None:
-                            _finish_prior(gen, landed)
-                        else:
-                            gen.covered_feedback = {tuple(item) for item in cas.get("covered_feedback", ())}
-                            _settle(gen, _stored_refusal(cas["refusal"]))
-                        recovered.append(key)
+                        if _recover_recorded_refusal(gen, cas):
+                            recovered.append(key)
                         continue
                     outcome, cas = _resolve_send(gen, cas)
                     if outcome == "resend" and runtime.clock() >= cas["deadline"]:
@@ -572,8 +567,6 @@ def _live(gen: _Generation) -> dict[str, Any]:
         raise PRPublishRefused("pr_closed", "the PR is no longer open")
     if (str(live.get("head_repo", "")).lower(), live.get("head_ref")) != (gen.order.head_repo.lower(), gen.order.head_ref):
         raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted head branch")
-    if gen.row["members"] and live.get("base_ref") != gen.order.base_ref:
-        raise PRPublishRefused("pr_branch_changed", "the PR no longer targets the admitted base branch")
     return live
 
 
@@ -610,6 +603,8 @@ def _current_head(gen: _Generation, known: str, *, for_review_start: bool = Fals
     readable branch tip and PR disagree and this correction does not apply.
     """
     live = _live(gen)
+    if gen.row["members"] and live.get("base_ref") != gen.order.base_ref:
+        raise PRPublishRefused("base_branch_changed", "the PR no longer targets the admitted base branch")
     tip = _head_tip(gen.runtime, gen.order) if for_review_start or live["head_oid"] != known else None
     if live["head_oid"] != known and tip == known:
         return {**live, "head_oid": known}, True
@@ -632,6 +627,12 @@ def _contains(gen: _Generation, head: str, oid: str) -> bool | None:
     try:
         fetch_pr_head(gen.mirror, gen.number, head)
         result = _git(gen.mirror, "merge-base", "--is-ancestor", oid, head, check=False)
+        if result.returncode == 128:
+            # The exact fetched head brings its history. A missing candidate
+            # cannot be in it, even if the controller mirror was rebuilt.
+            candidate = _git(gen.mirror, "cat-file", "-e", oid, check=False)
+            if candidate.returncode == 1 and not candidate.stderr:
+                return False
     except (PRPublishDeferred, OSError, subprocess.SubprocessError):
         return None
     return {0: True, 1: False}.get(result.returncode)
@@ -1293,7 +1294,10 @@ def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
         raise PRPublishDeferred("the publication record has no gate evidence")
     published = cas["candidate"]
     comment = _comment(gen, published, _publication_report(gen.order, cas))
-    gen.update("publishing", comment=comment, result={"published": published, "gate": cas["gate"]})
+    result = {"published": published, "gate": cas["gate"]}
+    if "checkout_retirement" in cas:
+        result["checkout_retirement"] = cas["checkout_retirement"]
+    gen.update("publishing", comment=comment, result=result)
     _park(gen.runtime, gen.key, gen.row, published)
 
 
@@ -1546,7 +1550,41 @@ def _refresh_priors(gen: _Generation, row: dict[str, Any]) -> tuple[dict[str, An
 
 
 def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
+    result = gen.row["result"] or {}
+    refusal = result.get("pending_refusal")
+    if (isinstance(refusal, dict) and refusal.get("code") == "checkout_retire_failed"
+            and "candidate_ref" in result):
+        prior = {**prior, "checkout_retirement": {
+            "refused": "checkout_retire_failed", "candidate_ref": result["candidate_ref"],
+        }}
     return _finish(gen, _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged"))
+
+
+def _recover_recorded_refusal(gen: _Generation, cas: dict[str, Any]) -> bool:
+    """Recover a recorded refusal; return false while a deadline recheck is inconclusive."""
+    payload = cas["refusal"]
+    if (cas["stage"] == "not_landed" and isinstance(payload, dict) and payload.get("code") == "send_not_applied"):
+        refusal = _stored_refusal(payload)
+        # A deadline proves the send had not landed at the time of the write.
+        # Recheck it along with any earlier sends before releasing the group.
+        live = gen.runtime.provider.live_pr(gen.repo, gen.number)
+        landed, pending, _ = _inspect_priors(
+            gen, [cas, *cas.get("priors", ())], _head_tip(gen.runtime, gen.order), _observed_pr_head(live),
+            closed=False,
+        )
+        if pending:
+            return False
+        if landed is None and cas.get("priors"):
+            _record_stage(gen, cas, "not_landed", priors=[])
+    else:
+        _, landed = _refresh_priors(gen, gen.row)
+        refusal = None
+    if landed is not None:
+        _finish_prior(gen, landed)
+    else:
+        gen.covered_feedback = {tuple(item) for item in cas.get("covered_feedback", ())}
+        _settle(gen, refusal or _stored_refusal(payload))
+    return True
 
 
 def _prove_receipts(
@@ -1645,18 +1683,26 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         resume, landed = _refresh_priors(gen, row)
         if landed is not None:
             return _finish_prior(gen, landed)
-        pending_refusal = (row["result"] or {}).get("pending_refusal")
-        if gen.priors and (resume is None or pending_refusal or row["charged"] >= MAX_GENERATIONS):
+        result = row["result"] or {}
+        has_pending_refusal = "pending_refusal" in result
+        if gen.priors and (resume is None or has_pending_refusal or row["charged"] >= MAX_GENERATIONS):
             # Keep the group frozen while the prior's status is inconclusive or
             # the group has reached the point where it would otherwise settle.
             _readmit(runtime, key, row)
             return "deferred"
+        if has_pending_refusal:
+            try:
+                pending_refusal = _stored_refusal(result["pending_refusal"])
+            except PRControlError as exc:
+                raise PRPublishRefused("invalid_pending_refusal", "the protected pending refusal is invalid") from exc
+        else:
+            pending_refusal = None
         # The budget counts only the repair's own failures; the generation is a fence.
         if row["charged"] >= MAX_GENERATIONS:
             raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")
         if pending_refusal is not None:
             gen.covered_feedback = {tuple(item) for item in (gen.row["cas"] or {}).get("covered_feedback", ())}
-            raise _stored_refusal(pending_refusal)
+            raise pending_refusal
         if had_pending_send and not gen.priors:
             # Once the send is resolved, ordinary delivery expiry applies again.
             delivery = read_pr_ledger(runtime.home)["deliveries"][gen.owner_id]
@@ -1791,11 +1837,13 @@ def _review_labels(gen: _Generation, delivery_ids: Iterable[str]) -> str:
 
 def _stopped_comment(
     gen: _Generation, refusal: PRPublishRefused, delivery_ids: Iterable[str], *, marker: str,
+    published: str | None = None,
 ) -> None:
     reviews = _review_labels(gen, delivery_ids)
     with contextlib.suppress(PRPublishDeferred):
         detail = f"\n\nReviews stopped: {reviews}." if reviews else ""
-        _comment(gen, marker, f"Worklink stopped this PR remediation without publishing: {refusal}.{detail}")
+        publication = f"after publishing `{published}`" if published else "without publishing"
+        _comment(gen, marker, f"Worklink stopped this PR remediation {publication}: {refusal}.{detail}")
 
 
 def _batch_retry_comment(gen: _Generation, reason: str, *, fallback: bool) -> None:
@@ -1810,7 +1858,7 @@ def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     result = {"refused": refusal.code}
     if isinstance(refusal, _CheckoutRetireFailed):
         result = refusal.result
-    elif previous.get("pending_refusal") and "candidate_ref" in previous:
+    elif "pending_refusal" in previous and "candidate_ref" in previous:
         result["candidate_ref"] = previous["candidate_ref"]
     cas = row["cas"] or {}
     retryable_destination = (
@@ -1829,9 +1877,9 @@ def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
             _batch_retry_comment(gen, str(refusal), fallback=False)
         gen.update("queued", charge=retryable, result={**previous, **result})
         return
-    if (row["members"] and not pr_send_pending(row)
-            and (retryable or refusal.code in {"generations_exhausted", "send_not_applied"})):
-        fallback = refusal.code == "send_not_applied" or row["charged"] + 1 >= MAX_GENERATIONS
+    split = refusal.code in {"send_not_applied", "base_branch_changed"}
+    if row["members"] and not pr_send_pending(row) and (split or retryable or refusal.code == "generations_exhausted"):
+        fallback = split or row["charged"] + 1 >= MAX_GENERATIONS
         _batch_retry_comment(gen, str(refusal), fallback=fallback)
         # Keep a retained checkout candidate and any confirmed publication.
         if not fallback and previous.get("published"):
@@ -1839,7 +1887,10 @@ def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
         gen.update("queued", charge=retryable, standalone_fallback=fallback, result=result)
         return
     delivery_ids = [gen.owner_id, *row["members"]]
-    _stopped_comment(gen, refusal, delivery_ids, marker=f"refused-{refusal.code}")
+    published = previous.get("published")
+    if published:
+        result["published"] = published
+    _stopped_comment(gen, refusal, delivery_ids, marker=f"refused-{refusal.code}", published=published)
     gen.update("terminal", disposition="stale", result=result)
 
 
