@@ -4427,8 +4427,15 @@ def _fake_compile_scheduler(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancelled", [False, True], ids=["ready", "cancelled"])
-async def test_repo_test_prepare_slow_scheduler_remains_responsive(tmp_path, monkeypatch, cancelled):
+@pytest.mark.parametrize("cancelled,connector_error", [
+    pytest.param(False, None, id="ready"),
+    pytest.param(True, None, id="cancelled"),
+    pytest.param(True, TimeoutError, id="cancelled-then-timeout"),
+    pytest.param(False, RuntimeError, id="connector-runtime-error"),
+])
+async def test_repo_test_prepare_slow_scheduler_remains_responsive(
+    tmp_path, monkeypatch, cancelled, connector_error,
+):
     from unittest.mock import AsyncMock, Mock
     from mimir_cultivate.worklink import jobs
 
@@ -4441,6 +4448,7 @@ async def test_repo_test_prepare_slow_scheduler_remains_responsive(tmp_path, mon
     release = threading.Event()
     closed = Mock()
     scheduler_failed = AsyncMock()
+    error = connector_error("connector failed") if connector_error else None
     monkeypatch.setattr(repository, "_compile_scheduler_failed", scheduler_failed)
     monkeypatch.setattr(repository, "_COMPILE_SCHEDULER_FAILURES", 2)
 
@@ -4448,6 +4456,8 @@ async def test_repo_test_prepare_slow_scheduler_remains_responsive(tmp_path, mon
         loop.call_soon_threadsafe(started.set)
         assert threading.get_ident() != loop_thread, "scheduler startup blocked the event loop"
         assert release.wait(HANG_GUARD_SECONDS)
+        if error is not None:
+            raise error
         return available_slot(key, tier)
 
     def checkout_factory(*args, **kwargs):
@@ -4465,15 +4475,18 @@ async def test_repo_test_prepare_slow_scheduler_remains_responsive(tmp_path, mon
         if cancelled:
             task.cancel()
             await asyncio.sleep(0)
+            assert not task.done(), "prepare returned before the connector finished"
         release.set()
         if cancelled:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, HANG_GUARD_SECONDS)
-            assert repository._COMPILE_SCHEDULER_FAILURES == 2
+        elif error is not None:
+            with pytest.raises(type(error)) as raised:
+                await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+            assert raised.value is error
         else:
             prepared = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
             assert slots == [prepared.local_slot]
-            assert repository._COMPILE_SCHEDULER_FAILURES == 0
     finally:
         release.set()
         outcome, = await asyncio.gather(task, return_exceptions=True)
@@ -4481,7 +4494,11 @@ async def test_repo_test_prepare_slow_scheduler_remains_responsive(tmp_path, mon
             await executor.close_prepared(outcome)
     scheduler_failed.assert_not_awaited()
     closed.assert_called_once_with()
-    assert len(slots) == 1 and slots[0].closed
+    if error is None:
+        assert len(slots) == 1 and slots[0].closed
+    else:
+        assert not slots
+    assert repository._COMPILE_SCHEDULER_FAILURES == (2 if cancelled or error is not None else 0)
 
 
 @pytest.mark.asyncio

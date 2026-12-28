@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
-import fcntl
 import inspect
 import json
 import os
@@ -161,57 +160,141 @@ def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypa
     transports[0].close.assert_called_once()
 
 
-@pytest.mark.parametrize("first_status,ready_at,starts", [
-    (None, 7.0, [0.0]),  # Still starting well past the lost-bind grace period.
-    (0, 0.5, [0.0]),     # The winner becomes reachable.
-    (0, 1.25, [0.0, 1.0]),  # The winner is gone; the replacement serves.
-    (0, None, [0.0, 1.0]),  # The replacement stalls; the original deadline applies.
+@pytest.fixture
+def scheduler_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def wait(_seconds):
+        clock.now += 0.25
+        assert clock.now <= 8.0, "startup exceeded the original readiness deadline"
+
+    monkeypatch.setattr(jobs, "Event", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(jobs, "JOB_SERVICE_READY_HANG_GUARD_S", 8.0)
+    return clock
+
+
+@pytest.mark.parametrize("statuses,ready_at,starts", [
+    ((None,), 7.0, [0.0]),  # Still starting well past the lost-bind grace period.
+    ((0,), 0.5, [0.0]),  # The winner becomes reachable.
+    ((0, None), 1.25, [0.0, 1.0]),  # The winner is gone; the replacement serves.
+    ((0, 0, 0), 2.25, [0.0, 1.0, 2.0]),  # Each clean exit gets its own grace period.
+    ((0, None), None, [0.0, 1.0]),  # The replacement stalls; the original deadline applies.
 ])
 def test_local_job_slot_restarts_only_after_clean_exit_and_refused_connections(
-    monkeypatch, first_status, ready_at, starts,
+    monkeypatch, scheduler_clock, statuses, ready_at, starts,
 ):
-    clock = 0.0
     spawn_times = []
     brokers = []
 
-    def wait(_seconds):
-        nonlocal clock
-        clock += 0.25
-        assert clock <= 8.0, "startup exceeded the original readiness deadline"
-
     def spawn(key):
         assert key == "same-cap"
-        status = first_status if not brokers else None
+        status = statuses[len(brokers)]
         if brokers:
             assert brokers[-1].stderr.closed
-        broker = SimpleNamespace(poll=lambda: status, stderr=startup_pipe())
+        data = b"waiting on https://sample-user@example.invalid\n" if ready_at is None else b""
+        broker = SimpleNamespace(poll=lambda: status, stderr=startup_pipe(data))
         brokers.append(broker)
-        spawn_times.append(clock)
+        spawn_times.append(scheduler_clock.now)
         return broker
 
     def connect(endpoint):
         assert endpoint == "\0wl-local-jobs-same-cap"
-        if ready_at is None or clock < ready_at:
+        if ready_at is None or scheduler_clock.now < ready_at:
             raise ConnectionRefusedError
 
     transport = Mock()
     transport.connect.side_effect = connect
     transport.makefile.return_value.readline.return_value = b"ready\n"
-    monkeypatch.setattr(jobs, "Event", lambda: SimpleNamespace(is_set=lambda: False, wait=wait))
-    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(jobs, "JOB_SERVICE_READY_HANG_GUARD_S", 8.0)
     monkeypatch.setattr(jobs, "_start_local_scheduler", spawn)
     monkeypatch.setattr(jobs.socket, "socket", lambda *_: transport)
 
     if ready_at is None:
-        with pytest.raises(jobs._LocalSchedulerStartupError, match="socket not ready"):
+        with pytest.raises(jobs._LocalSchedulerStartupError) as error:
             jobs.LocalJobSlot("same-cap")
-        assert clock == 8.0
+        assert scheduler_clock.now == 8.0
+        assert str(error.value) == (
+            "local scheduler socket not ready after 8s; "
+            "stderr: waiting on https://[REDACTED]@example.invalid"
+        )
     else:
         with closing(jobs.LocalJobSlot("same-cap")):
-            assert clock == ready_at
+            assert scheduler_clock.now == ready_at
     assert spawn_times == starts
     assert all(broker.stderr.closed for broker in brokers)
+
+
+def test_local_job_slot_keeps_live_starter_across_handshakes(monkeypatch, scheduler_clock):
+    spawn_times = []
+
+    def spawn(_key):
+        spawn_times.append(scheduler_clock.now)
+        return SimpleNamespace(poll=lambda: None, stderr=startup_pipe())
+
+    def transport_ready_at(ready_at, reply):
+        def connect(endpoint):
+            assert endpoint == "\0wl-local-jobs-same-cap"
+            if scheduler_clock.now < ready_at:
+                raise ConnectionRefusedError
+
+        def readline(_limit):
+            assert scheduler_clock.now == ready_at
+            return reply
+
+        transport = Mock()
+        transport.connect.side_effect = connect
+        transport.makefile.return_value.readline.side_effect = readline
+        return transport
+
+    # Another owner accepts while this job's own starter is still running,
+    # then drops the handshake. The next socket must wait for the same starter.
+    retiring = transport_ready_at(0.25, b"")
+    ready = transport_ready_at(0.75, b"ready\n")
+    monkeypatch.setattr(jobs, "_start_local_scheduler", spawn)
+    monkeypatch.setattr(jobs.socket, "socket", Mock(side_effect=[retiring, ready]))
+
+    with closing(jobs.LocalJobSlot("same-cap")) as slot:
+        assert slot.connection is ready
+        retiring.close.assert_called_once_with()
+        retiring.makefile.return_value.close.assert_called_once_with()
+    assert spawn_times == [0.0]
+
+
+def test_local_job_slot_failed_replacement_reports_only_its_own_stderr(monkeypatch, scheduler_clock):
+    starters = iter([(0, b"first starter warning\n"), (1, b"second starter failed\n")])
+
+    def spawn(_key):
+        status, data = next(starters)
+        return SimpleNamespace(poll=lambda: status, stderr=startup_pipe(data))
+
+    transport = Mock()
+    transport.connect.side_effect = ConnectionRefusedError
+    monkeypatch.setattr(jobs, "_start_local_scheduler", spawn)
+    monkeypatch.setattr(jobs.socket, "socket", lambda *_: transport)
+
+    with pytest.raises(jobs._LocalSchedulerStartupError) as error:
+        jobs.LocalJobSlot("same-cap")
+    assert str(error.value) == "local scheduler startup exited 1: second starter failed"
+    assert scheduler_clock.now == 1.0
+
+
+def test_local_job_slot_captures_stderr_written_as_starter_exits(monkeypatch):
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stderr, os.fdopen(writer, "wb") as output:
+        def poll():
+            # The final diagnostic becomes readable just as poll observes exit.
+            output.write(b"starter's final diagnostic\n")
+            output.close()
+            return 1
+
+        transport = Mock()
+        transport.connect.side_effect = ConnectionRefusedError
+        monkeypatch.setattr(jobs.socket, "socket", lambda *_: transport)
+        monkeypatch.setattr(jobs, "_start_local_scheduler", lambda _: SimpleNamespace(
+            poll=poll, stderr=stderr,
+        ))
+        with pytest.raises(jobs._LocalSchedulerStartupError, match="startup exited 1: starter's final diagnostic"):
+            jobs.LocalJobSlot("same-cap")
 
 
 @pytest.mark.parametrize("reply", [TimeoutError("scheduler admission timed out"), b"refused\n"],
@@ -334,12 +417,10 @@ def scheduler_child(monkeypatch):
     popen = subprocess.Popen
     monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [])
 
-    def instrument(prelude, *, pipe_size=None):
+    def instrument(prelude):
         def launch(argv, **kwargs):
             child = popen([*argv[:3], textwrap.dedent(prelude) + "\n" + argv[3], *argv[4:]], **kwargs)
             processes.append(child)
-            if pipe_size is not None:
-                fcntl.fcntl(child.stderr, fcntl.F_SETPIPE_SZ, pipe_size)
             return child
 
         monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": launch}))
@@ -395,10 +476,11 @@ def test_local_job_slot_drains_startup_pipe_and_keeps_redacted_tail(scheduler_ch
     padding = jobs._JOB_SERVICE_STARTUP_STDERR_BYTES if overflow else 8192
     stderr = b"x" * padding + b"\ntoken=" + b"private-secret-" * 70 + b"\nImportError: final cause\n"
     scheduler_child(f"""
-        import os
+        import fcntl, os
+        fcntl.fcntl(2, fcntl.F_SETPIPE_SZ, 4096)
         os.write(2, {stderr!r})
         raise SystemExit(1)
-    """, pipe_size=4096)
+    """)
     with pytest.raises(jobs._LocalSchedulerStartupError, match="startup exited 1: ") as error:
         jobs.LocalJobSlot(os.urandom(16).hex())
     diagnostic = str(error.value).partition("startup exited 1: ")[2]
@@ -460,9 +542,15 @@ async def test_local_scheduler_retirement_refuses_pending_handshake(monkeypatch)
 
 
 def test_local_scheduler_startup_reports_short_redacted_cause(monkeypatch, capsys):
+    prefix = "Too many open files token=private-token "
+    # The raw userinfo straddles 1024 characters, hiding its terminating @
+    # from the redactor if the diagnostic is cut first.
+    padding = "x" * (980 - len(f"OSError: {prefix} https://"))
+    userinfo = "synthetic-user-" * 6
+    diagnostic = f"{prefix}{padding} https://{userinfo}@example.invalid " + "x" * 2000
     monkeypatch.setattr(jobs.sys, "argv", ["scheduler", "unit"])
     monkeypatch.setattr(jobs, "_serve_local_scheduler", AsyncMock(
-        side_effect=OSError("Too many open files token=private-token " + "x" * 2000),
+        side_effect=OSError(diagnostic),
     ))
     with pytest.raises(SystemExit) as raised:
         jobs.local_scheduler_main()
@@ -470,7 +558,9 @@ def test_local_scheduler_startup_reports_short_redacted_cause(monkeypatch, capsy
     error = capsys.readouterr().err
     assert error.startswith("OSError: Too many open files")
     assert "private-token" not in error, "scheduler startup cause leaked sensitive material"
-    assert len(error) <= 1025
+    assert "synthetic-user-" not in error, "scheduler startup cause leaked URL userinfo"
+    assert "https://[REDACTED]@example.invalid" in error
+    assert len(error) == 1025
 
 
 def test_local_scheduler_startup_redaction_mutation_killed(monkeypatch, capsys):

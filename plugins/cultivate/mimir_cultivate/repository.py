@@ -9379,7 +9379,7 @@ class RepoProjectTests:
             global _COMPILE_SCHEDULER_FAILURES
             try:
                 local_slot = await _connect_job_slot(local_job_key(), legs[0].tier)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, RuntimeError):
                 await _checkout_io(checkout.close)
                 raise
             except (OSError, ValueError) as exc:

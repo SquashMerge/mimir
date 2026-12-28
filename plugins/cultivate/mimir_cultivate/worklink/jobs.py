@@ -160,7 +160,8 @@ class _LocalSchedulerStartup:
         if cancelled.is_set():
             raise asyncio.CancelledError
         raise _LocalSchedulerStartupError(
-            f"local scheduler socket not ready after {JOB_SERVICE_READY_HANG_GUARD_S:g}s"
+            f"local scheduler socket not ready after {JOB_SERVICE_READY_HANG_GUARD_S:g}s; "
+            f"stderr: {_startup_stderr(self.captured, [])}"
         )
 
 
@@ -408,11 +409,12 @@ def local_scheduler_main() -> None:
     try:
         asyncio.run(_serve_local_scheduler(sys.argv[1], startup_alarm=True))
     except (OSError, ValueError) as exc:
-        from mimir.redaction import redact_text
+        from mimir.redaction import redact_text, redact_url_userinfo
 
         # Put the cause first, not behind a traceback which can fill the startup
         # pipe or push the useful diagnostic outside the parent's bounded read.
-        print(redact_text(f"{type(exc).__name__}: {exc}")[:1024], file=sys.stderr)
+        diagnostic = redact_text(redact_url_userinfo(f"{type(exc).__name__}: {exc}"))
+        print(diagnostic[:1024], file=sys.stderr)
         raise SystemExit(1) from None
 
 
