@@ -322,11 +322,15 @@ assert manager.policy.cli_commands["worklink"].owner == "cultivate"
     assert result.returncode == 0, result.stderr
 
 
-def test_registration_import_failure_is_reported_at_plugin_load() -> None:
+@pytest.mark.parametrize("error_type", [AttributeError, ImportError])
+def test_registration_import_failure_is_reported_at_plugin_load(error_type: type[Exception]) -> None:
     result = subprocess.run([sys.executable, "-I", "-c", """
+import builtins
+from pathlib import Path
 import sys
 
-failure = AttributeError("simulated failure inside registration")
+provider_root, error_type = sys.argv[1:]
+failure = getattr(builtins, error_type)("simulated failure inside registration")
 
 
 class FailRegistration:
@@ -338,6 +342,12 @@ class FailRegistration:
 
 sys.meta_path.insert(0, FailRegistration())
 import mimir_cultivate
+
+origin = Path(mimir_cultivate.__file__).resolve()
+assert origin.is_relative_to(provider_root), (
+    f"Expected mimir_cultivate beneath {provider_root}, imported {origin}"
+)
+
 from mimir.plugins.discovery import PluginDiscoveryError
 from mimir.plugins.manager import load_plugins
 
@@ -348,7 +358,7 @@ except PluginDiscoveryError as exc:
     assert exc.__cause__ is failure, exc.__cause__
 else:
     raise AssertionError("plugin startup accepted a failed registration import")
-"""], capture_output=True, text=True)
+""", str(PLUGIN / "mimir_cultivate"), error_type.__name__], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
