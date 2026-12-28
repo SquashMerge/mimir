@@ -856,42 +856,6 @@ async def _cleanup_resolved_proposal_branches(*, home: Path, turn_id: str) -> No
 # A literal exclusion makes git add reject an ignored .mimir directory as if
 # it were explicitly named for staging. Wildcards cover the entry and its contents.
 _NON_CONTROLLER_PATHS = (".", ":(top,exclude)[.]mimir", ":(top,exclude)[.]mimir/*")
-_RECONCILE_REF_PREFIX = "refs/mimir/reconcile/"
-
-
-async def _controller_baseline(home: Path) -> str:
-    """Use a recovery baseline only while HEAD is at its soft-reset target."""
-    try:
-        head = await _git("rev-parse", "--verify", "--quiet", "HEAD", cwd=home)
-    except GitError as exc:
-        if exc.returncode == 1 and not exc.stderr:
-            return "HEAD"  # Unborn branch; git reset's path form handles it.
-        raise
-
-    ref = f"{_RECONCILE_REF_PREFIX}{head.stdout.strip()}"
-    try:
-        await _git("rev-parse", "--verify", "--quiet", ref, cwd=home)
-    except GitError as exc:
-        if exc.returncode == 1 and not exc.stderr:
-            return "HEAD"
-        raise
-    return ref
-
-
-async def _clear_reconcile_refs(home: Path) -> None:
-    try:
-        refs = await _git("for-each-ref", "--format=%(refname)", _RECONCILE_REF_PREFIX, cwd=home)
-    except (GitError, asyncio.TimeoutError, OSError) as exc:
-        log.warning("Could not list %s in %s: %s", _RECONCILE_REF_PREFIX, home, _short_err(exc))
-        return
-    if refs.stderr:
-        log.warning("Could not list all %s in %s: %s", _RECONCILE_REF_PREFIX, home, refs.stderr.strip())
-
-    for ref in refs.stdout.splitlines():
-        try:
-            await _git("update-ref", "--no-deref", "-d", ref, cwd=home)
-        except (GitError, asyncio.TimeoutError, OSError) as exc:
-            log.warning("Could not clear %s in %s: %s", ref, home, _short_err(exc))
 
 
 async def _embedded_repo_exclusions(
@@ -920,9 +884,7 @@ async def _embedded_repo_exclusions(
     return [f":(top,exclude,literal){path}" for path in ordered_paths]
 
 
-async def _stage_home_changes(
-    *, home: Path, turn_id: str, for_turn: bool, controller_ref: str,
-) -> None:
+async def _stage_home_changes(*, home: Path, turn_id: str, for_turn: bool) -> None:
     """Stage home changes under the caller's per-home lock."""
     # Social outboxes require a reviewed forge merge instead of a turn commit.
     outbox = ("state/social-outbox",) if for_turn else ()
@@ -939,12 +901,10 @@ async def _stage_home_changes(
             await _git("add", *args, cwd=home, timeout=COMMAND_TIMEOUT_SECONDS)
 
     await add("-A", "--", *broad_paths, *embedded)
-    # Restore locally tracked controller entries for -u, unstaging new files.
-    # Turn outboxes always come from current HEAD, even during recovery.
-    if for_turn and controller_ref != "HEAD":
+    if for_turn:
         await _git("reset", "-q", "HEAD", "--", *outbox, cwd=home)
-        outbox = ()
-    await _git("reset", "-q", controller_ref, "--", ".mimir", *outbox, cwd=home)
+    # Refresh .mimir entries from the working tree only if they are in the
+    # index, which preserves deliberate staging and untracking.
     await add("-u", "--", ".", *outbox_exclusions)
 
 
@@ -1041,10 +1001,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
 
     # 2. Stage eligible new paths and tracked changes.
     try:
-        baseline = await _controller_baseline(home)
-        await _stage_home_changes(
-            home=home, turn_id=turn_id, for_turn=True, controller_ref=baseline,
-        )
+        await _stage_home_changes(home=home, turn_id=turn_id, for_turn=True)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="add", turn_id=turn_id, exc=exc,
@@ -1094,7 +1051,6 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
             home=home, stage="commit", turn_id=turn_id, exc=exc,
         )
         return False
-    await _clear_reconcile_refs(home)
     await _recover_index_lock_episode(home=home, turn_id=turn_id)
     await _clear_commit_failures(home)
     return True
@@ -1519,20 +1475,13 @@ async def _reconcile_redundant_remote_changes(
         # squash-merged remote and recommit the delta after resetting to origin.
         mode = "remote_changes_superseded_locally"
 
-    recovery_ref = f"{_RECONCILE_REF_PREFIX}{target}"
     try:
-        # Record the baseline before moving HEAD. A prior reset to this target
-        # could have failed, so replace any record with the selected baseline.
-        baseline = await _controller_baseline(home)
-        await _git("update-ref", "--no-deref", recovery_ref, baseline, cwd=home)
         await _git(
             "reset", "--soft", target,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
         )
         if await _has_diff(home, "--cached") or await _has_diff(home):
-            await _stage_home_changes(
-                home=home, turn_id=turn_id, for_turn=False, controller_ref=recovery_ref,
-            )
+            await _stage_home_changes(home=home, turn_id=turn_id, for_turn=False)
             await _git(
                 "commit", "-m",
                 (
@@ -1544,7 +1493,6 @@ async def _reconcile_redundant_remote_changes(
     except (GitError, asyncio.TimeoutError, OSError):
         return False
 
-    await _clear_reconcile_refs(home)
     await log_event(
         "git_pull_reconciled",
         mode=mode,

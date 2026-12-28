@@ -234,19 +234,12 @@ push debounced** — pushes coalesce on a 60s window so a burst of
 turns produces one network round-trip instead of N. Empty-porcelain
 turns skip both the commit and the push.
 
-Automatic staging never commits new files under `.mimir/`, regardless of
-`.gitignore`, and still stages updates and deletions of tracked files there.
+Automatic staging never adds untracked files under the root `.mimir/`,
+regardless of `.gitignore`. Automatic commits include tracked changes and
+explicitly staged files there.
 Unignored, untracked embedded repositories elsewhere are skipped; when the set
 of skipped repositories changes, `git_embedded_repo_skipped` reports the total
 and up to 10 paths if any remain.
-
-Before a reconcile soft reset, Mimir saves the `.mimir/` staging baseline in
-`refs/mimir/reconcile/<target-commit-sha>` so an interrupted reconcile can
-preserve locally tracked controller files. Turns and retries use the ref keyed
-by current `HEAD` if it exists, or `HEAD` itself, and a retry records that
-baseline under its own reset target. Mimir clears the recovery namespace
-after a successful turn commit or reconcile; failed, cancelled, and no-op
-turns leave the refs in place.
 
 ```python
 # mimir/git_tracking.py (new module)
