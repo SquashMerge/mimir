@@ -3127,6 +3127,33 @@ async def test_force_push_leaves_current_review_eligible(review_case, during_bui
 
 
 @pytest.mark.asyncio
+async def test_force_push_during_a_batch_build_keeps_the_review_that_is_still_valid(review_case):
+    case = review_case
+    later_head = _collaborator_push(case)
+    second = case.make_order("second", _second_review(case), head=later_head)
+    assert _admit_review_order(case, second) == "attached"
+
+    def build_then_rewrite(work, prepared):
+        result = _repair_notes(work, prepared)
+        _sh(case.source, "checkout", "--detach", "-q", case.reviewed)
+        (case.source / "other.txt").write_text("other\n")
+        _sh(case.source, "add", "other.txt")
+        _sh(case.source, "commit", "-qm", "Replace the second commit")
+        _sh(case.source, "push", "-qf", str(case.origin), f"HEAD:{_HEAD_REF}")
+        return result
+
+    case.builder.hook = build_then_rewrite
+    assert await case.drain() == "refused:pr_head_rewritten"
+    [shared_build] = case.builds
+    assert [review["provider_id"] for review in _review_brief(shared_build)["reviews"]] == [101, 102]
+    assert not case.pushes
+
+    case.builder.hook = _repair_notes
+    await _publish_and_settle_review(case)
+    assert _review_statuses(case, "delivery-1", second.order_id) == ["consumed", "stale"]
+
+
+@pytest.mark.asyncio
 async def test_unproven_older_review_does_not_hold_back_current_review(review_case, monkeypatch):
     case = review_case
     head = _collaborator_push(case)
@@ -6737,13 +6764,17 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("landing", ["during_retirement", "after_pending_refusal", "while_batch_can_retry"])
+@pytest.mark.parametrize("landing", [
+    "during_retirement", "after_pending_refusal", "while_batch_can_retry", "during_second_retirement",
+])
 async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_case, monkeypatch, landing):
     from mimir_cultivate.worklink import pr_publish
     from mimir_cultivate.worklink.checkout import ExactPRCheckout
 
     case = review_case
-    if landing == "while_batch_can_retry":
+    fails_twice = landing == "during_second_retirement"
+    retryable_batch = fails_twice or landing == "while_batch_can_retry"
+    if retryable_batch:
         assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
     sends = _unknown_first_push(case, monkeypatch)
     assert await case.drain() == "publishing"
@@ -6751,17 +6782,21 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
     base = _advance_base(case, "app.py", "value = 4\n")
     case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
     retire = ExactPRCheckout.retire
+    failed_retirements = 0
 
     def resolve(work, prepared):
         _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
-        (work / "app.py").write_text("value = 5\n")
+        value = 6 if fails_twice and failed_retirements else 5
+        (work / "app.py").write_text(f"value = {value}\n")
         _sh(work, "commit", "-qam", "Resolve the new base conflict")
         return True
 
     def retire_after_prior_lands(checkout):
+        nonlocal failed_retirements
         if not checkout.remediation:
             return retire(checkout)
-        if landing == "during_retirement":
+        failed_retirements += 1
+        if landing == "during_retirement" or (fails_twice and failed_retirements == 2):
             _land_late(case, prior, case.reviewed)
         raise PermissionError("cannot retire the new checkout")
 
@@ -6771,27 +6806,32 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
     if landing != "during_retirement":
         waiting = case.row()
         assert waiting["phase"] == "queued" and ownership.pr_send_pending(waiting)
-        if landing == "while_batch_can_retry":
+        if retryable_batch:
             assert waiting["members"] == ["second"] and 0 < waiting["charged"] < pr_publish.MAX_GENERATIONS
             assert "pending_refusal" not in waiting["result"]
         else:
             assert waiting["result"]["pending_refusal"]["code"] == "checkout_retire_failed"
-        ref = waiting["result"]["candidate_ref"]
-        _land_late(case, prior, case.reviewed)
-        record_stage = pr_publish._record_stage
+        first_ref = waiting["result"]["candidate_ref"]
+        if fails_twice:
+            assert await case.drain() == "refused:checkout_retire_failed"
+            assert failed_retirements == 2
+            assert case.row()["result"]["checkout_retirement"]["candidate_ref"] != first_ref
+        else:
+            _land_late(case, prior, case.reviewed)
+            record_stage = pr_publish._record_stage
 
-        def crash_after_acknowledgment(gen, cas, stage, **fields):
-            record = record_stage(gen, cas, stage, **fields)
-            if stage == "acknowledged":
-                raise _Crash
-            return record
+            def crash_after_acknowledgment(gen, cas, stage, **fields):
+                record = record_stage(gen, cas, stage, **fields)
+                if stage == "acknowledged":
+                    raise _Crash
+                return record
 
-        with monkeypatch.context() as patch:
-            patch.setattr(pr_publish, "_record_stage", crash_after_acknowledgment)
-            with pytest.raises(_Crash):
-                await case.drain()
-        assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
-        assert case.row()["result"]["checkout_retirement"]["candidate_ref"] == ref
+            with monkeypatch.context() as patch:
+                patch.setattr(pr_publish, "_record_stage", crash_after_acknowledgment)
+                with pytest.raises(_Crash):
+                    await case.drain()
+            assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+            assert case.row()["result"]["checkout_retirement"]["candidate_ref"] == first_ref
 
     row = case.row()
     assert (row["phase"], row["ci"]["head"], row["result"]["published"]) == ("parked_ci", prior, prior)
@@ -6799,7 +6839,8 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_ca
     assert row["result"]["checkout_retirement"] == retirement
     ref = retirement["candidate_ref"]
     assert retirement["refused"] == "checkout_retire_failed"
-    assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == "value = 5"
+    expected_value = 6 if fails_twice else 5
+    assert _sh(pr_publish.mirror_path(case.home, _SLUG), "show", f"{ref}:app.py") == f"value = {expected_value}"
     assert sends == [prior]
 
 
