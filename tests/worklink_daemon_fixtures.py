@@ -150,7 +150,7 @@ class FakeOpenCodeDaemon:
         routes = {
             "/api/info": ["GET"], "/api/event": ["GET"],
             "/api/session": ["GET", "POST"],
-            "/api/session/{sessionID}": ["GET"],
+            "/api/session/{sessionID}": ["GET", "DELETE"],
             "/api/session/{sessionID}/environment": ["PUT"],
             "/api/experimental/session/{sessionID}/instructions/entries/{key}": ["PUT"],
             "/api/session/{sessionID}/prompt": ["POST"],
@@ -412,6 +412,13 @@ class FakeOpenCodeDaemon:
         if session_id not in self.sessions:
             return self._response(request, {"_tag": "SessionNotFoundError", "sessionID": session_id,
                                             "message": "Synthetic session not found"}, 404)
+        if request.method == "DELETE" and path == f"/api/session/{session_id}":
+            descendants = [session_id]
+            for parent in descendants:
+                descendants.extend(sid for sid, session in self.sessions.items() if session.info.get("parentID") == parent)
+            for sid in descendants:
+                self.sessions.pop(sid).changed.set()
+            return self._response(request, None, 204)
         state = self.sessions[session_id]
         if path.endswith("/form"):
             return self._response(request, {"data": state.forms})

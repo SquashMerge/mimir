@@ -165,6 +165,7 @@ class ControllerRecord:
     operator_reattach_pending: bool = False
     release_attestation: dict | None = None
     created_at_ms: int | None = None
+    initial_dispatch_at_ms: int | None = None
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -208,6 +209,10 @@ class ControllerRecord:
                 raise ValueError("invalid session controller binding")
         if self.created_at_ms is not None and (type(self.created_at_ms) is not int or self.created_at_ms <= 0):
             raise ValueError("invalid session creation time")
+        if self.initial_dispatch_at_ms is not None and (
+            type(self.initial_dispatch_at_ms) is not int or self.initial_dispatch_at_ms <= 0
+        ):
+            raise ValueError("invalid initial dispatch time")
         for value in (self.checkout_device, self.baseline_seq, self.last_seq,
                       self.job_down_since_ms, self.job_progress_at_ms):
             if type(value) is not int or value < 0:
@@ -276,6 +281,7 @@ class SessionController:
         self._shells: list[dict] = []
         self._cleanup_shell_ids: set[str] | None = None
         self._cleanup_event_at_ms: int | float | None = None
+        self._verified_empty_session = False
 
     async def _cleanup_call(self, operation: str, call):
         self._cleanup_operation = operation
@@ -455,28 +461,29 @@ class SessionController:
             if controller.record.execution_state == "pending":
                 controller._persist(execution_state="incomplete")
             return controller
-        controller._persist(admission_state="dispatching")
         try:
+            text = request.text
             if request.kind == "epic":
                 await controller._publish_epic_deadline()
-                await controller._bounded(client.command(sid, name="feature", text=request.text))
+            elif request.kind == "leaf":
+                note = render_session_deadline(deadline, now_s=time.time())
+                if SOCKET_ENV in environment:
+                    note += (
+                        " This is the daemon ceiling. Plan around the base builder budget; "
+                        "the controller only credits time actually spent waiting for a heavy-job lease."
+                    )
+                if "HOME" in environment:
+                    shell_timeout_ms = int((MAX_WAIT_S + SHELL_WAIT_MARGIN_S) * 1000)
+                    note += (
+                        f"\nFor `worklink-job wait <id>`, use a foreground shell call with "
+                        f"the shell tool's `timeout` set to {shell_timeout_ms} milliseconds "
+                        "(not a command-line argument)."
+                    )
+                text = f"{note}\n\n{text}"
+            controller._persist(admission_state="dispatching", initial_dispatch_at_ms=int(time.time() * 1000))
+            if request.kind == "epic":
+                await controller._bounded(client.command(sid, name="feature", text=text))
             else:
-                text = request.text
-                if request.kind == "leaf":
-                    note = render_session_deadline(deadline, now_s=time.time())
-                    if SOCKET_ENV in environment:
-                        note += (
-                            " This is the daemon ceiling. Plan around the base builder budget; "
-                            "the controller only credits time actually spent waiting for a heavy-job lease."
-                        )
-                    if "HOME" in environment:
-                        shell_timeout_ms = int((MAX_WAIT_S + SHELL_WAIT_MARGIN_S) * 1000)
-                        note += (
-                            f"\nFor `worklink-job wait <id>`, use a foreground shell call with "
-                            f"the shell tool's `timeout` set to {shell_timeout_ms} milliseconds "
-                            "(not a command-line argument)."
-                        )
-                    text = f"{note}\n\n{text}"
                 admitted = await controller._bounded(client.prompt(sid, text, resume=True))
                 _message(admitted["data"], session_id=sid)
                 controller._persist(input_id=admitted["data"]["id"], admission_state="admitted")
@@ -594,7 +601,7 @@ class SessionController:
         resumes the session. Until every owned shell has finished, ``idle`` is not
         quiescence (2026-11-16: #2149 and #2151 were stopped mid-resume).
         """
-        shells = await self._bounded(self.client.running_shells(self.record.checkout_path))
+        shells = await self.client.running_shells(self.record.checkout_path)
         return [shell for shell in shells
                 if shell.get("metadata", {}).get("sessionID") == self.record.opencode_session_id]
 
@@ -761,7 +768,7 @@ class SessionController:
             await self._cleanup_call("opencode.log", self._read_log())
         inbox = await self._cleanup_call("opencode.inbox", self._inbox())
         messages = await self._cleanup_call("opencode.messages", self._messages(metadata_only=self._cancelling))
-        self._shells = await self._cleanup_call("opencode.running_shells", self._owned_shells())
+        self._shells = await self._cleanup_call("opencode.running_shells", self._bounded(self._owned_shells()))
         if self._cancelling:
             shell_ids = {shell["id"] for shell in self._shells}
             if self.record.kind == "epic":
@@ -994,10 +1001,56 @@ class SessionController:
             return self._cleanup_diagnostic(exc)
         return None
 
+    def _is_unresolved_initial_dispatch(self) -> bool:
+        # The attempt lock excludes the initial sender, so a retained
+        # dispatching record is abandoned just like an uncertain send.
+        return (
+            self.record.kind in {"leaf", "epic"}
+            and self.record.admission_state in {"uncertain", "dispatching"}
+            and self.record.input_id is None and not self.record.baseline_message_ids
+            and self.record.operator_resume == "none"
+        )
+
     async def _cancel_pass(self) -> bool:
+        self._verified_empty_session = False
         sid = self.record.opencode_session_id
         epic = self.record.kind == "epic"
+        dispatched_at_ms = self.record.initial_dispatch_at_ms
+        # An interrupt cannot rule out delivery of an abandoned request. Wait
+        # out the grace period before taking any reads used to prove emptiness.
+        grace_elapsed = (
+            dispatched_at_ms is not None
+            and int(time.time() * 1000) - dispatched_at_ms >= SESSION_ADMISSION_GRACE_MS
+        )
+        check_empty = grace_elapsed and self._is_unresolved_initial_dispatch()
+        if (check_empty and self.record.last_seq == self.record.baseline_seq
+                and self.record.execution_state in {"pending", "incomplete"}
+                and not await self._cleanup_call("opencode.session_exists", self.client.session_exists(sid))):
+            # A previous release may have deleted the session before retiring
+            # the record. The job witness and a fresh shell read still apply.
+            shells = await self._cleanup_call("opencode.running_shells", self._owned_shells())
+            self._cleanup_shell_ids = {shell["id"] for shell in shells}
+            for shell in shells:
+                await self._cleanup_call(
+                    "opencode.delete_shell", self.client.delete_shell(shell["id"], self.record.checkout_path),
+                )
+            # A shell DELETE acknowledgement is not proof that it stopped.
+            return not shells and not self.record.cleanup_processes
+
+        # A baseline doesn't prevent ordinary uncertain cancellation, but
+        # rules out deleting the session or accepting a 404.
+        uncertain_grace_elapsed = (
+            grace_elapsed and self.record.kind in {"leaf", "epic"}
+            and self.record.admission_state == "uncertain" and self.record.operator_resume == "none"
+        )
         tree_clean = await self._cancel_epic_shells() if epic else True
+        if (check_empty or uncertain_grace_elapsed) and not epic and self.record.input_id is None:
+            await self._cleanup_call("opencode.interrupt", self.client.interrupt(sid))
+        # DELETE also removes descendants. Don't delete a parent session, even
+        # if its own history is empty.
+        has_children = check_empty and bool(
+            await self._cleanup_call("opencode.children", self.client.children(sid)),
+        )
         messages, inbox = await self._refresh()
         # Our input, and the resumes our own shells queued, would restart the
         # session after the interrupt below.
@@ -1012,14 +1065,26 @@ class SessionController:
                     "opencode.delete_shell", self.client.delete_shell(shell["id"], self.record.checkout_path),
                 )
         if tree_clean and not self._shells and not pending:
-            if self.record.input_id and self.record.execution_state in {"succeeded", "failed", "interrupted"}:
-                return True
-            if (self.record.admission_state == "created" and not inbox
-                    and not any(m["type"] == "user" and m["id"] not in self.record.baseline_message_ids
-                                for m in messages)
-                    and self.record.last_seq == self.record.baseline_seq
-                    and self.record.execution_state in {"pending", "incomplete"}):
-                return True
+            if self.record.input_id:
+                if self.record.execution_state in {"succeeded", "failed", "interrupted"}:
+                    return True
+            # _refresh adopts any user beyond the baseline (or rejects it for
+            # a created session). Only the no-input case can take this branch.
+            elif (not inbox and self.record.last_seq == self.record.baseline_seq
+                  and self.record.execution_state in {"pending", "incomplete"}):
+                if check_empty:
+                    # The shell snapshot follows the first inbox/history read.
+                    # If input landed during that snapshot, let the next pass
+                    # reconcile it instead of deleting its session.
+                    if (not messages and not has_children
+                            and not await self._cleanup_call("opencode.inbox", self._inbox())
+                            and not await self._cleanup_call(
+                                "opencode.messages", self._messages(metadata_only=True),
+                            )):
+                        self._verified_empty_session = True
+                        return True
+                elif self.record.admission_state == "created" or uncertain_grace_elapsed:
+                    return True
         if not epic:
             await self._cleanup_call("opencode.interrupt", self.client.interrupt(sid))
         return False
@@ -1094,7 +1159,15 @@ class SessionController:
             self._cleanup_shell_ids = None
             self._cleanup_event_at_ms = None
             try:
-                self._persist(stop_requested=True, cancellation_state="requested", release_attestation=None)
+                dispatched_at_ms = self.record.initial_dispatch_at_ms
+                if dispatched_at_ms is None and (
+                    self.record.admission_state == "uncertain" or self._is_unresolved_initial_dispatch()
+                ):
+                    # Legacy records have no send time. Start their grace
+                    # period on first cancellation, even if a daemon read fails.
+                    dispatched_at_ms = int(time.time() * 1000)
+                self._persist(stop_requested=True, cancellation_state="requested", release_attestation=None,
+                              initial_dispatch_at_ms=dispatched_at_ms)
                 for attempt in range(1, SESSION_CLEANUP_ATTEMPTS + 1):
                     try:
                         job_error = await self._close_session_jobs(
@@ -1128,7 +1201,8 @@ class SessionController:
             error = self.cancellation_error or SessionOperationError(
                 "session_cancel", "CancellationUnverified", "session cleanup unverified",
             )
-            if not confirm_quiescent or not error.operation.startswith("opencode."):
+            if (not confirm_quiescent or self._is_unresolved_initial_dispatch()
+                    or not error.operation.startswith("opencode.")):
                 raise error
             self._cleanup_operation = "jobs.verify_closed"
             try:
@@ -1136,6 +1210,18 @@ class SessionController:
             except (OSError, RuntimeError, ValueError) as exc:
                 raise self._cleanup_diagnostic(exc, message=f"{exc}; daemon failure: {error}") from None
             self._persist(cancellation_state="verified", release_attestation=error.evidence())
+        elif self._verified_empty_session:
+            # Interrupt does not prevent a delayed prompt from arriving.
+            # Remove its destination before freeing the admission slot.
+            sid = self.record.opencode_session_id
+            try:
+                await self._cleanup_call("opencode.delete_session", self.client.delete_session(sid))
+                if await self._cleanup_call("opencode.running_shells", self._owned_shells()):
+                    raise DaemonClientError("retained_running_shells")
+            except (OSError, RuntimeError, ValueError) as exc:
+                diagnostic = self._cleanup_diagnostic(exc)
+                self._failed_cancellation(diagnostic)
+                raise diagnostic from None
         # Clean scratch before retiring the record. If cleanup fails, the same
         # release can retry, and a fresh session cannot claim the attempt yet.
         if tmpdir is not None:
@@ -1255,6 +1341,10 @@ class SessionController:
             return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
         if action == "session_resume" and self.record.operator_resume != "none":
             raise DaemonClientError("retained_resume_already_dispatched")
+        if (action != "session_resume" and self._is_unresolved_initial_dispatch()
+                and not await self.client.session_exists(self.record.opencode_session_id)):
+            await self.release(tmpdir=tmpdir)
+            return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
         try:
             reason = await self.quiescence()
         except DaemonClientError as exc:

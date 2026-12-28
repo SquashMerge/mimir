@@ -3960,6 +3960,7 @@ class WorklinkRunner:
         evidence = None
         reason = "OpenCode session admission timed out"
         status = "refused"
+        admission_state = None
         try:
             if Path(state.repo).resolve() != self.repo.resolve():
                 raise WorklinkError("retained timeout belongs to another repository")
@@ -3980,15 +3981,15 @@ class WorklinkRunner:
                     _state_session_handle(state), error,
                 )
             if error is None or not error.quiescent:
-                compute = OpenCodeDaemonComputeBackend(client=WorkerClient.for_path_checkout(
+                client = WorkerClient.for_path_checkout(
                     Path(state.checkout), issue_id=issue_id, attempt=attempt,
                     run_uid=get_identities().worklink_uid, report_home=self.home,
-                ))
+                )
                 # This observation shares the daemon's create/retire lock.
                 # An absent record covers never-created and already-retired sessions.
-                handle = await compute.recover_admission(state.launch_generation)
+                handle, admission_state = await client._recover_session_admission(state.launch_generation)
                 if handle is not None:
-                    await _cleanup_leaf_compute(compute, handle, None)
+                    await _cleanup_leaf_compute(OpenCodeDaemonComputeBackend(client=client), handle, None)
             with _locked_tracker_claims(self.home):
                 current_claim, held = verify_reservation()
                 if not same_ci_claim(current_claim, claim):
@@ -4006,7 +4007,7 @@ class WorklinkRunner:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             reason = "session admission timeout recovery pending; next poll rechecks"
             _log_event("worklink_admission_recovery_wait", issue_id=issue_id, attempt=attempt,
-                       reason=terminal_error(exc))
+                       reason=f"admission_state={admission_state or 'unknown'}; {terminal_error(exc)}")
         return WorklinkRunResult(issue_id, attempt, status, reason=reason, evidence_path=evidence,
                                  checkout=Path(state.checkout), branch=state.branch)
 
