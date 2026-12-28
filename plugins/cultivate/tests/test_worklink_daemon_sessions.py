@@ -1791,6 +1791,34 @@ async def test_recover_epic_after_session_deleted(
         assert retired.record.cancellation_state == "verified"
 
 
+@pytest.mark.parametrize(("admission_state", "action"), [
+    ("uncertain", "session_resume"),
+    ("admitted", "session_rearm"),
+    ("admitted", "session_release_quiescent"),
+])
+async def test_recover_epic_refuses_absent_session(
+    tmp_path, monkeypatch, cleanup_clock, admission_state, action,
+):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        if admission_state == "uncertain":
+            controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, kind="epic")
+        else:
+            controller = await create(client, tmp_path, kind="epic")
+            await controller.observe()
+            assert controller.record.admission_state == "admitted"
+            assert controller.record.input_id
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        del daemon.sessions[controller.record.opencode_session_id]
+        before = controller.path.read_bytes()
+        recovered = SessionController.recover(client, controller.path, generation="generation-1", checkout=tmp_path)
+
+        with pytest.raises(DaemonClientError):
+            await recovered.recover_epic(issue=2125, attempt=1, action=action)
+
+        assert controller.path.read_bytes() == before
+
+
 async def test_release_rechecks_for_input_landed_after_first_cancellation(tmp_path, monkeypatch, cleanup_clock):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)
