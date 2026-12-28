@@ -1397,7 +1397,7 @@ def _remove_cgroup(path: Path) -> None:
     print(f"heavy_run: could not remove small-lane cgroup {str(path)!r}", file=sys.stderr)
 
 
-def _signal_small_group(pgid: int, signum: int) -> bool:
+def _signal_group(pgid: int, signum: int) -> bool:
     try:
         os.killpg(pgid, signum)
     except ProcessLookupError:
@@ -1411,7 +1411,7 @@ def _signal_small_group(pgid: int, signum: int) -> bool:
 
 
 def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> None:
-    if not _signal_small_group(pgid, signal.SIGTERM):
+    if not _signal_group(pgid, signal.SIGTERM):
         return
     deadline = time.monotonic() + grace
     next_beat = time.monotonic() + interval
@@ -1500,10 +1500,7 @@ def _relay_run(command: list[str], tier: str, exclusive_class: str | None) -> in
             for sig in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, signal.SIG_IGN)
             if child is not None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _signal_group(child.pid, signal.SIGKILL)
                 child.wait()
             # Closing the connection releases only after the command is reaped.
 
@@ -1629,13 +1626,7 @@ def run(command: list[str], *, hold_small_lease: bool = False) -> int:
             signal.signal(sig, signal.SIG_IGN)
         if child is not None:
             # Also clean up descendants left behind by an exited group leader.
-            if small_profile:
-                _signal_small_group(child.pid, signal.SIGKILL)
-            else:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            _signal_group(child.pid, signal.SIGKILL)
             child.wait()
         if cgroup is not None:
             _remove_cgroup(cgroup)
