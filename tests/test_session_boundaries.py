@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -80,13 +81,21 @@ def _assert_synthesis_enqueued(closing):
 @pytest.mark.parametrize(
     "activity",
     [
+        pytest.param({"trigger": "user_message"}, id="user-message"),
         pytest.param({"tool_call_count": 1}, id="tool-count"),
         pytest.param({"events": [{"type": "tool_call", "name": "repo_status"}]}, id="refused-tool"),
+        pytest.param({"permission_denials": [{"tool": "x"}]}, id="permission-denial"),
+        pytest.param({"events": [{"type": "reasoning", "source": "other"}]}, id="other-reasoning"),
+        pytest.param(
+            {"events": [{"type": "text", "source": "model_thinking_block"}]},
+            id="thinking-block-text",
+        ),
         pytest.param({"output": "Review completed."}, id="output"),
         pytest.param({"saga_atom_ids": ["cited-atom"]}, id="cited-atom"),
         pytest.param({"injected_inputs": [{"text": "An injected message."}]}, id="injected-message"),
         pytest.param({"error": "Stream interrupted"}, id="failed-turn"),
         pytest.param({"result_is_error": True}, id="failed-result"),
+        pytest.param({"events_partial": True}, id="partial-events"),
         pytest.param({"events_truncated": True}, id="incomplete-evidence"),
     ],
 )
@@ -153,6 +162,29 @@ async def test_poller_session_end_without_summary_keeps_unproven_acl_private(pol
     assert tuple(row) == ("legacy_admin", "legacy_admin")
 
 
+async def test_repeat_quiet_poller_session_end_keeps_first_closure_time(
+    poller_session_end, monkeypatch,
+):
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+
+    first_close = "2026-12-28T00:10:00+00:00"
+    now = first_close
+    reflect_module = import_module("mimir.saga.reflect")
+    monkeypatch.setattr(reflect_module, "_utc_now_iso", lambda: now)
+    await closing.close()
+    now = "2026-12-28T00:20:00+00:00"
+    await closing.close()
+
+    closing.enqueue.assert_not_awaited()
+    row = closing.store.connection().execute(
+        "SELECT ended_at, summary, reflected_at FROM sessions WHERE id = ?",
+        (closing.session.saga_session_id,),
+    ).fetchone()
+    assert row is not None
+    assert tuple(row) == (first_close, None, None)
+
+
 @pytest.mark.parametrize("association", ["created", "accessed"])
 async def test_poller_session_end_preserves_synthesis_for_atoms_in_saga(poller_session_end, association):
     closing = poller_session_end
@@ -177,7 +209,7 @@ async def test_poller_session_end_preserves_synthesis_for_atoms_in_saga(poller_s
 
 
 @pytest.mark.parametrize("damage", [
-    "missing", "corrupt", "duplicate", "wrong-channel", "wrong-session", "io-error",
+    "missing", "corrupt", "duplicate", "extra-record", "wrong-channel", "wrong-session", "io-error",
 ])
 async def test_poller_session_end_synthesizes_if_turns_are_unreadable(
     poller_session_end, monkeypatch, damage,
@@ -188,6 +220,9 @@ async def test_poller_session_end_synthesizes_if_turns_are_unreadable(
         closing.turns_log.write_text("{partial\n" + json.dumps(latest) + "\n")
     elif damage == "duplicate":
         _write_turns(closing.turns_log, latest, latest)
+    elif damage == "extra-record":
+        # Two unique IDs match the session's count, but three records do not.
+        _write_turns(closing.turns_log, closing.turn("earlier"), latest, latest)
     elif damage == "wrong-channel":
         _write_turns(closing.turns_log, closing.turn("earlier", channel_id="foreign"), latest)
     elif damage == "wrong-session":

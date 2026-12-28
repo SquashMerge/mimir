@@ -555,7 +555,7 @@ class ChannelSession:
 
 Each session has an asyncio timer that fires after `MIMIR_SAGA_SESSION_IDLE_MINUTES` of inactivity (default 10, configurable per `§14`). When the timer fires, the manager first asks the dispatcher whether the channel is *busy* (any turn in flight or events queued); if so, it re-arms the timer and emits `saga_session_idle_deferred` to events.jsonl rather than firing synthesis behind the in-flight work. Synthesis dispatches only once the channel is genuinely parked.
 
-In parallel with the idle timer, each session has a **turn cap** (`MIMIR_SAGA_SESSION_MAX_TURNS`, default 10). When `turn_count` reaches the cap, `increment_turn_count` schedules a forced session end immediately — the synthesis turn is enqueued on the same channel and runs after the current turn completes (per-channel dispatcher serialization), then the next inbound event mints a fresh session. Setting the cap to 0 disables it (idle-only behavior). The cap closes the burst-messaging gap where a continuously active channel never goes idle and synthesis never fires; the event log distinguishes the two paths via `saga_session_turn_cap_reached` (cap path) vs the standard idle-timer flow.
+In parallel with the idle timer, each session has a **turn cap** (`MIMIR_SAGA_SESSION_MAX_TURNS`, default 10). When `turn_count` reaches the cap, `increment_turn_count` schedules a forced session end immediately. If a synthesis turn is needed, it is enqueued on the same channel and runs after the current turn completes (per-channel dispatcher serialization). The next inbound event mints a fresh session. Setting the cap to 0 disables it (idle-only behavior). The cap closes the burst-messaging gap where a continuously active channel never goes idle and synthesis never fires; the event log distinguishes the two paths via `saga_session_turn_cap_reached` (cap path) vs the standard idle-timer flow.
 
 Cap-value tradeoff: a lower cap means more frequent synthesis turns on slow channels (each synthesis itself costs one LLM turn), while a higher cap means longer accumulated context per session — which can blow the turn prompt budget if the channel is chatty. 10 is the empirical default; tune downward for high-volume channels where per-message importance is low (a chat firehose), upward for low-volume channels where you want fewer interruptions (a single operator DM).
 
@@ -567,7 +567,11 @@ Cap-value tradeoff: a lower cap means more frequent synthesis turns on slow chan
 2. Otherwise: mint `saga_session_id = f"saga-{channel_id}-{int(time.time() * 1000)}"`, create the session, start the timer, log `saga_session_started` to events.jsonl.
 3. Either way, attach the current `saga_session_id` to the upcoming turn's `TurnContext.saga_session_id` (§4.6).
 
-**On idle timeout** — the asyncio timer fires `_end_session(channel_id)`. Session-end is an **LLM-driven synthesis turn**, not a fire-and-forget call, because SAGA's bookkeeping call (the session-boundary write in `mimir/saga/reflect.py`) takes structured fields the LLM is best-placed to produce:
+**On idle timeout** — the session manager drops the in-memory session and logs `saga_session_ended` with `duration_s` and `turn_count`. Session close normally uses an **LLM-driven synthesis turn** to produce the structured fields for the session-boundary write in `mimir/saga/reflect.py`.
+
+**Quiet poller exception.** A `poller:` session can close without synthesis only when its log has exactly one distinct, complete record per counted turn and every record shows a quiet poller turn: no output, tool activity (including denials), errors, injected inputs, or SAGA atom IDs. The event list may be empty or contain only `reasoning` events from `model_thinking_block`. SAGA also checks, in the closure transaction, that no atoms were created or accessed in the session. A successful direct close records `ended_at` without a summary, reflection, or embedding, so it does not use a slot in recent summaries or session search. It emits `saga_session_closed_without_summary` with `reason="no_activity"`. Missing or inconclusive evidence does not qualify for this exception; the normal synthesis dispatch rules apply, and only trusted records can supply prompt content.
+
+The synthesized boundary takes these fields:
 
 ```python
 store_session_boundary(
@@ -583,11 +587,10 @@ store_session_boundary(
 
 Flow:
 
-1. Read `<home>/logs/turns.jsonl` and extract every record where `saga_session_id == this_session.saga_session_id`. Every TurnRecord carries this field (§10.2), populated from `TurnContext.saga_session_id` at turn start, so filtering is exact — no timestamp-window heuristics, no risk of off-by-one against rapid neighboring sessions.
+1. Read `<home>/logs/turns.jsonl` and use only trusted records matching the closing session's `saga_session_id` and channel as synthesis input. Every TurnRecord carries the session ID (§10.2), populated from `TurnContext.saga_session_id` at turn start.
 2. Enqueue a synthesis turn with `trigger="saga_session_end"`, `channel_id=channel_id`, empty inbound text, and the turn window embedded in the turn prompt under `## Turns from this session`. The template lives at `mimir/templates.py` (the `SAGA_SESSION_END_DEFAULT` constant) (overridable via `MIMIR_PROMPTS_DIR`).
 3. Pre-message SAGA hook is **skipped** for `trigger="saga_session_end"`. Post-message `mark_contributions` is also skipped — the "response" is tool calls, not a user-facing reply.
 4. The agent does three things in this turn (see prompt below): captures session memories to disk, upvotes/downvotes useful SAGA atoms, and calls `saga_end_session(...)` with the synthesized boundary fields.
-5. After the synthesis turn finishes (regardless of which step errored), the session manager drops the in-memory session and logs `saga_session_ended` with `duration_s`, `turn_count`, `synthesis_ok`, `feedback_count`, `memory_writes`.
 
 Synthesis prompt template (`mimir/templates.py` (the `SAGA_SESSION_END_DEFAULT` constant)):
 
@@ -1156,6 +1159,7 @@ Event types ported from open-strix (`open-strix-base/docs/events.md`):
 | `bridge_connecting` / `bridge_ready` / `bridge_error` | `bridge, source, error?` — bridge lifecycle |
 | `bridge_stub_called` | `bridge, channel_id, method` — stubbed bridges (§15 Phase 6.3) log instead of sending |
 | `saga_session_started` / `saga_session_ended` | `channel_id, saga_session_id, duration_s?, turn_count?, synthesis_ok?, feedback_count?, memory_writes?` — per-channel session lifecycle (§5.6) |
+| `saga_session_closed_without_summary` | `channel_id, saga_session_id, reason` — successful direct closure of a quiet poller session (`reason="no_activity"`; §5.6) |
 | `saga_consolidate_ok` / `saga_consolidate_error` | `dry_run, max_clusters?, error?, result.dedup{candidates_scanned, clusters_formed, canonicals_kept, duplicates_tombstoned, threshold}` — daily cron, two-pass dedup + thematic (§5.6) |
 | `poller_stderr` / `poller_nonzero_exit` | `poller, exit_code, stderr` — pollers (§7.2.2) |
 | `send_message_loop_warning` / `send_message_loop_hard_stop` / `send_message_loop_detected` | `tool, channel_id, streak, similarity_ratio, reacted?` — circuit breaker (§7.2.4) |
@@ -1498,7 +1502,7 @@ Slack and Discord bridge config is live (both implemented). Bluesky is handled b
 - Pre-message hook: query SAGA, format hits into turn prompt, stash atom IDs.
 - Post-message hook: call `mark_contributions` with the union of pre-injected and mid-turn-queried atom IDs.
 - **Per-channel SAGA session manager (§5.6)** — `mimir/session_manager.py` with `touch(channel_id)`, idle timer. Hook into the dispatcher (§4.5) so every inbound event touches the session before enqueueing.
-- **Session-end synthesis turn** — on idle, dispatcher enqueues a turn with `trigger="saga_session_end"`, the channel's turn window from turns.jsonl in the prompt, and `mimir/templates.py` (the `SAGA_SESSION_END_DEFAULT` constant) as the template. Pre/post SAGA hooks skip on this trigger.
+- **Session-end synthesis turn** — on idle, unless the quiet poller exception or another dispatch rule applies (§5.6), the dispatcher enqueues a turn with `trigger="saga_session_end"`, the trusted session turns from turns.jsonl in the prompt, and `mimir/templates.py` (the `SAGA_SESSION_END_DEFAULT` constant) as the template. Pre/post SAGA hooks skip on this trigger.
 - `saga_end_session` tool that POSTs `/v1/sessions/end` (`store_session_boundary` server-side).
 - Daily consolidation cron (`MIMIR_SAGA_CONSOLIDATE_CRON`, default `0 4 * * *`) wired into `mimir/scheduler.py` as a non-agent-turn job — `saga_client.consolidate(...)`.
 - Turn logger writes `saga_session_id` and `saga_atom_ids` to every TurnRecord (§10.2) so the synthesis turn can filter the window exactly.

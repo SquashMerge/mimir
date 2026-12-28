@@ -2777,6 +2777,8 @@ class SagaStore:
                    embedding_dim, embedding
             FROM sessions INDEXED BY {recency_index}
             WHERE {auth_where} {channel_clause}
+              AND NOT (ended_at IS NOT NULL AND summary IS NULL
+                       AND reflected_at IS NULL AND embedding IS NULL)
             ORDER BY COALESCE(ended_at, reflected_at) DESC, id ASC
             LIMIT 500
             """,
@@ -2897,8 +2899,9 @@ class SagaStore:
             recency_score = exp(-ln(2) / 30 * age_days)
 
         Queries ``sessions`` directly — no atoms join, no source_type filter.
-        Sessions without an embedding receive similarity_score=0.0 and are
-        ranked by recency only (still returned when alpha < 1.0).
+        Quiet closures with no summary, reflection, or embedding are excluded.
+        Other sessions without an embedding receive similarity_score=0.0 and
+        can still rank by recency when alpha < 1.0.
 
         Two semantic paths:
         1. Request-local FAISS index of the authorized SQL pool (at most 500).
