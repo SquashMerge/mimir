@@ -71,7 +71,8 @@ _push_retry_tasks: dict[str, asyncio.Task | None] = {}
 # Latest successful proposal cleanup observation, kept in memory so a restart
 # announces the current state again rather than inheriting stale suppression.
 _proposal_cleanup_skip_reasons: dict[str, dict[str, str]] = {}
-_skipped_embedded_repos: dict[str, set[str]] = {}
+# Keyed by (home, for_turn): only reconcile scans include the social outbox.
+_skipped_embedded_repos: dict[tuple[str, bool], set[str]] = {}
 
 
 @dataclass
@@ -852,11 +853,13 @@ async def _cleanup_resolved_proposal_branches(*, home: Path, turn_id: str) -> No
 # ─── public API: commit_turn_changes ──────────────────────────────────
 
 
-_NON_CONTROLLER_PATHS = (".", ":(top,exclude).mimir")
+# A literal exclusion makes git add reject an ignored .mimir directory as if
+# it were explicitly named for staging. Wildcards cover the entry and its contents.
+_NON_CONTROLLER_PATHS = (".", ":(top,exclude)[.]mimir", ":(top,exclude)[.]mimir/*")
 
 
 async def _embedded_repo_exclusions(
-    *pathspecs: str, home: Path, turn_id: str,
+    *pathspecs: str, home: Path, turn_id: str, for_turn: bool,
 ) -> list[str]:
     # Without --directory, ls-files lists individual files except for embedded
     # repositories, which Git reports with a trailing slash even on unborn HEAD.
@@ -867,7 +870,7 @@ async def _embedded_repo_exclusions(
     if returncode != 0:
         raise GitError(returncode or -1, stderr.decode("utf-8", errors="replace"), args)
     paths = {os.fsdecode(path[:-1]) for path in stdout.split(b"\0") if path.endswith(b"/")}
-    key = _home_key(home)
+    key = (_home_key(home), for_turn)
     if not paths:
         _skipped_embedded_repos.pop(key, None)
         return []
@@ -881,13 +884,17 @@ async def _embedded_repo_exclusions(
     return [f":(top,exclude,literal){path}" for path in ordered_paths]
 
 
-async def _stage_home_changes(*, home: Path, turn_id: str, for_turn: bool) -> None:
+async def _stage_home_changes(
+    *, home: Path, turn_id: str, for_turn: bool, controller_ref: str,
+) -> None:
     """Stage home changes under the caller's per-home lock."""
     # Social outboxes require a reviewed forge merge instead of a turn commit.
     outbox = ("state/social-outbox",) if for_turn else ()
     outbox_exclusions = tuple(f":(top,exclude){path}" for path in outbox)
     broad_paths = (*_NON_CONTROLLER_PATHS, *outbox_exclusions)
-    embedded = await _embedded_repo_exclusions(*broad_paths, home=home, turn_id=turn_id)
+    embedded = await _embedded_repo_exclusions(
+        *broad_paths, home=home, turn_id=turn_id, for_turn=for_turn,
+    )
 
     async def add(*args: str) -> None:
         if for_turn:
@@ -896,9 +903,9 @@ async def _stage_home_changes(*, home: Path, turn_id: str, for_turn: bool) -> No
             await _git("add", *args, cwd=home, timeout=COMMAND_TIMEOUT_SECONDS)
 
     await add("-A", "--", *broad_paths, *embedded)
-    # Unstage new controller files while restoring the tracked entries for -u.
+    # Restore locally tracked controller entries for -u, unstaging new files.
     # This also unstages all outbox changes for turns without touching the worktree.
-    await _git("reset", "-q", "HEAD", "--", ".mimir", *outbox, cwd=home)
+    await _git("reset", "-q", controller_ref, "--", ".mimir", *outbox, cwd=home)
     await add("-u", "--", ".", *outbox_exclusions)
 
 
@@ -987,7 +994,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
         )
         return False
     if not result.stdout.strip():
-        _skipped_embedded_repos.pop(_home_key(home), None)
+        _skipped_embedded_repos.pop((_home_key(home), True), None)
         await _clear_commit_failures(home)
         return False  # no-op fast path; do NOT schedule a push.
 
@@ -995,7 +1002,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
 
     # 2. Stage eligible new paths and tracked changes.
     try:
-        await _stage_home_changes(home=home, turn_id=turn_id, for_turn=True)
+        await _stage_home_changes(home=home, turn_id=turn_id, for_turn=True, controller_ref="HEAD")
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="add", turn_id=turn_id, exc=exc,
@@ -1467,6 +1474,8 @@ async def _reconcile_redundant_remote_changes(
         mode = "remote_changes_superseded_locally"
 
     try:
+        # The remote may not track controller files that were committed locally.
+        local_head = (await _git("rev-parse", "HEAD", cwd=home)).stdout.strip()
         await _git(
             "reset", "--soft", remote_ref,
             cwd=home, timeout=COMMAND_TIMEOUT_SECONDS,
@@ -1474,7 +1483,9 @@ async def _reconcile_redundant_remote_changes(
         has_cached = await _has_diff(home, "--cached")
         has_worktree = await _has_diff(home)
         if has_cached or has_worktree:
-            await _stage_home_changes(home=home, turn_id=turn_id, for_turn=False)
+            await _stage_home_changes(
+                home=home, turn_id=turn_id, for_turn=False, controller_ref=local_head,
+            )
             await _git(
                 "commit", "-m",
                 (

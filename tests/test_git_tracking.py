@@ -803,6 +803,31 @@ async def test_auto_commit_excludes_pr_repair_clone(
 
 
 @pytest.mark.asyncio
+async def test_auto_commit_succeeds_with_ignored_controller_directory(
+    home_repo: Path, tmp_path: Path,
+) -> None:
+    (home_repo / ".gitignore").write_text(".mimir/\n")
+    _repo_git(home_repo, "add", ".gitignore")
+    _repo_git(home_repo, "commit", "-qm", "ignore controller directory")
+    runtime = home_repo / ".mimir" / "runtime.json"
+    runtime.parent.mkdir()
+    runtime.write_text("{}\n")
+    (home_repo / "README.md").write_text("ordinary turn change\n")
+
+    try:
+        await git_tracking.commit_turn_changes(
+            turn_id="ignored-controller", trigger="test", home=home_repo,
+        )
+    finally:
+        await git_tracking.cancel_pending_pushes()
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary turn change"
+    assert _repo_git(home_repo, "ls-files", "--", ".mimir") == ""
+    assert runtime.read_text() == "{}\n"
+    assert _read_events(tmp_path) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pre_staged", [False, True])
 async def test_auto_commit_stages_tracked_controller_deletions_but_not_new_files(
     home_repo: Path, tmp_path: Path, pre_staged: bool,
@@ -898,6 +923,7 @@ async def test_embedded_repo_event_caps_paths_and_deduplicates_the_full_set_per_
 ) -> None:
     paths = [f"scratch/repo-{index:02d}" for index in range(11)]
     changed = [*paths[:10], "scratch/repo-11"]
+    smaller = paths[:10]
 
     def scan_result(repos: list[str]) -> tuple[int, bytes, bytes]:
         return 0, b"".join(f"{path}/\0".encode() for path in repos), b""
@@ -907,6 +933,7 @@ async def test_embedded_repo_event_caps_paths_and_deduplicates_the_full_set_per_
         scan_result(paths[::-1]),
         scan_result(paths),
         scan_result(changed),
+        scan_result(smaller),
         scan_result([]),
         scan_result(changed),
     ]))
@@ -916,18 +943,22 @@ async def test_embedded_repo_event_caps_paths_and_deduplicates_the_full_set_per_
         (home_repo, "reordered"),
         (tmp_path / "other-home", "other-home"),
         (home_repo, "changed-outside-sample"),
+        (home_repo, "smaller-set"),
         (home_repo, "empty-scan"),
         (home_repo, "restored"),
     ):
-        await git_tracking._embedded_repo_exclusions(".", home=home, turn_id=turn_id)
+        await git_tracking._embedded_repo_exclusions(".", home=home, turn_id=turn_id, for_turn=True)
 
     events = _read_events(tmp_path)
-    assert [event["turn_id"] for event in events] == [
-        "initial", "other-home", "changed-outside-sample", "restored",
+    assert [(event["turn_id"], event["count"]) for event in events] == [
+        ("initial", 11),
+        ("other-home", 11),
+        ("changed-outside-sample", 11),
+        ("smaller-set", 10),
+        ("restored", 11),
     ]
     for event in events:
         assert event["type"] == "git_embedded_repo_skipped"
-        assert event["count"] == 11
         assert event["paths"] == paths[:10]
 
 
@@ -2690,6 +2721,70 @@ async def test_reconcile_skips_unborn_repo_and_includes_outbox(
 
 
 @pytest.mark.asyncio
+async def test_embedded_repo_events_are_deduplicated_per_scan_mode(
+    home_repo: Path, tmp_path: Path,
+) -> None:
+    scratch = "scratch/repair"
+    outbox = "state/social-outbox/feed"
+    _repo_git(home_repo, "init", "-q", scratch)
+    _repo_git(home_repo, "init", "-q", outbox)
+    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    async def turn(turn_id: str) -> None:
+        await git_tracking.commit_turn_changes(turn_id=turn_id, trigger="test", home=home_repo)
+
+    async def reconcile(turn_id: str) -> None:
+        assert await git_tracking._reconcile_redundant_remote_changes(
+            home=home_repo, remote_ref="origin/main", turn_id=turn_id, branch="main",
+        )
+
+    await turn("turn")
+    (home_repo / "README.md").write_text("ordinary local change\n")
+    await reconcile("reconcile")
+    await turn("turn-again")
+    await reconcile("reconcile-again")
+
+    # Empty porcelain clears the turn observation only. Reconcile never saw
+    # the repos disappear, so it should still suppress the same set.
+    for repo in (scratch, outbox):
+        (home_repo / repo).rename(tmp_path / Path(repo).name)
+    await turn("clean-turn")
+    for repo in (scratch, outbox):
+        (tmp_path / Path(repo).name).rename(home_repo / repo)
+    await reconcile("reconcile-restored")
+    await turn("turn-restored")
+
+    events = [
+        event for event in _read_events(tmp_path) if event["type"] == "git_embedded_repo_skipped"
+    ]
+    assert [(event["turn_id"], event["paths"]) for event in events] == [
+        ("turn", [scratch]),
+        ("reconcile", [scratch, outbox]),
+        ("turn-restored", [scratch]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_succeeds_with_ignored_controller_directory(home_repo: Path) -> None:
+    (home_repo / ".gitignore").write_text(".mimir/\n")
+    _repo_git(home_repo, "add", ".gitignore")
+    _repo_git(home_repo, "commit", "-qm", "ignore controller directory")
+    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    runtime = home_repo / ".mimir" / "runtime.json"
+    runtime.parent.mkdir()
+    runtime.write_text("{}\n")
+    (home_repo / "README.md").write_text("ordinary local change\n")
+
+    assert await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="ignored-controller", branch="main",
+    )
+
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "ordinary local change"
+    assert _repo_git(home_repo, "ls-files", "--", ".mimir") == ""
+    assert runtime.read_text() == "{}\n"
+
+
+@pytest.mark.asyncio
 async def test_reconcile_commits_tracked_controller_only_change(home_repo: Path) -> None:
     controller_path = ".mimir/operator.txt"
     controller = home_repo / controller_path
@@ -2704,6 +2799,46 @@ async def test_reconcile_commits_tracked_controller_only_change(home_repo: Path)
         home=home_repo, remote_ref="origin/main", turn_id="reconcile-controller", branch="main",
     )
     assert _repo_git(home_repo, "show", f"HEAD:{controller_path}") == "updated controller value"
+    assert _repo_git(home_repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_change", [False, True], ids=["controller-only", "with-other-change"])
+async def test_reconcile_preserves_locally_committed_controller_file(
+    home_repo: Path, other_change: bool,
+) -> None:
+    _repo_git(home_repo, "branch", "upstream-squash")
+    for content in ("first change", "final change"):
+        (home_repo / "README.md").write_text(f"{content}\n")
+        _repo_git(home_repo, "commit", "-qam", content)
+    _repo_git(home_repo, "switch", "-q", "upstream-squash")
+    _repo_git(home_repo, "merge", "--squash", "main")
+    _repo_git(home_repo, "commit", "-qm", "squashed ordinary changes")
+    remote_head = _repo_git(home_repo, "rev-parse", "HEAD")
+    _repo_git(home_repo, "update-ref", "refs/remotes/origin/main", remote_head)
+    _repo_git(home_repo, "switch", "-q", "main")
+
+    controller_path = ".mimir/operator.txt"
+    controller = home_repo / controller_path
+    controller.parent.mkdir()
+    controller.write_text("local controller value\n")
+    _repo_git(home_repo, "add", "--", controller_path)
+    _repo_git(home_repo, "commit", "-qm", "track controller file locally")
+    expected_paths = {controller_path}
+    if other_change:
+        (home_repo / "local.txt").write_text("other local change\n")
+        _repo_git(home_repo, "add", "local.txt")
+        _repo_git(home_repo, "commit", "-qm", "other local change")
+        expected_paths.add("local.txt")
+
+    assert await git_tracking._reconcile_redundant_remote_changes(
+        home=home_repo, remote_ref="origin/main", turn_id="reconcile-squash", branch="main",
+    )
+
+    assert _repo_git(home_repo, "rev-parse", "HEAD^") == remote_head
+    assert _repo_git(home_repo, "show", f"HEAD:{controller_path}") == "local controller value"
+    committed_paths = _repo_git(home_repo, "diff", "--name-only", "HEAD^", "HEAD").splitlines()
+    assert set(committed_paths) == expected_paths
     assert _repo_git(home_repo, "status", "--porcelain") == ""
 
 
