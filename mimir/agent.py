@@ -2247,8 +2247,8 @@ class Agent:
                 # that ingestion point, independently of access-control mode.
                 from .tools.fetched_content_inject import FetchedContentReminderMiddleware
                 # chainlink #376 (PR 1): folds queued mid-turn user messages into
-                # the running turn at each model-call boundary. Ordered LAST so
-                # the fold-in is additive and never bypasses the budget gate.
+                # the running turn at each model-call boundary. The fold-in is
+                # additive and runs after the budget gate.
                 # Dormant until the dispatcher feeds the queue (PR 2) — a no-op
                 # (empty queue) on every turn today.
                 from .mid_turn_injection import MidTurnInjectionMiddleware
@@ -2274,7 +2274,6 @@ class Agent:
                     FetchedContentReminderMiddleware(self._config.home),
                     SkillMemoryInjectionMiddleware(skill_sources),
                     MidTurnInjectionMiddleware(),
-                    TurnTimeoutDisplayMiddleware(),
                 )
 
             for middleware in (*self._agent_middleware, self._agent_skills_middleware):
@@ -2287,15 +2286,17 @@ class Agent:
 
             install_subagent_auth_context_patch()
 
+            middleware_stack = list(self._agent_middleware)
+            if skill_sources:
+                middleware_stack.append(self._agent_skills_middleware)
+            # Append the clock after middleware that can add conversation items.
+            middleware_stack.append(TurnTimeoutDisplayMiddleware())
             self._agent = create_deep_agent(
                 model=self._agent_model,
                 tools=self._agent_tools,
                 system_prompt=system_prompt,
                 backend=self._backend,
-                middleware=(
-                    (*self._agent_middleware, self._agent_skills_middleware)
-                    if skill_sources else self._agent_middleware
-                ),
+                middleware=middleware_stack,
                 subagents=build_mimir_subagents(
                     home=self._config.home, policy=self._config.plugin_manager.policy,
                     background_write_todos=self._config.background_write_todos,
@@ -3889,7 +3890,6 @@ class Agent:
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
                     clock=display_clock,
-                    live=not claude_code_route.hands_tools_back(self._agent_model),
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is

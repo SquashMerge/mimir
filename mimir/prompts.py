@@ -11,15 +11,16 @@ skills``) come in later phases when the registry is dynamic.
 
 from __future__ import annotations
 
-import os
 import json
+import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Iterable, Mapping
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from .history import Message, render_identity_context, render_recent_activity
 from .core_blocks import CoreBlock, render_core_section
@@ -37,21 +38,18 @@ class TurnTimeoutDisplay:
     usage_offset: int
     stable_prefix_chars: int
     clock: Callable[[], float]
-    # False if each changed prompt would make the model read the whole turn again.
-    live: bool = True
 
-    def render(self) -> str:
-        elapsed = int(max(0, self.clock() - self.started_at))
+    def render_limit(self) -> str:
         if self.limit_s <= 0:
-            return "Turn timeout: disabled" + (
-                f" ({elapsed} s elapsed in the model stream)." if self.live else "."
-            )
-        limit = (f"{elapsed} s elapsed / {self.limit_s} s limit for the model stream" if self.live
-                 else f"{self.limit_s} s for the model stream, counted from the start of this turn")
+            return "Turn timeout: disabled."
         return (
-            f"Turn timeout: {limit}. "
+            f"Turn timeout: {self.limit_s} s for the model stream, counted from the start of this turn. "
             "Use the time needed for the task and leave time to finish or hand off before the limit."
         )
+
+    def render_elapsed(self) -> str:
+        elapsed = int(max(0, self.clock() - self.started_at))
+        return f"Turn clock: {elapsed} s elapsed in the model stream."
 
     def insert(self, content: str, line: str, *, prefix_chars: int = 0) -> str:
         offset = self.usage_offset - prefix_chars
@@ -63,8 +61,22 @@ class TurnTimeoutDisplay:
         return content[:offset] + insert + content[offset:]
 
 
+def _supports_elapsed_tail(model: object) -> bool:
+    # These optional adapters are already loaded if the graph is using them.
+    codex = sys.modules.get("langchain_codex_plus.codex_chat_model")
+    if codex is not None and isinstance(model, codex.ChatCodexPlus):
+        return True
+    openai = sys.modules.get("langchain_openai.chat_models.base")
+    if openai is not None and isinstance(model, openai.ChatOpenAI):
+        # ChatOpenAI also serves other providers. Check the SDK's resolved
+        # endpoint, including base URLs supplied only through the environment.
+        base_url = getattr(model.root_async_client, "base_url", None)
+        return getattr(base_url, "host", None) == "api.openai.com"
+    return False
+
+
 class TurnTimeoutDisplayMiddleware(AgentMiddleware):
-    """Refresh the clock in the model request without storing it in message history."""
+    """Keep the limit stable; send a request-only clock tail on OpenAI routes."""
 
     async def awrap_model_call(
         self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
@@ -75,7 +87,18 @@ class TurnTimeoutDisplayMiddleware(AgentMiddleware):
         display = turn.turn_timeout_display if turn is not None else None
         if display is None:
             return await handler(request)
-        line = display.render()
+        request = self._with_limit(request, display)
+        # Anthropic's top-level cache marker follows the last message.
+        # OpenAI can still cache the prefix before the changing tail.
+        if _supports_elapsed_tail(request.model):
+            request = request.override(messages=[
+                *request.messages, HumanMessage(content=display.render_elapsed()),
+            ])
+        return await handler(request)
+
+    @staticmethod
+    def _with_limit(request: ModelRequest, display: TurnTimeoutDisplay) -> ModelRequest:
+        line = display.render_limit()
         for index, message in enumerate(request.messages):
             if message.id != display.message_id:
                 continue
@@ -87,16 +110,16 @@ class TurnTimeoutDisplayMiddleware(AgentMiddleware):
                 and isinstance(content[1], dict)
                 and isinstance(content[1].get("text"), str)
             ):
-                # The only structured turn prompt has a cacheable prefix and
-                # a separate live text block. Preserve the prefix verbatim.
-                stable, live = content
-                text = display.insert(live["text"], line, prefix_chars=display.stable_prefix_chars)
-                content = [stable, {**live, "text": text}]
+                # The structured turn prompt has a cacheable prefix and a
+                # separate per-turn text block. Preserve the prefix verbatim.
+                stable, turn_block = content
+                text = display.insert(turn_block["text"], line, prefix_chars=display.stable_prefix_chars)
+                content = [stable, {**turn_block, "text": text}]
             else:
                 break
             messages = list(request.messages)
             messages[index] = message.model_copy(update={"content": content})
-            return await handler(request.override(messages=messages))
+            return request.override(messages=messages)
 
         # Context compaction may remove the original turn message.
         note = _RESOURCE_USAGE_HEADER + line
@@ -109,7 +132,7 @@ class TurnTimeoutDisplayMiddleware(AgentMiddleware):
                 if isinstance(system.content, str) else system.content
             )
             system = system.model_copy(update={"content": [*blocks, {"type": "text", "text": note}]})
-        return await handler(request.override(system_message=system))
+        return request.override(system_message=system)
 
 
 _DEFAULT_PERSONA = """You are Mimir, a memory-centric agent. You communicate through
