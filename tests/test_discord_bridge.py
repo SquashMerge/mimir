@@ -16,6 +16,7 @@ import pytest
 # Skip the whole module if discord-py isn't installed in the test env.
 pytest.importorskip("discord")
 
+import mimir.bridges.discord as discord_bridge_module
 from mimir.bridges.base import MessageUpdate
 from mimir.bridges.discord import (
     DISCORD_MESSAGE_CHAR_LIMIT,
@@ -1309,21 +1310,29 @@ async def test_send_without_prior_typing_task_is_safe(bridge_with_fake_client):
 
 
 @pytest.mark.asyncio
-async def test_typing_hold_capped_at_timeout(bridge_with_fake_client):
+async def test_typing_hold_capped_at_timeout(bridge_with_fake_client, monkeypatch):
     """When neither send() nor cancel_typing() arrives, the hold task
     exits naturally at the hard cap — defense against errored turns
     that would otherwise leak a typing task forever."""
     bridge, _, _ = bridge_with_fake_client
     channel = bridge._client._channels[1]  # type: ignore[attr-defined]
     channel.typing = lambda: _FakeTyping(channel)
-    # Shrink the cap so the test runs in a sane wall-clock window.
-    bridge._TYPING_HOLD_TIMEOUT_SECONDS = 0.05  # 50ms
+    bridge._TYPING_HOLD_TIMEOUT_SECONDS = 0.05
+    sleep_delays = []
+
+    async def record_sleep(delay):
+        sleep_delays.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        discord_bridge_module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": record_sleep}))
+    )
 
     await bridge.send_typing_indicator("discord-1")
     task = bridge._typing_tasks["discord-1"]
     try:
-        # The patched cap should end the task well before the default 600s cap.
         assert await _wait_for(lambda: task.done())
+        assert sleep_delays == [bridge._TYPING_HOLD_TIMEOUT_SECONDS]
         assert getattr(channel, "typing_aexit_calls", 0) >= 1
     finally:
         await bridge.cancel_typing("discord-1")

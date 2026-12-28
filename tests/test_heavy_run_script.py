@@ -1663,8 +1663,8 @@ def test_first_small_memory_marker_releases_and_restores_focused_priority(
     marker.unlink()
     _wait(lambda: [_published_tier(ticket) for ticket in _tickets(main_queue)] == ["small"])
     assert _tickets(small_queue) == [first, second, focused_ticket]
-    shutil.rmtree(first)
-    shutil.rmtree(second)
+    module._retire(first)
+    module._retire(second)
     _wait(lambda: _published_tier(_slot(tmp_path, "small.lease")) == "small")
     assert _slot_owner_pid(tmp_path, "small.lease") == focused.pid
     _, stderr = focused.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)

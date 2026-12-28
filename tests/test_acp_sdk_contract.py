@@ -124,7 +124,7 @@ def test_acp_waits_avoid_short_hang_guards(name: str) -> None:
                 position, keyword = signatures[method]
             case ast.Call(func=ast.Attribute(attr="result")):
                 label = ".result"
-                position, keyword = None, "timeout"
+                position, keyword = 0, "timeout"
             case ast.Assign(targets=targets, value=limit) if any(
                 isinstance(target, ast.Name) and target.id == "HANG_GUARD_SECONDS" for target in targets
             ):

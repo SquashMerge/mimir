@@ -1497,8 +1497,8 @@ async def test_disconnect_and_cancel_kill_active_execution_but_release_idle_kern
                 if worker.returncode is None:
                     try:
                         os.killpg(worker.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        with suppress(ProcessLookupError):
+                    except (ProcessLookupError, PermissionError):
+                        with suppress(ProcessLookupError, PermissionError):
                             worker.kill()
             async with asyncio.timeout(HANG_GUARD_SECONDS):
                 await asyncio.gather(*(worker.wait() for worker in workers))
@@ -1580,6 +1580,12 @@ if sys.argv[1]=='wait': loop.run_forever()
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    reaped_groups: set[int] = set()
+
+    async def record_reaped_group(pgid: int) -> None:
+        if await owned_process_reaped(pgid):
+            reaped_groups.add(pgid)
+
     reaped = False
     try:
         # One hang guard covers readiness, signal delivery, exit and reaping;
@@ -1609,22 +1615,21 @@ if sys.argv[1]=='wait': loop.run_forever()
                 assert [json.loads(line) for line in stderr.splitlines()] == [
                     acceptance
                 ] * sum(ownership["unconfined"])
-            assert all(
-                await asyncio.gather(
-                    *(owned_process_reaped(pid) for pid in ownership["pids"])
-                )
-            )
+            await asyncio.gather(*(record_reaped_group(pgid) for pgid in ownership["pgids"]))
+            assert reaped_groups == set(ownership["pgids"])
             reaped = True
     finally:
         if not reaped:
             # Retire any survivors independently of the router hooks. The
             # journal also covers a setup failure before the readiness marker.
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            if process.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
             if journal.exists():
-                for pgid in journal.read_text().splitlines():
-                    with suppress(ProcessLookupError):
-                        os.killpg(int(pgid), signal.SIGKILL)
+                for pgid in map(int, journal.read_text().splitlines()):
+                    if pgid not in reaped_groups:
+                        with suppress(ProcessLookupError, PermissionError):
+                            os.killpg(pgid, signal.SIGKILL)
             await process.communicate()
 
 

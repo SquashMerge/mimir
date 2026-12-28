@@ -2981,7 +2981,10 @@ async def test_daemon_eof_quiesces_inflight_allow_session_response(
     )
     await asyncio.wait_for(daemon_writer.entered.wait(), HANG_GUARD_SECONDS)
     daemon_reader.feed_eof()
-    await asyncio.wait_for(daemon_writer.cancelled.wait(), HANG_GUARD_SECONDS)
+    await asyncio.wait_for(
+        daemon_writer.cancelled.wait(),
+        5,  # short-timeout: Cancellation must beat the 30s client-grace fallback.
+    )
     assert not running.done()
     client_reader.feed_eof()
     await asyncio.wait_for(running, HANG_GUARD_SECONDS)

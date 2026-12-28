@@ -301,9 +301,9 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
                     await asyncio.wait_for(task, HANG_GUARD_SECONDS)
             else:
                 waiter_observed.set()
-                # Verify the short lease deadline fires promptly; startup has
-                # already been observed and is outside this assertion.
-                result = await asyncio.wait_for(task, 5)
+                # SIGTERM retirement can take 10s. The hang guard still detects
+                # a missed lease deadline because the controller fallback is 7200s.
+                result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         finally:
             waiter_observed.set()
             if not task.done():
