@@ -82,6 +82,28 @@ def test_compile_third_party_bytecode(tmp_path: Path, valid_dependency: bool) ->
     ).strip() == "modified"
 
 
+def test_compile_third_party_bytecode_fails_on_dangling_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "venv"
+    venv.create(target)
+    site = Path(subprocess.check_output(
+        [target / "bin/python", "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True,
+    ).strip())
+    valid = site / "example_module.py"
+    valid.write_text("value = 1\n")
+    # The top-down walk compiles the root file before visiting the child.
+    dangling = site / "example_package/x.py"
+    dangling.parent.mkdir()
+    dangling.symlink_to("missing.py")
+
+    result = subprocess.run(
+        ["sh", str(SCRIPTS / "executor.sh"), "--compile-third-party", str(target)],
+        capture_output=True, text=True,
+    )
+    assert Path(cache_from_source(str(valid))).is_file()
+    assert result.returncode != 0, result.stdout
+    assert "FileNotFoundError" in result.stderr and str(dangling) in result.stderr
+
+
 def _candidate(*, name: str = "cultivate", distribution: str = "mimir-cultivate",
                missing: str | None = None):
     files = [Path("mimir-plugin.toml")]

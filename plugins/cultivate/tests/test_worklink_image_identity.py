@@ -13,6 +13,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import venv
 import zipfile
 
 import pytest
@@ -94,3 +95,26 @@ with open('BUILD_LOG', 'a') as stream:
     assert not any(name.startswith("mimir/") for name in root["files"])
     assert layer["args"][-3:] == ["-f", "Dockerfile.toolchain", "."]
     assert manifest["layer_tag"] in layer["args"]
+
+
+def test_pypi_bytecode_proof_accepts_cache_from_image_compiler(tmp_path: Path) -> None:
+    target = tmp_path / "venv"
+    venv.create(target)
+    python = target / "bin/python"
+    site = Path(subprocess.check_output(
+        [python, "-I", "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True,
+    ).strip())
+    package = site / "packaging"
+    package.mkdir()
+    for name in ("__init__.py", "version.py"):
+        (package / name).write_text("raise AssertionError('the proof must not import packaging')\n")
+
+    executor = ROOT / "plugins/cultivate/mimir_cultivate/docker/executor.sh"
+    compiled = subprocess.run(
+        ["sh", str(executor), "--compile-third-party", str(target)],
+        capture_output=True, text=True,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    payload = runpy.run_path(str(PROOF))["PYPI_THIRD_PARTY_BYTECODE_PROOF"]
+    checked = subprocess.run([python, "-I", "-B", "-c", payload], capture_output=True, text=True)
+    assert checked.returncode == 0, checked.stderr
