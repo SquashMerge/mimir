@@ -1460,6 +1460,8 @@ def test_many_live_checks_reach_wall_clock_search_limit(tmp_path, monkeypatch, t
     assert message.status == "success"
     assert "GitHub checks reached the 30-second limit" in message.content
     assert "incomplete" in message.content
+    if operation == "grep":
+        assert message.content.endswith("Narrow the path.")
     # The eighth check started at 28s, finished at 32s, and no more work began.
     assert len(checked) == 8
     assert traversal_clock.now == 132

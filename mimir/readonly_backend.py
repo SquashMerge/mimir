@@ -110,7 +110,7 @@ _traversal_workers_by_root: WeakValueDictionary[Path, threading.BoundedSemaphore
 _traversal_workers_lock = threading.Lock()
 _GREP_TIMEOUT_NOTICE = "Grep timed out; results are incomplete. Narrow the path or pattern."
 _GREP_GITHUB_TIMEOUT_NOTICE = (
-    f"Grep stopped because {_GITHUB_SEARCH_TIMEOUT_REASON}; results are incomplete. Narrow the path or pattern."
+    f"Grep stopped because {_GITHUB_SEARCH_TIMEOUT_REASON}; results are incomplete. Narrow the path."
 )
 _GREP_BUSY_NOTICE = "Grep could not continue because file workers are busy; results are incomplete. Retry later."
 _GREP_UNVERIFIED_SOURCE = "could not verify a match source"
@@ -2130,7 +2130,6 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         from .access_control import publish_protected_result
         from .memory_proposals import is_protected_model_path
         from .read_policy import (
-            emit_hard_read_denial,
             non_admin_read_filter_enabled,
             protected_read_result_reason,
         )

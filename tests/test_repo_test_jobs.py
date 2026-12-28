@@ -624,6 +624,27 @@ async def test_repo_test_receipt_disk_failure_keeps_job_unpublished(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_repo_test_retires_unpublished_job_without_waking_reviews(tmp_path):
+    complete, run = AsyncMock(), AsyncMock()
+    wake = Mock()
+    registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
+    publication = asyncio.get_running_loop().create_future()
+    queued = enqueue(registry, run, grant_binding=object(), publication_complete=publication)
+    job = registry.jobs[queued["job_id"]]
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is job
+
+    publication.set_result(False)
+    await asyncio.wait_for(job.task, timeout=5)
+
+    assert job.record["status"] == "cancelled"
+    assert job.publication is None
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is None
+    run.assert_not_awaited()
+    complete.assert_not_awaited()
+    wake.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("operation", "status"), [("cancel", "cancelled"), ("close", "interrupted")])
 async def test_repo_test_stops_before_first_step_with_open_receipt(tmp_path, operation, status):
     from mimir.tools.refusals import ToolPolicyRefusal

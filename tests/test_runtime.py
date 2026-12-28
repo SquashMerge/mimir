@@ -444,6 +444,9 @@ def _patch_factory(
             events.append(("repo_test_complete", event))
             return True
 
+        def _wake_deferred_repo_test_reviews(self) -> None:
+            pass
+
     monkeypatch.setattr(mimir.turn_logger, "TurnLogger", TurnLogger)
     monkeypatch.setattr(mimir.history, "MessageBuffer", MessageBuffer)
     monkeypatch.setattr(mimir.index, "IndexGenerator", IndexGenerator)
@@ -1124,6 +1127,8 @@ async def test_runtime_preflight_never_retries_permanent_identity_latch(
     bundle = await runtime.create_agent_runtime(
         config, _core(tmp_path), _adapters(events),
     )
+    registry = bundle.agent._repo_test_jobs
+    assert registry._wake_deferred_reviews == bundle.agent._wake_deferred_repo_test_reviews
 
     await bundle.adapters.dispatcher._run_turn(object())
     await bundle.adapters.dispatcher._run_turn(object())
