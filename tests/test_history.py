@@ -1283,7 +1283,6 @@ def test_adjacent_assistant_candidates_remain_independent_records(
 @pytest.mark.parametrize("change", [
     {"content": "Different text"},
     {"author": "slack-UOTHER"},
-    {"author_display": "Different display name"},
 ])
 async def test_platform_messages_by_id_excludes_conflicting_records(tmp_path, change):
     buf = _make_buffer(tmp_path)
@@ -1301,18 +1300,68 @@ async def test_platform_messages_by_id_excludes_conflicting_records(tmp_path, ch
 
 
 @pytest.mark.asyncio
-async def test_platform_messages_by_id_keeps_repeated_deliveries(tmp_path):
+@pytest.mark.parametrize(("global_max", "per_channel_max"), [
+    pytest.param(50, 20, id="shared"),
+    pytest.param(1, 20, id="first-in-channel-only"),
+    pytest.param(50, 1, id="first-in-global-only"),
+])
+@pytest.mark.parametrize("change", [
+    pytest.param({"ts": "2024-05-03T18:01:00+00:00"}, id="clock-went-back"),
+    pytest.param({"author_display": "Alice"}, id="display-name-changed"),
+])
+async def test_platform_messages_by_id_keeps_first_delivery(
+    tmp_path, global_max, per_channel_max, change,
+):
+    buf = _make_buffer(tmp_path, global_max=global_max, per_channel_max=per_channel_max)
+    original = buf.make_message(
+        channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
+        kind="user_message", content="Original text", author="slack-U1", author_display="U1",
+        ts="2024-05-03T18:02:00+00:00", integrity="trusted",
+    )
+    await buf.append(original)
+    await buf.append(replace(original, **change))
+
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {original.msg_id: original}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second", "lowest"), [
+    ("trusted", "untrusted", "untrusted"),
+    ("untrusted", "trusted", "untrusted"),
+    ("trusted", None, None),
+    (None, "trusted", None),
+    ("untrusted", None, None),
+    (None, "untrusted", None),
+])
+async def test_platform_messages_by_id_keeps_lowest_integrity(tmp_path, first, second, lowest):
     buf = _make_buffer(tmp_path)
     original = buf.make_message(
         channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
-        kind="user_message", content="Original text", author="slack-U1", author_display="Alice",
+        kind="user_message", content="Original text", integrity=first,
     )
+    repeated = replace(original, integrity=second)
     await buf.append(original)
-    # The same delivery can be stored at different times.
-    repeated = replace(original, ts=_now_iso(1))
     await buf.append(repeated)
 
-    assert buf.platform_messages_by_id("slack-C1", "slack") == {repeated.msg_id: repeated}
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {
+        original.msg_id: replace(original, integrity=lowest),
+    }
+    assert buf.recent_in_channel("slack-C1", 2) == [original, repeated]
+
+
+@pytest.mark.asyncio
+async def test_platform_messages_by_id_finds_channel_records_after_global_eviction(tmp_path):
+    buf = _make_buffer(tmp_path, global_max=2)
+    record = buf.make_message(
+        channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
+        kind="user_message", content="Original text",
+    )
+    await buf.append(record)
+    for index in range(1, 4):
+        await buf.append(replace(record, channel_id="slack-C2", msg_id=f"171476892{index}.000100"))
+    assert [msg.channel_id for msg in buf._all] == ["slack-C2", "slack-C2"]
+
+    assert buf.platform_messages_by_id("slack-C1", "slack") == {record.msg_id: record}
 
 
 @pytest.mark.asyncio

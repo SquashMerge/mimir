@@ -11,9 +11,11 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from slack_sdk.errors import SlackApiError
 
 from mimir import history, trust_approval
 from mimir.access_control import ChannelHistoryReadback, ProtectedResultProvenance
+from mimir.agent import Agent
 from mimir.bridges._history import ChannelMessage
 from mimir.bridges.discord import DiscordBridge
 from mimir.bridges.slack import SlackBridge
@@ -66,11 +68,11 @@ def history_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "_global_buffer", buffer)
 
     slack = SlackBridge("test", "test", AsyncMock(), bridge_instance="slack:test")
-    client = SimpleNamespace(conversations_history=AsyncMock())
+    client = SimpleNamespace(
+        conversations_history=AsyncMock(),
+        users_info=AsyncMock(return_value={"user": {"profile": {"display_name": "Platform display name"}}}),
+    )
     slack._app = SimpleNamespace(client=client)
-    monkeypatch.setattr(slack, "_user_info_cached", AsyncMock(
-        return_value={"display_name": "Platform display name"},
-    ))
     slack_history = {"CORIGIN": [_slack_message()]}
     client.conversations_history.side_effect = (
         lambda channel, limit: {"messages": slack_history[channel][:limit]}
@@ -186,6 +188,53 @@ async def test_stored_channel_history_allows_memory_store(history_gate, bot_inte
     assert "stored atom_id=test-atom" in write.content
     case.store.assert_awaited_once()
     case.offer_trust.assert_not_called()
+    case.request_trust.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slack_redelivery_after_name_lookup_fallback_allows_memory_store(history_gate):
+    case = history_gate
+    auth = replace(_auth(), enforcement_enabled=False)
+    inbound_labels = auth.ifc_labels.with_source(_source(auth, integrity="trusted"))
+    agent = SimpleNamespace(
+        _buffer=case.buffer,
+        _INBOUND_SKIP_TRIGGERS=Agent._INBOUND_SKIP_TRIGGERS,
+        _kind_for_trigger=Agent._kind_for_trigger,
+    )
+
+    async def enqueue(event):
+        await Agent._append_inbound_to_buffer(agent, event, inbound_labels)
+        return True
+
+    case.slack._app.client.users_info.side_effect = [
+        SlackApiError("missing_scope", response={"ok": False, "error": "missing_scope"}),
+        {"user": {"profile": {"display_name": "Operator Name"}}},
+    ]
+    event = _slack_message(channel="CORIGIN", channel_type="channel", text=" Operator message ")
+    case.slack_history["CORIGIN"] = [event]
+
+    # A restart resets the bridge's delivery cache and reloads stored history.
+    first_bridge = SlackBridge("test", "test", enqueue, bridge_instance="slack:test")
+    first_bridge._app = case.slack._app
+    await first_bridge._on_message(event)
+    assert case.buffer.replay() == 1
+    case.slack.enqueue = enqueue
+    await case.slack._on_message(event)
+    deliveries = case.buffer.recent_in_channel(SLACK_CHANNEL, 2)
+    assert [msg.author_display for msg in deliveries] == ["UADMIN", "Operator Name"]
+
+    [read] = await case.invoke(auth, _call("fetch_channel_history", "read"))
+    assert read.status == "success"
+    platform_ts = datetime.fromtimestamp(float(SLACK_ID), tz=timezone.utc).isoformat()
+    assert json.loads(read.content) == [repr(ChannelMessage(
+        SLACK_ID, platform_ts, "slack-UADMIN", "UADMIN", False, "Operator message",
+    ))]
+    assert auth.ifc_state.current(auth.ifc_labels).sources == (
+        _source(auth, integrity="trusted", effect="informational"),
+    )
+    [write] = await case.invoke(auth, _call("memory_store", "write", content="A fact", stream="semantic"))
+    assert write.status == "success" and "stored atom_id=test-atom" in write.content
+    case.store.assert_awaited_once()
     case.request_trust.assert_not_called()
 
 
