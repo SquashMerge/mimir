@@ -1,7 +1,6 @@
 """Tests for the Codex Plus end-to-end wire-up.
 
-Covers the four glue points that connect ``langchain-codex-plus`` to
-mimir's existing quota infrastructure:
+Covers the glue that connects ``langchain-codex-plus`` to mimir:
 
 * ``RateLimitStore.record_sync`` — sync writer used by the chat
   model's rate-limit callback (sync because we don't want to assume
@@ -12,6 +11,7 @@ mimir's existing quota infrastructure:
   :class:`OpenAIQuotaProvider` reads.
 * ``mimir.agent._resolve_model`` — recognizes ``codex-plus:`` specs
   and lazy-imports :class:`langchain_codex_plus.ChatCodexPlus`.
+* The ``session-id`` header on agent, billing and SAGA requests.
 * ``mimir.model_registry.detect_route`` — routes ``--subscription``
   on a gpt-shaped model to ``codex-plus:`` (different protocol),
   keeps the existing ``openai:`` route for pay-per-token API.
@@ -19,11 +19,16 @@ mimir's existing quota infrastructure:
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
+import httpx
 import pytest
 
 from mimir.billing import (
@@ -514,6 +519,137 @@ def test_resolve_model_codex_plus_propagates_callback():
         rate_limit_callback=_seen,
     )
     assert model.rate_limit_callback is _seen
+
+
+# ─── Codex session routing ───────────────────────────────────────────
+
+
+@pytest.fixture
+def codex_requests(monkeypatch, tmp_path) -> list[httpx.Request]:
+    from langchain_codex_plus import codex_auth, codex_chat_model
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", raising=False)
+    (tmp_path / "auth.json").write_text(json.dumps({
+        "tokens": {"access_token": "expired", "refresh_token": "refresh"},
+    }))
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth/token":
+            return httpx.Response(200, json={"access_token": "refreshed"})
+
+        assert request.method == "POST"
+        assert request.url.path.endswith("/codex/responses")
+        requests.append(request)
+        if request.headers["authorization"] == "Bearer expired":
+            return httpx.Response(401)
+        assert request.headers["authorization"] == "Bearer refreshed"
+
+        body = json.loads(request.content)
+        response = {"id": f"response-{len(requests)}"}
+        events = []
+        if body.get("tools") and body["input"][-1].get("type") != "function_call_output":
+            response["output"] = [{
+                "type": "function_call", "name": "lookup", "arguments": "{}",
+                "id": "item-1", "call_id": "call-1",
+            }]
+        else:
+            events.append(("response.output_text.delta", {"delta": "ok"}))
+        events.append(("response.completed", {"response": response}))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events),
+        )
+
+    transport = httpx.MockTransport(respond)
+    mock_httpx = SimpleNamespace(
+        Client=partial(httpx.Client, transport=transport),
+        AsyncClient=partial(httpx.AsyncClient, transport=transport),
+    )
+    monkeypatch.setattr(codex_chat_model, "httpx", mock_httpx)
+    monkeypatch.setattr(codex_auth, "httpx", mock_httpx)
+    return requests
+
+
+def _session_id(requests: list[httpx.Request]) -> str:
+    [session_id] = {request.headers["session-id"] for request in requests}
+    assert UUID(session_id).version == 4
+    return session_id
+
+
+async def test_codex_plus_session_id_survives_turns_and_model_rebuild(codex_requests):
+    from langchain.agents import create_agent
+
+    from mimir.agent import _resolve_model
+
+    def lookup() -> str:
+        """Return a value from the test tool."""
+        return "found it"
+
+    model = _resolve_model("codex-plus:gpt-6.2-sol")
+    agent = create_agent(model, tools=[lookup], system_prompt="Stable instructions.")
+
+    first = await agent.ainvoke(
+        {"messages": [("user", "First question")]}, config={"recursion_limit": 8},
+    )
+    assert first["messages"][-2].content == "found it"
+    assert first["messages"][-1].content == "ok"
+    assert len(codex_requests) == 3  # 401, tool call, final answer
+    session_id = _session_id(codex_requests)
+
+    second = await agent.ainvoke(
+        {"messages": [("user", "Second question")]}, config={"recursion_limit": 8},
+    )
+    assert second["messages"][-1].content == "ok"
+    assert len(codex_requests) == 5
+    assert _session_id(codex_requests[3:]) == session_id
+
+    rebuilt = _resolve_model("codex-plus:gpt-6.2-sol")
+    assert rebuilt is not model
+    assert (await rebuilt.ainvoke("Question after rebuild")).content == "ok"
+    assert len(codex_requests) == 6
+    assert _session_id(codex_requests[5:]) == session_id
+
+
+@pytest.mark.parametrize("mode", ["invoke", "stream", "ainvoke", "astream"])
+async def test_codex_plus_session_id_on_401_retry(codex_requests, mode):
+    from mimir.agent import _resolve_model
+
+    model = _resolve_model("codex-plus:gpt-6.2-sol")
+    if mode == "invoke":
+        assert model.invoke("ping").content == "ok"
+    elif mode == "stream":
+        assert "".join(chunk.text for chunk in model.stream("ping")) == "ok"
+    elif mode == "ainvoke":
+        assert (await model.ainvoke("ping")).content == "ok"
+    else:
+        chunks = [chunk.text async for chunk in model.astream("ping")]
+        assert "".join(chunks) == "ok"
+
+    assert [request.headers["authorization"] for request in codex_requests] == [
+        "Bearer expired", "Bearer refreshed",
+    ]
+    _session_id(codex_requests)
+
+
+async def test_codex_plus_session_ids_for_saga_and_billing(codex_requests, monkeypatch, tmp_path):
+    from mimir.billing import run_codex_quota_canary
+    from mimir.saga._llm import call_llm
+
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "codex-plus:gpt-6.2-sol")
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    store = RateLimitStore(tmp_path / "rate_limits.json")
+    for _ in range(2):
+        assert await call_llm({"provider": "codex_plus"}, prompt="extract") == "ok"
+    assert len(codex_requests) == 3  # SAGA's first call is retried after the 401.
+    saga_id = _session_id(codex_requests)
+
+    for _ in range(2):
+        await run_codex_quota_canary(store)
+    assert len(codex_requests) == 5
+    assert _session_id(codex_requests[3:]) != saga_id
 
 
 # ─── model_registry: --subscription on gpt-* routes to codex-plus: ─────

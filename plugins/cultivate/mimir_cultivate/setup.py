@@ -40,7 +40,6 @@ from mimir._reasoning_effort import validate_effort
 from mimir.otel_credentials import sensitive_otlp_endpoint
 from mimir.scaffold_docker import DEFAULT_BASE_IMAGE
 
-from .repository import valid_repository_slug
 from .release_resolver import ReleaseError, resolve_release
 from .project_tools import (
     PROJECT_TOOLS_CONTEXT_FILES, ProjectToolsError, ResolvedProjectTools, RustupComponentTool, UvTool,
@@ -366,6 +365,8 @@ def validate(name: str, value: str) -> str:
         raise SetupError("Invalid Claude model specification; control characters are not allowed.")
     value = value.strip()
     if name == "repo":
+        from .repository import valid_repository_slug
+
         ok = valid_repository_slug(value) and all(p not in {".", ".."} for p in value.split("/"))
     elif name in {"bot_login", "owner", "display_name"}:
         ok = bool(_NAME.fullmatch(value)) if name != "display_name" else bool(value) and "\n" not in value

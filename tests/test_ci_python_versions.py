@@ -218,7 +218,11 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     ``pytest-macos (3.x)`` check runs, so the job carries no head-repository guard.
     """
     job = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["pytest-macos"]
-    assert job["runs-on"] == ["self-hosted", "macOS", "mimir-local"]
+    # One runner lacks ``mimir-local``: only the merge queue may ask for the other label.
+    assert job["runs-on"] == [
+        "self-hosted", "macOS",
+        "${{ github.event_name == 'merge_group' && 'mimir-queue' || 'mimir-local' }}",
+    ]
     assert "if" not in job  # an approved fork run must produce the required checks
     # The job budget includes waiting for the lease, so it must cover the lease timeout.
     assert job["timeout-minutes"] * 60 >= int(job["env"]["MIMIR_HEAVY_LOCK_TIMEOUT"])
