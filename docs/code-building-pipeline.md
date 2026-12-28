@@ -341,9 +341,10 @@ unexpected status), Mimir repeats it up to twice, after 1 and 3 seconds or after
 the short wait GitHub names. Failed tries and waits together may take 10 seconds
 per check; after that, no failed read is repeated.
 
-- **Checks that do not pause between attempts:** those made while a checkout
-  lock is held (including `repo_checkout` during a turn). They repeat a read
-  that failed within a second once, immediately.
+- **Checks that do not pause between attempts:** pre-tool authorization checks
+  and checks made while a checkout lock is held (including `repo_checkout`
+  during a turn). They immediately retry a read that failed within a second,
+  once.
 - **What is not repeated:** a read that was answered, even with a 404. The one
   exception is an author lookup that needs two reads: if the second gets no
   answer, both are repeated. Writes are never sent twice.
@@ -378,8 +379,11 @@ lasting `http_403` can mean that the token lacks a permission.
 The agent runs live GitHub trust checks in workers during turn setup, tool
 execution and background test result delivery. Each check still happens before
 the checkout, tool action or result it authorizes. The 10-second `ls` and `grep`
-search budgets count filesystem work; time spent verifying trust on GitHub does
-not use them up. Cancelling a file tool stops waiting for filesystem work. A live
+search budgets count filesystem work. In pinned reviews, live GitHub trust checks
+pause that budget, and a separate 30-second wall-clock limit covers the search
+including those checks. At that limit the tool lets any check already in progress
+finish, then stops and reports an incomplete result due to GitHub checks.
+Cancelling a file tool stops waiting for filesystem work. A live
 trust check already in progress is allowed to settle so a refusal still revokes
 the pinned review's access.
 

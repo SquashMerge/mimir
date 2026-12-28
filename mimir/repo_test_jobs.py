@@ -205,11 +205,13 @@ class RepoTestCompletion:
 class RepoTestJobRegistry:
     def __init__(
         self, directory: Path, on_complete: Callable[[AgentEvent], Awaitable[Any]],
+        *, wake_deferred_reviews: Callable[[], None] | None = None,
     ) -> None:
         self.directory = directory
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         directory.chmod(0o700)
         self.on_complete = on_complete
+        self._wake_deferred_reviews = wake_deferred_reviews
         self.jobs: dict[str, RepoTestJob] = {}
         for path in directory.glob("rt_*.json"):
             try:
@@ -437,7 +439,8 @@ class RepoTestJobRegistry:
         if job.record.get("publication_pending"):
             if job.publication is not None and not job.publication.done():
                 job.publication.cancel()
-            self.release_completion(job.job_id)
+            if self.release_completion(job.job_id) and self._wake_deferred_reviews is not None:
+                self._wake_deferred_reviews()
         job.publication = None
 
     @staticmethod

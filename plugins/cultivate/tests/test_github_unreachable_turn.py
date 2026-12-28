@@ -203,6 +203,7 @@ async def test_whole_poller_turn_keeps_github_reads_off_loop(turn, monkeypatch, 
     request = turn.http
     reads = []
     before_model = []
+    checkout_hooks = []
 
     def slow_request(endpoint, *args, **kwargs):
         reads.append((endpoint, threading.get_ident()))
@@ -210,10 +211,27 @@ async def test_whole_poller_turn_keeps_github_reads_off_loop(turn, monkeypatch, 
         return request(endpoint, *args, **kwargs)
 
     monkeypatch.setattr(turn, "http", slow_request)
+    # The model fixture normally calls sync tool bodies directly. LangChain
+    # dispatches those bodies in an executor; keep the real middleware here.
+    async def checkout(**kwargs):
+        return await asyncio.to_thread(repository.repo_checkout.func, **kwargs)
+
+    def track_checkout_hook(name, hook):
+        def observe(*args, **kwargs):
+            checkout_hooks.append((name, threading.get_ident()))
+            return hook(*args, **kwargs)
+        return observe
+
+    monkeypatch.setattr(repository.repo_checkout, "coroutine", checkout)
+    for name in ("_consume_scoped_pr_checkout", "_observe_scoped_pr_checkout"):
+        monkeypatch.setattr(budget_gate, name, track_checkout_hook(name, getattr(budget_gate, name)))
+    turn.tools = [("repo_checkout", TARGET), ("repo_status", TARGET)]
     turn.before_tools = lambda: before_model.extend(reads)
     await turn.run(event)
 
-    assert turn.model.invocations and turn.results[0].status == "success"
+    assert turn.model.invocations and [result.status for result in turn.results] == ["success", "success"]
+    assert [name for name, _ in checkout_hooks] == ["_consume_scoped_pr_checkout", "_observe_scoped_pr_checkout"]
+    assert all(thread != loop_thread for _, thread in checkout_hooks)
     assert any(endpoint == PULL for endpoint, _ in before_model)
     assert any("/collaborators/" in endpoint for endpoint, _ in before_model)
     assert [endpoint for endpoint, thread in reads if thread == loop_thread] == []
@@ -609,12 +627,15 @@ async def test_live_trust_time_does_not_spend_search_budget(turn, checked_out_re
     request = turn.http
     elapsed = 0
     loop_thread = threading.get_ident()
+    search_budget = 1
+    monkeypatch.setattr(backend._fs, "_ls_timeout_seconds", search_budget)
+    monkeypatch.setattr(backend._fs, "_grep_timeout_seconds", search_budget)
 
     def slow_request(endpoint, *args, **kwargs):
         nonlocal elapsed
         assert threading.get_ident() != loop_thread
         time.sleep(0.02)
-        elapsed += 11  # One GitHub read costs more than the whole 10-second search budget.
+        elapsed += 0.25  # The checks exceed the filesystem budget without reaching the wall-clock cap.
         return request(endpoint, *args, **kwargs)
 
     monkeypatch.setattr(readonly_backend, "time", SimpleNamespace(monotonic=lambda: elapsed))
@@ -628,7 +649,7 @@ async def test_live_trust_time_does_not_spend_search_budget(turn, checked_out_re
             result = await backend.agrep("pull request", str(lease.path / "file.txt"))
             assert result.matches and not result.truncated
     assert result.error is None
-    assert elapsed > 10
+    assert elapsed > search_budget
 
 
 @pytest.mark.parametrize("tool", ["als", "agrep"])
@@ -1140,11 +1161,17 @@ async def test_a_turn_that_fails_for_another_reason_keeps_its_error(turn, monkey
     def fail(*args):
         turn.silent = lambda *_: True
         assert checkout(*args)["reason"] == "github_unreachable"
+        pollers._github_author_trust_cause.set("collaborator_transport")
         raise error
 
     monkeypatch.setitem(turn.policy._turn_hooks, hook, fail)
-    with pytest.raises(type(error)):
-        await turn.run(event)
+    cause_token = pollers._github_author_trust_cause.set("membership_timeout")
+    try:
+        with pytest.raises(type(error)):
+            await turn.run(event)
+        assert pollers.github_author_trust_cause() == "collaborator_transport"
+    finally:
+        pollers._github_author_trust_cause.reset(cause_token)
     [outcome] = turn.events("turn_completed", "turn_failed")
     assert (outcome["type"], outcome["error"]) == ("turn_failed", named)
     assert [notice["cause"] for notice in turn.events(NOTICE)] == ["http_503"]

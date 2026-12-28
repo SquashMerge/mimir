@@ -10565,7 +10565,6 @@ def checkout_scoped_pr(
         """Take a live verdict and record it, with its cause, for this turn only.
 
         A check with ``renew=False`` can take trust away but never give it.
-        Tool calls run in parallel, so the old verdict stays while GitHub is read.
         """
         from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
 
@@ -10643,6 +10642,9 @@ def checkout_scoped_pr(
         if author_resolved:
             return
         author_resolved = True
+        if context is not None and context.ifc_state is not None:
+            context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
+            context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
         live_review_verdict()
 
     def attest_resume(lease: PRCheckoutLease) -> None:

@@ -22,6 +22,7 @@ import signal
 import stat
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 import subprocess
 import time
@@ -1427,6 +1428,92 @@ def test_checkout_records_fresh_turn_local_author_cause(tmp_path, monkeypatch, c
             )
     finally:
         pollers._github_author_trust_cause.reset(token)
+
+
+def test_cancelled_checkout_author_check_clears_prior_trust(tmp_path, monkeypatch):
+    from mimir import pollers
+    from mimir_cultivate import forge, repository as repo
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path, pull_request_author="owner")
+    auth = _lineage_turn(scope, state)
+    trust = auth.ifc_state.pr_checkout_author_trust
+    causes = auth.ifc_state.pr_checkout_author_trust_cause
+    assert trust[scope.scope_id] is True
+    monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+    monkeypatch.setattr(repo, "acquire_pr_checkout_lease", lambda *a, **k: (state.checkout_lease, []))
+    monkeypatch.setattr(forge, "_client", lambda _: SimpleNamespace())
+
+    def cancel_check(*_):
+        assert trust[scope.scope_id] is None
+        pollers._github_author_trust_cause.set("collaborator_timeout")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(forge, "pr_trust_verdict", cancel_check)
+    token = pollers._github_author_trust_cause.set("membership_timeout")
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            repo.repo_checkout.func("owner/repo", 7, runtime=SimpleNamespace(context=auth))
+        assert trust[scope.scope_id] is None
+        assert causes[scope.scope_id] == "author_unresolved"
+        assert pollers.github_author_trust_cause() == "membership_timeout"
+    finally:
+        pollers._github_author_trust_cause.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_cancel_writable_repo_checkout_waiting_for_root_flock(tmp_path, monkeypatch):
+    from mimir.access_control import run_pr_trust_check
+    from mimir_cultivate import forge, repository as repo
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path, pull_request_author="mimir-bot")
+    assert RepoPRAction.WRITE.value in scope.allowed_operations and not scope.pinned_review
+    root = state.checkout_lease.lease_root
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.delenv("MIMIR_HOME", raising=False)  # Exercise the blocking flock path.
+    monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+    monkeypatch.setattr(forge, "_client", lambda _: SimpleNamespace())
+    monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+    monkeypatch.setattr(repo, "_publish_attested_lease_result", lambda *_: None)
+    runtime = SimpleNamespace(context=_lineage_turn(scope, state), pre_turn_checkout=True)
+
+    loop = asyncio.get_running_loop()
+    waiting, finished = asyncio.Event(), asyncio.Event()
+    flock = fcntl.flock
+    main_thread = threading.get_ident()
+    root_stat = root.stat()
+
+    def observe_flock(fd, operation):
+        if threading.get_ident() != main_thread and operation == fcntl.LOCK_EX:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (root_stat.st_dev, root_stat.st_ino):
+                loop.call_soon_threadsafe(waiting.set)
+        return flock(fd, operation)
+
+    def checkout():
+        try:
+            return repo.repo_checkout.func("owner/repo", 7, runtime=runtime)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    fd = os.open(root, os.O_RDONLY)
+    flock(fd, fcntl.LOCK_EX)
+    call = asyncio.create_task(run_pr_trust_check(checkout))
+    try:
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            call.cancel()
+            done, _ = await asyncio.wait((call,), timeout=0.1)
+            assert not done and not finished.is_set()
+        finally:
+            flock(fd, fcntl.LOCK_UN)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, timeout=10)
+        flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+        await asyncio.gather(call, return_exceptions=True)
+        await asyncio.wait_for(finished.wait(), timeout=10)
 
 
 def test_repo_scope_fixture_ignores_inherited_git_context(

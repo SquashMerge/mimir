@@ -9,6 +9,7 @@ working against the full home tree.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import inspect
 import io
@@ -1385,8 +1386,8 @@ async def test_traversal_propagates_github_author_trust_cause(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["ls", "glob"])
-async def test_async_ls_and_glob_publish_once_off_loop(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("operation", ["ls", "glob", "read"])
+async def test_async_file_results_publish_once_off_loop_and_return_context(tmp_path, monkeypatch, operation):
     (tmp_path / "note.txt").write_text("needle\n")
     backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
     caller = threading.get_ident()
@@ -1399,6 +1400,7 @@ async def test_async_ls_and_glob_publish_once_off_loop(tmp_path, monkeypatch, op
     def observe_publish(*args, **kwargs):
         threads.append(threading.get_ident())
         publish(*args, **kwargs)
+        pollers._github_author_trust_cause.set("collaborator_transport")
 
     def observe_listing(path):
         assert threading.get_ident() != caller
@@ -1412,16 +1414,204 @@ async def test_async_ls_and_glob_publish_once_off_loop(tmp_path, monkeypatch, op
     monkeypatch.setattr(access_control, "publish_protected_result", observe_publish)
     monkeypatch.setattr(backend, "ls", observe_listing)
     monkeypatch.setattr(backend, "_is_outside_root", observe_root_check)
-    if operation == "ls":
-        result = await backend.als("/")
-        assert [entry["path"] for entry in result.entries] == ["/note.txt"]
-    else:
-        result = await backend.aglob("*.txt", "/")
-        assert [match["path"] for match in result.matches] == ["/note.txt"]
+    token = pollers._github_author_trust_cause.set("membership_transport")
+    try:
+        if operation == "ls":
+            result = await backend.als("/")
+            assert [entry["path"] for entry in result.entries] == ["/note.txt"]
+        elif operation == "glob":
+            result = await backend.aglob("*.txt", "/")
+            assert [match["path"] for match in result.matches] == ["/note.txt"]
+        else:
+            result = await backend.aread("/note.txt")
+            assert "needle" in result.file_data["content"]
+        # In aread the first step only checks policy. The second step publishes.
+        assert pollers.github_author_trust_cause() == "collaborator_transport"
+    finally:
+        pollers._github_author_trust_cause.reset(token)
     assert result.error is None
-    assert root_checks == (["/"] if operation == "ls" else [])
+    assert root_checks == {"ls": ["/"], "glob": [], "read": ["/note.txt", "/note.txt"]}[operation]
     [publisher] = threads
     assert publisher != caller
+
+
+@pytest.mark.parametrize("operation", ["ls", "grep"])
+def test_many_live_checks_reach_wall_clock_search_limit(tmp_path, monkeypatch, traversal_clock, operation):
+    for number in range(50):
+        (tmp_path / f"{number:02}.txt").write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    checked = []
+    continued = []
+
+    def check(path, **kwargs):
+        if path != tmp_path:
+            with access_control.live_pr_trust_check():
+                traversal_clock.now += 4
+                checked.append(path.name)
+            continued.append(path.name)
+        return None
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == operation)
+    args = {"pattern": "needle"} if operation == "grep" else {}
+    message = tool.func(path="/", runtime=SimpleNamespace(tool_call_id="github-wall-clock"), **args)
+
+    assert message.status == "success"
+    assert "GitHub checks reached the 30-second limit" in message.content
+    assert "incomplete" in message.content
+    # The eighth check started at 28s, finished at 32s, and no more work began.
+    assert len(checked) == 8
+    assert traversal_clock.now == 132
+    assert continued == checked[:-1]
+    assert all(name in message.content for name in checked[:-1])
+    assert checked[-1] not in message.content
+
+
+@pytest.mark.parametrize("operation", ["ls", "grep"])
+async def test_search_filesystem_stall_times_out_after_live_check(tmp_path, monkeypatch, operation):
+    (tmp_path / "note.txt").write_text("needle\n")
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=0.5, grep_timeout_seconds=0.5,
+    )
+    loop = asyncio.get_running_loop()
+    stalled, unstalled = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    checked = threading.Event()
+
+    def check(path, **kwargs):
+        if path != tmp_path:
+            with access_control.live_pr_trust_check():
+                checked.set()
+        return None
+
+    method = "_ls_entry_info" if operation == "ls" else "_read_path_sources"
+    filesystem = getattr(backend, method)
+
+    def stall(*args, **kwargs):
+        assert checked.is_set()
+        loop.call_soon_threadsafe(stalled.set)
+        try:
+            assert release.wait(timeout=5)
+            return filesystem(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(unstalled.set)
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    monkeypatch.setattr(backend, method, stall)
+    tool = next(tool for tool in MimirFilesystemMiddleware(backend=backend).tools if tool.name == operation)
+    args = {"pattern": "needle"} if operation == "grep" else {}
+    call = asyncio.create_task(tool.coroutine(
+        path="/", runtime=SimpleNamespace(tool_call_id="post-check-stall"), **args,
+    ))
+    try:
+        await asyncio.wait_for(stalled.wait(), timeout=3)
+        message = await asyncio.wait_for(call, timeout=2)
+        assert "timed out" in message.content and "incomplete" in message.content
+        assert "GitHub" not in message.content and "note.txt" not in message.content
+    finally:
+        release.set()
+        await asyncio.gather(call, return_exceptions=True)
+        if stalled.is_set():
+            await asyncio.wait_for(unstalled.wait(), timeout=5)
+
+
+@pytest.mark.parametrize("operation", ["ls", "grep"])
+def test_search_waits_without_spending_filesystem_budget_during_live_check(tmp_path, monkeypatch, operation):
+    (tmp_path / "note.txt").write_text("needle\n")
+    budget_seconds = 0.5
+    backend = _RootAwareFilesystemBackend(
+        root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=budget_seconds, grep_timeout_seconds=budget_seconds,
+    )
+    waiting_during_check = threading.Event()
+    timeouts_during_check = []
+
+    def check(path, **kwargs):
+        if path != tmp_path:
+            with access_control.live_pr_trust_check():
+                assert waiting_during_check.wait(timeout=3)
+                time.sleep(budget_seconds + 0.1)
+        return None
+
+    wait_for = readonly_backend._TraversalBudget.wait_for
+
+    def observe_wait(budget, future):
+        condition_wait = budget.changed.wait
+
+        def wait_with_timeout(timeout=None):
+            if budget.paused_at is not None:
+                timeouts_during_check.append(timeout)
+                waiting_during_check.set()
+            return condition_wait(timeout)
+
+        budget.changed.wait = wait_with_timeout
+        return wait_for(budget, future)
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    monkeypatch.setattr(readonly_backend._TraversalBudget, "wait_for", observe_wait)
+
+    if operation == "ls":
+        result = backend.ls("/")
+        assert [entry["path"] for entry in result.entries] == ["/note.txt"]
+        assert not getattr(result, "incomplete_notice", None)
+    else:
+        result = backend.grep("needle", "/")
+        assert result.matches and not result.truncated
+    assert result.error is None
+    assert timeouts_during_check and all(timeout is None for timeout in timeouts_during_check)
+
+
+@pytest.mark.parametrize("operation", ["als", "aglob", "agrep"])
+async def test_search_limits_per_file_denial_events_by_call_and_reason(tmp_path, monkeypatch, operation):
+    tool = operation.removeprefix("a")
+    default_root = tmp_path / "default"
+    default_root.mkdir()
+    backend = _RootAwareFilesystemBackend(root_dir=default_root, virtual_mode=True)
+    if tool != "ls":
+        # Both roots contribute to one call's event allowance.
+        routed_root = tmp_path / "routed"
+        routed_root.mkdir()
+        backend = FileToolRouter(default=backend, routes={
+            "/mount/": _RootAwareFilesystemBackend(root_dir=routed_root, virtual_mode=True),
+        })
+    else:
+        routed_root = default_root
+    for number in range(13):
+        root = default_root if number % 2 else routed_root
+        (root / f"restricted-{number}.pem").write_text("needle\n")
+    for number in range(15):
+        root = default_root if number % 2 else routed_root
+        (root / f"private-{number}.txt").write_text("needle\n")
+    (default_root / "public.txt").write_text("needle\n")
+    reason_for_result = read_policy.protected_read_result_reason
+    events = []
+
+    def check(path, **kwargs):
+        if path.name.startswith("private-"):
+            return "protected_read_result"
+        return reason_for_result(path, **kwargs)
+
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "protected_read_result_reason", check)
+    monkeypatch.setattr("mimir.tools.budget_gate._emit_event_sync", lambda kind, **fields: events.append((kind, fields)))
+
+    args = {"ls": ("/",), "glob": ("*", "/"), "grep": ("needle", "/")}[tool]
+    for _ in range(2):
+        events.clear()
+        result = await getattr(backend, operation)(*args)
+        assert result.error is None
+        entries = result.entries if tool == "ls" else result.matches
+        assert [entry["path"] for entry in entries] == ["/public.txt"]
+        denials = [event for kind, event in events if kind == "hard_boundary_denied"]
+        assert len(denials) == 22
+        assert {event["tool"] for event in denials} == {tool}
+        for reason, omitted in [("protected_name_match", 3), ("protected_read_result", 5)]:
+            details = [event for event in denials if event["reason"] == reason]
+            assert len(details) == 11 and len({event["target"] for event in details[:-1]}) == 10
+            assert all(event["target"] and "omitted_count" not in event for event in details[:-1])
+            assert details[-1]["target"] is None and details[-1]["omitted_count"] == omitted
 
 
 def test_worker_error_after_deadline_is_a_timeout_without_its_trust_cause(

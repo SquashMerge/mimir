@@ -2362,7 +2362,11 @@ class Agent:
                 self._release_repo_test_completion(registry, event)
 
     def _release_repo_test_completion(self, registry, event: AgentEvent) -> None:
-        if registry.release_completion(event.extra.get("job_id")) and self._scheduler is not None:
+        if registry.release_completion(event.extra.get("job_id")):
+            self._wake_deferred_repo_test_reviews()
+
+    def _wake_deferred_repo_test_reviews(self) -> None:
+        if self._scheduler is not None:
             self._scheduler.trigger_poller("github-activity", reason="repo_test_review_deferred")
 
     async def _record_quota_failure(

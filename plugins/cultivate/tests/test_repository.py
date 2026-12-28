@@ -7448,6 +7448,13 @@ async def test_repo_test_cancelling_queue_publication_does_not_run_job(tmp_path,
         assert registry.pending_for_scope(state.repo, state.pr_number) is job
         assert job.grant_binding is binding
         runner.assert_not_awaited()
+        with pytest.raises(
+            repository.ToolPolicyRefusal, match="a matching background test has not published its queue receipt",
+        ):
+            await asyncio.wait_for(
+                repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime), timeout=5,
+            )
+        assert not job.publication.done() and list(registry.jobs.values()) == [job]
     finally:
         call.cancel()
         release.set()
