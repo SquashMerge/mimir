@@ -1339,7 +1339,7 @@ async def test_platform_messages_by_id_keeps_lowest_integrity(tmp_path, first, s
         channel_id="slack-C1", source="slack", msg_id="1714768920.000100",
         kind="user_message", content="Original text", integrity=first,
     )
-    repeated = replace(original, integrity=second)
+    repeated = replace(original, integrity=second, author_display="Later name")
     await buf.append(original)
     await buf.append(repeated)
 
