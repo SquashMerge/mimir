@@ -234,6 +234,12 @@ push debounced** — pushes coalesce on a 60s window so a burst of
 turns produces one network round-trip instead of N. Empty-porcelain
 turns skip both the commit and the push.
 
+Automatic staging never commits new files under `.mimir/`, regardless of
+`.gitignore`, and still stages updates and deletions of tracked files there.
+Unignored, untracked embedded repositories elsewhere are skipped; when the set
+of skipped repositories changes, `git_embedded_repo_skipped` reports the total
+and up to 10 paths if any remain.
+
 ```python
 # mimir/git_tracking.py (new module)
 
