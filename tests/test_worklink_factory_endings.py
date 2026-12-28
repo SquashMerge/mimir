@@ -16,8 +16,9 @@ SITES = {
     ("compute.py", "cancel", "self._client.session_cancel"): (1, "daemon cancellation must verify owned input quiescence"),
     ("daemon_sessions.py", "_cancel_pass", "self.client.delete_inbox"): (1, "delete only admitted owned queued input before reconciliation"),
     ("daemon_sessions.py", "_cancel_pass", "self.client.interrupt"): (
-        2, "resume=false; interrupt before the fresh empty-session witness after grace, "
-        "or to stop work when the cancellation pass cannot yet verify quiescence",
+        2, "after admission grace, interrupt unknown input before the fresh empty-session witness; "
+        "interrupt unverified execution after draining queued work. "
+        "Both use resume=false; neither reply is cancellation proof",
     ),
     ("daemon_sessions.py", "_interrupt_tree", "self.client.delete_inbox"): (1, "durable parent-linked epic descendants only; drain queued shell resumes before interrupting writers"),
     ("daemon_sessions.py", "_interrupt_tree", "self.client.interrupt"): (1, "epic session tree only; settle producers before and after shell deletion, then freshly verify owned shells are absent"),
