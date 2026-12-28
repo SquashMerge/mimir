@@ -6,10 +6,12 @@ import errno
 import os
 import re
 import stat
+import threading
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +30,18 @@ _LogRootRoutes = tuple[Path, tuple[tuple[Path, Path], ...]]
 _reserved_log_roots: ContextVar[dict[str, _LogRootRoutes] | None] = ContextVar(
     "reserved_log_roots", default=None,
 )
+_TRAVERSAL_DENIAL_EVENT_LIMIT = 10
+
+
+@dataclass
+class _TraversalDenials:
+    tool: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    counts: dict[str, int] = field(default_factory=dict)
+    closed: bool = False
+
+
+_traversal_denials: ContextVar[_TraversalDenials | None] = ContextVar("traversal_denials", default=None)
 
 _PEM_PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [^-\r\n]*PRIVATE KEY-----", re.IGNORECASE,
@@ -156,12 +170,18 @@ def resolved_read_target_from_arguments(
 
 def emit_hard_read_denial(
     tool: str, target: Any, reason: str, *, remapped_candidate: str | None = None,
+    omitted_count: int | None = None,
 ) -> None:
     """Record a protected result that the backend actually withheld."""
     from ._context import get_current_turn
     from .tools.budget_gate import _emit_hard_boundary_denied
 
     turn_context = get_current_turn()
+    event_fields: dict[str, Any] = {}
+    if remapped_candidate is not None and remapped_candidate != target:
+        event_fields["remapped_candidate"] = remapped_candidate
+    if omitted_count is not None:
+        event_fields["omitted_count"] = omitted_count
     _emit_hard_boundary_denied(
         tool=tool,
         boundary="protected_read_policy",
@@ -169,11 +189,44 @@ def emit_hard_read_denial(
         target=target,
         auth_context=getattr(turn_context, "auth_context", None),
         turn_context=turn_context,
-        event_fields=(
-            {"remapped_candidate": remapped_candidate}
-            if remapped_candidate is not None and remapped_candidate != target else None
-        ),
+        event_fields=event_fields,
     )
+
+
+@contextmanager
+def limit_traversal_read_denials(tool: str) -> Iterator[None]:
+    """Share the event limit across routes and workers for one search."""
+    active = _traversal_denials.get()
+    if (active is not None and active.tool == tool) or not non_admin_read_filter_enabled():
+        yield
+        return
+    denials = _TraversalDenials(tool)
+    token = _traversal_denials.set(denials)
+    try:
+        yield
+    finally:
+        _traversal_denials.reset(token)
+        with denials.lock:
+            # A worker blocked in a filesystem syscall may outlive the search.
+            denials.closed = True
+        for reason, count in denials.counts.items():
+            if count > _TRAVERSAL_DENIAL_EVENT_LIMIT:
+                emit_hard_read_denial(
+                    tool, None, reason, omitted_count=count - _TRAVERSAL_DENIAL_EVENT_LIMIT,
+                )
+
+
+def emit_traversal_read_denial(tool: str, target: str, reason: str) -> None:
+    denials = _traversal_denials.get()
+    if denials is None or denials.tool != tool:
+        emit_hard_read_denial(tool, target, reason)
+        return
+    with denials.lock:
+        if denials.closed:
+            return
+        count = denials.counts[reason] = denials.counts.get(reason, 0) + 1
+        if count <= _TRAVERSAL_DENIAL_EVENT_LIMIT:
+            emit_hard_read_denial(tool, target, reason)
 
 
 def begin_read_policy_refusal_capture() -> Token[list[ToolPolicyRefusal] | None]:
