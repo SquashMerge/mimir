@@ -1595,7 +1595,10 @@ async def test_search_filesystem_stall_times_out_after_live_check(tmp_path, monk
 @pytest.mark.parametrize("operation", ["ls", "grep"])
 def test_search_waits_without_spending_filesystem_budget_during_live_check(tmp_path, monkeypatch, operation):
     (tmp_path / "note.txt").write_text("needle\n")
-    budget_seconds = 0.5
+    budget_seconds = 5
+    simulated_check_time = 0
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + simulated_check_time)
+    monkeypatch.setattr(readonly_backend, "time", clock)
     backend = _RootAwareFilesystemBackend(
         root_dir=tmp_path, virtual_mode=True, ls_timeout_seconds=budget_seconds, grep_timeout_seconds=budget_seconds,
     )
@@ -1603,10 +1606,11 @@ def test_search_waits_without_spending_filesystem_budget_during_live_check(tmp_p
     timeouts_during_check = []
 
     def check(path, **kwargs):
+        nonlocal simulated_check_time
         if path != tmp_path:
             with access_control.live_pr_trust_check():
                 assert waiting_during_check.wait(timeout=3)
-                time.sleep(budget_seconds + 0.1)
+                simulated_check_time += budget_seconds + 1
         return None
 
     wait_for = readonly_backend._TraversalBudget.wait_for
