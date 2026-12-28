@@ -4672,7 +4672,7 @@ async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypa
         assert builder.state == "running"
         assert not entered.is_set()
         builder.task.cancel()
-        await asyncio.wait_for(builder.task, HANG_GUARD_SECONDS)
+        await asyncio.wait_for(builder.done.wait(), HANG_GUARD_SECONDS)
         assert builder.exit_code == 130
         assert (await asyncio.wait_for(task, HANG_GUARD_SECONDS)).ok
         assert entered.is_set()

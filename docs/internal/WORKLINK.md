@@ -26,6 +26,16 @@ in the headless compatibility probe. Git and URL plugins need exact sources
 under the stricter policy. See `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`
 for the registration, API and 2.4.4–2.5.1 release review.
 
+The generated config also loads the installed `worklink.job-wait-shell` plugin
+from a local `file:` URL. Its native shell hook passes OpenCode's resolved
+foreground timeout and deadline to `worklink-job wait`. Commands in the same
+shell call share that deadline. Each wait leaves time for the reply; if the
+reserve is all that remains, it reports the current state and advises waiting
+in a fresh shell call. A queued wait can last up to ten minutes and wakes when
+the job starts or is refused. Waits for already-running jobs, or in shells
+without a positive native timeout, are capped at 60 seconds. The image identity
+check verifies deadline propagation through OpenCode's real shell.
+
 The generated config declares no MCP servers and disables project config
 discovery. There is no managed remote MCP connection for OpenCode to pool, so
 it sets no `pool` field. If an operator provisions a stateful remote MCP server
