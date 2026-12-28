@@ -1551,9 +1551,7 @@ def _refresh_priors(gen: _Generation, row: dict[str, Any]) -> tuple[dict[str, An
 
 def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
     result = gen.row["result"] or {}
-    refusal = result.get("pending_refusal")
-    if (isinstance(refusal, dict) and refusal.get("code") == "checkout_retire_failed"
-            and "candidate_ref" in result):
+    if "candidate_ref" in result and "candidate_ref" not in prior.get("checkout_retirement", {}):
         prior = {**prior, "checkout_retirement": {
             "refused": "checkout_retire_failed", "candidate_ref": result["candidate_ref"],
         }}
@@ -1570,7 +1568,7 @@ def _recover_recorded_refusal(gen: _Generation, cas: dict[str, Any]) -> bool:
         live = gen.runtime.provider.live_pr(gen.repo, gen.number)
         landed, pending, _ = _inspect_priors(
             gen, [cas, *cas.get("priors", ())], _head_tip(gen.runtime, gen.order), _observed_pr_head(live),
-            closed=False,
+            closed=isinstance(live, dict) and live.get("state") == "closed",
         )
         if pending:
             return False
@@ -1646,7 +1644,7 @@ def _check_review_inputs(gen: _Generation, live: dict[str, Any], *, lagged: bool
         ):
             raise PRPublishDeferred("the review's head binding could not be verified")
     for delivery_id, refusal in refusals.items():
-        _stopped_comment(gen, refusal, (delivery_id,), marker=f"member-{delivery_id}")
+        _stopped_comment(gen, refusal, (delivery_id,), marker=f"member-{delivery_id}", published=published)
     if outcomes:
         armed = isolate_review_inputs(gen.runtime.home, gen.key, gen.row, outcomes)
         if armed is None:

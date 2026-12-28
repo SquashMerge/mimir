@@ -3915,6 +3915,25 @@ async def test_final_red_ci_stop_comment_acknowledges_the_publication(review_cas
 
 
 @pytest.mark.asyncio
+async def test_rewritten_base_stop_comments_acknowledge_the_batch_publication(review_case):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    assert await case.drain() == "parked_ci"
+    published = case.row()["result"]["published"]
+
+    case.provider.ci = "red"
+    _rewrite_base(case)
+    assert await case.drain() == "refused:base_rewritten"
+    assert _review_statuses(case, "delivery-1", "second") == ["stale", "stale"]
+    first, second = [text for text in case.provider.posted if "stopped this PR remediation" in text]
+    assert "member-delivery-1" in first and "member-second" in second
+    for stopped in (first, second):
+        assert f"after publishing `{published}`" in stopped
+        assert "without publishing" not in stopped
+    assert case.provider.head() == published and len(case.pushes) == len(case.builds) == 1
+
+
+@pytest.mark.asyncio
 async def test_parked_ci_reads_latest_owner_after_acquiring_lock(review_case, monkeypatch):
     from mimir_cultivate.worklink import pr_publish
 
@@ -6462,7 +6481,7 @@ async def test_denied_standalone_waits_for_its_prior_only_until_the_deadline(rev
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_crash", ["unapplied", "landed", "ancestor"])
+@pytest.mark.parametrize("after_crash", ["unapplied", "landed", "ancestor", "closed", "open", "unreadable"])
 async def test_recovery_rechecks_batch_send_at_its_deadline_before_splitting(review_case, monkeypatch, after_crash):
     from mimir_cultivate.worklink import pr_publish
 
@@ -6484,11 +6503,30 @@ async def test_recovery_rechecks_batch_send_at_its_deadline_before_splitting(rev
         patch.setattr(pr_publish, "_record_stage", crash_after_expiry)
         with pytest.raises(_Crash):
             await case.drain()
-    assert case.row()["cas"]["stage"] == "not_landed"
+    checkpoint = case.row()
+    assert (checkpoint["phase"], checkpoint["slot"], checkpoint["cas"]["stage"]) == ("publishing", True, "not_landed")
+    assert checkpoint["cas"]["refusal"]["code"] == "send_not_applied"
     assert sends == [prior["candidate"]]
 
+    if after_crash in {"closed", "open", "unreadable"}:
+        live = case.provider.live_pr(_SLUG, 31)
+        _sh(case.origin, "update-ref", "-d", _HEAD_REF)
+        case.provider.head_tip = lambda *_: None
+        case.provider.live_pr = lambda *_: None if after_crash == "unreadable" else {**live, "state": after_crash}
+        recovered = await pr_publish.recover_orphaned_owners(case.runtime)
+        if after_crash != "closed":
+            assert recovered == [] and case.row() == checkpoint and not case.provider.posted
+            return
+        assert recovered == [f"{_SLUG}#31"]
+        assert (case.row()["phase"], case.row()["slot"], case.row()["members"]) == ("queued", False, [])
+        for _ in range(2):
+            assert await case.drain() == "refused:pr_closed"
+        assert (case.row()["phase"], case.row()["slot"]) == ("terminal", False)
+        assert _review_statuses(case, "delivery-1", "second") == ["stale", "stale"]
+        assert sends == [prior["candidate"]] and len(case.builds) == 1
+        return
+
     if after_crash != "unapplied":
-        before = case.row()
         _land_late(case, prior["candidate"], prior["expected"])
         with monkeypatch.context() as patch:
             if after_crash == "ancestor":
@@ -6501,7 +6539,7 @@ async def test_recovery_rechecks_batch_send_at_its_deadline_before_splitting(rev
             else:
                 patch.setattr(case.provider, "observable", False)
             assert await pr_publish.recover_orphaned_owners(case.runtime) == []
-            assert case.row() == before and not case.provider.posted
+        assert case.row() == checkpoint and not case.provider.posted
         assert await pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
         row = case.row()
         assert (row["phase"], row["cas"]["stage"], row["members"]) == ("parked_ci", "acknowledged", ["second"])
@@ -6699,12 +6737,14 @@ async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("landing", ["during_retirement", "after_pending_refusal"])
-async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_case, monkeypatch, landing):
+@pytest.mark.parametrize("landing", ["during_retirement", "after_pending_refusal", "while_batch_can_retry"])
+async def test_pr_remediation_retire_failure_preserves_a_prior_landing(review_case, monkeypatch, landing):
     from mimir_cultivate.worklink import pr_publish
     from mimir_cultivate.worklink.checkout import ExactPRCheckout
 
-    case = publish_case
+    case = review_case
+    if landing == "while_batch_can_retry":
+        assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
     sends = _unknown_first_push(case, monkeypatch)
     assert await case.drain() == "publishing"
     [prior] = sends
@@ -6728,10 +6768,14 @@ async def test_pr_remediation_retire_failure_preserves_a_prior_landing(publish_c
     case.builder.hook = resolve
     monkeypatch.setattr(ExactPRCheckout, "retire", retire_after_prior_lands)
     assert await case.drain() == "refused:checkout_retire_failed"
-    if landing == "after_pending_refusal":
+    if landing != "during_retirement":
         waiting = case.row()
         assert waiting["phase"] == "queued" and ownership.pr_send_pending(waiting)
-        assert waiting["result"]["pending_refusal"]["code"] == "checkout_retire_failed"
+        if landing == "while_batch_can_retry":
+            assert waiting["members"] == ["second"] and 0 < waiting["charged"] < pr_publish.MAX_GENERATIONS
+            assert "pending_refusal" not in waiting["result"]
+        else:
+            assert waiting["result"]["pending_refusal"]["code"] == "checkout_retire_failed"
         ref = waiting["result"]["candidate_ref"]
         _land_late(case, prior, case.reviewed)
         record_stage = pr_publish._record_stage
