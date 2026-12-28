@@ -288,6 +288,70 @@ def test_selected_provider_registers_its_coding_resources() -> None:
     assert all(manager.policy.tools[name].factory is not None for name in owned)
 
 
+def test_selected_provider_registers_from_installed_wheel(built_packages, tmp_path: Path) -> None:
+    wheels = [path for path in built_packages.values() if path.suffix == ".whl"]
+    target = tmp_path / "installed"
+    subprocess.run(
+        ["uv", "pip", "install", "--no-deps", "--target", str(target), *map(str, wheels)],
+        env=isolated_uv_env(tmp_path), check=True, capture_output=True, text=True,
+    )
+    result = subprocess.run([sys.executable, "-I", "-c", """
+import sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+sys.path.insert(0, str(target))
+import mimir_cultivate
+from mimir.plugins.discovery import enabled_plugins
+from mimir.plugins.manager import load_plugins
+
+assert Path(mimir_cultivate.__file__).is_relative_to(target)
+candidate, = enabled_plugins(enable="cultivate")
+assert candidate.entry_point.value == "mimir_cultivate:provider"
+assert candidate.entry_point.dist.locate_file("") == target
+assert "mimir_cultivate.registration" not in sys.modules
+
+manager = load_plugins(enable="cultivate")
+from mimir_cultivate import provider
+
+plugin, = manager.plugins
+assert plugin.contributor is provider
+assert manager.policy.tools["worklink_run"].owner == "cultivate"
+assert manager.policy.cli_commands["worklink"].owner == "cultivate"
+""", str(target)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_registration_import_failure_is_reported_at_plugin_load() -> None:
+    result = subprocess.run([sys.executable, "-I", "-c", """
+import sys
+
+failure = AttributeError("simulated failure inside registration")
+
+
+class FailRegistration:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "mimir_cultivate.registration":
+            raise failure
+        return None
+
+
+sys.meta_path.insert(0, FailRegistration())
+import mimir_cultivate
+from mimir.plugins.discovery import PluginDiscoveryError
+from mimir.plugins.manager import load_plugins
+
+try:
+    load_plugins(enable="cultivate")
+except PluginDiscoveryError as exc:
+    assert "cultivate" in str(exc) and str(failure) in str(exc), exc
+    assert exc.__cause__ is failure, exc.__cause__
+else:
+    raise AssertionError("plugin startup accepted a failed registration import")
+"""], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("named", [True, False])
 async def test_selected_provider_preserves_authenticated_approval_path(
