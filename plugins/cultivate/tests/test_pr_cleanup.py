@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+from collections import OrderedDict
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from threading import Event
@@ -12,16 +13,20 @@ import pytest
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from langchain.agents import create_agent
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
 from langgraph.graph.message import add_messages
+from langgraph.types import Command
 
 from mimir import access_control, event_logger
+from mimir._deepagents_subagent_auth import install_subagent_auth_context_patch
 from mimir.models import AuthContext, SourceLabel, TurnInteractivity
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
-from mimir.tools import budget_gate
-from mimir.tools.budget_gate import BudgetGateMiddleware, _pr_cleanup_dependencies
+from mimir.tools import budget_gate, extra
+from mimir.tools.budget_gate import BudgetGateMiddleware, _checkout_target, _pr_cleanup_dependencies
 from mimir_cultivate import forge, repository
 from mimir_cultivate.policy import (
     RepoPRAction, RepoPRScopeRegistry, RepoReviewState, ServerDiscoveredPRStates,
@@ -30,6 +35,7 @@ from mimir_cultivate.policy import (
 )
 from tests.test_budget_gate_and_alias import _make_request, _untainted_ifc_auth
 from tests.test_pr_checkout_lease import _git, _repo_and_scope
+from tests.test_shell_exec import _shell_session
 from tests.timing import HANG_GUARD_SECONDS
 
 
@@ -49,6 +55,13 @@ def _call(name, number=7, call_id=None, **extra):
 
 def _review(number=7, call_id=None):
     return _call("pr_submit_review", number, call_id, verdict="comment", body="No blockers")
+
+
+def _task(call_id="delegate", *, subagent_type="reviewer"):
+    return {
+        "name": "task", "id": call_id, "type": "tool_call",
+        "args": {"subagent_type": subagent_type, "description": "Post a review to the PR."},
+    }
 
 
 @pytest.fixture
@@ -313,6 +326,71 @@ async def test_cleanup_checks_terminal_peer_answers(review_turn, monkeypatch, an
         _assert_cleanup_refused(result, review_turn, refusal)
 
 
+_UNKNOWN_SUBAGENT = "We cannot invoke subagent missing-reviewer because it does not exist"
+_MODEL_REFUSAL = "The subagent stopped because a model refused the request."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "status", "failed"), [
+    pytest.param("Child finished", "success", False, id="successful-task"),
+    pytest.param("Child finished", "error", True, id="error-status"),
+    pytest.param(
+        f"{_UNKNOWN_SUBAGENT}, the only allowed types are `reviewer`", "success", True, id="unknown-subagent",
+    ),
+    pytest.param(f"{_MODEL_REFUSAL} Retrying is unlikely to succeed.", "success", True, id="model-refusal"),
+    pytest.param(
+        "You are a subagent and cannot delegate to another subagent. Complete this task yourself instead.",
+        "success", True, id="delegation-forbidden",
+    ),
+])
+async def test_cleanup_checks_resumed_task_answer(review_turn, monkeypatch, content, status, failed):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    cleanup_call = _call("repo_cleanup")
+    task_call = _task()
+    cleanup, = _batch_requests(review_turn, cleanup_call)
+    cleanup = replace(cleanup, state={"messages": [
+        AIMessage(content="", tool_calls=[task_call, cleanup_call]),
+        ToolMessage(content=content, name="task", tool_call_id=task_call["id"], status=status),
+    ]})
+    monkeypatch.setattr(budget_gate, "_PR_CLEANUP_WAIT_SECONDS", 0)
+    expected = ToolMessage(content="cleanup handler ran", tool_call_id=cleanup_call["id"])
+
+    async def execute_cleanup(_request):
+        assert not failed, "cleanup ran after a failed task"
+        return expected
+
+    result = await BudgetGateMiddleware(review_turn.policy).awrap_tool_call(cleanup, execute_cleanup)
+    if failed:
+        _assert_cleanup_refused(result, review_turn, "a subagent task failed")
+    else:
+        assert result is expected
+
+
+@pytest.mark.asyncio
+async def test_cleanup_refuses_plain_live_task_answer(review_turn, monkeypatch):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    cleanup_call = _call("repo_cleanup")
+    task_call = _task()
+    cleanup, = _batch_requests(review_turn, cleanup_call)
+    cleanup.runtime.tools.append(SimpleNamespace(name="task"))
+    cleanup.state["messages"] = [AIMessage(content="", tool_calls=[task_call, cleanup_call])]
+    task = replace(cleanup, tool_call=task_call, tool=None)
+    gate = BudgetGateMiddleware(review_turn.policy)
+    monkeypatch.setattr(budget_gate, "_PR_CLEANUP_WAIT_SECONDS", 0)
+
+    async def execute_task(_request):
+        return ToolMessage(content="Child finished", name="task", tool_call_id=task_call["id"], status="success")
+
+    async def unexpected_cleanup(_request):
+        pytest.fail("cleanup ran after a plain live task answer")
+
+    answer = await gate.awrap_tool_call(task, execute_task)
+    assert isinstance(answer, ToolMessage)
+    assert answer.status == "success" and answer.content == "Child finished"
+    result = await gate.awrap_tool_call(cleanup, unexpected_cleanup)
+    _assert_cleanup_refused(result, review_turn, "a subagent task failed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_id", ["", None], ids=["empty", "null"])
 async def test_same_batch_cleanup_refuses_missing_call_id(review_turn, call_id):
@@ -510,6 +588,136 @@ async def test_review_and_cleanup_in_same_step(review_turn, monkeypatch, cleanup
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+@pytest.mark.parametrize("async_mode", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(("cleanup_first", "task_fails"), [
+    pytest.param(True, False, id="cleanup-first"),
+    pytest.param(False, False, id="task-first"),
+    pytest.param(True, True, id="failed-task"),
+])
+async def test_task_and_cleanup_in_same_step(review_turn, monkeypatch, async_mode, cleanup_first, task_fails):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    state = review_turn.states[7]
+    checkout_path = state.checkout_lease.path
+    child_can_start = Event()
+    barrier = budget_gate._pr_cleanup_barrier
+    release = repository.cleanup_pr_checkout_lease
+
+    def observe_barrier(request, policy):
+        completion, peers = barrier(request, policy)
+        if request.tool_call["name"] == "repo_cleanup" and peers:
+            child_can_start.set()
+        return completion, peers
+
+    def observe_release(*args, **kwargs):
+        removed = release(*args, **kwargs)
+        child_can_start.set()
+        return removed
+
+    class ReviewGate(BudgetGateMiddleware):
+        # Start the child review only after cleanup either waits at the
+        # barrier or (without the dependency) has already released the lease.
+        def before_model(self, state, runtime):
+            assert child_can_start.wait(HANG_GUARD_SECONDS)
+
+        async def abefore_model(self, state, runtime):
+            assert await asyncio.to_thread(child_can_start.wait, HANG_GUARD_SECONDS)
+
+    def child_messages():
+        if task_fails:
+            raise RuntimeError("subagent failed before posting")
+        yield AIMessage(content="", tool_calls=[_review()])
+        yield AIMessage(content="Child finished")
+
+    monkeypatch.setattr(budget_gate, "_pr_cleanup_barrier", observe_barrier)
+    monkeypatch.setattr(repository, "cleanup_pr_checkout_lease", observe_release)
+    install_subagent_auth_context_patch()
+    calls = [_call("repo_cleanup"), _task()]
+    if not cleanup_first:
+        calls.reverse()
+    graph = create_deep_agent(
+        model=_ReviewModel(messages=iter([
+            AIMessage(content="", tool_calls=calls), AIMessage(content="Done"),
+        ]), disable_streaming=True),
+        context_schema=AuthContext,
+        backend=StateBackend(),
+        tools=[review_turn.policy.tools["repo_cleanup"].factory()],
+        middleware=[BudgetGateMiddleware(review_turn.policy)],
+        subagents=[{
+            "name": "reviewer",
+            "description": "Post a PR review.",
+            "model": _ReviewModel(messages=child_messages(), disable_streaming=True),
+            "tools": [review_turn.policy.tools["pr_submit_review"].factory()],
+            "middleware": [ReviewGate(review_turn.policy)],
+        }],
+    )
+    results = await _invoke(graph, review_turn) if async_mode else _invoke_sync(graph, review_turn)
+    cleanup = results["repo_cleanup-7"]
+    task = results["delegate"]
+    if task_fails:
+        assert task.status == "error", task.content
+        _assert_cleanup_refused(cleanup, review_turn, "a subagent task failed")
+        assert review_turn.posts == []
+    else:
+        assert task.status == "success" and task.content == "Child finished"
+        assert review_turn.posts == [(7, state.action_scope.observed_head_sha)]
+        assert json.loads(cleanup.content)["removed"] is True
+        assert state.checkout_lease is None and not checkout_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(HANG_GUARD_SECONDS)
+@pytest.mark.parametrize("async_mode", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize("failure", ["unknown-subagent", "refusal-error", "refusal-command"])
+async def test_real_task_failure_with_success_status_preserves_checkout(review_turn, monkeypatch, async_mode, failure):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    install_subagent_auth_context_patch()
+    unknown = failure == "unknown-subagent"
+    task = _task(subagent_type="missing-reviewer" if unknown else "reviewer")
+    task_results = []
+    classify = budget_gate._pr_peer_cleanup_reason
+
+    def observe_result(name, result, policy, **kwargs):
+        if name == "task":
+            task_results.append(result)
+        return classify(name, result, policy, **kwargs)
+
+    monkeypatch.setattr(budget_gate, "_pr_peer_cleanup_reason", observe_result)
+
+    def child_result(_state):
+        assert not unknown, "an unknown subagent must not run the reviewer"
+        refusal = AIMessage(content_blocks=[{"type": "refusal", "refusal": "Review request refused"}])
+        if failure == "refusal-error":
+            raise ModelRefusalError(raw_message=refusal)
+        # A compiled child can return its refusal block as graph state, so
+        # DeepAgents wraps the notice in a Command.
+        return {"messages": [refusal]}
+
+    graph = create_deep_agent(
+        model=_ReviewModel(messages=iter([
+            AIMessage(content="", tool_calls=[_call("repo_cleanup"), task]), AIMessage(content="Done"),
+        ]), disable_streaming=True),
+        context_schema=AuthContext,
+        backend=StateBackend(),
+        tools=[review_turn.policy.tools["repo_cleanup"].factory()],
+        middleware=[BudgetGateMiddleware(review_turn.policy)],
+        subagents=[{
+            "name": "reviewer",
+            "description": "Post a PR review.",
+            "runnable": RunnableLambda(child_result),
+        }],
+    )
+    results = await _invoke(graph, review_turn) if async_mode else _invoke_sync(graph, review_turn)
+    task_result, = task_results
+    assert isinstance(task_result, Command if failure == "refusal-command" else ToolMessage)
+    answer = results[task["id"]]
+    assert answer.status == "success"
+    assert answer.content.startswith(_UNKNOWN_SUBAGENT if unknown else _MODEL_REFUSAL), answer.content
+    _assert_cleanup_refused(results["repo_cleanup-7"], review_turn, "a subagent task failed")
+    assert review_turn.posts == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("tool_name", "endpoint", "arguments"), [
     ("pr_inline_review_comment", "pulls/7/comments", {"path": "file.txt", "line": 1}),
     ("pr_comment", "issues/7/comments", {}),
@@ -620,6 +828,135 @@ def test_checkout_dependency_matches_numeric_text_target(review_turn, cleanup_nu
     }
 
 
+@pytest.mark.parametrize("number", [True, 0], ids=["boolean", "zero"])
+def test_checkout_target_rejects_invalid_pr_number(review_turn, number):
+    assert _checkout_target(_call("repo_cleanup", number), review_turn.auth, review_turn.policy) is None
+
+
+def test_cleanup_depends_on_all_tasks_but_not_send_message(review_turn):
+    message = AIMessage(content="", tool_calls=[
+        _call("repo_cleanup"), _task(),
+        {
+            "name": "send_message", "id": "message", "type": "tool_call",
+            "args": {"text": "Review in progress", "channel_id": review_turn.auth.channel_id},
+        },
+        _task("other-task"), _call("repo_cleanup", 8),
+    ])
+    tasks = [("delegate", "task"), ("other-task", "task")]
+    assert _pr_cleanup_dependencies(message, review_turn.auth, review_turn.policy) == {
+        "repo_cleanup-7": tasks,
+        "repo_cleanup-8": tasks,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cwd_source", ["remembered", "tilde", "relative"])
+async def test_checkout_dependency_matches_operator_shell_cwd(review_turn, monkeypatch, tmp_path, cwd_source):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    checkout = review_turn.states[7].checkout_lease.path
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setitem(extra._SHELL_STATE, "cwd_by_session", OrderedDict())
+    args = {"command": "git status"}
+    with _shell_session("review-operator"):
+        if cwd_source == "remembered":
+            extra._remember_shell_cwd("review-operator", checkout)
+        elif cwd_source == "relative":
+            # Leave the shell startup directory at tmp_path.
+            monkeypatch.chdir(checkout.parent)
+            args["cwd"] = checkout.name
+        else:
+            args["cwd"] = f"~/{checkout.relative_to(tmp_path.resolve())}"
+        message = AIMessage(content="", tool_calls=[
+            _call("repo_cleanup"), {"name": "shell_exec", "id": "shell", "args": args},
+        ])
+        assert _pr_cleanup_dependencies(message, review_turn.auth, review_turn.policy) == {
+            "repo_cleanup-7": [("shell", "shell_exec")],
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cwd_source", ["explicit", "remembered"])
+@pytest.mark.parametrize("operand", ["sub", "."])
+async def test_checkout_target_resolves_relative_git_c(review_turn, monkeypatch, tmp_path, cwd_source, operand):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    checkout = review_turn.states[7].checkout_lease.path
+    start = checkout
+    if operand == "sub":
+        start = tmp_path / "shell-start"
+        start.mkdir()
+        (start / "sub").symlink_to(checkout, target_is_directory=True)
+    # The startup default must not be confused with either effective directory.
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setitem(extra._SHELL_STATE, "cwd_by_session", OrderedDict())
+    args = {"command": f"git -C {operand} status"}
+    with _shell_session("relative-git"):
+        if cwd_source == "explicit":
+            args["cwd"] = str(start)
+        else:
+            extra._remember_shell_cwd("relative-git", start)
+        assert _checkout_target({"name": "shell_exec", "args": args}, review_turn.auth, review_turn.policy) == (
+            "owner/repo", 7,
+        )
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    pytest.param("shell_exec", {"command": "git status", "cwd": 123}, id="non-string-cwd"),
+    pytest.param("shell_exec", {"command": "git -C . status"}, id="no-starting-directory"),
+    pytest.param("read_file", {"file_path": 123}, id="non-string-file-path"),
+])
+def test_checkout_target_handles_invalid_or_missing_paths(review_turn, monkeypatch, name, args):
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    monkeypatch.setitem(extra._SHELL_STATE, "cwd_by_session", OrderedDict())
+    with _shell_session("no-remembered-cwd"):
+        assert _checkout_target({"name": name, "args": args}, review_turn.auth, review_turn.policy) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [
+    pytest.param({"command": "git status", "cwd": "~mimir-missing-test-user/x"}, id="cwd"),
+    pytest.param({"command": "git -C ~mimir-missing-test-user/x status"}, id="git-c"),
+])
+async def test_checkout_target_refuses_unknown_user_path(review_turn, monkeypatch, args):
+    await _invoke(_graph(review_turn, [_call("repo_checkout")]), review_turn)
+    monkeypatch.setenv("MIMIR_HOME", str(review_turn.states[7].checkout_lease.path))
+
+    def missing_user(user):
+        raise KeyError(user)
+
+    monkeypatch.setattr("pwd.getpwnam", missing_user)
+    default = {"name": "shell_exec", "args": {"command": "git status"}}
+    assert _checkout_target(default, review_turn.auth, review_turn.policy) == ("owner/repo", 7)
+    assert _checkout_target({"name": "shell_exec", "args": args}, review_turn.auth, review_turn.policy) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("args", "expected_pr"), [
+    pytest.param({"command": "git status", "cwd": "{checkout}"}, 8, id="explicit-cwd"),
+    pytest.param({"command": "git status", "cwd": ""}, 7, id="empty-cwd"),
+    pytest.param({"command": "git -C {quoted_checkout} status"}, 8, id="absolute-git-c"),
+])
+async def test_checkout_target_prefers_explicit_shell_target_to_service_scope(
+    review_turn, monkeypatch, args, expected_pr,
+):
+    await _invoke(_graph(review_turn, [_call("repo_checkout"), _call("repo_checkout", 8)]), review_turn)
+    scoped, other = (review_turn.states[number] for number in (7, 8))
+    auth = replace(
+        review_turn.auth, repo_pr_scope_registry=RepoPRScopeRegistry((scoped,)), repo_review_state=other,
+    )
+    service = SimpleNamespace(sink_policy_for=lambda _: SimpleNamespace(destination="repo_review"))
+    monkeypatch.setattr(budget_gate, "get_trusted_service_from_auth_context", lambda _: service)
+    checkout = str(other.checkout_lease.path)
+    call = {
+        "name": "shell_exec",
+        "args": {
+            key: value.format(checkout=checkout, quoted_checkout=shlex.quote(checkout))
+            for key, value in args.items()
+        },
+    }
+    assert _checkout_target(call, auth, review_turn.policy) == ("owner/repo", expected_pr)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "args"), [
     pytest.param("shell_exec", {"command": "git status", "cwd": "{checkout}"}, id="shell-cwd"),
@@ -627,6 +964,9 @@ def test_checkout_dependency_matches_numeric_text_target(review_turn, cleanup_nu
     pytest.param("shell_exec", {
         "command": "git -C {quoted_checkout} status", "cwd": "{other}",
     }, id="git-C"),
+    pytest.param("shell_exec", {
+        "command": "git -C ~/{relative_checkout} status", "cwd": "{other}",
+    }, id="git-C-tilde"),
     pytest.param("shell_exec", {"command": "git status"}, id="scoped-shell-without-cwd"),
     pytest.param("glob", {"pattern": "{checkout}/**/*.py"}, id="glob-pattern"),
     pytest.param("ls", {"path": "{relative_checkout}"}, id="ls-relative-to-home"),
@@ -638,6 +978,7 @@ async def test_checkout_dependency_matches_shell_and_file_targets(review_turn, m
     await _invoke(_graph(review_turn, [_call("repo_checkout"), _call("repo_checkout", 8)]), review_turn)
     checkout = review_turn.states[7].checkout_lease.path
     other = review_turn.states[8].checkout_lease.path
+    monkeypatch.setenv("HOME", str(tmp_path))
     if name == "shell_exec" and "cwd" not in args:
         review_turn.auth = replace(review_turn.auth, repo_pr_scope_registry=RepoPRScopeRegistry((
             review_turn.states[7],
