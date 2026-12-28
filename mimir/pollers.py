@@ -632,6 +632,8 @@ class _GithubFireAttestation:
 
     @property
     def unanswered_reads(self) -> int:
+        # Slow or unsuccessful HTTP responses can spend budget and still
+        # definitively answer a lookup. Binding must distinguish those cases.
         return self.attempts - self.answered_attempts + self.budget_denials
 
 
@@ -3800,6 +3802,7 @@ async def run_poller(
 
     feedback_retry = None
     pending_feedback_sources: set[str] = set()
+    pending_delivery_keys: set[str] = set()
 
     def feedback_hint(item: dict) -> tuple[str, dict]:
         hint = _redact_poller_payload(
@@ -3861,6 +3864,7 @@ async def run_poller(
                 relevance_check=relevance_check,
             )
             pending_feedback_sources = _rec["pending_feedback_sources"]
+            pending_delivery_keys = _rec["pending_delivery_keys"]
             if _rec["queue_full"]:
                 feedback_retry = None
             if _rec["state_unreadable"]:
@@ -4563,13 +4567,19 @@ async def run_poller(
         for group in groups.values()
         for i in range(0, len(group), batch_size)
     ]
-    if pending_feedback_sources:
+    if pending_feedback_sources or pending_delivery_keys:
         for batch in batches:
-            retained = [
-                item for item in batch
-                if item["extras"].get("event_type") not in GITHUB_PR_FEEDBACK_TYPES
-                or feedback_hint(item["extras"])[0] not in pending_feedback_sources
-            ]
+            retained = []
+            for item in batch:
+                extras = item["extras"]
+                if (pending_feedback_sources and extras.get("event_type") in GITHUB_PR_FEEDBACK_TYPES
+                        and feedback_hint(extras)[0] in pending_feedback_sources):
+                    continue
+                key = extras.get("delivery_key")
+                if (pending_delivery_keys and isinstance(key, str)
+                        and _redact_poller_env_values(key, env, explicit_env_redact_keys) in pending_delivery_keys):
+                    continue
+                retained.append(item)
             if len(retained) != len(batch):
                 # Filtering a producer re-offer must not release shared
                 # feedback prose or allow a mixed batch to mint a candidate.

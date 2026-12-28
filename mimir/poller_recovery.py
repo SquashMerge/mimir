@@ -958,12 +958,27 @@ async def reconcile_failed_turns(
     state = await asyncio.to_thread(_load_state, persist_dir)
     summary["state_unreadable"] = state.get("_unreadable_path", "")
     inflight: dict = state["inflight"]
-    # A producer re-offer must not bypass live dispatch of a pending locator,
-    # including a locator that expires during this reconciliation.
-    summary["pending_feedback_sources"] = {
-        source_id for source_id, entry in inflight.items()
-        if isinstance(entry, dict) and entry.get("pending_github_feedback") is True
-    }
+    # Snapshot before expiry or replay: neither a retired locator nor a
+    # delivery just recovered should be offered again by the same fire.
+    pending_feedback_sources: set[str] = set()
+    pending_delivery_keys: set[str] = set()
+    for source_id, entry in inflight.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("pending_github_feedback") is True:
+            pending_feedback_sources.add(source_id)
+        elif trust_source == "github" and entry.get("pending_enqueue") is True:
+            event = entry.get("event")
+            extra = event.get("extra") if isinstance(event, dict) else None
+            items = extra.get("items") if isinstance(extra, dict) else None
+            if isinstance(items, list):
+                pending_delivery_keys.update(
+                    item["delivery_key"] for item in items
+                    if isinstance(item, dict) and isinstance(item.get("delivery_key"), str)
+                    and 0 < len(item["delivery_key"]) <= 512
+                )
+    summary["pending_feedback_sources"] = pending_feedback_sources
+    summary["pending_delivery_keys"] = pending_delivery_keys
     settled = state.setdefault("settled_refusals", {})
     if not isinstance(settled, dict):
         settled = state["settled_refusals"] = {}

@@ -318,7 +318,7 @@ async def test_turn_does_not_start_while_github_is_silent(turn, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [
     "collaborator", "outsider", "outsider-budget", "producer-reoffer",
-    "binding-budget", "binding-503", "queue-false", "queue-exception",
+    "binding-budget", "binding-503", "binding-slow-404", "queue-false", "queue-exception",
 ])
 async def test_pr_feedback_unanswered_actor_retries_with_live_binding(fork_review, monkeypatch, result):
     api = fork_review
@@ -335,7 +335,8 @@ async def test_pr_feedback_unanswered_actor_retries_with_live_binding(fork_revie
 
     def unavailable(request, *, timeout):
         assert request.full_url == f"https://api.github.com/{PULL}"
-        raise pollers.urllib.error.HTTPError(request.full_url, 503, "private error", {}, BytesIO(b"{}"))
+        status = 404 if result == "binding-slow-404" else 503
+        raise pollers.urllib.error.HTTPError(request.full_url, status, "private error", {}, BytesIO(b"{}"))
 
     def provider(path, token, **kwargs):
         if path == endpoint and not ready:
@@ -343,7 +344,7 @@ async def test_pr_feedback_unanswered_actor_retries_with_live_binding(fork_revie
         if binding_unavailable and path == PULL and result == "binding-budget":
             pollers._github_fire_attestation.get().attempts = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
             return None
-        if binding_unavailable and path == PULL and result == "binding-503":
+        if binding_unavailable and path == PULL and result in {"binding-503", "binding-slow-404"}:
             return _READ_GITHUB(path, token, **kwargs)
         if result == "outsider-budget" and path == "orgs/owner/memberships/collaborator":
             pollers._github_fire_attestation.get().attempts = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
@@ -383,8 +384,13 @@ async def test_pr_feedback_unanswered_actor_retries_with_live_binding(fork_revie
         [record] = json.loads(deliveries.read_text())["records"].values()
         assert record["attempts"] == record["lost"] == 0 and record["transport"] is None
         api.now += forge._TRIAGE_RETRY_INTERVAL + 1
-    if result in {"outsider", "outsider-budget"}:
-        api.collaborators.remove("collaborator")
+    if result in {"outsider", "outsider-budget", "binding-slow-404"}:
+        if result == "binding-slow-404":
+            # A slow, definitive PR read consumes budget but resolves the locator.
+            monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 0)
+            binding_unavailable = True
+        else:
+            api.collaborators.remove("collaborator")
         assert await api.fire(expected=0) == (None, None)
         assert not receipt.exists() and not deliveries.exists()
         assert len(_refusal_notices(api)) == 1
@@ -423,6 +429,7 @@ async def test_pr_mixed_deferral_keeps_actor_retries_without_sharing_feedback_pr
     ordinary = [{
         "event_type": "issue_opened", "repo": REPO, "number": number,
         "url": f"https://github.com/{REPO}/issues/{number}",
+        "delivery_key": f"issue:{number}",
         "prompt": f"Look at issue {number}", "batch_context": shared,
     } for number in (373, 374)]
     unanswered = endpoint if unanswered_kind == "feedback" else f"repos/{REPO}/issues/373"
@@ -454,7 +461,9 @@ async def test_pr_mixed_deferral_keeps_actor_retries_without_sharing_feedback_pr
         poller_recovery._save_state(api.persist, state)
 
     ready = True
-    await api.fire(expected=1, settings=settings)
+    # A producer re-offer must not duplicate either feedback or ordinary
+    # items, including ordinary deliveries that recovery just enqueued.
+    await api.fire([feedback, second_feedback, *ordinary], expected=1, settings=settings)
     assert len(api.last_deliveries) == 2
     ordinary_event, first_feedback = api.last_deliveries
     assert [item["number"] for item in ordinary_event.extra["items"]] == [373, 374]
