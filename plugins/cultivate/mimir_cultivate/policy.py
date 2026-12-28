@@ -1152,7 +1152,7 @@ def pr_remediation_repo_target(repository: str) -> bool | None:
     try:
         resolution = _canonical_repo_binding_resolution(repository)
     except YAMLError as exc:
-        # Let the poller defer this delivery as it does for invalid inventory fields.
+        # Report malformed YAML the same way as invalid inventory fields.
         raise ValueError("invalid repository inventory YAML") from exc
     if resolution.binding is None:
         return None

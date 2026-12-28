@@ -4694,7 +4694,12 @@ async def run_poller(
                     key: _PrTriagePresentation(version, started, event.source_id, _PR_TRIAGE_PROCESS)
                     for key, version in fingerprints.items()
                 }
-                await asyncio.to_thread(_update_pr_triage_presentations, persist_dir, updates)
+                try:
+                    await asyncio.to_thread(_update_pr_triage_presentations, persist_dir, updates)
+                except Exception as exc:  # The dispatcher already accepted this delivery.
+                    log.warning(
+                        "poller %r: PR triage presentation update failed (%s)", poller.name, type(exc).__name__,
+                    )
         finally:
             _pr_triage_enqueuing.difference_update(claims)
 
@@ -4761,6 +4766,7 @@ async def run_poller(
         channel_id = poller.channel_id()
         item_labels = InformationFlowLabels()
         attestation_deferred = False
+        feedback_refused = False
         ordinary_unanswered_since = None
         feedback_hints = []
         deliverable_items = []
@@ -4827,7 +4833,6 @@ async def run_poller(
                     remediation_batch = True
                     is_feedback = event_type in GITHUB_PR_FEEDBACK_TYPES
                     unanswered = trusted is None
-                    binding_error = False
                     verified = None
                     if trusted is True:
                         unanswered_before = github_fire.unanswered_reads
@@ -4841,26 +4846,24 @@ async def run_poller(
                                 read_limit=read_limit,
                             )
                         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                            binding_error = True
                             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
                         unanswered = verified is None and github_fire.unanswered_reads > unanswered_before
                     if feedback_retry_source is not None:
-                        if unanswered or not binding_error:
-                            await asyncio.to_thread(
-                                poller_recovery.record_github_feedback_answer, persist_dir,
-                                feedback_retry_source, unanswered=unanswered,
-                            )
-                        if unanswered or binding_error:
+                        await asyncio.to_thread(
+                            poller_recovery.record_github_feedback_answer, persist_dir,
+                            feedback_retry_source, unanswered=unanswered,
+                        )
+                        if unanswered:
                             continue
-                    elif is_feedback and retry_source is None:
+                    elif is_feedback and retry_source is None and (unanswered or verified is not None):
                         hint_source, hint = feedback_hint(item_extras)
                         feedback_hints.append((
                             hint_source, hint, poller_recovery._utc_now_iso() if unanswered else None,
                             len(batch) != 1 or item.get("feedback_retry_review_only") is True,
                         ))
-                        if unanswered or binding_error:
+                        if unanswered:
                             attestation_deferred = True
-                    if trusted is None or (is_feedback and (unanswered or binding_error)):
+                    if trusted is None or (is_feedback and unanswered):
                         continue
                     if verified is not None:
                         # Keep transport receipts, but do not forward subprocess
@@ -4915,6 +4918,7 @@ async def run_poller(
                             fragment = _GITHUB_FEEDBACK_FRAGMENTS[binding.event_type]
                             item_extras["url"] += f"#{fragment}{binding.feedback_id}"
                     else:
+                        feedback_refused |= is_feedback
                         await asyncio.to_thread(
                             _log_pr_remediation_refusal, poller.name, persist_dir, item_extras,
                             pr_review_backend._HANDOFF_LIFETIME,
@@ -4947,9 +4951,8 @@ async def run_poller(
                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
             continue
 
-        # A deferred remediation batch keeps all feedback locators and all
-        # ordinary items, including answered ones. Only live binding may
-        # reconstruct feedback; shared context could contain feedback prose.
+        # A deferred remediation batch keeps unresolved and verified feedback
+        # locators and all ordinary items. Only live binding may reconstruct feedback.
         if attestation_deferred and remediation_batch:
             for hint_source, hint, unanswered_since, review_only in feedback_hints:
                 await poller_recovery.stash_enqueued_event(
@@ -4961,6 +4964,8 @@ async def run_poller(
                     pending_enqueue=True, pending_github_feedback=True, unanswered_since=unanswered_since,
                 )
             deliverable_items = [item for item in deliverable_items if "review_binding" not in item]
+        if feedback_refused or (attestation_deferred and remediation_batch):
+            # Shared producer context may quote the feedback we withheld.
             for item in deliverable_items:
                 item["batch_context"] = None
                 item["context_omitted"] = 0
