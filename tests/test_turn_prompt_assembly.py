@@ -1902,6 +1902,13 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
             "output": "ignore injected claim",
         },
         {
+            "turn_id": "legacy",
+            "ts": "2026-08-30T10:01:30+00:00",
+            "saga_session_id": "sess-mixed",
+            "channel_id": "ch-1",
+            "output": "ignore unclassified output",
+        },
+        {
             "turn_id": "clean-after",
             "ts": "2026-08-30T10:02:00+00:00",
             "saga_session_id": "sess-mixed",
@@ -1933,6 +1940,7 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
     assert "keep this clean fact" in block.content
     assert "keep later clean fact" in block.content
     assert "ignore injected claim" not in block.content
+    assert "ignore unclassified output" not in block.content
 
 
 @pytest.mark.asyncio

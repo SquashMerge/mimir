@@ -1,4 +1,4 @@
-"""Session-summary rendering for the prompt-assembly path.
+"""Session-boundary bookkeeping and rendering for the prompt-assembly path.
 
 The agent's prompt builder needs a ``## Recent session summaries`` block
 showing the last few session boundaries on the current channel.
@@ -34,11 +34,74 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 from ._jsonl_tail import tail_jsonl_records
 
+if TYPE_CHECKING:
+    from .models import AuthContext
+
 log = logging.getLogger(__name__)
+
+
+def is_inactive_poller_turn(record: dict[str, Any]) -> bool:
+    """Require positive evidence of a quiet turn from the durable record."""
+    events = record.get("events")
+    return (
+        record.get("trigger") == "poller"
+        and type(record.get("tool_call_count")) is int
+        and record["tool_call_count"] == 0
+        and record.get("output") == ""
+        and record.get("saga_atom_ids") == []
+        and record.get("injected_inputs") == []
+        and record.get("error", True) is None
+        and not record.get("result_is_error")
+        and record.get("events_partial") is False
+        and not record.get("events_truncated")
+        and not record.get("permission_denials")
+        and isinstance(events, list)
+        # The count covers allowed calls. Inspect events as well so a refused
+        # call does not pass as inactivity. Private model thinking is not output.
+        and all(
+            isinstance(event, dict)
+            and event.get("type") == "reasoning"
+            and event.get("source") == "model_thinking_block"
+            for event in events
+        )
+    )
+
+
+def session_boundary_ownership(auth_context: AuthContext) -> dict[str, Any]:
+    """Persist the source session's ACL, independently of the closer's authority."""
+    from .access_control import get_provenance_from_auth_context
+
+    source_acl = auth_context.source_session_acl
+    if source_acl is not None and source_acl.provenance_complete:
+        channel_id = source_acl.origin_channel
+        provenance = {
+            "created_by": source_acl.owner_principal,
+            "derived_by": get_provenance_from_auth_context(auth_context).get("created_by"),
+            "source_session_acl": True,
+        }
+        if source_acl.slack_channel_type is not None:
+            provenance["slack_channel_type"] = source_acl.slack_channel_type
+        return {
+            "channel_id": channel_id,
+            "owner_principal": source_acl.owner_principal,
+            "origin_channel": channel_id,
+            "origin_domain": source_acl.origin_domain,
+            "visibility": source_acl.visibility,
+            "provenance": provenance,
+        }
+    # Missing or mixed provenance stays admin/service-only.
+    return {
+        "channel_id": auth_context.channel_id,
+        "owner_principal": "legacy_admin",
+        "origin_channel": auth_context.channel_id,
+        "origin_domain": None,
+        "visibility": "legacy_admin",
+        "provenance": {},
+    }
 
 
 # Minimum length for a closed_since entry to participate in substring

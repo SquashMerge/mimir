@@ -102,7 +102,7 @@ class SagaClient(Protocol):
     async def end_session(
         self,
         session_id: str,
-        summary: str,
+        summary: str | None,
         *,
         topics_discussed: list[str] | None = None,
         decisions_made: list[str] | None = None,
@@ -110,6 +110,11 @@ class SagaClient(Protocol):
         emotional_state: str | None = None,
         closed_since: list[str] | None = None,
         channel_id: str | None = None,
+        owner_principal: str | None = None,
+        origin_channel: str | None = None,
+        origin_domain: str | None = None,
+        visibility: str | None = None,
+        provenance: dict[str, Any] | None = None,
         auth_context: Any = None,
     ) -> dict[str, Any]: ...
 
