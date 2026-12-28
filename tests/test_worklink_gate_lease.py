@@ -15,6 +15,7 @@ import pytest
 pytest.importorskip("mimir_cultivate")
 from mimir_cultivate.worklink import compute as cp, evidence as ev
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS, wait_until
 
 
 HANG_GUARD_SECONDS = 60
@@ -243,36 +244,51 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
     compute = ProcessCompute(tmp_path)
     spawned = []
     original = asyncio.create_subprocess_exec
+    waiter_observed = asyncio.Event()
 
     async def spawn(*args, **kwargs):
         process = await original(*args, **kwargs)
         spawned.append(process)
+        if ending == "timeout" and len(spawned) == 2:
+            # The controller starts its deadline after launch returns. Let the
+            # real helper queue and reserve its slot before starting that clock.
+            await waiter_observed.wait()
         return process
 
     monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", spawn)
     async with ev._gate_heavy_lease({**lease, "MIMIR_HEAVY_TIER": holder_tier}):
-        # The controller validates operator values elsewhere; use a short owned
-        # deadline here rather than a minute-long regression test.
-        lease["MIMIR_HEAVY_LOCK_TIMEOUT"] = "0.3"
+        # Keep explicit cancellation from racing the short lease deadline.
+        lease["MIMIR_HEAVY_LOCK_TIMEOUT"] = (
+            "0.3" if ending == "timeout" else str(SUBPROCESS_HANG_GUARD_SECONDS)
+        )
         # The gate under test needs the whole machine, so it queues behind either holder.
         lease["MIMIR_HEAVY_TIER"] = "large"
         task = asyncio.create_task(ev._run_compute_gate(
             command("print('must not start')"), checkout=tmp_path,
             work_spec=spec(tmp_path, 0.1), compute=compute,
         ))
-        await queued(lease)
-        if holder_tier == "medium":
-            # A large waiter reserves the free second slot while waiting for
-            # the medium holder. Cancellation must release that reservation too.
-            async with asyncio.timeout(HANG_GUARD_SECONDS):
-                while not Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2").exists():
-                    await asyncio.sleep(0.01)
-        if ending == "cancel":
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, HANG_GUARD_SECONDS)
-        else:
-            result = await asyncio.wait_for(task, 5)
+        try:
+            if holder_tier == "medium":
+                # The waiter must release its second slot as well as its ticket.
+                reserved_slot = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2")
+                await wait_until(reserved_slot.exists)
+            else:
+                await queued(lease)
+            if ending == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+            else:
+                waiter_observed.set()
+                # Verify the short lease deadline fires promptly; startup has
+                # already been observed and is outside this assertion.
+                result = await asyncio.wait_for(task, 5)
+        finally:
+            waiter_observed.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if ending == "timeout":
             assert result.lease_wait_timed_out
             assert not result.timed_out
             validation = ev.validate_evidence(ev.WorklinkEvidence(
