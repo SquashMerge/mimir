@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import shlex
 import signal
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -647,6 +650,36 @@ async def test_gate_untrusted_helper_readiness_fails_closed(tmp_path, monkeypatc
             work_spec=spec(tmp_path), compute=compute,
         )
     assert not compute.processes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+async def test_gate_retirement_with_zombie_helper(monkeypatch, lease, platform):
+    process = SimpleNamespace(
+        pid=42, returncode=None, stdin=Mock(),
+        stdout=SimpleNamespace(readline=AsyncMock(return_value=b"ready\n")),
+        wait=AsyncMock(return_value=0),
+    )
+
+    def killpg(pid, signum):
+        # Closing stdin lets the readiness child and helper exit; the helper's
+        # exit status has not reached the controller when it tries to send TERM.
+        process.stdin.close.assert_called_once_with()
+        raise PermissionError(errno.EPERM, "zombie-only group")
+
+    signal_group = Mock(side_effect=killpg)
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(ev, "os", SimpleNamespace(defpath=os.defpath, killpg=signal_group))
+    monkeypatch.setattr(ev, "sys", SimpleNamespace(platform=platform, executable=sys.executable))
+    monkeypatch.setattr(ev, "asyncio", SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})))
+
+    outcome = nullcontext() if platform == "darwin" else pytest.raises(PermissionError, match="zombie-only group")
+    with outcome:
+        async with ev._gate_heavy_lease(lease):
+            process.stdin.close.assert_not_called()
+    signal_group.assert_called_once_with(process.pid, signal.SIGTERM)
+    if platform == "darwin":
+        process.wait.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

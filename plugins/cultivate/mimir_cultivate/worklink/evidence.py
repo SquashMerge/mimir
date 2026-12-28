@@ -1204,6 +1204,10 @@ async def _gate_heavy_lease(
                 os.killpg(process.pid, signum)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                if sys.platform != "darwin":
+                    raise
+                # macOS can return EPERM for a group containing only zombies.
 
         async def retire() -> None:
             waiter = asyncio.create_task(process.wait())

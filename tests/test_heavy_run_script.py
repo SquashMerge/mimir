@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import errno
 import importlib.util
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -2643,7 +2645,7 @@ def test_small_does_not_use_cgroup_membership_outside_mount(monkeypatch) -> None
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
-def test_small_group_permission_error_is_only_ignored_on_macos(monkeypatch, platform: str) -> None:
+def test_zombie_group_permission_error_is_only_ignored_on_macos(monkeypatch, platform: str) -> None:
     module = _helper()
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
 
@@ -2652,10 +2654,88 @@ def test_small_group_permission_error_is_only_ignored_on_macos(monkeypatch, plat
 
     monkeypatch.setattr(module.os, "killpg", refused)
     if platform == "darwin":
-        assert not module._signal_small_group(42, signal.SIGKILL)
+        assert not module._signal_group(42, signal.SIGKILL)
     else:
         with pytest.raises(PermissionError):
-            module._signal_small_group(42, signal.SIGKILL)
+            module._signal_group(42, signal.SIGKILL)
+
+
+@pytest.fixture
+def interrupted_zombie_payload(monkeypatch, platform):
+    module = _helper()
+    child = Mock(pid=42)
+    child.wait.return_value = 0
+    killpg = Mock(side_effect=PermissionError(errno.EPERM, "zombie-only group"))
+
+    def spawn(*args, **kwargs):
+        # The payload has exited but has not been reaped when TERM arrives.
+        module._interrupt(signal.SIGTERM, None)
+        return child
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform, stderr=sys.stderr))
+    monkeypatch.setattr(module, "_boot_id", lambda: None)
+    monkeypatch.setattr(module, "os", SimpleNamespace(**(vars(os) | {"killpg": killpg})))
+    monkeypatch.setattr(module, "subprocess", SimpleNamespace(Popen=spawn))
+    monkeypatch.setattr(module.signal, "signal", lambda *args: None)
+    return module, child, killpg
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_interrupted_run_with_zombie_payload(tmp_path, monkeypatch, platform, interrupted_zombie_payload):
+    module, child, killpg = interrupted_zombie_payload
+    monkeypatch.setattr(module.os, "environ", _env(tmp_path, MIMIR_HEAVY_TIER="large"))
+    slots = [_lease(tmp_path), _slot(tmp_path, "lease2")]
+    heartbeat = module.Heartbeat()
+    monkeypatch.setattr(module, "Heartbeat", lambda: heartbeat)
+
+    def reap():
+        assert all(path.is_dir() for path in slots), "reap before releasing either lease"
+        return 0
+
+    child.wait.side_effect = reap
+    try:
+        if platform == "darwin":
+            assert module.run(["true"]) == 143
+            child.wait.assert_called_once_with()
+            assert not any(path.exists() for path in slots)
+            assert not _tickets(_slot(tmp_path, "queue"))
+        else:
+            with pytest.raises(PermissionError, match="zombie-only group"):
+                module.run(["true"])
+        killpg.assert_called_once_with(child.pid, signal.SIGKILL)
+    finally:
+        # Close descriptors left behind when cleanup raises.
+        for path, fd in heartbeat.held.items():
+            if path.exists():
+                with suppress(OSError):
+                    os.close(fd)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_interrupted_relay_with_zombie_payload(tmp_path, monkeypatch, platform, interrupted_zombie_payload):
+    module, child, killpg = interrupted_zombie_payload
+    monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "relay.sock"))
+    monkeypatch.setenv("WORKLINK_LEASE_AUTH", "test-auth")
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.makefile.return_value = BytesIO(b"acquired\n")
+    monkeypatch.setattr(module, "socket", SimpleNamespace(
+        AF_UNIX=module.socket.AF_UNIX, socket=lambda *_: connection,
+    ))
+
+    def reap():
+        connection.__exit__.assert_not_called()
+        return 0
+
+    child.wait.side_effect = reap
+    if platform == "darwin":
+        assert module._relay_run(["true"], "medium", None) == 143
+        child.wait.assert_called_once_with()
+    else:
+        with pytest.raises(PermissionError, match="zombie-only group"):
+            module._relay_run(["true"], "medium", None)
+    killpg.assert_called_once_with(child.pid, signal.SIGKILL)
+    connection.__exit__.assert_called_once()
 
 
 def test_metrics_appended_by_all_tiers_and_reported(tmp_path: Path, start) -> None:
