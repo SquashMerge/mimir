@@ -3151,6 +3151,8 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("context_boundary", "mimir/agent.py", "Agent._run_turn_impl", "create_auth_context"): 1,
         # User turns resolve authority through the shared auth-context factory.
         ("context_boundary", "mimir/agent.py", "_create_turn_auth_context", "create_auth_context"): 1,
+        # Direct poller closure uses the synthesis service and the source session ACL.
+        ("context_boundary", "mimir/runtime.py", "dispatch_session_synthesis", "create_auth_context"): 1,
         ("context_rescope", "mimir/acp/agent.py", "MimirAcpAgent._auth_context_for", "replace"): 1,
         ("context_factory", "mimir/access_control.py", "create_auth_context", "AuthContext"): 1,
         # Added on main while this branch was diverged: the saga_session_end

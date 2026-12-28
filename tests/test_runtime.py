@@ -1270,7 +1270,7 @@ async def test_dispatcher_and_session_callback_parity_and_order(
     monkeypatch.setattr(
         mimir.access_control,
         "builtin_trigger_service_principal",
-        lambda name, home: (name, home),
+        lambda name, home, *, policy=None: (name, home, policy),
     )
     monkeypatch.setattr(
         mimir.models,
@@ -1369,6 +1369,7 @@ async def test_dispatcher_and_session_callback_parity_and_order(
     queued = [value for kind, value in events if kind == "enqueue"][-1]
     assert queued.trigger == "saga_session_end"
     assert queued.channel_id == "session-channel"
+    assert queued.service_authority == ("session-boundary", Path("."), None)
     assert queued.extra == {"saga_session_id": "saga-session"}
     assert queued.source_session_acl == {"operator"}
     assert queued.ifc_labels is None
