@@ -93,7 +93,7 @@ def test_match_reply_preserves_ordinary_edit_text(edit):
     pytest.param("Rules\nApprove one-time: codes", id="named-command-with-edit"),
     pytest.param("Rules\nKeep\ntrust-abcd", id="split-trust-command"),
     pytest.param("Rules\nUse uv\ndecline mp-abcd", id="command-after-ordinary-line"),
-    pytest.param("Rules\r\n  DECLINE  \r\n  MP-ABCD  ", id="split-indented-uppercase-command-crlf"),
+    pytest.param("Rules\r\n  DECLINE  \r\n  MP-ABCD  \r\nUse uv", id="split-indented-uppercase-command-crlf"),
 ])
 def test_match_reply_rejects_a_complete_command_on_later_edit_lines(edit):
     assert requests.match_reply(f"approve mp-abcd: {edit}") is None
