@@ -394,6 +394,8 @@ async def _call_codex_plus_async(
         )
         return ""
 
+    from mimir._codex_session import codex_session_headers
+
     messages: list[Any] = []
     if system:
         messages.append(SystemMessage(content=system))
@@ -404,6 +406,7 @@ async def _call_codex_plus_async(
             model=llm.get("model") or "gpt-5.4",
             reasoning_effort=reasoning_effort,
             timeout_seconds=float(llm.get("timeout", 120)),
+            extra_headers=codex_session_headers("saga"),
         )
         result = await chat.ainvoke(messages)
     except Exception as exc:  # noqa: BLE001 — saga's call sites swallow.
