@@ -109,8 +109,9 @@ FROM ${CHAINLINK_ARTIFACT_STAGE} AS chainlink-artifact
 
 FROM provenance-validation AS base
 ENV MIMIR_INSTALL_MODE=${MIMIR_INSTALL_MODE}
-# First-party bytecode has no immutable wheel reference: forbid it at runtime
-# and pass --no-compile explicitly to every PyPI-mode pip install.
+# Bytecode in mimir and mimir_cultivate has no immutable wheel reference.
+# Disable automatic writes at runtime and use --no-compile when pip installs
+# either wheel in PyPI mode. The build compiles third-party packages separately.
 ENV PYTHONDONTWRITEBYTECODE=1
 COPY plugins/cultivate/mimir_cultivate/docker/ /opt/cultivate-docker/
 ARG MIMIR_INSTALL_MODE
@@ -358,6 +359,10 @@ RUN if [ "$MIMIR_ENABLE_CLAUDE_CODE" = "1" ]; then \
                 "/opt/mimir-worklink/wheels/$MIMIR_CULTIVATE_WHEEL"; \
         else pip install --no-cache-dir "mimir-agent[claude-code]"; fi; \
     fi
+# Compile after the optional installs, still as the controller venv's owner.
+RUN set -eu; if [ "$MIMIR_INSTALL_MODE" = pypi ]; then \
+        sh /opt/cultivate-docker/executor.sh --compile-third-party "$VIRTUAL_ENV"; \
+    fi
 USER root
 RUN set -eu; if [ "$MIMIR_INSTALL_MODE" = pypi ]; then \
         /home/mimir/venv/bin/python -c 'from mimir_cultivate.install_identity import write_startup_hooks, CONTROLLER_HOOKS, controller_identity; write_startup_hooks(CONTROLLER_HOOKS); controller_identity()'; \
@@ -370,7 +375,7 @@ RUN set -eu; if [ "$MIMIR_INSTALL_MODE" = pypi ]; then \
         chmod -R a-w /home/mimir/venv/lib/python*/site-packages/mimir \
                      /home/mimir/venv/lib/python*/site-packages/mimir_cultivate; \
     fi
-# First-party package trees in PyPI mode are read-only even when a subprocess
+# In PyPI mode mimir and mimir_cultivate are read-only even when a subprocess
 # scrubs PYTHONDONTWRITEBYTECODE. Python silently skips unwritable bytecode;
 # normal poller, skill-smoke and future launcher imports cannot poison health.
 # Source mode retains its existing writable update flow.
