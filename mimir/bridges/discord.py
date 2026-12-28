@@ -837,6 +837,11 @@ class DiscordBridge(Bridge):
                 is_bot=bool(getattr(author, "bot", False)),
                 content=str(getattr(msg, "content", "") or ""),
                 attachment_urls=attachment_urls,
+                edited=getattr(msg, "edited_at", None) is not None,
+                has_attachments=bool(attachments) or any(
+                    getattr(snapshot, "attachments", None)
+                    for snapshot in (getattr(msg, "message_snapshots", None) or ())
+                ),
             ))
         out.reverse()
         return out
