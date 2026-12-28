@@ -18,11 +18,11 @@ _ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 _RECENT_SECONDS = 24 * 60 * 60
 _REPLY = re.compile(r"^(approve|decline|trust|keep)(?:\s+([a-z]+-[a-z2-7]{4})(?:\s*:\s*(.*))?)?$", re.I | re.S)
 _TRUST_REPLY = re.compile(r"^(trust|keep)\s+(trust-[a-z2-7]{4})$", re.I)
+COMMITMENT_REPLY = re.compile(r"^(approve|decline)\s+((?:cp|cb)-[a-z2-7]{4}(?:\s+cp-[a-z2-7]{4})*)$", re.I)
 Resolver = Callable[[str, str | None, "AgentEvent", "IdentityResolver | None", float, "AgentEvent | None", "SourceLabel | None"], str]
 
 
-def match_reply(content: str | None, pattern: re.Pattern[str] = _REPLY) -> re.Match[str] | None:
-    """Match a whole reply, optionally enclosed in exactly one pair of backticks."""
+def _reply_text(content: str | None) -> str | None:
     text = (content or "").strip()
     if text.startswith("`"):
         if not text.endswith("`") or text.count("`") != 2:
@@ -31,7 +31,30 @@ def match_reply(content: str | None, pattern: re.Pattern[str] = _REPLY) -> re.Ma
     elif text.endswith("`") and text.count("`") == 1:
         # An edit can contain inline code, but not a lone closing delimiter.
         return None
-    return pattern.fullmatch(text)
+    return text
+
+
+def match_reply(content: str | None, pattern: re.Pattern[str] = _REPLY) -> re.Match[str] | None:
+    """Match one whole reply, optionally enclosed in exactly one pair of backticks."""
+    text = _reply_text(content)
+    if text is None:
+        return None
+    match = pattern.fullmatch(text)
+    if match is None:
+        return None
+
+    # Scan from the edit separator so even a command immediately after `:\n`
+    # counts as a second command, before the regex trims leading edit whitespace.
+    _, _, edit = text.partition(":")
+    for line in edit.splitlines()[1:]:
+        line_text = _reply_text(line)
+        if line_text is None:
+            continue
+        named = _REPLY.fullmatch(line_text)
+        if ((named is not None and named.group(2) is not None)
+                or COMMITMENT_REPLY.fullmatch(line_text) is not None):
+            return None
+    return match
 
 
 def match_trust_reply(content: str | None) -> re.Match[str] | None:

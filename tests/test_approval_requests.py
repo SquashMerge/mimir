@@ -55,6 +55,30 @@ def reply(text, *, reference=None, author="discord-99", source="discord", trigge
     )
 
 
+def test_match_reply_accepts_single_interior_backtick_only_in_bare_edit():
+    text = "approve mp-abcd: a ` b"
+    match = requests.match_reply(text)
+    assert match is not None
+    assert match.groups() == ("approve", "mp-abcd", "a ` b")
+    assert requests.match_reply(f"`{text}`") is None
+
+
+@pytest.mark.parametrize("line", [
+    "trust trust-abcd",
+    "`approve op-abcd`",
+    "decline cp-abcd cp-efgh",
+])
+def test_match_reply_rejects_named_command_after_edit_separator(line):
+    assert requests.match_reply(f"approve mp-abcd:\n{line}\nMore text") is None
+
+
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_is_bare_reply_requires_approve_or_decline_without_id(wrapper):
+    assert requests.is_bare_reply(wrapper.format("APPROVE"))
+    for text in ("approve mp-abcd", "trust", "keep"):
+        assert not requests.is_bare_reply(wrapper.format(text))
+
+
 def test_typed_ids_bare_ambiguity_and_named_resolution(registry):
     identity, calls, add = registry
     op, mp = add("op"), add("mp", supports_edits=True)
@@ -141,7 +165,6 @@ def test_missing_resolver_cannot_authorize_named_reply(registry):
     {"author": "discord-98"}, {"author": "discord-97"},
     {"author": None}, {"source": "api"}, {"source": "web"},
     {"source": "stdin"}, {"source": ""}, {"trigger": "scheduled_tick"},
-    {"extra": {"author_is_bot": True}},
     {"extra": {HTTP_EVENT_INGRESS_EXTRA_KEY: HTTP_EVENT_INGRESS_EXTRA_VALUE}},
 ])
 @pytest.mark.parametrize("wrapper", ["{}", "`{}`"])

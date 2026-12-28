@@ -990,7 +990,6 @@ class DiscordBridge(Bridge):
             source_id=source_id,
             source="discord",
             extra={
-                "author_is_bot": author_is_bot,
                 "bridge_instance": self.bridge_instance or (
                     "discord:" + hashlib.sha256(self.token.encode()).hexdigest()[:16]
                 ),

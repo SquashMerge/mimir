@@ -74,9 +74,13 @@ def _turn(resolver, *, channel="discord-room", source="discord", **auth_changes)
 
 @pytest.mark.parametrize("decision", ["trust", "keep"])
 @pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+@pytest.mark.parametrize("sender_fields", [
+    pytest.param({}, id="human"),
+    pytest.param({"bot_id": "BOTHER"}, id="allowlisted-bot"),
+])
 @pytest.mark.usefixtures("middleware_event_logger")
 async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
-    operator, monkeypatch, tmp_path, decision, wrapper,
+    operator, monkeypatch, tmp_path, decision, wrapper, sender_fields,
 ):
     audits = []
     monkeypatch.setattr(trust_approval, "log_durable_event_sync",
@@ -106,20 +110,20 @@ async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
     send_reply = AsyncMock(return_value=SimpleNamespace(sent=True))
     dispatcher.set_notice_sender(send_reply)
     bridge = SlackBridge("xoxb-test", "xapp-test", dispatcher.enqueue,
-                         channel_scope=ChannelScope(allow_bots="all"))
+                         channel_scope=ChannelScope(allowed_bot_ids=frozenset({"slack-U99", "slack-UAPP"})))
     bridge._bot_user_id = "UAPP"
     message = {"channel": "COPS", "channel_type": "channel", "text": wrapper.format(command)}
     try:
-        # Even if a bot user ID maps to the same admin, it cannot act on the request.
-        await bridge._on_message({**message, "user": "UAPP", "ts": "1.000"})
-        await bridge._on_message({**message, "user": "U99", "bot_id": "BOTHER", "ts": "2.000"})
+        # The bridge still drops its own messages, even for an allowlisted admin.
+        await bridge._on_message({**message, "user": "UAPP", "bot_id": "BAPP", "ts": "1.000"})
         send_reply.assert_not_awaited()
         assert audits == []
         assert {entry.approval_id for entry in approval_requests.pending(ctx.channel_id)} == {request_id}
 
-        await bridge._on_message({**message, "user": "U99", "ts": "3.000"})
+        operator_reply = {**message, "user": "U99", **sender_fields}
+        await bridge._on_message({**operator_reply, "ts": "2.000"})
         # A second Slack message (a distinct ID) cannot spend the approval again.
-        await bridge._on_message({**message, "user": "U99", "ts": "4.000"})
+        await bridge._on_message({**operator_reply, "ts": "3.000"})
     finally:
         await dispatcher.drain()
     run_turn.assert_not_awaited()

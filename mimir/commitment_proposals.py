@@ -7,19 +7,18 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .approval_requests import COMMITMENT_REPLY as _REPLY
 from .approval_requests import match_reply, mint_id
 from .commitments.store import commitment_fingerprint, run_store_io
 from .memory_proposals import _safe_digest_field, ProposalRefusal
 from .redaction import redact_text
 
-_REPLY = re.compile(r"^(approve|decline)\s+((?:cp|cb)-[a-z2-7]{4}(?:\s+cp-[a-z2-7]{4})*)$", re.I)
 _BACKENDS: dict[Path, tuple[str, Any]] = {}
 TTL = 7 * 86400
 

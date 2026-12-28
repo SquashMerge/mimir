@@ -144,6 +144,7 @@ async def test_authenticated_preturn_stores_queued_bytes_once_without_model(setu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command,content,expected", [
     ("approve {id}:   edited text  ", "edited text", "approved"),
+    ("approve {id}: First line\nKeep &lt; and &amp;", "First line\nKeep &lt; and &amp;", "approved"),
     ("decline {id}", None, "declined"),
     ("approve", "some fact", "approved"),
     ("decline", None, "declined"),
@@ -176,9 +177,16 @@ async def test_slack_memory_reply(setup, slack_message, command, content, expect
     pytest.param("`{command}: edited` in a sentence", id="text-after-wrapped-edit"),
     pytest.param("{command}: edited`", id="closing-backtick-only-after-edit"),
     pytest.param("`{command}: edited`\n`{other}`", id="second-command-after-wrapped-edit"),
+    pytest.param("{command}: edited\n{other}", id="second-command-in-bare-edit"),
+    pytest.param("`{command}: edited\n{other}`", id="second-command-in-wrapped-edit"),
+    pytest.param("trust", id="plain-trust"),
+    pytest.param("keep", id="plain-keep"),
 ])
 async def test_slack_nonapproval_keeps_original_content(setup, slack_message, monkeypatch, message):
     proposal_id = setup.queue()
+    original_record = setup.record()
+    pending = approval_requests.pending("slack-COPS")
+    assert [entry.approval_id for entry in pending] == [proposal_id]
     text = message.format(command=f"approve {proposal_id}", other=f"decline {proposal_id}")
     seen = []
 
@@ -190,7 +198,8 @@ async def test_slack_nonapproval_keeps_original_content(setup, slack_message, mo
     await slack_message(text)
     assert seen == [text]
     assert setup.notices == []
-    assert setup.record()["status"] == "pending"
+    assert setup.record() == original_record
+    assert approval_requests.pending("slack-COPS") == pending
     assert setup.atoms() == []
 
 
