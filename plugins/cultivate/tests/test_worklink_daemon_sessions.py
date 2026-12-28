@@ -1379,6 +1379,274 @@ async def test_lost_ack_is_reconciled_without_repost(tmp_path):
         assert sum(r[1].endswith("/prompt") for r in daemon.requests) == 1
 
 
+async def cut_off_initial_input(daemon, client, checkout, monkeypatch, cleanup_clock, *, kind="leaf"):
+    """Let the POST reach the wire, but let the client time out before admission."""
+    dispatch = daemon._dispatch
+
+    async def delay_input(request, payload):
+        if request.path.endswith("/environment"):
+            cleanup_clock.jump(10)  # Creating the session is earlier than dispatching its input.
+        if request.path.endswith(("/prompt", "/command")):
+            record = json.loads((checkout / "controller.json").read_text())
+            assert record["admission_state"] == "dispatching"
+            assert record["initial_dispatch_at_ms"] == int(cleanup_clock.wall_time() * 1000)
+            assert record["initial_dispatch_at_ms"] > record["created_at_ms"]
+            await cleanup_clock.advance(32)  # The HTTP client's timeout is 30 seconds.
+            return daemon._fault(request, SyntheticFault(status=499))
+        return await dispatch(request, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon, "_dispatch", delay_input)
+        with pytest.raises(DaemonClientError) as timeout:
+            await create(client, checkout, kind)
+        assert timeout.value.transport_timeout
+
+    controller = SessionController.recover(
+        client, checkout / "controller.json", generation="generation-1", checkout=checkout,
+    )
+    assert controller.record.admission_state == "uncertain" and controller.record.input_id is None
+    state = daemon.sessions[controller.record.opencode_session_id]
+    assert not state.inbox and not state.messages and not state.log
+    return controller
+
+
+def expire_after_unverified_pass(controller, monkeypatch):
+    cancel_pass = controller._cancel_pass
+
+    async def bounded_pass():
+        if await cancel_pass():
+            return True
+        # Let the full snapshot finish before expiring the attempt.
+        raise TimeoutError
+
+    monkeypatch.setattr(controller, "_cancel_pass", bounded_pass)
+
+
+async def test_uncertain_admission_recovery_releases_leaf_claim(tmp_path, monkeypatch, cleanup_clock):
+    from test_worklink_ci_slots import LOCK_CLAIMANT, Tracker
+
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+    from mimir_cultivate.worklink.pr_ownership import claim_lock_identity
+    from mimir_cultivate.worklink.run_state import LEAF_ADMISSION_TIMEOUT, WorklinkRunState, load_run_state, save_run_state
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", LOCK_CLAIMANT)
+    monkeypatch.setattr(orchestrator, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
+    events = []
+    monkeypatch.setattr(orchestrator, "_log_event", lambda kind, **data: events.append((kind, data)))
+    checkout = tmp_path / "checkout"
+    checkout.mkdir(mode=0o700)
+    tracker = Tracker()
+    claims = ChainlinkClaims(agent_id="controller", home_path=tmp_path, runner=tracker, max_attempts=1)
+    issue = 2125
+    claim = claims.claim_issue(issue).record
+    assert claim is not None and claims.attempts_used(tracker.comments[issue]) == 1
+    runner = orchestrator.WorklinkRunner(tmp_path, tmp_path, agent_id=claims.agent_id)
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, checkout, monkeypatch, cleanup_clock)
+        sid = controller.record.opencode_session_id
+        generation = controller.record.launch_generation
+        state = WorklinkRunState(
+            issue, claim.attempt, "opencode", "opencode_daemon", "opencode_daemon", sid,
+            "issue/2125-a1", "main", "main", str(tmp_path), "", None, claim.claimed_at.isoformat(),
+            checkout=str(checkout), opencode_session_id=sid, launch_generation=generation,
+            phase=LEAF_ADMISSION_TIMEOUT, admission_timeout_lock=claim_lock_identity(claims, issue),
+        )
+        save_run_state(tmp_path, state)
+        before_grace = True
+
+        async def rpc(self, operation, payload):
+            assert (self.path_checkout, self.issue_id, self.attempt) == (checkout, issue, claim.attempt)
+            assert payload["generation"] == generation
+            recovered = SessionController.recover(client, controller.path, generation=generation, checkout=checkout)
+            if operation == "session_observe":
+                return {"admission_state": "retained", "opencode_session_id": sid,
+                        "retained_admission_state": recovered.record.admission_state}
+            assert payload["opencode_session_id"] == sid
+            if operation == "session_cancel":
+                if before_grace:
+                    expire_after_unverified_pass(recovered, monkeypatch)
+                if not await recovered.cancel(timeout_s=5):
+                    return {"session_failure": recovered.cancellation_error.evidence()}
+                return {"cancellation_state": recovered.record.cancellation_state}
+            assert operation == "session_release"
+            await recovered.release()
+            return {"released": True}
+
+        monkeypatch.setattr(WorkerClient, "_session_rpc", rpc)
+
+        # The session already looks empty, but a request could still be queued.
+        # Put this poll past the creation-time grace and before the send-time grace.
+        elapsed = cleanup_clock.wall_time() - controller.record.created_at_ms / 1000
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - elapsed + 1)
+        result = await runner._reconcile_leaf_admission_timeout(state, claims, autonomous=False)
+        assert "recovery pending" in result.reason
+        assert issue in tracker.locks and load_run_state(tmp_path, issue) == state
+        reason = next(data["reason"] for kind, data in events if kind == "worklink_admission_recovery_wait")
+        assert "admission_state=uncertain" in reason
+        assert "cancellation deadline exceeded" in reason
+
+        cleanup_clock.jump(10)
+        before_grace = False
+        before = len(daemon.requests)
+        result = await runner._reconcile_leaf_admission_timeout(state, claims, autonomous=False)
+        assert (result.status, result.reason) == ("refused", "session_not_admitted")
+        assert issue not in tracker.locks and load_run_state(tmp_path, issue) is None
+        assert tracker.labels[issue] == {"worklink:ready"}
+        assert claims.attempts_used(tracker.comments[issue]) == 0
+        next_claim = claims.claim_issue(issue, tracker.comments[issue]).record
+        assert next_claim is not None
+        assert (next_claim.attempt, next_claim.budget_attempt) == (claim.attempt + 1, 1)
+        assert not controller.path.exists()
+        retired = SessionController.recover_owned(
+            client, controller.path, session_id=sid, generation=generation, checkout=checkout,
+        )
+        assert retired.record.cancellation_state == "verified"
+        assert retired.record.admission_state == "uncertain" and retired.record.input_id is None
+        assert [route.rsplit("/", 1)[-1] for _, route, _, _ in daemon.requests[before:]][:2] == [
+            "interrupt", "log",
+        ]
+        assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == 1
+
+
+@pytest.mark.parametrize("kind", ["leaf", "epic"])
+async def test_legacy_uncertain_admission_starts_grace_on_first_recovery(tmp_path, monkeypatch, cleanup_clock, kind):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, kind=kind)
+        sid = controller.record.opencode_session_id
+        path = controller.path
+        record = json.loads(path.read_text())
+        del record["initial_dispatch_at_ms"]
+        path.write_text(json.dumps(record))
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)  # Old creation is no proof of when it was sent.
+        first_recovery = int(cleanup_clock.wall_time() * 1000)
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=503))
+        assert not await controller.cancel()
+        assert controller.cancellation_error.operation == "opencode.inbox"
+        assert json.loads(path.read_text())["initial_dispatch_at_ms"] == first_recovery
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - 1)
+        recovered = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        with monkeypatch.context() as patch:
+            expire_after_unverified_pass(recovered, patch)
+            assert not await recovered.cancel()
+        assert recovered.record.initial_dispatch_at_ms == first_recovery
+        cleanup_clock.jump(2)
+
+        before = len(daemon.requests)
+        await recovered.release()
+        assert not path.exists()
+        assert recovered.record.cancellation_state == "verified" and recovered.record.input_id is None
+        assert any(method == "POST" and route == f"/api/session/{sid}/interrupt"
+                   for method, route, _, _ in daemon.requests[before:])
+
+
+async def test_uncertain_admission_adopts_prompt_delivered_during_recovery(tmp_path, monkeypatch, cleanup_clock):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)
+        sid = controller.record.opencode_session_id
+        prompt, = [payload for _, route, _, payload in daemon.requests if route.endswith("/prompt")]
+        elapsed = cleanup_clock.wall_time() - controller.record.initial_dispatch_at_ms / 1000
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - elapsed - 1)
+        running_shells = client.running_shells
+        delivered = None
+
+        async def deliver_after_history(directory):
+            nonlocal delivered
+            shells = await running_shells(directory)
+            if delivered is None:
+                item = daemon.enqueue(sid, prompt["text"])
+                delivered = item["id"]
+                daemon.deliver(sid, delivered)
+                # The inbox/history were empty at the start of this pass. They
+                # must be read again even if the grace period has now elapsed.
+                cleanup_clock.jump(2)
+            return shells
+
+        monkeypatch.setattr(client, "running_shells", deliver_after_history)
+        assert await controller.cancel()
+        assert controller.record.admission_state == "admitted" and controller.record.input_id == delivered
+        assert controller.record.execution_state == "interrupted"
+        assert not daemon.sessions[sid].active
+        assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == 1
+
+
+@pytest.mark.parametrize(("route", "operation", "fault"), [
+    ("/api/session/{sid}/inbox", "inbox", SyntheticFault(status=503)),
+    ("/api/session/{sid}/message", "messages", SyntheticFault(status=503)),
+    ("/api/shell", "running_shells", SyntheticFault(status=503)),
+    ("/api/experimental/session/{sid}/log", "log", SyntheticFault(content_type="text/event-stream")),
+])
+async def test_uncertain_admission_does_not_trust_failed_reads(
+    tmp_path, monkeypatch, cleanup_clock, route, operation, fault,
+):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock)
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        failed_route = route.format(sid=controller.record.opencode_session_id)
+        # A missing watermark is retried. Fail that retry too so the test can
+        # assert that EOF alone never verifies cleanup without a real-time wait.
+        daemon.faults[("GET", failed_route)].extend([fault, SyntheticFault(status=503)])
+        assert not await controller.cancel()
+        assert controller.cancellation_error.operation == f"opencode.{operation}"
+        assert controller.record.cancellation_state == "unverified"
+        assert controller.path.exists()
+
+
+@pytest.mark.parametrize("witness", ["inbox", "user", "watermark", "shell", "child-shell", "dispatching", "spawn"])
+async def test_uncertain_admission_requires_all_empty_witnesses(tmp_path, monkeypatch, cleanup_clock, witness):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    kind = {"spawn": "spawn", "child-shell": "epic"}.get(witness, "leaf")
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, kind=kind)
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+        sid = controller.record.opencode_session_id
+        if witness in {"inbox", "user"}:
+            item = daemon.enqueue(sid, "pending input")
+            if witness == "inbox":
+                item.update(type="move", payload={"projectID": "global", "location": {"directory": str(tmp_path)}})
+            else:
+                daemon.deliver(sid, item["id"])
+                daemon.interrupt_noop = True
+            daemon.sessions[sid].log.clear()  # Isolate the inbox/history witness from the log.
+        elif witness == "watermark":
+            daemon.emit(sid, "session.execution.started")
+        elif witness in {"shell", "child-shell"}:
+            owner = daemon.child_session(sid, str(tmp_path)) if witness == "child-shell" else sid
+            shell = daemon.start_shell(owner, str(tmp_path))
+            dispatch = daemon._dispatch
+
+            async def lying_delete(request, payload):
+                if request.method == "DELETE" and request.path == f"/api/shell/{shell}":
+                    return daemon._fault(request, SyntheticFault(status=204))
+                return await dispatch(request, payload)
+
+            monkeypatch.setattr(daemon, "_dispatch", lying_delete)
+        elif witness == "dispatching":
+            controller._persist(admission_state="dispatching")
+
+        expire_after_unverified_pass(controller, monkeypatch)
+        assert not await controller.cancel()
+        assert controller.record.cancellation_state == "unverified"
+        assert controller.path.exists()
+        if witness == "user":
+            assert controller.record.input_id == item["id"]
+            assert controller.record.admission_state == "admitted"
+            assert controller.record.execution_state == "started"
+
+
 async def test_initial_idle_is_not_success(tmp_path):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         daemon.auto_deliver = False
@@ -1647,6 +1915,8 @@ async def test_observe_grace_only_applies_to_fresh_pending_leaves(tmp_path, case
 @pytest.mark.parametrize(("changes", "reason"), [
     ({"created_at_ms": True}, "creation time"),
     ({"created_at_ms": 0}, "creation time"),
+    ({"initial_dispatch_at_ms": True}, "initial dispatch time"),
+    ({"initial_dispatch_at_ms": 0}, "initial dispatch time"),
     ({"admission_state": "created"}, "inconsistent session controller state"),
 ])
 async def test_invalid_admission_checkpoint_refuses_observation(tmp_path, changes, reason):
