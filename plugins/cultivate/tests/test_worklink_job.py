@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, closing
+from io import BytesIO
 import inspect
 import json
 import os
@@ -66,6 +67,8 @@ def test_command_cleanup_excludes_only_exact_installed_broker(monkeypatch):
 
 async def test_local_scheduler_disconnect_releases_capacity(scheduler_key):
     key = scheduler_key
+    # A concurrent starter cannot bind the same abstract socket.
+    await asyncio.wait_for(jobs._serve_local_scheduler(key), SUBPROCESS_HANG_GUARD_SECONDS)
     first = jobs.LocalJobSlot(key, "large")
     second = jobs.LocalJobSlot(key)
     try:
@@ -116,17 +119,14 @@ def test_local_job_slot_recovers_when_scheduler_dies_before_ready(monkeypatch):
 
 
 def test_local_job_slot_reinitialization_mutation_killed(monkeypatch):
-    monkeypatch.setattr(jobs.LocalJobSlot, "__init__", mutant(
-        jobs.LocalJobSlot.__init__, "if attempt == 1:", "if True:",
+    monkeypatch.setattr(jobs.LocalJobSlot, "_connect", mutant(
+        jobs.LocalJobSlot._connect, "if attempt == 1:", "if True:",
     ))
     with pytest.raises((OSError, ValueError)):
         test_local_job_slot_recovers_when_scheduler_dies_before_ready(monkeypatch)
 
 
 def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypatch):
-    from io import BytesIO
-    from unittest.mock import Mock
-
     transports = []
     def connection(*args):
         transport = Mock()
@@ -147,20 +147,19 @@ def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypa
     monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [])
     with pytest.raises(OSError, match="startup exited 1: OSError:.*Too many open files"):
         jobs.LocalJobSlot("unit")
-    assert len(transports) == 2
-    assert all(error.closed for error in errors)
-    for transport in transports:
-        transport.close.assert_called_once()
+    assert len(transports) == len(errors) == 1
+    assert errors[0].closed
+    transports[0].close.assert_called_once()
 
 
-def test_local_job_slot_unresponsive_owner_retries_without_bypassing_cap(monkeypatch):
-    from unittest.mock import Mock
-
+@pytest.mark.parametrize("reply", [TimeoutError("scheduler admission timed out"), b"refused\n"],
+                         ids=["timeout", "refusal"])
+def test_local_job_slot_unresponsive_owner_retries_without_bypassing_cap(monkeypatch, reply):
     transports = []
     streams = []
     def connection(*args):
         stream = Mock()
-        stream.readline.side_effect = TimeoutError("scheduler admission timed out")
+        stream.readline.side_effect = [reply]
         transport = Mock()
         transport.makefile.return_value = stream
         transports.append(transport)
@@ -170,7 +169,7 @@ def test_local_job_slot_unresponsive_owner_retries_without_bypassing_cap(monkeyp
     monkeypatch.setattr(jobs.socket, "socket", connection)
     spawn = Mock(side_effect=AssertionError("must not replace a live socket owner"))
     monkeypatch.setattr(jobs.subprocess, "Popen", spawn)
-    with pytest.raises(TimeoutError, match="admission timed out"):
+    with pytest.raises((TimeoutError, ValueError), match="timed out|refused admission"):
         jobs.LocalJobSlot("same-cap")
     spawn.assert_not_called()
     assert len(transports) == 2
@@ -189,6 +188,44 @@ async def test_local_scheduler_bind_failure_is_not_silently_discarded(monkeypatc
         await jobs._serve_local_scheduler("unit")
     start.side_effect = OSError(errno.EADDRINUSE, "Address already in use")
     await jobs._serve_local_scheduler("unit")  # A concurrent winner owns the cap.
+
+
+async def test_local_scheduler_retirement_refuses_pending_handshake(monkeypatch):
+    key = os.urandom(16).hex()
+    endpoint = jobs.address("wl-local-jobs-" + key)
+    scheduler = jobs.LocalScheduler()
+    idle = asyncio.Event()
+    retire = asyncio.Event()
+
+    async def wait_for(awaitable, timeout):
+        if timeout != 5:
+            return await asyncio.wait_for(awaitable, timeout)
+        # Expire the idle wait on demand while a connection has sent no tier.
+        awaitable.close()
+        idle.set()
+        await retire.wait()
+        raise TimeoutError
+
+    monkeypatch.setattr(jobs, "LocalScheduler", lambda: scheduler)
+    monkeypatch.setattr(jobs, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": wait_for}))
+    serving = asyncio.create_task(jobs._serve_local_scheduler(key))
+    try:
+        async with asyncio.timeout(SUBPROCESS_HANG_GUARD_SECONDS):
+            await idle.wait()
+            reader, writer = await asyncio.open_unix_connection(endpoint)
+            try:
+                await scheduler.activity.wait()
+                retire.set()
+                await until(lambda: scheduler.retiring)
+                writer.write(b"large\n")
+                await writer.drain()
+                assert await reader.readline() == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    finally:
+        retire.set()
+        await asyncio.wait_for(serving, SUBPROCESS_HANG_GUARD_SECONDS)
 
 
 def test_local_scheduler_startup_reports_short_redacted_cause(monkeypatch, capsys):
@@ -670,21 +707,132 @@ async def test_worklink_job_downstream_connection_failure_names_service(service,
         await jobs.session_jobs(tmp_path / "controller.json", "ses_test0", require_live=True)
 
 
-async def test_worklink_job_successful_admission_clears_degraded_health(tmp_path, monkeypatch):
-    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
-    service.admission_error = "local compile scheduler: ConnectionRefusedError"
-    output = asyncio.StreamReader()
-    output.feed_eof()
-    monkeypatch.setattr(jobs, "LocalJobSlot", lambda *args: SimpleNamespace(
-        acquire=AsyncMock(), close=Mock()))
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=SimpleNamespace(
-        returncode=0, stdout=output, wait=AsyncMock(return_value=0))))
-    monkeypatch.setattr(jobs, "command_descendants", lambda: [])
-    monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
-    job = jobs.Job("unit", [sys.executable], tmp_path, "medium")
-    await service.run(job)
-    assert job.exit_code == 0
-    assert service.admission_error is None
+@pytest.fixture
+async def scheduler_startup(tmp_path, monkeypatch):
+    """Run the RPC host and payload, controlling only the scheduler's startup."""
+    key = os.urandom(16).hex()
+    service = jobs.JobService(policy=[f"{sys.executable} *"], checkout=tmp_path, logs=tmp_path,
+                              environment={}, token="own", local_key=key)
+    reference = {"socket": "@wl-job-" + key, "auth": "own",
+                 "pid": os.getpid(), "ticks": _process(os.getpid())[1]}
+    monkeypatch.setattr(jobs, "_job_reference", lambda *_: reference)
+    # The test payload does not fork; never inspect or reap other pytest fixtures.
+    monkeypatch.setattr(service, "command_descendants", lambda: [])
+    monkeypatch.setattr(service, "reap_adopted_children", AsyncMock())
+
+    loop = asyncio.get_running_loop()
+    attempts = []
+    waiting = asyncio.Queue()
+    clock = SimpleNamespace(now=0.0, advanced=asyncio.Event())
+
+    def monotonic():
+        now = clock.now
+        if now:
+            loop.call_soon_threadsafe(clock.advanced.set)
+        return now
+
+    def spawn(endpoint_key):
+        assert endpoint_key == key
+        broker = SimpleNamespace(status=None, stderr=BytesIO(b"OSError: bind failed token=private-token"))
+
+        def poll():
+            if not broker.polled:
+                broker.polled = True
+                loop.call_soon_threadsafe(waiting.put_nowait, broker)
+            return broker.status
+
+        broker.polled = False
+        broker.poll = poll
+        attempts.append(broker)
+        return broker
+
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(jobs, "_start_local_scheduler", spawn)
+    server = await asyncio.start_unix_server(service.accept, jobs.address(reference["socket"]), limit=65536)
+    async with server:
+        try:
+            yield SimpleNamespace(key=key, reference=reference, clock=clock, waiting=waiting, attempts=attempts)
+        finally:
+            await service.close_jobs()
+
+
+async def test_worklink_job_waits_past_old_scheduler_limit(scheduler_startup, tmp_path):
+    startup = scheduler_startup
+    reference = startup.reference
+    job = await start_job(reference, tmp_path)
+    async with asyncio.timeout(SUBPROCESS_HANG_GUARD_SECONDS):
+        broker = await startup.waiting.get()
+        startup.clock.now = 7.0  # Beyond both of the old three-second waits.
+        await startup.clock.advanced.wait()
+
+        other = await start_job(reference, tmp_path, code="print('must not run')")
+        assert await jobs.rpc(reference, "active") == {"active": True, "jobs": 2}
+        assert (await jobs.rpc(reference, "log", id=other["id"]))["state"] == "queued"
+        assert (await jobs.rpc(reference, "wait", id=other["id"], timeout=0))["state"] == "queued"
+        assert (await jobs.rpc(reference, "cancel", id=other["id"]))["exit_code"] == 130
+        assert (await jobs.rpc(reference, "log", id=job["id"]))["state"] == "queued"
+
+        scheduler = jobs.LocalScheduler()
+        async with await asyncio.start_unix_server(scheduler.accept, jobs.address("wl-local-jobs-" + startup.key)):
+            result = await done(reference, job["id"])
+    assert result["exit_code"] == 0 and result["log"] == "complete", result
+    assert startup.attempts == [broker] and broker.stderr.closed
+
+
+async def test_worklink_job_cancels_while_scheduler_is_starting(scheduler_startup, tmp_path):
+    startup = scheduler_startup
+    job = await start_job(startup.reference, tmp_path)
+    async with asyncio.timeout(SUBPROCESS_HANG_GUARD_SECONDS):
+        broker = await startup.waiting.get()
+        result = await jobs.rpc(startup.reference, "cancel", id=job["id"])
+    assert result["state"] == "done" and result["exit_code"] == 130 and result["log"] == ""
+    assert startup.attempts == [broker] and broker.stderr.closed
+    assert await jobs.rpc(startup.reference, "active") == {"active": False, "jobs": 1}
+
+
+async def test_worklink_job_scheduler_launch_error_keeps_os_message_private(scheduler_startup, tmp_path, monkeypatch):
+    reference = scheduler_startup.reference
+    monkeypatch.setattr(jobs, "_start_local_scheduler", Mock(side_effect=PermissionError("private-path")))
+    result = await done(reference, (await start_job(reference, tmp_path))["id"])
+    assert result["exit_code"] == 1 and "PermissionError" in result["log"]
+    assert "private-path" not in result["log"]
+    assert "private-path" not in (await jobs.rpc(reference, "active"))["service_error"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit"])
+async def test_worklink_job_next_admission_recovers_scheduler(scheduler_startup, tmp_path, failure):
+    startup = scheduler_startup
+    reference = startup.reference
+    first = await start_job(reference, tmp_path, code="print('must not run')")
+    async with asyncio.timeout(SUBPROCESS_HANG_GUARD_SECONDS):
+        broker = await startup.waiting.get()
+        if failure == "timeout":
+            startup.clock.now = jobs.JOB_SERVICE_READY_HANG_GUARD_S
+            diagnostic = "local scheduler socket not ready"
+        else:
+            broker.status = 1  # Keep the clock frozen: a real exit must report immediately.
+            diagnostic = "local scheduler startup exited 1: OSError: bind failed"
+        failed = await done(reference, first["id"])
+        assert failed["exit_code"] == 1 and diagnostic in failed["log"]
+        assert "this job can be started again" in failed["log"]
+        assert "private-token" not in failed["log"]
+        assert "must not run" not in failed["log"]
+        assert startup.attempts == [broker] and broker.stderr.closed
+
+        status = await jobs.rpc(reference, "active")
+        assert status["active"] is False and diagnostic in status["service_error"]
+        assert "private-token" not in status["service_error"]
+        # The controller must not start its down-service watchdog for this error.
+        assert await jobs.session_jobs(tmp_path / "controller.json", "unit", require_live=True) is False
+
+        second = await start_job(reference, tmp_path)
+        second_broker = await startup.waiting.get()
+        scheduler = jobs.LocalScheduler()
+        async with await asyncio.start_unix_server(scheduler.accept, jobs.address("wl-local-jobs-" + startup.key)):
+            result = await done(reference, second["id"])
+    assert result["exit_code"] == 0 and result["log"] == "complete", result
+    assert startup.attempts == [broker, second_broker] and second_broker.stderr.closed
+    assert await jobs.rpc(reference, "active") == {"active": False, "jobs": 2}
 
 
 async def test_worklink_job_refuses_disallowed_payload(service, tmp_path):
@@ -1585,7 +1733,7 @@ def test_command_cleanup_exclusion_mutation_killed(monkeypatch):
 
 async def test_local_scheduler_tier_guard_mutation_killed(monkeypatch):
     monkeypatch.setattr(jobs.LocalScheduler, "accept", mutant(
-        jobs.LocalScheduler.accept, 'if tier not in {b"medium\\n", b"large\\n"}:', "if False:",
+        jobs.LocalScheduler.accept, 'tier not in {b"medium\\n", b"large\\n"}', "False",
     ))
     with pytest.raises(AssertionError):
         await check_local_scheduler_tier_guard()
