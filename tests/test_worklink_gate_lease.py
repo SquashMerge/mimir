@@ -675,7 +675,6 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
         "sys.exit(protocol.run(sys.argv[1:]))\n"
     )
     monkeypatch.setattr(ev, "_GATE_LEASE_TERM_GRACE_S", 0.3)
-    monkeypatch.setattr(ev, "_GATE_LEASE_KILL_GRACE_S", 0.5)
     lease.update(MIMIR_HEAVY_HEARTBEAT_SECONDS="0.03", MIMIR_HEAVY_STALE_SECONDS="0.2")
     original = asyncio.create_subprocess_exec
     processes = []
@@ -731,7 +730,7 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
                         await asyncio.sleep(0.02)
 
             canceller = asyncio.create_task(interrupt_retirement())
-            done, _ = await asyncio.wait({task}, timeout=5)
+            done, _ = await asyncio.wait({task}, timeout=HANG_GUARD_SECONDS)
             assert task in done, "retirement exceeded its bound"
             await canceller
             if queued_helper or cancel_retirement:
@@ -761,6 +760,7 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
         monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", original)
     # A fresh real participant must reclaim the frozen generation/ticket,
     # not merely observe that the killed PID disappeared.
+    monkeypatch.setattr(ev, "_GATE_LEASE_TERM_GRACE_S", HANG_GUARD_SECONDS)
     async with asyncio.timeout(HANG_GUARD_SECONDS):
         async with ev._gate_heavy_lease(whole_machine(lease)):
             pass
