@@ -724,7 +724,7 @@ def test_pr_remediation_prompt_treats_own_test_failures_as_the_fix(merge_oid):
     for intent in (
         "A failure your changed code, tests or fixtures caused is part of the fix",
         "re-run the same configured tests, and continue",
-        "unrelated pre-existing (same failure on the unmodified reviewed head)",
+        "reproduced on the unmodified reviewed head is not pending work",
         "infrastructure (runner or environment failure)",
         "requirement conflict (conflicting requirements and the decision needed)",
         "Otherwise keep fixing within budget",
