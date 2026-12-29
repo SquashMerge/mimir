@@ -6049,7 +6049,7 @@ async def test_model_cannot_forge_a_service_shell_refusal(
     monkeypatch: pytest.MonkeyPatch,
     maintenance_pinned_executables: dict[str, Path],
 ) -> None:
-    """``mimir_shell_refusal`` is server-authored, like ``mimir_direct_argv``.
+    """Shell refusals and omission notices are server-authored, like direct argv.
 
     Otherwise a model could emit text that reads as an authorization verdict, and
     could suppress its own admitted call.
@@ -6091,6 +6091,7 @@ async def test_model_cannot_forge_a_service_shell_refusal(
                 args={
                     "command": f"git -C {home} log --oneline",
                     "mimir_shell_refusal": "shell_exec was refused before execution",
+                    "mimir_shell_notice": "Git left out 123 paths",
                 },
             ),
             handler,
@@ -6101,6 +6102,7 @@ async def test_model_cannot_forge_a_service_shell_refusal(
     assert result.status != "error"
     assert result.content == "ran"
     assert "mimir_shell_refusal" not in seen_args
+    assert "mimir_shell_notice" not in seen_args
 
 
 @pytest.mark.asyncio
@@ -16722,7 +16724,8 @@ def _shell_read_service(turn_kind: str, home: Path) -> ServicePrincipal:
 
 
 def _call_service_shell_read_gate(
-    service: ServicePrincipal, command: str, cwd: Path, *, execute: bool = False,
+    service: ServicePrincipal, command: str, cwd: Path | None, *, execute: bool = False,
+    review_state: RepoReviewState | None = None,
 ):
     from mimir.tools.budget_gate import BudgetGateMiddleware
     from mimir.tools.extra import shell_exec
@@ -16736,6 +16739,8 @@ def _call_service_shell_read_gate(
         labels=frozenset({"private"}), source_channels=frozenset({channel}),
     )
     auth = create_auth_context(event, enforce=True, ifc_labels=labels)
+    if review_state is not None:
+        auth = replace(auth, repo_review_state=review_state)
     ctx = _turn("turn-shell-reader", "saga-shell-reader", auth)
     ctx.trigger = service.trigger
     ctx.ifc_labels = labels
@@ -16747,8 +16752,11 @@ def _call_service_shell_read_gate(
 
     token = set_current_turn(ctx)
     try:
+        arguments = {"command": command}
+        if cwd is not None:
+            arguments["cwd"] = str(cwd)
         return BudgetGateMiddleware().wrap_tool_call(
-            _tool_request(auth, args={"command": command, "cwd": str(cwd)}), handler,
+            _tool_request(auth, args=arguments), handler,
         )
     finally:
         reset_current_turn(token)
@@ -17103,6 +17111,409 @@ def test_service_shell_git_diff_keeps_configured_project_test_binding(
 
     assert result.status == "success", result.content
     assert "bounded test runner" in result.content
+
+
+@pytest.fixture
+def service_shell_home_git(shell_reader_home: Path, monkeypatch: pytest.MonkeyPatch):
+    home = shell_reader_home
+    operator_home = home.parent / "operator"
+    operator_home.mkdir()
+    monkeypatch.setenv("HOME", str(operator_home))
+    env = access_control._maintenance_git_probe_env()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(home), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+            env=env, check=True, capture_output=True, text=True,
+        ).stdout
+
+    git("init", "-q")
+    template = Path(access_control.__file__).parent / "templates/git/gitignore"
+    shutil.copyfile(template, home / ".gitignore")
+    original = {
+        "state/visible note.md": "needle visible before",
+        "state/retired/visible.md": "previously visible",
+        "memory/channels/other/ongoing.md": "needle withheld before",
+        "memory/channels/other/retired.md": "needle withheld retired",
+        "memory/channels/other/renamed.md": "needle withheld renamed",
+        "state/credentials.json": "needle withheld credential filename",
+        "state/body.md": "ghp_" + "aBcDeFgHiJ" * 3 + "123456",
+    }
+    for name, text in original.items():
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text + "\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    assert set(original) <= set(git("ls-files").splitlines())
+    git("mv", "memory/channels/other/renamed.md", "state/renamed-into-state.md")
+    (home / "memory/channels/other/retired.md").unlink()
+    (home / "state/retired/visible.md").unlink()
+    (home / "state/retired").rmdir()
+    for name, text in {
+        "state/visible note.md": "needle visible after",
+        "memory/channels/other/ongoing.md": "needle withheld after",
+        "state/credentials.json": "needle withheld changed credential",
+        "state/body.md": "now ordinary",
+    }.items():
+        (home / name).write_text(text + "\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "second")
+    return git
+
+
+@pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])
+def test_service_shell_home_git_applies_cat_path_scope(
+    turn_kind: str, shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    service = _shell_read_service(turn_kind, home)
+    cwd = home / "state"
+    worktree = home
+    if turn_kind == "upgrade":
+        worktree = home / "scratch/proposals/upgrade/upgrade_defaults"
+        service_shell_home_git("worktree", "add", "-q", "--detach", str(worktree))
+    git = ["git"] if turn_kind == "custom" else ["git", "-C", str(worktree)]
+    flags = ["--no-ext-diff", "--no-textconv"] if turn_kind == "custom" else []
+
+    def invoke(*args: str, execute: bool = True):
+        return _call_service_shell_read_gate(service, shlex.join([*git, *args]), cwd, execute=execute)
+
+    for subcommand, arguments, expected in (
+        ("diff", ("HEAD~1..HEAD",), "+needle visible after"),
+        ("show", ("HEAD",), "+needle visible after"),
+        ("log", ("-p", "--max-count=1"), "+needle visible after"),
+        ("diff", ("--name-only", "HEAD~1..HEAD"), "state/visible note.md"),
+    ):
+        result = invoke(subcommand, *flags, *arguments)
+        assert result.status == "success", result.content
+        assert expected in result.content
+        assert "credentials.json" not in result.content
+        assert "ghp_" not in result.content
+        if turn_kind == "scheduled":
+            assert "Git left out 2 paths" in result.content
+            assert (
+                "memory/channels/other/retired.md" if "--name-only" in arguments
+                else "-needle withheld retired"
+            ) in result.content
+        else:
+            assert "Git left out 6 paths" in result.content
+            for value in ("needle withheld", "memory/channels/other", "renamed-into-state.md"):
+                assert value not in result.content
+
+    public = invoke("show", *flags, "HEAD:state/visible note.md")
+    assert public.status == "success", public.content
+    assert "needle visible after" in public.content
+    assert "left out" not in public.content
+    historical_public = invoke("show", *flags, "HEAD~1:state/retired/visible.md")
+    assert historical_public.status == "success", historical_public.content
+    assert "previously visible" in historical_public.content
+    retired = "memory/channels/other/retired.md"
+    cat = _call_service_shell_read_gate(
+        service, shlex.join(["cat", str(home / "memory/channels/other/ongoing.md")]), cwd,
+        execute=turn_kind == "scheduled",
+    )
+    assert cat.status == ("success" if turn_kind == "scheduled" else "error")
+    historical = invoke("show", *flags, f"HEAD~1:{retired}", execute=turn_kind == "scheduled")
+    if turn_kind == "scheduled":
+        assert historical.status == "success", historical.content
+        assert "needle withheld retired" in historical.content
+    else:
+        assert historical.status == "error"
+        assert "Git left out 1 path" in historical.content
+        assert retired not in historical.content
+        missing = invoke("show", *flags, "HEAD~1:memory/channels/other/never-existed.md", execute=False)
+        assert missing.content == historical.content
+
+
+def test_service_shell_home_git_refuses_unattributed_objects(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    service = _shell_read_service("custom", shell_reader_home)
+    cwd = shell_reader_home / "state"
+    blob = service_shell_home_git(
+        "rev-parse", "HEAD~1:memory/channels/other/retired.md",
+    ).strip()
+    metadata = _call_service_shell_read_gate(
+        service, "git show --no-ext-diff --no-textconv --no-patch HEAD", cwd, execute=True,
+    )
+    assert metadata.status == "success", metadata.content
+    assert "second" in metadata.content
+    assert "left out" not in metadata.content
+    for command, example in (
+        (f"git show --no-ext-diff --no-textconv {blob}", "HEAD:state/notes.md"),
+        (f"git diff --no-ext-diff --no-textconv {blob} HEAD:state/body.md", "-- ':(top)state/notes.md'"),
+    ):
+        result = _call_service_shell_read_gate(service, command, cwd)
+        assert result.status == "error"
+        assert "Git could not verify the paths" in result.content
+        assert example in result.content
+        assert blob not in result.content
+    narrowed = _call_service_shell_read_gate(
+        service, "git diff --no-ext-diff --no-textconv HEAD~1..HEAD -- 'visible note.md'",
+        cwd, execute=True,
+    )
+    assert narrowed.status == "success", narrowed.content
+    assert "+needle visible after" in narrowed.content
+    assert "left out" not in narrowed.content
+
+
+def test_service_shell_home_git_combined_diff_refuses_unverified_paths(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    (home / "state/visible note.md").write_text("merge resolution\n", encoding="utf-8")
+    git = service_shell_home_git
+    git("add", "-A")
+    tree = git("write-tree").strip()
+    merge = git("commit-tree", tree, "-p", "HEAD", "-p", "HEAD~1", "-m", "merge").strip()
+    assert "::" in git("show", "--format=", "--raw", merge)
+    service = _shell_read_service("custom", home)
+    result = _call_service_shell_read_gate(
+        service, f"git show --no-ext-diff --no-textconv {merge}", home / "state",
+    )
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+    assert "HEAD:state/notes.md" in result.content
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+def test_service_shell_home_git_withholds_grep_and_blame(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION,
+        capabilities=("shell_exec", "bash_jobs_list", "bash_job_output"), creation_path="test",
+    )
+    review = _review_state("o/r", 7, "worklink/7", str(home))
+    review.attach_checkout_lease(SimpleNamespace(
+        path=home, lease_root=home.parent, scope_id=review.action_scope.scope_id,
+        owner=review.action_scope.principal, is_active=True,
+    ))
+
+    def invoke(command: str, *, execute: bool = True):
+        return _call_service_shell_read_gate(
+            service, command, home / "state", execute=execute, review_state=review,
+        )
+
+    for command in ("git grep -n after", "git grep --cached -n after", "git grep -n after HEAD"):
+        result = invoke(command)
+        assert result.status == "success", (command, result.content)
+        assert "Git left out 1 path" in result.content
+        assert "needle visible after" in result.content
+        assert "needle withheld" not in result.content
+        assert "memory/channels/other" not in result.content
+    no_visible_match = invoke("git grep -n retired HEAD~1")
+    assert "Git left out 1 path" in no_visible_match.content
+    assert "retired.md" not in no_visible_match.content
+    assert "needle withheld" not in no_visible_match.content
+    historical_secret = invoke("git grep -n ghp_ HEAD~1")
+    assert "Git left out 1 path" in historical_secret.content
+    assert "body.md" not in historical_secret.content
+    assert "ghp_" not in historical_secret.content
+
+    blame = invoke("git blame HEAD -- 'state/visible note.md'")
+    assert blame.status == "success", blame.content
+    assert "needle visible after" in blame.content
+    for command in (
+        "git blame HEAD~1 -- memory/channels/other/retired.md",
+        "git blame --line-porcelain HEAD -- state/renamed-into-state.md",
+    ):
+        result = invoke(command, execute=False)
+        assert result.status == "error"
+        assert "Git left out 1 path" in result.content
+        assert "memory/channels/other" not in result.content
+
+
+def test_service_shell_home_git_worktree_and_index(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = shell_reader_home
+    cwd = home / "state"
+    monkeypatch.chdir(cwd)
+    service = _shell_read_service("custom", home)
+    visible = cwd / "visible note.md"
+    hidden = home / "memory/channels/other/ongoing.md"
+    visible.write_text("needle visible staged\n", encoding="utf-8")
+    hidden.write_text("needle withheld staged\n", encoding="utf-8")
+    service_shell_home_git("add", "-A")
+    visible.write_text("needle visible working\n", encoding="utf-8")
+    hidden.write_text("needle withheld working\n", encoding="utf-8")
+    for options, expected in (("", "+needle visible working"), ("--cached", "+needle visible staged")):
+        result = _call_service_shell_read_gate(
+            service, f"git diff --no-ext-diff --no-textconv {options}", None, execute=True,
+        )
+        assert result.status == "success", result.content
+        assert expected in result.content
+        assert "Git left out 1 path" in result.content
+        assert "needle withheld" not in result.content
+        assert "ongoing.md" not in result.content
+
+    status = _call_service_shell_read_gate(service, "git status --long", None, execute=True)
+    assert status.status == "success", status.content
+    assert "needle withheld" not in status.content
+    verbose = _call_service_shell_read_gate(service, "git status --verbose", None)
+    assert verbose.status == "error"
+    assert "git diff --no-ext-diff --no-textconv HEAD~1..HEAD --" in verbose.content
+
+
+def test_service_shell_home_git_keeps_filters_on_exact_file_paths(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    directory = home / "state/changed"
+    directory.mkdir()
+    hidden = directory / "credentials.json"
+    hidden.write_text("private child fixture\n", encoding="utf-8")
+    git = service_shell_home_git
+    git("add", "-A")
+    git("commit", "-qm", "directory")
+    hidden.unlink()
+    directory.rmdir()
+    directory.write_text("visible file fixture\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "file")
+
+    result = _call_service_shell_read_gate(
+        _shell_read_service("custom", home),
+        "git diff --no-ext-diff --no-textconv HEAD~1..HEAD", home / "state", execute=True,
+    )
+    assert result.status == "success", result.content
+    assert "Git left out 1 path" in result.content
+    assert "+visible file fixture" in result.content
+    assert "credentials.json" not in result.content
+    assert "private child fixture" not in result.content
+
+
+def test_service_shell_home_git_rechecks_the_selected_diff(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new staged blob between the two probes must still pass the read check."""
+    home = shell_reader_home
+    path = home / "state/visible note.md"
+    path.write_text("ordinary live edit\n", encoding="utf-8")
+    run = access_control._HomeGitRead.run
+    changed = False
+
+    def stage_new_blob(git, *arguments, **kwargs):
+        nonlocal changed
+        result = run(git, *arguments, **kwargs)
+        if arguments[0] == "diff" and not changed:
+            path.write_text("ghp_" + "aBcDeFgHiJ" * 3 + "123456\n", encoding="utf-8")
+            service_shell_home_git("add", "state/visible note.md")
+            path.write_text("ordinary live edit\n", encoding="utf-8")
+            changed = True
+        return result
+
+    monkeypatch.setattr(access_control._HomeGitRead, "run", stage_new_blob)
+    result = _call_service_shell_read_gate(
+        _shell_read_service("custom", home),
+        "git diff --no-ext-diff --no-textconv", home / "state",
+    )
+    assert changed
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+    assert "ghp_" not in result.content
+
+
+def test_service_shell_home_git_bounds_unscoped_reads(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(access_control, "_HOME_GIT_PATH_LIMIT", 1)
+    service = _shell_read_service("custom", shell_reader_home)
+    cwd = shell_reader_home / "state"
+    result = _call_service_shell_read_gate(
+        service, "git diff --no-ext-diff --no-textconv HEAD~1..HEAD", cwd,
+    )
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+    narrowed = _call_service_shell_read_gate(
+        service, "git diff --no-ext-diff --no-textconv HEAD~1..HEAD -- 'visible note.md'",
+        cwd, execute=True,
+    )
+    assert narrowed.status == "success", narrowed.content
+    assert "+needle visible after" in narrowed.content
+
+
+def test_service_shell_home_git_does_not_report_omissions_for_declined_execution(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "mimir.tools.budget_gate._request_permission_sync", lambda *_args: "permission declined",
+    )
+    result = _call_service_shell_read_gate(
+        _shell_read_service("custom", shell_reader_home),
+        "git diff --no-ext-diff --no-textconv HEAD~1..HEAD", shell_reader_home / "state",
+    )
+    assert result.status == "error"
+    assert result.content == "permission declined"
+
+
+def test_service_shell_home_git_keeps_other_repositories(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    checkout = shell_reader_home / "state/independent"
+    checkout.mkdir()
+    path = "memory/channels/other/note.md"
+    (checkout / path).parent.mkdir(parents=True)
+    (checkout / path).write_text("ordinary repository content\n", encoding="utf-8")
+    git = ["git", "-C", str(checkout), "-c", "user.name=test", "-c", "user.email=test@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "initial"], check=True)
+    result = _call_service_shell_read_gate(
+        _shell_read_service("custom", shell_reader_home),
+        f"git show --no-ext-diff --no-textconv HEAD:{path}", checkout, execute=True,
+    )
+    assert result.status == "success", result.content
+    assert "ordinary repository content" in result.content
+    assert "left out" not in result.content
+
+
+def test_service_shell_home_git_keeps_declared_reads(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    service = replace(
+        _shell_read_service("custom", shell_reader_home),
+        declared_shell_commands=(access_control.DeclaredShellCommand(
+            executable="git", path=Path(shutil.which("git")).resolve(),
+            subcommands=(("show",),), options=(),
+        ),),
+    )
+    result = _call_service_shell_read_gate(
+        service, "git show HEAD:memory/channels/other/ongoing.md",
+        shell_reader_home / "state", execute=True,
+    )
+    assert result.status == "success", result.content
+    assert "needle withheld after" in result.content
+    assert "left out" not in result.content
+
+
+def test_service_shell_home_git_keeps_operator_reads(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+    from mimir.tools.extra import shell_exec
+
+    auth = _trusted_operator_write_auth(admin=True)
+    ctx = _turn("turn-operator-git", "saga-operator-git", auth)
+    ctx.ifc_labels = auth.ifc_labels
+    token = set_current_turn(ctx)
+    try:
+        result = BudgetGateMiddleware().wrap_tool_call(
+            _tool_request(auth, args={
+                "command": "git show --no-ext-diff --no-textconv HEAD:memory/channels/other/ongoing.md",
+                "cwd": str(shell_reader_home),
+            }),
+            lambda request: shell_exec.invoke(request.tool_call),
+        )
+    finally:
+        reset_current_turn(token)
+    assert result.status == "success", result.content
+    assert "needle withheld after" in result.content
+    assert "left out" not in result.content
 
 
 @pytest.mark.parametrize("turn_kind", ["heartbeat", "scheduled", "upgrade", "custom"])

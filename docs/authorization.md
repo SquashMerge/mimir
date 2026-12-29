@@ -623,6 +623,26 @@ matrix, resource adapters, SAGA ownership predicates, or sink map. They live in
 
 ## Execution boundaries and shell controls
 
+### Service shell reads of the home Git repository
+
+Built-in service-shell Git inspection of `MIMIR_HOME`, including linked
+worktrees of that repository, checks file paths against the same service read
+rules as `cat`. The check covers both paths of a rename and paths that exist
+only in Git history. Historical blob content is checked for credentials too.
+Job-bound scheduled ticks keep their existing cross-channel memory grant.
+
+Patch and search output is limited to checked files. When paths are withheld,
+the tool reports their count without naming them. A read whose paths cannot
+be verified is refused with an example of a narrower read. For example, the
+read-only profile can use `git diff --no-ext-diff --no-textconv HEAD~1..HEAD --
+state/notes.md` from the repository root. A blob read needs a path-qualified
+selector such as `HEAD:state/notes.md`; a bare blob ID does not establish read
+authority. Use a checked `git diff` instead of `git status --verbose`.
+
+This check applies only to built-in service commands on the home repository.
+Operator turns, operator-declared commands, and independent repositories
+keep their existing behavior.
+
 ### Repository review and remediation
 
 The `repo_review` shell profile permits only hardened local Git inspection —

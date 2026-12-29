@@ -33,6 +33,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -5246,6 +5247,518 @@ def _service_git_diff_execution_arguments(arguments: list[str]) -> list[str] | N
     return ["--no-walk", *arguments, *(["--"] if separator == len(arguments) else [])]
 
 
+_GIT_OBJECT_ID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_HOME_GIT_PATCH_COMMANDS = frozenset({"diff", "log", "show"})
+_HOME_GIT_DISPLAY_OPTIONS = frozenset({
+    "-p", "--abbrev-commit", "--check", "--decorate", "--exit-code", "--full-index",
+    "--name-only", "--name-status", "--no-color", "--no-patch", "--oneline",
+    "--quiet", "--raw", "--stat",
+})
+_HOME_GIT_METADATA_OPTIONS = frozenset({
+    "--abbrev-commit", "--decorate", "--no-color", "--no-patch", "--oneline",
+})
+_HOME_GIT_PATH_LIMIT = 512
+_HOME_GIT_BYTE_LIMIT = 8 * 1024 * 1024
+# Each record is one file, or both sides of a rename/copy. None means there is
+# no blob on that side; the empty ID denotes live working-tree content.
+_GitPathRecord = tuple[tuple[str, bytes | None], ...]
+
+
+class _UnverifiedHomeGitRead(Exception):
+    """Git did not provide a bounded, attributable set of file reads."""
+
+
+def _git_nul_records(output: bytes) -> list[bytes]:
+    if not output:
+        return []
+    records = output.split(b"\0")
+    if records.pop():
+        raise _UnverifiedHomeGitRead
+    return records
+
+
+def _git_read_path(raw: bytes | str) -> str:
+    path = os.fsdecode(raw)
+    if not path or path.startswith("/") or any(part in {"", ".", ".."} for part in path.split("/")):
+        raise _UnverifiedHomeGitRead
+    return path
+
+
+def _git_exact_pathspec(path: str) -> str:
+    # Git's literal pathspecs (and globs with no wildcard) also select a
+    # directory's descendants. A one-character class makes this a whole-path
+    # glob even if an inspected file is a directory in another commit.
+    wildcard = re.search(r"[a-zA-Z0-9._ ]", path)
+    if wildcard is None:
+        raise _UnverifiedHomeGitRead
+    prefix, suffix = path[:wildcard.start()], path[wildcard.end():]
+    prefix = re.sub(r"([\\*?\[])", r"\\\1", prefix)
+    suffix = re.sub(r"([\\*?\[])", r"\\\1", suffix)
+    return f":(top,glob){prefix}[{wildcard[0]}]{suffix}"
+
+
+def _git_patch_path_records(output: bytes) -> list[_GitPathRecord]:
+    """Parse Git's --raw -z records, including both names of a rename."""
+    fields = iter(_git_nul_records(output))
+    records: list[_GitPathRecord] = []
+    for field in fields:
+        header = re.fullmatch(
+            rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]+) ([0-9a-f]+) ([ACDMRT][0-9]*)",
+            field,
+        )
+        if header is None:  # e.g. a combined merge or unmerged index record
+            raise _UnverifiedHomeGitRead
+        old_mode, new_mode, old_oid, new_oid, status = header.groups()
+        old_name = next(fields, None)
+        new_name = next(fields, None) if status[:1] in {b"R", b"C"} else old_name
+        if old_name is None or new_name is None:
+            raise _UnverifiedHomeGitRead
+        entries: list[tuple[str, bytes | None]] = []
+        for name, mode, oid in ((old_name, old_mode, old_oid), (new_name, new_mode, new_oid)):
+            if _GIT_OBJECT_ID.fullmatch(oid) is None:
+                raise _UnverifiedHomeGitRead
+            blob = None
+            if mode not in {b"000000", b"160000"}:
+                blob = oid if oid.strip(b"0") else b""
+            entries.append((_git_read_path(name), blob))
+        records.append(tuple(entries))
+    return records
+
+
+@dataclass
+class _HomeGitRead:
+    prefix: list[str]
+    cwd: Path
+    env: dict[str, str]
+    deadline: float
+    home: Path
+    worktree: Path
+    service: ServicePrincipal
+    auth_context: AuthContext | None
+    blobs: dict[bytes, str] = field(default_factory=dict)
+    path_decisions: dict[tuple[str, bool], bool] = field(default_factory=dict)
+    live_bytes: int = 0
+
+    def run(self, *arguments: str, data: bytes | None = None, empty_exit: bool = False) -> bytes:
+        # Broad history may exceed the limit; don't buffer it in server memory
+        # before we know that it fits. Neither stream is returned to the caller.
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            result = subprocess.run(
+                [*self.prefix, *arguments], cwd=self.cwd, env=self.env,
+                stdin=subprocess.DEVNULL if data is None else None, input=data,
+                stdout=output, stderr=errors, check=False,
+                timeout=max(0, self.deadline - time.monotonic()),
+            )
+            if empty_exit and result.returncode == 1 and not output.tell() and not errors.tell():
+                return b""
+            if result.returncode != 0 or output.tell() > _HOME_GIT_BYTE_LIMIT:
+                raise _UnverifiedHomeGitRead
+            output.seek(0)
+            return output.read()
+
+    def object_id(self, selector: str) -> bytes:
+        oid = self.run("rev-parse", "--verify", "--end-of-options", selector).removesuffix(b"\n")
+        if _GIT_OBJECT_ID.fullmatch(oid) is None:
+            raise _UnverifiedHomeGitRead
+        return oid
+
+    def commit(self, selector: str) -> str:
+        if not selector or ":" in selector:
+            raise _UnverifiedHomeGitRead
+        return self.object_id(f"{selector}^{{commit}}").decode("ascii")
+
+    def path_allowed(self, name: str, *, live: bool) -> bool:
+        key = (name, live)
+        if key not in self.path_decisions:
+            if live:
+                path = self.worktree / name
+                try:
+                    metadata = path.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    return False
+                if stat.S_ISREG(metadata.st_mode):
+                    self.live_bytes += metadata.st_size
+                    if self.live_bytes > _HOME_GIT_BYTE_LIMIT:
+                        raise _UnverifiedHomeGitRead
+            allowed = _trigger_service_read_target_is_allowed(
+                self.service, "read_file", {"path": str(self.home / name)},
+                auth_context=self.auth_context, shell_roots=True,
+                git_history=not live or self.worktree != self.home,
+            )
+            if allowed and live and self.worktree != self.home:
+                allowed = _trigger_service_read_target_is_allowed(
+                    self.service, "read_file", {"path": str(self.worktree / name)},
+                    auth_context=self.auth_context, shell_roots=True,
+                )
+            self.path_decisions[key] = allowed
+        return self.path_decisions[key]
+
+    def load_blobs(self, oids: set[bytes]) -> None:
+        missing = sorted(oids - self.blobs.keys())
+        if not missing:
+            return
+        data = b"".join(oid + b"\n" for oid in missing)
+        headers = self.run("cat-file", "--batch-check", data=data).splitlines()
+        if len(headers) != len(missing):
+            raise _UnverifiedHomeGitRead
+        sizes: list[int] = []
+        for oid, header in zip(missing, headers, strict=True):
+            match = re.fullmatch(rb"([0-9a-f]+) blob ([0-9]+)", header)
+            if match is None or match[1] != oid:
+                raise _UnverifiedHomeGitRead
+            sizes.append(int(match[2]))
+        if sum(sizes) + sum(len(text) for text in self.blobs.values()) > _HOME_GIT_BYTE_LIMIT:
+            raise _UnverifiedHomeGitRead
+        output = self.run("cat-file", "--batch", data=data)
+        offset = 0
+        for oid, header, size in zip(missing, headers, sizes, strict=True):
+            if not output.startswith(header + b"\n", offset):
+                raise _UnverifiedHomeGitRead
+            start = offset + len(header) + 1
+            end = start + size
+            if output[end:end + 1] != b"\n":
+                raise _UnverifiedHomeGitRead
+            self.blobs[oid] = output[start:end].decode("utf-8", errors="replace")
+            offset = end + 1
+        if offset != len(output):
+            raise _UnverifiedHomeGitRead
+
+    def classify(self, records: list[_GitPathRecord]) -> tuple[set[str], set[str]]:
+        from .read_policy import text_contains_secret
+
+        paths = {name for record in records for name, _ in record}
+        if len(paths) > _HOME_GIT_PATH_LIMIT:
+            raise _UnverifiedHomeGitRead
+        readable: list[_GitPathRecord] = []
+        withheld: set[str] = set()
+        for record in records:
+            if all(self.path_allowed(name, live=oid == b"") for name, oid in record):
+                readable.append(record)
+            else:
+                withheld.update(name for name, _ in record)
+        self.load_blobs({oid for record in readable for _, oid in record if oid})
+        for record in readable:
+            if any(oid and text_contains_secret(self.blobs[oid], path=self.home / name)
+                   for name, oid in record):
+                withheld.update(name for name, _ in record)
+        return paths - withheld, withheld
+
+
+def _git_patch_options(arguments: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Separate presentation, history selection, and revision operands."""
+    display: list[str] = []
+    selection: list[str] = []
+    revisions: list[str] = []
+    remaining = iter(arguments)
+    for arg in remaining:
+        if (
+            arg in _HOME_GIT_DISPLAY_OPTIONS
+            or arg.startswith(("--format=", "--unified="))
+            or re.fullmatch(r"-U[0-9]+", arg)
+        ):
+            display.append(arg)
+        elif (
+            arg in {"--all", "--cached", "--no-ext-diff", "--no-merges", "--no-textconv",
+                    "--no-walk", "--staged"}
+            or arg.startswith(("--grep=", "--max-count=", "--since=", "--until="))
+            or re.fullmatch(r"-[0-9]+", arg)
+        ):
+            selection.append(arg)
+        elif arg == "--grep":
+            value = next(remaining, None)
+            if value is None or value.startswith("-"):
+                raise _UnverifiedHomeGitRead
+            selection.append(f"--grep={value}")
+        elif arg.startswith("-"):
+            raise _UnverifiedHomeGitRead
+        else:
+            revisions.append(arg)
+    return display, selection, revisions
+
+
+def _git_commit_operands(git: _HomeGitRead, revisions: list[str]) -> list[str]:
+    pinned: list[str] = []
+    for revision in revisions:
+        if ".." in revision:
+            parts = re.fullmatch(r"(.*?)((?<!\.)\.{2,3}(?!\.))(.*)", revision)
+            if parts is None:
+                raise _UnverifiedHomeGitRead
+            left, dots, right = parts.groups()
+            pinned.append(f"{git.commit(left or 'HEAD')}{dots}{git.commit(right or 'HEAD')}")
+        else:
+            excluded = revision.startswith("^")
+            pinned.append(("^" if excluded else "") + git.commit(revision[1:] if excluded else revision))
+    return pinned
+
+
+def _home_git_filtered_pathspecs(allowed: set[str]) -> list[str]:
+    if not allowed:
+        return [":(top,glob,exclude)**"]
+    specs = [_git_exact_pathspec(path) for path in sorted(allowed)]
+    if sum(len(os.fsencode(spec)) + 1 for spec in specs) > 64 * 1024:
+        raise _UnverifiedHomeGitRead
+    return specs
+
+
+def _git_log_metadata_only(options: list[str]) -> bool:
+    return all(
+        arg in _HOME_GIT_METADATA_OPTIONS
+        or not arg.startswith("-")
+        or arg.startswith(("--format=", "--since=", "--until=", "--grep=", "--max-count="))
+        or re.fullmatch(r"-[0-9]+", arg)
+        or arg in {"--all", "--grep", "--no-ext-diff", "--no-merges", "--no-textconv"}
+        for arg in options
+    )
+
+
+def _home_git_patch_read(
+    git: _HomeGitRead, subcommand: str, options: list[str], pathspecs: list[str],
+) -> tuple[list[str] | None, int]:
+    display, selection, revisions = _git_patch_options(options)
+    if subcommand == "show" and any(":" in rev for rev in revisions):
+        # Only show has a pathname-qualified blob form. Git's own resolver
+        # supplies its exact object; the exec argv no longer needs to resolve it.
+        if len(revisions) != 1 or pathspecs:
+            raise _UnverifiedHomeGitRead
+        selector = revisions[0]
+        name = selector.split(":", 1)[1]
+        if selector.startswith(":") and re.match(r"^[0-3]:", name):
+            name = name[2:]
+        if name.startswith("./"):
+            name = (git.cwd.relative_to(git.worktree) / name[2:]).as_posix()
+        name = _git_read_path(name)
+        if not git.path_allowed(name, live=False):
+            return None, 1
+        oid = git.object_id(selector)
+        _, withheld = git.classify([((name, oid),)])
+        return (None, 1) if withheld else (["show", *display, *selection, oid.decode(), "--"], 0)
+
+    pinned = _git_commit_operands(git, revisions)
+    if "--all" in selection:
+        if subcommand != "log":
+            raise _UnverifiedHomeGitRead
+        refs = git.run("rev-parse", "--all").decode("ascii").splitlines()
+        if not refs or len(refs) > _HOME_GIT_PATH_LIMIT:
+            raise _UnverifiedHomeGitRead
+        pinned.extend(git.commit(ref) for ref in refs)
+        selection = [arg for arg in selection if arg != "--all"]
+    if not pinned and subcommand != "diff":
+        pinned = [git.commit("HEAD")]
+    elif not pinned and {"--cached", "--staged"}.intersection(selection):
+        head = git.run("rev-parse", "--verify", "--quiet", "HEAD", empty_exit=True)
+        if head:
+            pinned = [git.commit(os.fsdecode(head.removesuffix(b"\n")))]
+    # Check revision lists with Git after resolution. In particular, no diff
+    # operand can be a standalone blob whose bytes ignore a pathspec.
+    base = [subcommand, "--no-relative", "--submodule=short", "--no-ext-diff", "--no-textconv"]
+    if subcommand == "show" and "--no-patch" in display and _git_log_metadata_only(display):
+        return [*base, *display, *selection, *pinned, "--", *pathspecs], 0
+    probe = [
+        *base, *selection, *pinned, "--raw", "--no-abbrev", "--no-color", "-z",
+        *(["--format="] if subcommand != "diff" else []),
+    ]
+    allowed, withheld = git.classify(_git_patch_path_records(git.run(*probe, "--", *pathspecs)))
+    revisions_only = subcommand != "diff" or len(pinned) == 2 or any(".." in rev for rev in pinned)
+    # Attribute pathspecs and relative dates can select different paths at
+    # execution time, even with immutable revisions. Rebind those too.
+    time_filter = any(arg.startswith(("--since=", "--until=")) for arg in selection)
+    if not withheld and revisions_only and not pathspecs and not time_filter:
+        return [*base, *display, *selection, *pinned, "--", *pathspecs], 0
+
+    filtered = _home_git_filtered_pathspecs(allowed)
+    # Replacing a log pathspec can change history simplification and which
+    # commits survive a count limit. Check the exact filtered selection too.
+    selected, denied = git.classify(_git_patch_path_records(git.run(*probe, "--", *filtered)))
+    if denied or not selected <= allowed:
+        raise _UnverifiedHomeGitRead
+    return [*base, *display, *selection, *pinned, "--", *filtered], len(withheld)
+
+
+def _home_git_grep_read(
+    git: _HomeGitRead, options: list[str], pathspecs: list[str],
+) -> tuple[list[str], int]:
+    flags = [arg for arg in options if arg.startswith("-")]
+    operands = [arg for arg in options if not arg.startswith("-")]
+    if not operands:
+        raise _UnverifiedHomeGitRead
+    pattern, *revisions = operands
+    pinned = [git.commit(rev) for rev in revisions]
+    base = ["grep", "--no-textconv", "--no-recurse-submodules"]
+    probe_flags = [flag for flag in flags if flag not in {"-q", "--quiet", "-l", "--files-with-matches"}]
+    matched = git.run(
+        *base, *probe_flags, "-l", "-z", "--full-name", "-e", pattern, *pinned, "--",
+        *pathspecs, empty_exit=True,
+    )
+    fields = _git_nul_records(matched)
+    if len(fields) > _HOME_GIT_PATH_LIMIT:
+        raise _UnverifiedHomeGitRead
+    records: list[_GitPathRecord] = []
+    for field in fields:
+        if pinned:
+            rev, sep, raw_name = field.partition(b":")
+            if not sep or rev.decode("ascii") not in pinned:
+                raise _UnverifiedHomeGitRead
+            name = _git_read_path(raw_name)
+            oid = git.object_id(f"{rev.decode('ascii')}:{name}") if git.path_allowed(name, live=False) else None
+        else:
+            name = _git_read_path(field)
+            oid = b""
+            if "--cached" in flags:
+                oid = git.object_id(f":{name}") if git.path_allowed(name, live=False) else None
+        records.append(((name, oid),))
+    allowed, withheld = git.classify(records)
+    filtered = _home_git_filtered_pathspecs(allowed)
+    return [*base, *flags, "-e", pattern, *pinned, "--", *filtered], len(withheld)
+
+
+def _home_git_blame_read(
+    git: _HomeGitRead, options: list[str], pathspecs: list[str],
+) -> tuple[list[str] | None, int]:
+    flags = [arg for arg in options if arg.startswith("-")]
+    operands = [arg for arg in options if not arg.startswith("-")]
+    if not pathspecs and operands:
+        pathspecs = [operands.pop()]
+    if len(pathspecs) != 1 or len(operands) > 1:
+        raise _UnverifiedHomeGitRead
+    raw_path = pathspecs[0]
+    if Path(raw_path).is_absolute() or ".." in Path(raw_path).parts:
+        raise _UnverifiedHomeGitRead
+    name = _git_read_path((git.cwd.relative_to(git.worktree) / raw_path).as_posix())
+    if not git.path_allowed(name, live=not operands):
+        return None, 1
+    pinned = [git.commit(rev) for rev in operands]
+    if pinned:
+        oid = git.object_id(f"{pinned[0]}:{name}")
+        _, withheld = git.classify([((name, oid),)])
+        if withheld:
+            return None, 1
+    # Blame can attribute a line to a previous name, including in porcelain
+    # output. Inspect those origin names before allowing the result.
+    probe_flags = [flag for flag in flags if flag not in {"-p", "--porcelain", "--line-porcelain"}]
+    output = git.run("blame", "--no-textconv", *probe_flags, "--line-porcelain", *pinned, "--", raw_path)
+    origins: set[str] = set()
+    for line in output.split(b"\n"):
+        if line.startswith(b"filename "):
+            origin = line[len(b"filename "):]
+        elif line.startswith(b"previous "):
+            origin = line.split(b" ", 2)[-1]
+        else:
+            continue
+        if origin.startswith(b'"'):  # Git C-quotes unusual names; do not guess.
+            raise _UnverifiedHomeGitRead
+        origins.add(_git_read_path(origin))
+    withheld = {path for path in origins if not git.path_allowed(path, live=False)}
+    if withheld:
+        return None, len(withheld)
+    return ["blame", "--no-textconv", *flags, *pinned, "--", raw_path], 0
+
+
+@reserved_log_read_scope()
+def _service_home_git_read(
+    argv: list[str], index: int, destination: str, service: ServicePrincipal,
+    *, auth_context: AuthContext | None, read_cwd: str | Path | None,
+) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+    """Bind the selected home repository to Git reads checked like shell cat."""
+    from .tools._shell_env import direct_exec_env
+
+    subcommand = argv[index]
+    if subcommand not in _HOME_GIT_PATCH_COMMANDS | {"status", "grep", "blame"}:
+        return argv, "", None
+    home_value = os.environ.get("MIMIR_HOME", "").strip()
+    if not home_value:
+        return argv, "", None
+    # The maintenance profile already refuses a user-supplied `--` in these
+    # commands. Keep its fallback within the existing profile's admitted forms.
+    if destination == "scheduler_read_only":
+        if subcommand in {"diff", "status"}:
+            example = "git diff --no-ext-diff --no-textconv HEAD~1..HEAD -- ':(top)state/notes.md'"
+        else:
+            example = "git show --no-ext-diff --no-textconv HEAD:state/notes.md"
+    elif destination == "repo_review" and subcommand == "grep":
+        example = "git grep -n pattern -- state/notes.md"
+    elif destination == "upgrade_workspace":
+        example = "git -C upgrade/upgrade_defaults show HEAD:state/notes.md"
+    else:
+        example = "git show HEAD:state/notes.md"
+    rule = ServiceShellBindingRule.READ_OPERAND_POLICY
+    try:
+        home = Path(home_value).resolve()
+        try:
+            (home / ".git").lstat()
+        except FileNotFoundError:
+            return argv, "", None
+        prefix = argv[:index]
+        base_cwd = Path(read_cwd).resolve() if read_cwd is not None else Path.cwd()
+        env = direct_exec_env(argv)
+        deadline = time.monotonic() + 8
+        result = subprocess.run(
+            [*prefix, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=base_cwd, env={**env, "LC_ALL": "C"}, stdin=subprocess.DEVNULL, capture_output=True,
+            check=False, timeout=5,
+        )
+        if result.returncode == 128 and result.stderr.startswith(b"fatal: not a git repository"):
+            return argv, "", None
+        if result.returncode != 0:
+            raise _UnverifiedHomeGitRead
+        common = Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve(strict=True)
+        home_git = _HomeGitRead([argv[0], "-C", str(home)], home, env, deadline, home, home, service, auth_context)
+        home_common = (
+            (home / ".git").resolve(strict=True) if (home / ".git").is_dir()
+            else Path(os.fsdecode(home_git.run(
+                "rev-parse", "--path-format=absolute", "--git-common-dir",
+            ).removesuffix(b"\n"))).resolve(strict=True)
+        )
+        if not common.samefile(home_common):
+            return argv, "", None
+
+        args = argv[index + 1:]
+        separator = args.index("--") if "--" in args else len(args)
+        options, pathspecs = args[:separator], args[separator + 1:]
+        if subcommand == "status":
+            if "--verbose" in options:
+                raise _UnverifiedHomeGitRead
+            return [*prefix, *_MAINTENANCE_GIT_BASE_OVERRIDES, subcommand, *args], "", None
+        if subcommand == "log" and _git_log_metadata_only(options):
+            return argv, "", None
+
+        # Git executes in the directory supplied by a profile's -C, or the
+        # middleware's resolved cwd. Bind those same paths for all probes and
+        # for execution, including a proposal worktree sharing home's Git store.
+        cwd = Path(prefix[2]).resolve(strict=True) if prefix[1:2] == ["-C"] else base_cwd
+        git = _HomeGitRead(prefix, base_cwd, env, deadline, home, home, service, auth_context)
+        worktree = Path(os.fsdecode(git.run("rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve(strict=True)
+        git_dir = os.fsdecode(git.run("rev-parse", "--absolute-git-dir").removesuffix(b"\n"))
+        if not cwd.is_relative_to(worktree) or not Path(git_dir).is_absolute():
+            raise _UnverifiedHomeGitRead
+        overrides = _maintenance_git_filter_overrides(worktree, argv[0], effective_config=True, env=env)
+        if overrides is None:
+            raise _UnverifiedHomeGitRead
+        git.prefix = [
+            *prefix, *(["-C", str(cwd)] if prefix[1:2] != ["-C"] else []),
+            *_MAINTENANCE_GIT_BASE_OVERRIDES, *overrides, "--no-pager",
+            "--no-replace-objects", f"--git-dir={git_dir}", f"--work-tree={worktree}",
+            "-c", "log.showSignature=false", "-c", "log.follow=false",
+        ]
+        git.cwd, git.worktree = cwd, worktree
+        if subcommand in _HOME_GIT_PATCH_COMMANDS:
+            checked, count = _home_git_patch_read(git, subcommand, options, pathspecs)
+        elif subcommand == "grep":
+            checked, count = _home_git_grep_read(git, options, pathspecs)
+        else:
+            checked, count = _home_git_blame_read(git, options, pathspecs)
+    except (_UnverifiedHomeGitRead, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None, (
+            f"Git could not verify the paths this `{subcommand}` would print. "
+            f"Narrow the read, for example `{example}`."
+        ), rule
+
+    paths = "path" if count == 1 else "paths"
+    notice = f"Git left out {count} {paths} under the service read policy." if count else ""
+    if checked is None:
+        return None, notice, rule
+    return [*git.prefix, *checked], notice, None
+
+
 def _service_shell_reader_execution_argv(
     argv: list[str], destination: str, service: ServicePrincipal,
     *, auth_context: AuthContext | None, read_cwd: str | Path | None,
@@ -5267,22 +5780,26 @@ def _service_shell_reader_execution_argv(
             return None, refusal, ServiceShellBindingRule.READ_OPERAND_POLICY
     elif executable == "git":
         index = _service_shell_git_subcommand_index(argv)
-        if index is not None and argv[index] == "diff":
+        if index is None:
+            return None, (
+                "Git could not identify the built-in subcommand. Use `git status --short` "
+                "with the checkout required by your profile."
+            ), ServiceShellBindingRule.READ_OPERAND_POLICY
+        if argv[index] == "diff":
             arguments = _service_git_diff_execution_arguments(argv[index + 1:])
-            if arguments is not None:
-                return [*argv[:index + 1], *arguments], "", None
-        elif index is not None or "diff" not in argv[1:]:
-            return argv, "", None
-        # Fail closed if the execution argv could be a diff but its subcommand
-        # could not be located.
-        example = {
-            "scheduler_read_only": "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
-            "repo_review": "git diff HEAD~1..HEAD",
-        }.get(destination, "git -C <checkout> diff HEAD~1..HEAD")
-        return None, (
-            "git diff refuses file operands and ambiguous arguments. "
-            f"Use repository revisions, for example `{example}`."
-        ), ServiceShellBindingRule.READ_OPERAND_POLICY
+            if arguments is None:
+                example = {
+                    "scheduler_read_only": "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
+                    "repo_review": "git diff HEAD~1..HEAD",
+                }.get(destination, "git -C <checkout> diff HEAD~1..HEAD")
+                return None, (
+                    "git diff refuses file operands and ambiguous arguments. "
+                    f"Use repository revisions, for example `{example}`."
+                ), ServiceShellBindingRule.READ_OPERAND_POLICY
+            argv = [*argv[:index + 1], *arguments]
+        return _service_home_git_read(
+            argv, index, destination, service, auth_context=auth_context, read_cwd=read_cwd,
+        )
     return argv, "", None
 
 
@@ -5302,10 +5819,8 @@ def parse_service_shell_argv_with_diagnostics(
     ``shell=False``; handing the original string to a shell would reintroduce
     an expansion layer the profile did not validate.
 
-    On refusal the second element says why. It is produced at the same branch
-    that refuses, so an explanation can never disagree with the decision it
-    describes — which is why this is one function with three outputs rather than a
-    separate explainer that could drift out of step with the rule.
+    The second element is either the refusal reason or a notice about paths
+    omitted from an admitted Git read. It is produced alongside the decision.
 
     Reasons are deliberately *structural*: metacharacters, the executable, the
     subcommand and option NAMES. They never quote option values, because a
@@ -5981,8 +6496,13 @@ def _trigger_service_read_target_is_allowed(
     *,
     auth_context: "AuthContext | None" = None,
     shell_roots: bool = False,
+    git_history: bool = False,
 ) -> bool:
-    """Authorize a service read against frozen roots and verified ownership."""
+    """Authorize a service read against frozen roots and verified ownership.
+
+    For a Git snapshot the path can be absent from the working tree. Its blob
+    is checked separately; other shell readers still require a live file.
+    """
     from .ci_job_logs import service_ci_job_log_access
     from .read_policy import (
         _has_protected_read_name,
@@ -6059,7 +6579,7 @@ def _trigger_service_read_target_is_allowed(
                 or is_operator_secret_read_path(resolved_memory_candidate)
             ):
                 return False
-            return missing or not (
+            return missing or git_history or not (
                 tool_name in {"read_file", "aread"}
                 and (
                     not resolved_memory_candidate.is_file()
@@ -6102,10 +6622,10 @@ def _trigger_service_read_target_is_allowed(
             return False
         missing_target = False
         try:
-            resolved = candidate.resolve(strict=True)
+            resolved = candidate.resolve(strict=not git_history)
         except FileNotFoundError:
             # Admit an ordinary file-not-found only for a bounded file read.
-            # Directory/search and shell scopes retain strict resolution.
+            # Directory/search and ordinary shell scopes retain strict resolution.
             if (
                 service.authority_profile != "github"
                 or shell_roots
@@ -6131,7 +6651,7 @@ def _trigger_service_read_target_is_allowed(
                 return False
             missing_target = True
         if service.authority_profile == "github" and _relative_to_same_target(
-            resolved, lexical_root.resolve(strict=True),
+            resolved, lexical_root.resolve(strict=not git_history),
         ) is None:
             return False
         # Infrastructure roots are created lazily on first use. A missing
@@ -6178,7 +6698,7 @@ def _trigger_service_read_target_is_allowed(
                 return False
             if tool_name not in {"read_file", "aread"} and not resolved.is_dir():
                 return False
-    if missing_target:
+    if missing_target or git_history:
         return True
     return not (
         tool_name in {"read_file", "aread"}
