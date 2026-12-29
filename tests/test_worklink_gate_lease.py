@@ -2,19 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import shlex
 import signal
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 pytest.importorskip("mimir_cultivate")
 from mimir_cultivate.worklink import compute as cp, evidence as ev
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
-from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS, wait_until
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS, wait_until
+
+
+HANG_GUARD_SECONDS = 60
 
 
 class ProcessCompute:
@@ -64,17 +71,29 @@ def lease(tmp_path, monkeypatch):
     # Never participate in (or assert on) the host's ambient heavy-run lease.
     environment = {
         "MIMIR_HEAVY_LOCK_FILE": str(tmp_path / "heavy"),
-        "MIMIR_HEAVY_LOCK_TIMEOUT": "5",
+        "MIMIR_HEAVY_LOCK_TIMEOUT": str(HANG_GUARD_SECONDS),
     }
     monkeypatch.setattr(cp, "_heavy_lock_environment", lambda: dict(environment))
     return environment
 
 
-def spec(tmp_path, budget=0.4):
+def spec(tmp_path, budget=HANG_GUARD_SECONDS):
     return WorkSpec(
         2202, 1, "repo", "main", "branch", "", None, "", "opencode", budget,
         local_checkout=tmp_path,
     )
+
+
+@pytest.fixture
+def gate_clock(monkeypatch):
+    # Control the gate's accounting clock while real lease and process waits
+    # keep using the event loop's clock.
+    clock = SimpleNamespace(now=0.0)
+    loop = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(ev, "asyncio", SimpleNamespace(**(
+        vars(asyncio) | {"get_running_loop": lambda: loop}
+    )))
+    return clock
 
 
 def command(source):
@@ -83,7 +102,7 @@ def command(source):
 
 async def queued(lease):
     queue = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".queue")
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
         while not queue.exists() or not any(p.name.isdigit() for p in queue.iterdir()):
             await asyncio.sleep(0.01)
 
@@ -130,7 +149,7 @@ async def test_gate_uses_installed_core_helper_outside_checkout(tmp_path, monkey
     compute = ProcessCompute(tmp_path)
     result = await ev._run_compute_gate(
         command("import os; assert os.environ['MIMIR_HEAVY_LOCK_HELD'] == '1'; print('installed')"),
-        checkout=tmp_path, work_spec=spec(tmp_path, 5), compute=compute,
+        checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
     )
     assert result.exit_code == 0
     assert result.stdout == "installed\n"
@@ -177,17 +196,25 @@ def whole_machine(lease):
     return {**lease, "MIMIR_HEAVY_TIER": "large"}
 
 @pytest.mark.asyncio
-async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease):
+async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease, gate_clock):
     compute = ProcessCompute(tmp_path)
+
+    async def wait(handle, timeout_s):
+        assert timeout_s == pytest.approx(0.4)
+        result = await ProcessCompute.wait(compute, handle, HANG_GUARD_SECONDS)
+        gate_clock.now += 0.1
+        return result
+
+    compute.wait = wait
     async with ev._gate_heavy_lease(whole_machine(lease)):
         task = asyncio.create_task(ev._run_compute_gate(
-            command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
+            command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
         ))
         await queued(lease)
-        await asyncio.sleep(0.7)  # Deliberately longer than the configured run budget.
+        gate_clock.now += 0.75  # Deliberately longer than the configured run budget.
         assert not task.done()
         assert not compute.processes
-    result = await asyncio.wait_for(task, 5)
+    result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
     assert result.exit_code == 0
     assert not result.timed_out
     assert result.stdout == "ran\n"
@@ -199,14 +226,33 @@ async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forged", [False, True], ids=["ordinary", "command-printed-marker"])
 async def test_gate_command_output_cannot_override_controller_deadline(tmp_path, lease, forged):
-    source = "import time,sys; "
+    compute = ProcessCompute(tmp_path)
+    source = "import time; "
+    marker = "\x1erepo-test-forged:999999999999"
     if forged:
-        source += "print('\\x1erepo-test-forged:999999999999', file=sys.stderr, flush=True); "
-        source += "print('ready', flush=True); "
-    source += "time.sleep(30)"
-    result = await ev._run_compute_gate(
-        command(source), checkout=tmp_path, work_spec=spec(tmp_path), compute=ProcessCompute(tmp_path),
-    )
+        source += (
+            f"import sys; from pathlib import Path; print({marker!r}, file=sys.stderr, flush=True); "
+            "Path('marker-printed').touch(); "
+        )
+        real_wait = compute.wait
+
+        async def wait(handle, timeout_s):
+            assert timeout_s == pytest.approx(0.4)
+            # Prove the marker is in the command's stderr before arming the
+            # real compute deadline, regardless of subprocess startup time.
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
+                while not (tmp_path / "marker-printed").exists():
+                    await asyncio.sleep(0.01)
+            return await real_wait(handle, timeout_s)
+
+        compute.wait = wait
+    source += "time.sleep(600)"
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        result = await ev._run_compute_gate(
+            command(source), checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
+        )
+    if forged:
+        assert marker in result.stderr
     assert result.timed_out
     assert not result.lease_wait_timed_out
     assert_released(lease)
@@ -246,7 +292,8 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
         ))
         try:
             if holder_tier == "medium":
-                # The waiter must release its second slot as well as its ticket.
+                # This reservation proves the waiter is queued and gives us
+                # a second slot to check for cleanup.
                 reserved_slot = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2")
                 await wait_until(reserved_slot.exists)
             else:
@@ -257,6 +304,8 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
                     await asyncio.wait_for(task, HANG_GUARD_SECONDS)
             else:
                 waiter_observed.set()
+                # SIGTERM retirement can take 10s. The hang guard still detects
+                # a missed lease deadline because the controller fallback is 7200s.
                 result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         finally:
             waiter_observed.set()
@@ -285,7 +334,7 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
 
 
 @pytest.mark.asyncio
-async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease):
+async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease, gate_clock):
     compute = ProcessCompute(tmp_path)
     holder_entered = asyncio.Event()
     holder_release = asyncio.Event()
@@ -300,8 +349,11 @@ async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease):
 
     async def wait(handle, timeout_s):
         nonlocal holder
-        result = await original(handle, timeout_s)
-        if len(compute.processes) == 1:
+        leg = int(handle.identifier)
+        assert timeout_s == pytest.approx((0.4, 0.3)[leg])
+        result = await original(handle, HANG_GUARD_SECONDS)
+        gate_clock.now += 0.1
+        if leg == 0:
             holder = asyncio.create_task(contend())
             # Enqueue the contender BEFORE leg one's controller releases.
             await queued(lease)
@@ -310,15 +362,15 @@ async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease):
     compute.wait = wait
     task = asyncio.create_task(ev._run_compute_gate(
         command("print('first')") + " && " + command("print('second')"),
-        checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
+        checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
     ))
     try:
-        await asyncio.wait_for(holder_entered.wait(), 5)
+        await asyncio.wait_for(holder_entered.wait(), HANG_GUARD_SECONDS)
         await queued(lease)
-        await asyncio.sleep(0.7)
+        gate_clock.now += 0.75
         assert len(compute.processes) == 1
         holder_release.set()
-        result = await asyncio.wait_for(task, 5)
+        result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         assert result.exit_code == 0
         assert result.stdout == "first\nsecond\n"
         assert not result.timed_out
@@ -343,23 +395,34 @@ async def test_gate_without_a_tier_runs_as_medium_beside_a_medium_holder(tmp_pat
     async with ev._gate_heavy_lease({**lease, "MIMIR_HEAVY_TIER": "medium"}):
         result = await asyncio.wait_for(ev._run_compute_gate(
             command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
-        ), 5)
+        ), HANG_GUARD_SECONDS)
         # Finishing while the medium holder still holds slot 1 proves it took the
         # second slot instead of queueing; no wall-clock bound needed.
         assert result.exit_code == 0 and result.stdout == "ran\n"
     assert_released(lease)
 
 @pytest.mark.asyncio
-async def test_gate_two_legs_share_one_run_budget(tmp_path, lease):
+async def test_gate_two_legs_share_one_run_budget(tmp_path, lease, gate_clock):
     compute = ProcessCompute(tmp_path)
+
+    async def wait(handle, timeout_s):
+        leg = int(handle.identifier)
+        assert timeout_s == pytest.approx((0.4, 0.15)[leg])
+        result = await ProcessCompute.wait(compute, handle, HANG_GUARD_SECONDS)
+        # Charge 0.25s per leg regardless of how long the child actually took.
+        gate_clock.now += 0.25
+        return result
+
+    compute.wait = wait
     result = await ev._run_compute_gate(
-        command("import time; time.sleep(0.25)") + " && " +
-        command("import time; time.sleep(0.25)"),
-        checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
+        command("print('first')") + " && " + command("print('second')"),
+        checkout=tmp_path, work_spec=spec(tmp_path, 0.4), compute=compute,
     )
     assert len(compute.processes) == 2
+    assert [leg.timeout_s for leg in compute.specs] == pytest.approx([0.4, 0.15])
+    assert result.stdout == "first\nsecond\n"
+    assert result.run_duration_s == pytest.approx(0.5)
     assert result.timed_out
-    assert compute.specs[1].timeout_s < 0.2
     assert_released(lease)
 
 
@@ -379,14 +442,14 @@ async def test_gate_honors_exclusive_class(tmp_path, lease, override):
                 gate, checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
             ))
             queue = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".queue")
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 while not list(queue.glob("*/wait_reason")):
                     assert not task.done()
                     await asyncio.sleep(0.01)
             marker, = queue.glob("*/wait_reason")
             assert marker.read_text().strip() == "exclusive_class:rust-lib"
             assert not compute.processes and not Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2").exists()
-        result = await asyncio.wait_for(task, 5)
+        result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         assert result.exit_code == 0 and result.stdout == "ran\n"
     finally:
         if task is not None and not task.done():
@@ -521,10 +584,10 @@ async def test_gate_queued_helper_publishes_stoppable_identity(tmp_path, lease, 
             # handle without access to the gate task or its compute instance.
             await cp.LocalSubprocessComputeBackend().cancel(handles[0])
             with pytest.raises(ev.ComputeLaunchError, match="lease helper failed"):
-                await asyncio.wait_for(task, 5)
+                await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         else:
             with pytest.raises(RuntimeError, match="cannot persist"):
-                await asyncio.wait_for(task, 5)
+                await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         assert not compute.processes
         assert len(handles) == 1
         queue = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".queue")
@@ -590,6 +653,36 @@ async def test_gate_untrusted_helper_readiness_fails_closed(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+async def test_gate_retirement_with_zombie_helper(monkeypatch, lease, platform):
+    process = SimpleNamespace(
+        pid=42, returncode=None, stdin=Mock(),
+        stdout=SimpleNamespace(readline=AsyncMock(return_value=b"ready\n")),
+        wait=AsyncMock(return_value=0),
+    )
+
+    def killpg(pid, signum):
+        # Closing stdin lets the readiness child and helper exit; the helper's
+        # exit status has not reached the controller when it tries to send TERM.
+        process.stdin.close.assert_called_once_with()
+        raise PermissionError(errno.EPERM, "zombie-only group")
+
+    signal_group = Mock(side_effect=killpg)
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(ev, "os", SimpleNamespace(defpath=os.defpath, killpg=signal_group))
+    monkeypatch.setattr(ev, "sys", SimpleNamespace(platform=platform, executable=sys.executable))
+    monkeypatch.setattr(ev, "asyncio", SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})))
+
+    outcome = nullcontext() if platform == "darwin" else pytest.raises(PermissionError, match="zombie-only group")
+    with outcome:
+        async with ev._gate_heavy_lease(lease):
+            process.stdin.close.assert_not_called()
+    signal_group.assert_called_once_with(process.pid, signal.SIGTERM)
+    if platform == "darwin":
+        process.wait.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("queued_helper", [False, True], ids=["held", "queued"])
 @pytest.mark.parametrize("cancel_retirement", [False, True], ids=["ordinary", "repeated-cancel"])
 async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
@@ -615,7 +708,6 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
         "sys.exit(protocol.run(sys.argv[1:]))\n"
     )
     monkeypatch.setattr(ev, "_GATE_LEASE_TERM_GRACE_S", 0.3)
-    monkeypatch.setattr(ev, "_GATE_LEASE_KILL_GRACE_S", 0.5)
     lease.update(MIMIR_HEAVY_HEARTBEAT_SECONDS="0.03", MIMIR_HEAVY_STALE_SECONDS="0.2")
     original = asyncio.create_subprocess_exec
     processes = []
@@ -653,16 +745,16 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
                 await queued(lease)
                 # Wait until this ticket has a handler and a live heartbeat.
                 queue = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".queue")
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(HANG_GUARD_SECONDS):
                     while not any((p / "heartbeat").exists() for p in queue.iterdir()):
                         await asyncio.sleep(0.01)
                 task.cancel()  # Enter retirement while still queued.
             else:
-                await asyncio.wait_for(entered.wait(), 5)
+                await asyncio.wait_for(entered.wait(), HANG_GUARD_SECONDS)
                 leave.set()
 
             async def interrupt_retirement():
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(HANG_GUARD_SECONDS):
                     while not marker.exists():
                         await asyncio.sleep(0.005)
                 if cancel_retirement:
@@ -671,7 +763,7 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
                         await asyncio.sleep(0.02)
 
             canceller = asyncio.create_task(interrupt_retirement())
-            done, _ = await asyncio.wait({task}, timeout=5)
+            done, _ = await asyncio.wait({task}, timeout=HANG_GUARD_SECONDS)
             assert task in done, "retirement exceeded its bound"
             await canceller
             if queued_helper or cancel_retirement:
@@ -692,7 +784,7 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
             for process in processes:
                 if process.returncode is None:
                     original_killpg(process.pid, signal.SIGKILL)
-                await asyncio.wait_for(process.wait(), 2)
+                await asyncio.wait_for(process.wait(), HANG_GUARD_SECONDS)
             if task is not None and not task.done():
                 task.cancel()
             if canceller is not None:
@@ -701,7 +793,8 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
         monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", original)
     # A fresh real participant must reclaim the frozen generation/ticket,
     # not merely observe that the killed PID disappeared.
-    async with asyncio.timeout(5):
+    monkeypatch.setattr(ev, "_GATE_LEASE_TERM_GRACE_S", HANG_GUARD_SECONDS)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
         async with ev._gate_heavy_lease(whole_machine(lease)):
             pass
     assert_released(lease)

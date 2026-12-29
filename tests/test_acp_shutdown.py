@@ -10,12 +10,11 @@ import signal
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.timing import HANG_GUARD_SECONDS
 
 from mimir.acp.agent import ConnectionState, MimirAcpAgent
 from mimir.acp.host import _FrameDelivery, close_protocol_writer
@@ -24,6 +23,8 @@ from mimir.acp.proxy import ProxyRouter, _OutputWriter, run_router
 from mimir.acp.session_store import SessionStore
 from mimir.acp.transport import close_writer, pump_stream
 
+
+HANG_GUARD_SECONDS = 60
 
 WORKLINK_GATE_SKIP_REASON = (
     "thread-directed signal interleaving is unstable in the Worklink build sandbox; "
@@ -200,23 +201,29 @@ proxy.threading.Timer = JournalTimer
 
 
 async def _diagnostic_command(*argv: str) -> str:
+    # Leave time to reap this child and report the other tools' output before
+    # _shutdown_ceiling's overall diagnostic collection guard expires.
+    capture_timeout = 10
+    command = None
     try:
-        command = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
-    except Exception as exc:
-        return f"capture failed starting {argv[0]}: {type(exc).__name__}: {exc}"
-    try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(capture_timeout):
+            try:
+                command = await asyncio.create_subprocess_exec(
+                    *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                )
+            except Exception as exc:
+                return f"capture failed starting {argv[0]}: {type(exc).__name__}: {exc}"
             output, _ = await command.communicate()
     except TimeoutError:
-        command.kill()
-        try:
-            async with asyncio.timeout(1):
-                await command.wait()
-        except TimeoutError:
-            pass
-        return f"capture failed: {' '.join(argv)} exceeded 2s"
+        return f"capture failed: {' '.join(argv)} exceeded {capture_timeout}s"
+    finally:
+        # Cancellation of the collector must retire the subprocess too.
+        if command is not None and command.returncode is None:
+            with suppress(ProcessLookupError):
+                command.kill()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(5):  # short-timeout: Leave time to report sibling diagnostics.
+                    await command.wait()
     text = output.decode(errors="replace").strip()
     if command.returncode:
         return f"capture failed ({command.returncode}): {' '.join(argv)}\n{text}"
@@ -285,17 +292,17 @@ async def _capture_expired_child(process: asyncio.subprocess.Process, progress: 
         sections.extend(await asyncio.to_thread(_capture_linux_process, process.pid))
     elif sys.platform == "darwin":
         pid = str(process.pid)
-        ps, sample, lsof = await asyncio.gather(
-            _diagnostic_command(
+        # Collection cancellation must wait for each command's kill/reap.
+        async with asyncio.TaskGroup() as tools:
+            ps = tools.create_task(_diagnostic_command(
                 "/bin/ps", "-o", "pid=,state=,wchan=,sig=,sigmask=", "-p", pid,
-            ),
-            _diagnostic_command("/usr/bin/sample", pid, "1", "1"),
-            _diagnostic_command("/usr/sbin/lsof", "-nP", "-p", pid),
-        )
+            ))
+            sample = tools.create_task(_diagnostic_command("/usr/bin/sample", pid, "1", "1"))
+            lsof = tools.create_task(_diagnostic_command("/usr/sbin/lsof", "-nP", "-p", pid))
         sections.extend((
-            "process signal masks and wait channel:\n" + ps,
-            "per-thread native stacks and syscalls:\n" + sample,
-            "open file descriptors:\n" + lsof,
+            "process signal masks and wait channel:\n" + ps.result(),
+            "per-thread native stacks and syscalls:\n" + sample.result(),
+            "open file descriptors:\n" + lsof.result(),
         ))
     else:
         sections.append(f"OS process-state capture unavailable on {sys.platform}")
@@ -312,7 +319,7 @@ async def _shutdown_ceiling(
             yield
     except TimeoutError:
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 expiry_diagnostic = await _capture_expired_child(process, progress)
         except Exception as exc:
             expiry_diagnostic = f"capture failed: {type(exc).__name__}: {exc}"
@@ -431,7 +438,7 @@ installed._watchdog.cancel()
         async with _shutdown_ceiling(process, progress, lambda: "idle selector"):
             assert await process.stdout.readline() == b"idle\n"
             # The bound lives in the parent, never in the idle child's loop.
-            async with asyncio.timeout(5.0):
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
                 stdout, stderr = await process.communicate(b"x")
             assert (process.returncode, stdout, stderr) == (0, b"woken\ntorn-down\n", b"")
         if journal:
@@ -834,7 +841,7 @@ threading.Event().wait()
         cwd=Path(__file__).resolve().parents[1],
     )
     try:
-        async with asyncio.timeout(60):  # hang guard, not a latency bound
+        async with asyncio.timeout(HANG_GUARD_SECONDS):
             await _await_diagnostic(progress, "exit-dispatch-duplicate:7", timeout=None)
         assert progress.read_text().splitlines().count("exit-ready:7") == 1
         process.stdin.write(b"e")
@@ -899,7 +906,7 @@ asyncio.run(run())
         process.stdin.write(b"r")
         process.stdin.flush()
         # Hang guard only: without observer escalation the child never exits.
-        returncode = process.wait(timeout=60)
+        returncode = process.wait(timeout=HANG_GUARD_SECONDS)
         stderr = process.stderr.read()
     finally:
         if process.poll() is None:
@@ -969,7 +976,7 @@ atexit.register(after_loop)
         cwd=Path(__file__).resolve().parents[1],
     )
     try:
-        async with asyncio.timeout(60):  # Hang guard, not a latency requirement.
+        async with asyncio.timeout(HANG_GUARD_SECONDS):
             assert await process.stdout.readline() == b"parked\n"
             process.stdin.write(b"r")
             await process.stdin.drain()
@@ -1993,7 +2000,7 @@ asyncio.run(run())
         # wakeup observer whichever thread receives it (exit 128+SIGINT, #2118).
         # This timeout is a hang guard, not a latency bound; a 6s ceiling failed
         # under parallel full-suite load.
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(HANG_GUARD_SECONDS):
             process.stdin.write(b"x")
             await process.stdin.drain()
             if delivery != "worker":
@@ -2861,7 +2868,7 @@ async def test_daemon_eof_retires_generation_before_client_grace(
             )
         )
         daemon_reader.feed_eof()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(5):  # short-timeout: Retire before the 30s peer EOF grace ends.
             while (
                 router._active_sessions
                 or len(router._grants)
@@ -2974,7 +2981,10 @@ async def test_daemon_eof_quiesces_inflight_allow_session_response(
     )
     await asyncio.wait_for(daemon_writer.entered.wait(), HANG_GUARD_SECONDS)
     daemon_reader.feed_eof()
-    await asyncio.wait_for(daemon_writer.cancelled.wait(), HANG_GUARD_SECONDS)
+    await asyncio.wait_for(
+        daemon_writer.cancelled.wait(),
+        5,  # short-timeout: Cancellation must beat the 30s client-grace fallback.
+    )
     assert not running.done()
     client_reader.feed_eof()
     await asyncio.wait_for(running, HANG_GUARD_SECONDS)
@@ -3110,7 +3120,7 @@ async def test_daemon_eof_quiesces_inflight_session_transition(
     )
     await asyncio.wait_for(transition_entered.wait(), HANG_GUARD_SECONDS)
     daemon_reader.feed_eof()
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(5):  # short-timeout: Quiesce the transition before the 30s peer EOF grace ends.
         while not router._close_complete:
             await asyncio.sleep(0)
     assert not running.done()
