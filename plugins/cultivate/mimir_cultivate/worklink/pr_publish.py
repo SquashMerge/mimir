@@ -37,8 +37,8 @@ Every step that grants an effect is proof-or-defer:
   An inconclusive read (unavailable, lagging, unproven) never causes a
   transition;
 * the retry budget counts only the repair's own failures (red CI on its
-  candidate, a refused update). A provider outage or other system failure is
-  retried next cycle on a new fencing generation, never charged;
+  candidate, a refused update, or a commit policy refusal). System failures
+  are never charged;
 * hosted CI is a separate generation for the exact published SHA, observed by
   the same proof gate as triage, and trusted only with a recorded attestation.
 
@@ -77,6 +77,7 @@ from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
 if TYPE_CHECKING:
     from .checkout import ExactPRCheckout, PREvidenceProjection
     from .compute import ComputeResult, LaunchHandle, PRRemediationCI, PreparedPRRemediation
+    from .orchestrator import CommitPolicyCode
     from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
@@ -136,6 +137,24 @@ class PRPublishRefused(RuntimeError):
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+
+
+class _CommitRefused(PRPublishRefused):
+    def __init__(self, code: CommitPolicyCode, file: str | None) -> None:
+        super().__init__(code.value, code.describe(file), retryable=True)
+        self.feedback = (code, file)
+
+
+def _previous_commit_refusal(result: dict[str, Any]) -> _CommitRefused | None:
+    if "commit_file" not in result:
+        return None
+    from .orchestrator import CommitPolicyCode
+
+    try:
+        code = CommitPolicyCode(result.get("refused"))
+    except ValueError:
+        return None
+    return _CommitRefused(code, result["commit_file"])
 
 
 def _stored_refusal(payload: Any) -> PRPublishRefused:
@@ -1036,9 +1055,9 @@ async def _build(
     cancelled = False
     evidence_refused = False
     try:
-        # The reviewed request is unchanged; only the starting head (with the
-        # frozen CI edit limit rebound to it) and the controller's trusted
-        # merge instruction differ between generations.
+        # Rebind the frozen CI edit limit to this exact start. Keep the
+        # reviewed request intact; commit feedback is separate from it.
+        previous_refusal = _previous_commit_refusal(gen.row["result"] or {})
         limit = gen.order.ci_limit
         ci = gen.order.ci
         review_ci, omitted_ci = None, 0
@@ -1060,6 +1079,7 @@ async def _build(
                 timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
                 admitted_head=gen.order.head_oid, combined_request=gen.row.get("combined_request"),
                 review_ci=review_ci, omitted_ci=omitted_ci,
+                commit_feedback=previous_refusal.feedback if previous_refusal is not None else None,
             )
         except PRPublishDeferred:
             raise
@@ -1249,12 +1269,10 @@ def _commit_builder_changes(
     candidate, so an uncommitted repair would otherwise be dropped with the
     checkout. The shared commit step also scans the staged content for secrets.
     """
-    from mimir.redaction import redact_text
-
     from .backends.registry import WorklinkConfig
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
     from .orchestrator import (
-        _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, WorklinkError, _commit_checkout_changes,
+        _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, CommitPolicyRefused, WorklinkError, _commit_checkout_changes,
         _ensure_clean_checkout, _gate_checkout_snapshot, _log_event, _publication_attribution,
         _read_pr_body_section,
     )
@@ -1292,9 +1310,16 @@ def _commit_builder_changes(
         )
         _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
         return section
+    except CommitPolicyRefused as exc:
+        refusal = _CommitRefused(exc.code, exc.file)
+        log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
+        raise refusal from None
+    except (OSError, subprocess.SubprocessError):
+        raise PRPublishDeferred("controller git could not complete the commit step") from None
     except (WorklinkError, SafeGitError) as exc:
-        log.warning("PR remediation commit failed for %s: %s", gen.key, redact_text(str(exc))[:500])
-        raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from exc
+        # Git output can contain worker-controlled paths and content.
+        log.warning("PR remediation commit failed for %s (%s)", gen.key, type(exc).__name__)
+        raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from None
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
@@ -2029,6 +2054,8 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             pending_refusal = None
         # The budget counts only the repair's own failures; the generation is a fence.
         if row["charged"] >= MAX_GENERATIONS:
+            if commit_refusal := _previous_commit_refusal(result):
+                raise commit_refusal
             raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")
         if pending_refusal is not None:
             gen.covered_feedback = {tuple(item) for item in (gen.row["cas"] or {}).get("covered_feedback", ())}
@@ -2192,8 +2219,39 @@ def _batch_retry_comment(gen: _Generation, reason: str, *, fallback: bool) -> No
         _comment(gen, f"retry-{gen.generation}", f"Worklink {action}: {reason}.")
 
 
+def _settle_commit_refusal(gen: _Generation, row: dict[str, Any], refusal: _CommitRefused) -> None:
+    # An exhausted repair can return here once an earlier send is resolved.
+    charge = row["charged"] < MAX_GENERATIONS
+    exhausted = row["charged"] + int(charge) >= MAX_GENERATIONS
+    # Only the fixed reason and already escaped file name follow the repair.
+    _, file = refusal.feedback
+    result = {**(row["result"] or {}), "refused": refusal.code, "commit_file": file}
+    if gen.priors or not exhausted:
+        if exhausted:
+            with contextlib.suppress(PRPublishDeferred):
+                _comment(gen, f"retry-{gen.generation}", (
+                    f"Worklink could not commit the latest repair: {refusal}. An earlier send is still being checked."
+                ))
+        elif row["members"]:
+            _batch_retry_comment(gen, str(refusal), fallback=False)
+        else:
+            with contextlib.suppress(PRPublishDeferred):
+                _comment(gen, f"retry-{gen.generation}", f"Worklink will retry this PR remediation: {refusal}.")
+        gen.update("queued", charge=charge, result=result)
+    elif row["members"]:
+        _batch_retry_comment(gen, str(refusal), fallback=True)
+        gen.update("queued", charge=charge, standalone_fallback=True, result={"refused": refusal.code})
+    else:
+        _stopped_comment(gen, refusal, (gen.owner_id,), marker=f"refused-{refusal.code}",
+                         published=result.get("published"))
+        gen.update("terminal", disposition="stale", charge=charge, result=result)
+
+
 def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     row = read_pr_ledger(gen.runtime.home)["prs"][gen.key]
+    if isinstance(refusal, _CommitRefused):
+        _settle_commit_refusal(gen, row, refusal)
+        return
     previous = row["result"] or {}
     result = {"refused": refusal.code}
     if isinstance(refusal, _CheckoutRetireFailed):
@@ -2206,25 +2264,28 @@ def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
         and cas.get("stage") == "rejected"
     )
     retryable = refusal.code in _RETRYABLE_BATCH_REFUSALS or retryable_destination
+    # A generic commit failure still readmits a batch, but only a proven
+    # policy refusal can charge the budget at the commit step.
+    charge = retryable and refusal.code != "commit_failed"
     if gen.priors:
         # The exact group still owns the earlier send. Charge local failures now,
         # but postpone any change of ownership until the send is resolved.
-        if not row["members"] or not retryable or row["charged"] + 1 >= MAX_GENERATIONS:
+        if not row["members"] or not retryable or row["charged"] + int(charge) >= MAX_GENERATIONS:
             result["pending_refusal"] = {
                 "code": refusal.code, "message": str(refusal), "retryable": refusal.retryable,
             }
         else:
             _batch_retry_comment(gen, str(refusal), fallback=False)
-        gen.update("queued", charge=retryable, result={**previous, **result})
+        gen.update("queued", charge=charge, result={**previous, **result})
         return
     split = refusal.code in {"send_not_applied", "base_branch_changed"}
     if row["members"] and not pr_send_pending(row) and (split or retryable or refusal.code == "generations_exhausted"):
-        fallback = split or row["charged"] + 1 >= MAX_GENERATIONS
+        fallback = split or row["charged"] + int(charge) >= MAX_GENERATIONS
         _batch_retry_comment(gen, str(refusal), fallback=fallback)
         # Keep a retained checkout candidate and any confirmed publication.
         if not fallback and previous.get("published"):
             result = {**previous, **result}
-        gen.update("queued", charge=retryable, standalone_fallback=fallback, result=result)
+        gen.update("queued", charge=charge, standalone_fallback=fallback, result=result)
         return
     delivery_ids = [gen.owner_id, *row["members"]]
     published = previous.get("published")

@@ -1400,15 +1400,26 @@ Either way CI re-gates the result.
 A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
 
 **Retry budget.** The bounded generations count the repair's own failures, such
-as a failed combined build or gate, red CI on its candidate, or a retryable
-provider refusal of an update. Worklink charges those failures even while an
-earlier push is unresolved. The same reviews keep ownership until the earlier
-send is seen to have landed, can no longer land, or expires on conclusive
-evidence. A landing is finalized as a publication; otherwise, once the send
-is resolved, a waiting refusal can stop a repair or split a batch.
+as a failed combined build or gate, red CI on its candidate, a commit-policy
+refusal, or a retryable provider refusal of an update. Worklink charges those
+failures even while an earlier push is unresolved. The same reviews keep
+ownership until the earlier send is seen to have landed, can no longer land,
+or expires on conclusive evidence. A landing is finalized as a publication;
+otherwise, once the send is resolved, a waiting refusal can stop a repair or split a batch.
 A refused resend is never charged. A provider outage, an unreadable PR, base or
 tip, CI that never reports, or a crash retries on a later poller cycle without
 spending the budget.
+
+If the commit step finds a new secret-shaped value in staged changes or too
+many new untracked files, the controller stops before committing the changes.
+The PR comment and the next builder brief name the check and show a bounded,
+escaped file name where safe. They contain no matched value or matching
+pattern. The brief tells the builder to use plain dummy values or construct
+synthetic fixtures at runtime, or to remove unnecessary new files. The next
+attempt uses a fresh checkout and goes through the same commit checks. After
+three charged failures a standalone repair stops; a combined repair falls
+back to standalone orders as usual. Git and executor failures at the commit
+step do not spend an attempt.
 
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
