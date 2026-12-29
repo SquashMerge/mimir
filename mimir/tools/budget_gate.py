@@ -1203,11 +1203,12 @@ _extract_channel_from_args = _extract_sink_target
 
 # Internal execution arguments only this module may set. A model-supplied value
 # is stripped before authorization: ``mimir_direct_argv`` would choose what runs,
-# and ``mimir_shell_refusal`` would let a model author text that reads as a
-# server authorization verdict.
+# and a shell refusal or notice would let a model impersonate the server's
+# authorization verdict.
 _SERVER_ONLY_SHELL_ARGS = frozenset({
     "mimir_direct_argv",
     "mimir_shell_refusal",
+    "mimir_shell_notice",
     "mimir_operator_shell_binding",
     "mimir_operator_shell_profile",
     "mimir_operator_shell_request_identity",
@@ -2125,7 +2126,7 @@ def _request_for_authorized_execution(
         return sanitized_request.override(
             tool_call={**request.tool_call, "args": args}
         )
-    confined_argv, confinement_refusal, confinement_rule = (
+    confined_argv, confinement_detail, confinement_rule = (
         parse_service_shell_argv_with_diagnostics(
             target,
             policy.destination,
@@ -2146,7 +2147,7 @@ def _request_for_authorized_execution(
             policy_outcome=confinement_rule is ServiceShellBindingRule.READ_OPERAND_POLICY,
         )
         args["mimir_shell_refusal"] = _service_shell_refusal_guidance(
-            f"{tool_name} was refused before execution: {confinement_refusal} "
+            f"{tool_name} was refused before execution: {confinement_detail} "
             f"binding_rule={confinement_rule.value if confinement_rule is not None else 'unknown'}",
             tool_name, service,
         )
@@ -2157,6 +2158,8 @@ def _request_for_authorized_execution(
     if resolved_cwd is not None:
         args["cwd"] = resolved_cwd
     args["mimir_direct_argv"] = argv
+    if confinement_detail:
+        args["mimir_shell_notice"] = confinement_detail
     tool_call = {**request.tool_call, "args": args}
     return request.override(tool_call=tool_call)
 
@@ -3632,6 +3635,7 @@ class _ToolExecutionCapture:
     fetch_token: Any = None
     fetched_body_recorder_token: Any = None
     retained_receipt: Any = None
+    handler_called: bool = False
 
 
 def _prepare_tool_call_review(
@@ -4384,6 +4388,9 @@ def _finish_tool_result(
         return lease_refusal
     if not is_error:
         _record_tool_outcome(call.tool_name, policy=call.policy)
+    notice = call.execution_request.tool_call.get("args", {}).get("mimir_shell_notice")
+    if capture.handler_called and notice and isinstance(result, ToolMessage) and isinstance(result.content, str):
+        result.content = f"{notice}\n\n{result.content}"
     # langchain-core 1.9 gives omitted ToolMessage IDs a random default.
     # Like gate-created messages, leave those IDs for LangGraph's reducer
     # to assign. Preserve explicit message IDs and the separate tool_call_id.
@@ -5186,6 +5193,7 @@ class BudgetGateMiddleware(AgentMiddleware):
                 _hold_scoped_pr_dispatch(call, lease_stack)
                 with _retained_execution(call) as retained_scope:
                     try:
+                        capture.handler_called = True
                         result = handler(call.execution_request)
                     except ToolException:
                         raise
@@ -5264,7 +5272,10 @@ class BudgetGateMiddleware(AgentMiddleware):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
         async def policy_check(check: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-            if _may_check_pr_trust(request, self._policy):
+            # Git reads in the home inspect history before they run. Keep that
+            # off the event loop, like a live review check.
+            if (_may_check_pr_trust(request, self._policy)
+                    or _tool_name_from_request(request) in {"shell_exec", "bash_async"}):
                 return await run_pr_trust_check(check, *args, **kwargs)
             return check(*args, **kwargs)
 
@@ -5364,6 +5375,7 @@ class BudgetGateMiddleware(AgentMiddleware):
                 await _hold_scoped_pr_dispatch_async(call, lease_stack)
                 with _retained_execution(call) as retained_scope:
                     try:
+                        capture.handler_called = True
                         result = await handler(call.execution_request)
                     except ToolException:
                         raise
