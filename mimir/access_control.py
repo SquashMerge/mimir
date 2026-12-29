@@ -3700,33 +3700,68 @@ def _maintenance_git_execution_argv(argv: list[str]) -> list[str] | None:
     return execution_argv
 
 
-def _upgrade_workspace_git_execution_argv(argv: list[str]) -> list[str] | None:
-    """Harden read-only Git after binding ``-C`` to ``scratch/proposals``."""
+def _upgrade_workspace_git_execution_argv(argv: list[str]) -> tuple[list[str] | None, str]:
+    """Return hardened Git argv or guidance when the proposal directory is refused."""
     if not argv or argv[0] != "git":
-        return None
+        return None, ""
     arguments = _git_arguments_without_restrictive_global_options(argv[1:])
     if arguments[:1] != ["-C"] or len(arguments) < 3:
-        return None
+        return None, ""
+    remaining = _git_arguments_without_restrictive_global_options(arguments[2:])
+    if not _maintenance_git_subcommand_allowed(remaining):
+        return None, ""
+
+    directory_refusal = (
+        "Git inspection with `-C` requires a directory in a proposal worktree. "
+        "A relative path starts at `scratch/proposals`, not at the home folder: "
+        "use `git -C upgrade/upgrade_defaults status --short`, or an absolute path."
+    )
     requested_root = arguments[1]
     # Preserve the Git binder's operand check before making the path absolute.
     if requested_root.startswith("-"):
-        return None
-    remaining = arguments[2:]
-    if remaining[:1] == ["--no-pager"]:
-        remaining = remaining[1:]
+        return None, directory_refusal
 
-    from ._paths import PathOutsideHomeError, resolve_within_roots
+    from ._paths import resolve_within_roots
 
-    proposal_root = _upgrade_proposals_root()
-    if proposal_root is None:
-        return None
     try:
+        proposal_root = _upgrade_proposals_root()
+        if proposal_root is None:
+            return None, directory_refusal
         root = resolve_within_roots([proposal_root], requested_root)
-    except (OSError, PathOutsideHomeError, RuntimeError):
-        return None
-    return _maintenance_git_execution_argv(
+    except (OSError, RuntimeError, ValueError):
+        return None, directory_refusal
+    execution_argv = _maintenance_git_execution_argv(
         ["git", "-C", str(root), *remaining]
     )
+    if (
+        execution_argv is None
+        or execution_argv[2] != str(root)
+        or not _git_worktree_is_within(proposal_root, root, execution_argv[0])
+    ):
+        return None, directory_refusal
+    return execution_argv, ""
+
+
+def _git_worktree_is_within(boundary: Path, directory: Path, git_executable: str) -> bool:
+    """Check Git's selected worktree, since discovery can walk up to home."""
+    try:
+        result = subprocess.run(
+            [
+                git_executable, "-C", str(directory), *_MAINTENANCE_GIT_BASE_OVERRIDES,
+                "-c", f"safe.directory={directory}", "rev-parse", "--show-toplevel",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            env=_maintenance_git_probe_env(),
+        )
+        if result.returncode != 0:
+            return False
+        worktree = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+        return worktree.is_absolute() and worktree.resolve(strict=True).is_relative_to(boundary)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _maintenance_pin_is_service_writable(expected: Path) -> bool:
@@ -5277,11 +5312,12 @@ def parse_service_shell_argv_with_diagnostics(
         allowed = _target_matches_session_boundary_shell_command(argv)
     elif destination == "upgrade_workspace":
         if argv[0] == "git":
-            git_argv = _upgrade_workspace_git_execution_argv(argv)
+            git_argv, directory_refusal = _upgrade_workspace_git_execution_argv(argv)
             if git_argv is None:
                 return (
                     None,
-                    _service_shell_not_admitted_reason(argv, destination, service=service),
+                    directory_refusal
+                    or _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
             return git_argv, "", None
