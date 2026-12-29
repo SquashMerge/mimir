@@ -2514,6 +2514,27 @@ async def test_enqueue_skips_injection_with_queued_predecessor(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_enqueue_does_not_overtake_a_message_queued_during_the_pairing_sync(tmp_path: Path, monkeypatch):
+    from mimir.dispatcher import _ChannelQueue
+
+    disp = Dispatcher(_inj_config(tmp_path, ("c",)), None)
+    disp._in_flight.add("c1")
+    _arm_authenticated_injection(disp, tmp_path)
+    queue = disp._queues["c1"] = _ChannelQueue(maxsize=disp._config.max_channel_queue)
+    disp._high_water_logged["c1"] = False
+    earlier = AgentEvent(trigger="user_message", channel_id="c1", content="earlier", author="alice")
+
+    async def queue_a_predecessor(_channel_id):
+        queue.put_nowait(earlier)
+
+    monkeypatch.setattr(disp, "_sync_pairing_approvals", queue_a_predecessor)
+    await disp.enqueue(AgentEvent(trigger="user_message", channel_id="c1", content="later", author="alice"))
+
+    assert _mti._drain("c1") == []
+    assert [queue.get_nowait().content for _ in range(queue.qsize())] == ["earlier", "later"]
+
+
+@pytest.mark.asyncio
 async def test_enqueue_skips_injection_for_non_user_message(tmp_path: Path):
     """Only user_message events are eligible — a poller tick on an in-flight
     opted-in channel must not be folded."""

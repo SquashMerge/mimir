@@ -62,6 +62,11 @@ ChannelDrainedCallback = Callable[[str], None]
 TRUSTED_INTERNAL_SOURCES = {"web", "api", "stdin"}
 
 
+_APPROVAL_REPLY_FAILED = (
+    "Could not complete this approval reply. Check whether it took effect before you reply again."
+)
+
+
 class _ChannelQueue(asyncio.Queue):
     """A per-channel FIFO queue that also supports front-insertion.
 
@@ -628,18 +633,33 @@ class Dispatcher:
         injected = 0
         # The channel worker is the sole consumer. Keep the head in the FIFO
         # through completion/notice delivery so later arrivals cannot overtake
-        # it, and bound the drain to the messages already waiting.
-        for _ in range(queue.qsize()):
+        # it. They queue behind it, so drain until the FIFO is empty: a message
+        # left here would keep the rest of the turn from accepting any other.
+        while not queue.empty():
             event = queue.peek_nowait()
             if event.extra.get("force_new_turn"):
                 break
-            status = inject_authenticated_message(channel_id, event, self._identity_resolver)
-            if status not in {"consumed", "injected"}:
+            try:
+                status = inject_authenticated_message(channel_id, event, self._identity_resolver)
+            except Exception:
+                if not getattr(event, "_approval_reply_checked", False):
+                    raise
+                log.warning("Could not resolve a queued approval reply", exc_info=True)
+                status = "failed"
+            if status not in {"consumed", "injected", "failed"}:
                 # Leave a non-user or mismatched principal at the head as
                 # an ordering boundary for the whole remaining queue.
                 break
             try:
-                await self._finish_injected_reply(event, status)
+                if status != "failed":
+                    try:
+                        await self._finish_injected_reply(event, status)
+                    except Exception:
+                        log.warning("Could not complete a queued approval reply", exc_info=True)
+                        status = "failed"
+                if status == "failed":
+                    # The starting turn belongs to another message; keep it going.
+                    await self._send_approval_notice(channel_id, _APPROVAL_REPLY_FAILED)
                 if status == "injected":
                     injected += 1
                     if on_inject is not None:

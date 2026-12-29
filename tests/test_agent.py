@@ -7962,6 +7962,132 @@ async def test_startup_queue_cannot_replay_reply_after_requeue(
         assert record.input.endswith(f"| {reply.content}")
 
 
+async def test_startup_queue_drains_messages_that_arrive_meanwhile(startup_approval_queue, monkeypatch):
+    queue = startup_approval_queue
+    record_message = queue.agent.on_message_injected
+    recorded = []
+    late = queue.event("late message", "late")
+    during_turn = queue.event("during the turn", "during")
+
+    async def arrive_while_recording(event):
+        if event.source_id == "before":
+            assert await queue.dispatcher.enqueue(late)
+            # The message being handled stays ahead of the new one.
+            assert queue.dispatcher._queues[event.channel_id].qsize() == 2
+        recorded.append(event.source_id)
+        await record_message(event)
+
+    stream = queue.model.astream
+
+    async def arrive_in_turn(*args, **kwargs):
+        assert queue.dispatcher._queues["discord-ops"].empty()
+        assert await queue.dispatcher.enqueue(during_turn)
+        assert _mti._REGISTRY["discord-ops"].queue[-1] is during_turn
+        async for chunk in stream(*args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(queue.agent, "on_message_injected", arrive_while_recording)
+    monkeypatch.setattr(queue.model, "astream", arrive_in_turn)
+    await queue.dispatch(queue.event("before", "before"))
+
+    assert [event.source_id for event in queue.turns] == ["starter"]
+    assert recorded[:2] == ["before", "late"]
+    record, = queue.records
+    assert record.error is None
+    for text, folded in zip(["before", "late message", "during the turn"], record.injected_inputs, strict=True):
+        assert text in folded["text"]
+
+
+async def test_startup_queue_failed_completion_spares_the_starting_turn(startup_approval_queue, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mimir import memory_proposals
+
+    queue = startup_approval_queue
+    proposal_id = queue.propose()
+    monkeypatch.setattr(memory_proposals, "decide_proposal", AsyncMock(side_effect=OSError("disk full")))
+
+    await queue.dispatch(
+        queue.event(f"approve {proposal_id}", "approval"), queue.event("later message", "after"),
+    )
+
+    assert [event.source_id for event in queue.turns] == ["starter"]
+    record, = queue.records
+    assert record.error is None
+    folded, = record.injected_inputs
+    assert "later message" in folded["text"]
+    (channel, notice), = queue.notices
+    assert channel == "discord-ops"
+    assert notice.startswith("Could not complete this approval reply.")
+    assert json.loads(queue.proposal_path.read_text())["status"] == "pending"
+
+
+async def test_startup_queue_failed_resolver_is_not_ordinary_chat(startup_approval_queue, monkeypatch):
+    from unittest.mock import Mock
+
+    from mimir.tools import registry as tool_registry
+
+    queue = startup_approval_queue
+    monkeypatch.setitem(tool_registry._STATE, "dispatcher", queue.dispatcher)
+    monkeypatch.setattr("mimir.update_on_start.cultivate_update_refusal", lambda: None)
+    monkeypatch.setattr("mimir.update_on_start.write_flag", Mock(side_effect=OSError("disk full")))
+    prompt = await tool_registry.request_mimir_update.ainvoke({})
+    approval_id = prompt.split("Update approval requested: ")[1].split(".")[0]
+
+    await queue.dispatch(queue.event(f"approve {approval_id}", "approval"))
+
+    assert [event.source_id for event in queue.turns] == ["starter"]
+    record, = queue.records
+    assert record.error is None
+    assert record.injected_inputs == []
+    (_, notice), = queue.notices
+    assert notice.startswith("Could not complete this approval reply.")
+
+
+async def test_startup_queue_error_before_the_approval_check_keeps_the_message(
+    startup_approval_queue, monkeypatch,
+):
+    queue = startup_approval_queue
+    can_inject = _mti.can_inject_authenticated_message
+    failures = []
+
+    def fail_once(channel_id, event, resolver):
+        if event.source_id == "after" and not failures:
+            failures.append(event)
+            raise OSError("identities unreadable")
+        return can_inject(channel_id, event, resolver)
+
+    monkeypatch.setattr(_mti, "can_inject_authenticated_message", fail_once)
+    await queue.dispatch(queue.event("ordinary message", "after"))
+
+    assert failures
+    assert [event.source_id for event in queue.turns] == ["starter", "after"]
+    assert queue.notices == []
+
+
+async def test_named_operator_reply_left_over_by_a_turn_is_answered_without_the_model(
+    startup_approval_queue, monkeypatch,
+):
+    queue = startup_approval_queue
+    reply = queue.event("approve op-aaaa", "approval")
+    calls = []
+
+    async def fail_after_the_reply_joined(*args, **kwargs):
+        calls.append(args)
+        assert await queue.dispatcher.enqueue(reply)
+        assert reply._approval_reply_checked
+        raise RuntimeError("the turn ended before it read the reply")
+        yield
+
+    monkeypatch.setattr(queue.model, "astream", fail_after_the_reply_joined)
+    # The first reply is used up while the turn starts, so only the second is left over.
+    await queue.dispatch(queue.event("approve mp-aaaa", "before"))
+
+    assert [event.source_id for event in queue.turns] == ["starter", "approval"]
+    assert len(calls) == 1
+    assert queue.notices[-1] == ("discord-ops", "no pending request op-aaaa")
+
+
 async def test_startup_queue_cannot_grant_a_request_from_the_previous_turn(
     startup_approval_queue, monkeypatch,
 ):

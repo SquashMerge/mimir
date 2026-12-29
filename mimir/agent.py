@@ -2603,7 +2603,8 @@ class Agent:
 
         unchecked_reply = not getattr(event, "_approval_reply_checked", False)
         bare_reply = unchecked_reply and is_bare_reply(event.content)
-        named_reply = unchecked_reply and is_non_turn_bound_reply(event)
+        # A named ID can't select another request, so a leftover still gets its answer.
+        named_reply = is_non_turn_bound_reply(event)
         # When no request is known, providers with preflight hooks still guard
         # turns that look like replies. Empty providers have no hook to invoke:
         # let the authenticated approval resolver consult durable/recent state
