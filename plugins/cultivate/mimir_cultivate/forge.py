@@ -7347,6 +7347,7 @@ class GitHubPRPublishProvider:
             "base_ref": f"refs/heads/{base.get('ref')}" if isinstance(base.get("ref"), str) else None,
             "base_oid": base.get("sha"), "author": _pr_object(pr.get("user")).get("login"),
             "maintainer_can_modify": pr.get("maintainer_can_modify"),
+            "body": pr.get("body"),
         }
         if (pr.get("number") != number or not all(isinstance(values[key], str) for key in (
                 "state", "head_oid", "head_repo", "head_ref", "base_ref", "base_oid"))
@@ -7501,6 +7502,32 @@ class GitHubPRPublishProvider:
         except ForgeError:
             return False
         return isinstance(created, dict) and _positive_id(created.get("id"))
+
+    def pr_body_is_unedited(self, repo: str, number: int, body: str) -> bool:
+        from .worklink.orchestrator import _PR_BODY_HISTORY_FIELDS, _unedited_pr_body
+
+        owner, name = repo.split("/")
+        result = GitHubForgeClient(token=self._token)._request("POST", "/graphql", body={
+            "query": (
+                "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+                "pullRequest(number:$number){body " + _PR_BODY_HISTORY_FIELDS + "}}}"
+            ),
+            "variables": {"owner": owner, "name": name, "number": number},
+        })
+        if not isinstance(result, dict) or result.get("errors"):
+            return False
+        repository = _pr_object(_pr_object(result.get("data")).get("repository"))
+        pr = _pr_object(repository.get("pullRequest"))
+        return pr.get("body") == body and _unedited_pr_body(pr)
+
+    def edit_pr_body(self, repo: str, number: int, body: str) -> bool:
+        try:
+            updated = GitHubForgeClient(token=self._token)._request(
+                "PATCH", f"/repos/{repo}/pulls/{number}", body={"body": body},
+            )
+        except ForgeError:
+            return False
+        return isinstance(updated, dict) and updated.get("number") == number
 
     def base_tip(self, repo: str, base_ref: str) -> str | None:
         """The live tip of the PR's base branch, not the PR's possibly stale ``base.sha``."""

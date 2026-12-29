@@ -265,6 +265,7 @@ def add_argparse(
 def _pr_drain(args: argparse.Namespace) -> int:
     import asyncio
 
+    from mimir.event_logger import init_logger
     from .worklink.pr_publish import production_runtime, run_drain
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
@@ -274,6 +275,10 @@ def _pr_drain(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"worklink pr-drain: {exc}", file=sys.stderr)
         return 1
+    try:
+        init_logger(home / "logs" / "events.jsonl", session_id="worklink-pr-drain")
+    except Exception:
+        pass  # A logging outage must not interrupt publication.
     outcome = asyncio.run(run_drain(runtime, claims=claims, cap=cap, controller_identity=identity))
     print(json.dumps({"outcome": outcome}))
     return 0
