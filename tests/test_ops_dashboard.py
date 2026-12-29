@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, get_ident
 from types import SimpleNamespace
@@ -31,7 +31,7 @@ from mimir.ops_dashboard import (
     parse_days_param,
     render_dashboard_html,
 )
-from mimir.usage_history import compute_usage_history
+from mimir.usage_history import compute_usage_history, may_be_quota_event
 from mimir.web_ui import register_routes
 from tests.timing import HANG_GUARD_SECONDS
 
@@ -239,6 +239,51 @@ def test_usage_quota_history_prefilters_before_decoding(tmp_path: Path, monkeypa
     )
     assert usage["usage_history"] == expected
     assert decoded == [quota[2], broken_quota_line, quota[1], quota[0], old]
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('{"type" : "oauth_usage_ok"}', True),
+    ('{"type":\t"minimax_usage_ok"}', True),
+    (r'{"\u0074\u0079pe": "codex\u005Fplus_usage_ok"}', True),
+    (r'{"type": "\u006Fauth_usage_ok"}', True),
+    ('{"type": "tool_call", "text": "oauth_usage_ok"}', False),
+])
+def test_quota_prefilter_accepts_equivalent_json(line, expected):
+    assert may_be_quota_event(line) is expected
+
+
+def test_usage_keeps_quota_point_before_late_non_quota_event(tmp_path: Path):
+    events_log = tmp_path / "events.jsonl"
+    quota = _quota_event("oauth_usage_ok", _ts(0.2))
+    _write_events(events_log, [
+        quota,
+        {"timestamp": _ts(8), "type": "event_queued"},
+    ])
+
+    assert build_dashboard_payload(events_log, 7)["usage_history"] == {}
+    usage = ops_dashboard.build_usage_payload(
+        events_log, 7, token_usage_log=token_usage_history.TokenUsageLog(tmp_path / "turns.jsonl"),
+    )
+    points = usage["usage_history"]["anthropic"]["five_hour"]
+    assert [point["ts"] for point in points] == [quota["timestamp"]]
+
+
+def test_dashboard_skips_records_without_a_usable_time_or_type(tmp_path: Path):
+    events_log = tmp_path / "events.jsonl"
+    naive = datetime.now(UTC).replace(tzinfo=None).isoformat()
+    events_log.write_text("\n".join([
+        json.dumps(_quota_event("oauth_usage_ok", _ts(0.2))),
+        json.dumps({"timestamp": naive, "type": "event_queued"}),
+        json.dumps({"timestamp": 5, "type": "event_queued"}),
+        "[]",
+    ]) + "\n", encoding="utf-8")
+    (tmp_path / "turns.jsonl").write_text(
+        "[]\n" + json.dumps({"ts": naive}) + "\n" + json.dumps({"ts": _ts(0.1)}) + "\n", encoding="utf-8",
+    )
+    events = ops_dashboard._load_events(events_log, 7)
+    assert [event["type"] for event in events] == ["oauth_usage_ok"]
+    assert len(ops_dashboard._load_turns(tmp_path / "turns.jsonl", 7)) == 1
+    assert compute_usage_history([*events, {"timestamp": _ts(), "type": []}]) == compute_usage_history(events)
 
 
 def test_algedonic_signals_loads_one_event_window_for_both_notices(tmp_path: Path, monkeypatch):

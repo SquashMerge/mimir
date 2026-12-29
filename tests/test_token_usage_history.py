@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
 
 import pytest
 
-from mimir import token_usage_history
+from mimir import config, token_usage_history
 from mimir.ops_dashboard import _load_turns
 from mimir.token_usage_history import TokenUsageLog, compute_token_usage_history
 from mimir.turn_logger import TurnLogger
+from tests.timing import HANG_GUARD_SECONDS
 
 
 def _turn(
@@ -276,3 +279,106 @@ def test_turn_cache_bound_does_not_shorten_chart(tmp_path):
     cache = TokenUsageLog(path, max_records=2)
     assert cache.history(datetime.now(timezone.utc) - timedelta(days=7)) == compute_token_usage_history(turns)
     assert len(cache._records) == 2
+
+
+def test_full_turn_cache_evicts_the_least_recently_used_turn(tmp_path, monkeypatch):
+    path = tmp_path / "turns.jsonl"
+    turns = [_log_turn(0.5 - seq / 10, seq=seq, input_tokens=seq) for seq in range(1, 5)]
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cache = TokenUsageLog(path, max_records=3)
+    for window in (turns[:3], turns[1:3]):
+        _write_turns(path, window)
+        cache.history(cutoff)
+    decode = token_usage_history._decode_turn_usage
+    decoded = []
+
+    def track_decode(line):
+        decoded.append(line)
+        return decode(line)
+
+    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
+    # The new turn replaces turn 1, which was trimmed, and no turn still in use.
+    _write_turns(path, turns[1:])
+    for _ in range(2):
+        assert cache.history(cutoff) == compute_token_usage_history(turns[1:])
+    assert decoded == [json.dumps(turns[3])]
+
+
+def test_turn_cache_holds_the_largest_supported_log():
+    assert token_usage_history._MAX_CACHED_TURNS > config._TURNS_CAP_MAX * 1.1
+
+
+def test_turn_cache_skips_the_same_records_as_ops(tmp_path):
+    path = tmp_path / "turns.jsonl"
+    now = datetime.now(UTC)
+
+    def ago(**delta):
+        return (now - timedelta(**delta)).isoformat()
+
+    lines = [
+        json.dumps(_turn(ago(days=2), input_tokens=1)),
+        # A backdated record ends the tail walk, as in _load_turns.
+        json.dumps(_turn(ago(days=30), input_tokens=2)),
+        "[]",
+        "null",
+        "{torn",
+        json.dumps({"ts": 5, "usage": {"input_tokens": 3}}),
+        json.dumps({"ts": now.replace(tzinfo=None).isoformat(), "usage": {"input_tokens": 4}}),
+        json.dumps({"timestamp": ago(hours=3), "usage": {"input_tokens": 5}}),
+        json.dumps(_turn(ago(hours=2), input_tokens="6", total_cost_usd="7")),
+        json.dumps(_turn(ago(hours=1), input_tokens=8)),
+        json.dumps(_turn(ago(minutes=1), input_tokens=9))[:-20],
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    cache = TokenUsageLog(path)
+    fresh = compute_token_usage_history(_load_turns(path, 7))
+    assert sum(day["turn_count"] for day in fresh) == 2
+    # Text isn't a token count or a cost.
+    assert sum(day["input_tokens"] for day in fresh) == 8
+    assert all(day["total_cost_usd"] is None for day in fresh)
+    for _ in range(2):
+        assert cache.history(now - timedelta(days=7)) == fresh
+
+
+def test_concurrent_turn_cache_updates_never_overlap(tmp_path, monkeypatch):
+    path = tmp_path / "turns.jsonl"
+    turns = [_log_turn(0.3, seq=1, input_tokens=10)]
+    _write_turns(path, turns)
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    decode = token_usage_history._decode_turn_usage
+    lock = cache._lock
+    first_decoding = Event()
+    second_arrived = Event()
+    decoded = []
+
+    class ObservedLock:
+        def __enter__(self):
+            if first_decoding.is_set():
+                # Let the first request finish once the second reaches the lock.
+                second_arrived.set()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def decode_waiting_for_the_other_request(line):
+        decoded.append(line)
+        if first_decoding.is_set():
+            # Without the lock, the second request reaches this same cache miss.
+            second_arrived.set()
+        else:
+            first_decoding.set()
+            assert second_arrived.wait(HANG_GUARD_SECONDS), "second request did not reach the cache"
+        return decode(line)
+
+    monkeypatch.setattr(cache, "_lock", ObservedLock())
+    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", decode_waiting_for_the_other_request)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(cache.history, cutoff)
+        assert first_decoding.wait(HANG_GUARD_SECONDS), "first request did not start decoding"
+        second = executor.submit(cache.history, cutoff)
+        results = [request.result(timeout=HANG_GUARD_SECONDS) for request in (first, second)]
+
+    assert results == [compute_token_usage_history(turns)] * 2
+    assert len(decoded) == 1

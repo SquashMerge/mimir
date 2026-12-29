@@ -94,6 +94,10 @@ def _load_events(
     polled by /api/ops, the forward scan re-parsed up to 75% of the
     file just to discard records older than the window. Now we
     tail-read newest-first and break as soon as we cross the cutoff.
+    Unfiltered Ops stops at the first old event of any type. Usage
+    filters for quota candidates before checking timestamps, so a
+    backdated non-quota event appended later does not hide in-window
+    quota points appended before it.
 
     Trace-further #3 (2026-05-10 spike) verified that timestamp order
     matches append order in the live events.jsonl — 0 inversions across

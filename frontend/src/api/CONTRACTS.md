@@ -21,6 +21,7 @@ React dashboard parity surface inventoried from the legacy pages:
 - `GET /api/v1/events`
 - `GET /api/v1/live-events`
 - `GET /api/v1/ops`
+- `GET /api/v1/ops/usage`
 - `GET /api/v1/saga`
 - `POST /api/v1/saga/sql` when `MIMIR_SAGA_SQL_ENABLED=1`
 - `GET /api/v1/memory`

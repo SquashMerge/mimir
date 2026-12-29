@@ -36,7 +36,7 @@ interface DashboardExtensionManifest {
 `mimir/dashboard_extensions.py` registers 12 core manifests (`chat`, `usage`, `turns`, `ops`, `chainlink-board`, `scheduler`, `saga`, `state-memory`, `wiki`, `admin-config`, `admin-users`, and `admin-mcp`).
 
 `web_ui.register_routes()` calls `add_backend_namespace_routes()` to mount backend handlers for enabled core namespaces:
-- `ops`: `GET /api/ops`, `GET /api/v1/ops`
+- `ops`: `GET /api/ops`, `GET /api/v1/ops`, `GET /api/v1/ops/usage`
 - `chainlink-board`: `GET /api/v1/chainlink-board`, `GET /api/v1/chainlink-board/artifact`
 - `scheduler`: `GET /api/v1/scheduler`
 - `admin-config`: `GET /api/v1/admin/config`
