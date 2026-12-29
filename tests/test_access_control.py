@@ -14155,6 +14155,136 @@ def test_upgrade_service_writes_are_limited_to_proposals(
     assert denied.allowed is False
 
 
+@pytest.mark.parametrize(("directory", "subcommand"), [(".", "log"), ("sub", "status")])
+def test_upgrade_workspace_git_uses_proposal_relative_directory(
+    directory: str,
+    subcommand: str,
+    maintenance_git_home: Path,
+) -> None:
+    proposals = maintenance_git_home / "scratch" / "proposals"
+    (proposals / "sub").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(proposals)], check=True)
+    # Make the same relative paths usable under home so a wrong binding still
+    # returns an argv and is caught by the directory assertion.
+    (maintenance_git_home / "sub").mkdir()
+
+    argv = parse_service_shell_argv(f"git -C {directory} {subcommand}", "upgrade_workspace")
+
+    assert argv is not None
+    assert argv[1:3] == ["-C", str((proposals / directory).resolve())]
+
+
+@pytest.mark.parametrize("directory", ["..", "outside-link", "-sub"])
+def test_upgrade_workspace_git_refuses_escaping_or_option_like_directory(
+    directory: str,
+    maintenance_git_home: Path,
+) -> None:
+    proposals = maintenance_git_home / "scratch" / "proposals"
+    (proposals / "-sub").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(proposals)], check=True)
+    (proposals / "outside-link").symlink_to(maintenance_git_home, target_is_directory=True)
+
+    assert parse_service_shell_argv(f"git -C {directory} status", "upgrade_workspace") is None
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_upgrade_workspace_git_does_not_reach_the_home_repository(
+    absolute: bool,
+    maintenance_git_home: Path,
+) -> None:
+    proposals = maintenance_git_home / "scratch" / "proposals"
+    worktree = proposals / "upgrade" / "upgrade_defaults"
+    worktree.mkdir(parents=True)
+
+    def bind(directory: Path) -> list[str] | None:
+        operand = directory if absolute else directory.relative_to(proposals)
+        return parse_service_shell_argv(f"git -C {operand} log --oneline", "upgrade_workspace")
+
+    # Without a checkout below the proposals folder, Git would select home.
+    assert bind(worktree.parent) is None
+    assert bind(worktree) is None
+
+    subprocess.run(
+        ["git", "-C", str(maintenance_git_home), "-c", "user.name=Test",
+         "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "Initial"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(maintenance_git_home), "worktree", "add", "-q",
+         "--detach", str(worktree), "HEAD"],
+        check=True,
+    )
+    subdirectory = worktree / "prompts"
+    subdirectory.mkdir()
+
+    assert bind(worktree.parent) is None
+    for directory in (worktree, subdirectory):
+        argv = bind(directory)
+        assert argv is not None
+        assert argv[1:3] == ["-C", str(directory.resolve())]
+
+
+@pytest.mark.parametrize("probe_failure", ["timeout", "empty-output"])
+def test_upgrade_workspace_git_refuses_an_unproven_worktree(
+    probe_failure: str,
+    maintenance_git_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktree = maintenance_git_home / "scratch" / "proposals" / "upgrade" / "upgrade_defaults"
+    worktree.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    monkeypatch.chdir(worktree)
+
+    # Git reads config inside `.git`, but reports no worktree there.
+    assert parse_service_shell_argv(f"git -C {worktree}/.git log", "upgrade_workspace") is None
+
+    command = f"git -C {worktree} log"
+    assert parse_service_shell_argv(command, "upgrade_workspace") is not None
+    run = subprocess.run
+
+    def failed_rev_parse(argv, **kwargs):
+        if "rev-parse" not in argv:
+            return run(argv, **kwargs)
+        if probe_failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", failed_rev_parse)
+    assert parse_service_shell_argv(command, "upgrade_workspace") is None
+
+
+def test_upgrade_workspace_git_refusal_explains_where_relative_paths_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    worktree = home / "scratch" / "proposals" / "upgrade" / "upgrade_defaults"
+    worktree.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    service = get_service_principal("upgrade")
+    assert service is not None
+
+    # The open-proposal notice shows the worktree relative to home.
+    suggested = "git -C upgrade/upgrade_defaults status --short"
+    shown = worktree.relative_to(home)
+    for directory in (shown, "upgrade"):
+        argv, reason = parse_service_shell_argv_with_reason(
+            f"git -C {directory} status --short", "upgrade_workspace", service=service,
+        )
+        assert argv is None
+        assert "A relative path starts at `scratch/proposals`" in reason
+        assert suggested in reason
+    assert parse_service_shell_argv(suggested, "upgrade_workspace", service=service) is not None
+
+    for operation in ("gc", "status --verbose"):
+        argv, reason = parse_service_shell_argv_with_reason(
+            f"git -C {shown} {operation}", "upgrade_workspace", service=service,
+        )
+        assert argv is None
+        assert "A relative path starts" not in reason
+
+
 def test_upgrade_workspace_git_is_proposal_scoped_and_read_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
