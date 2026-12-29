@@ -370,7 +370,10 @@ For each repo in `GITHUB_REPOS`:
   records its marker only when that closing observation is complete and
   unchanged. A failed Actions run on the bot's own PR that started no jobs
   emits one `pr_ci_run_failure` operator signal per attempt, with the workflow
-  name. It supplies no repair candidate.
+  name. The poller verifies that attempt and its empty job list even if another
+  workflow is still running. The signal supplies no repair candidate. If the
+  framework logs the signal and then fails to write its receipt, a later poll
+  can log the signal again.
 - **Cancelled CI without a known replacement** — on trusted-author open PRs,
   the poller deterministically requests one Actions `rerun-failed-jobs` rerun of
   the cancelled runs per repository/PR/head SHA. This also reruns cancelled jobs.
@@ -489,10 +492,12 @@ from earlier tips of the same base ref. If all of a notice's jobs were replaced
 by newer failures, the old notice is retired after the replacement notice is
 acknowledged. Otherwise a notice that cannot bind to a CI version can start at
 most one review-only turn for that PR head and CI state during the retry window.
-A protected repair retry shares a CI inventory read with settlement: its
-original jobs must have successful successors, and other current jobs, checks
-and runs may be successful, neutral or skipped. Pending, cancelled, or unreadable
-CI does not settle a repair. A missing receipt makes the same claim retry-eligible
+A protected repair retry uses one CI inventory per poll and rechecks the
+workflow and check listings before settling. When the original jobs all have
+successful successors and other current Actions jobs and runs are successful,
+neutral or skipped, a completed failure from an identified external check does
+not keep the retry open. Changed, pending, cancelled, stale or unreadable CI
+blocks settlement. A missing receipt makes the same claim retry-eligible
 after five minutes, while atomic files under `.delivery-claims/` suppress
 concurrent poll overlap.
 The per-PR `:review_ci` entry dedupes CI-only completion by head, reviewer, and

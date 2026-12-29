@@ -131,8 +131,6 @@ class _RemediationCIGeneration:
     external: tuple[dict, ...]
     # The newest row per external (app, name), or None when that is unproven.
     external_current: tuple[dict, ...] | None
-    jobless_failures: tuple[dict, ...]
-    job_inventory_deferred: bool
 
     @property
     def listed_failures(self) -> list[dict]:
@@ -168,10 +166,15 @@ class _RemediationCIGeneration:
                 and all(job.conclusion == "success" for job in self.current_jobs))
 
     @property
-    def conclusions(self) -> set[str | None]:
-        return {row["conclusion"] for row in self.effective_checks} | {
+    def actions_conclusions(self) -> set[str]:
+        return {job.conclusion for job in self.current_jobs} | {
             run["conclusion"] for run in self.current_runs.values()
         }
+
+    @property
+    def conclusions(self) -> set[str | None]:
+        external = _remediation_proof(self.external_current, _CI_PROOF_UNAVAILABLE)
+        return self.actions_conclusions | {row["conclusion"] for row in external}
 
     @property
     def proof(self) -> str:
@@ -3119,6 +3122,7 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
         mergeable = _dispatch_mergeability(kind, pr)
         deferral = record.get("checkout_deferral")
         stale = pr["state"] == "closed" or actual != head or live_ref != base_ref
+        generation = None
         if not stale:
             try:
                 if feedback:
@@ -3131,12 +3135,12 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                 elif kind == "pr_ci_failure" and owned:
                     generation = _observe_ci_generation(head, base_ref, token)
                     expected, jobs = record.get("source_proof"), _retained_ci_jobs(record)
-                    conclusions = generation.conclusions
-                    if conclusions <= _PASSING_CI:
-                        successors = _ci_job_successors(generation, jobs)
-                        stale = bool(expected and successors and all(job.conclusion == "success" for job in successors))
-                    elif conclusions <= _PASSING_CI | _REMEDIATION_FAILURES and generation.failed:
-                        _require_current_ci(generation, expected, jobs)
+                    if generation.conclusions <= _PASSING_CI | _REMEDIATION_FAILURES:
+                        if generation.actions_conclusions <= _PASSING_CI:
+                            successors = _ci_job_successors(generation, jobs)
+                            stale = bool(expected and successors and all(job.conclusion == "success" for job in successors))
+                        elif generation.failed:
+                            _require_current_ci(generation, expected, jobs)
                 elif owned:
                     version = _remediation_proof(item.get("source_version"), "the original source version is unavailable")
                     if kind == "pr_changes_requested_stale":
@@ -3162,6 +3166,8 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                 )
                 stale = stale or not verdict
         if stale:
+            if generation is not None:
+                _require_unchanged_ci_checks(head, generation, token)
             latest, latest_ref, latest_oid, closing_pr = (
                 _read_dispatch_target(head, token) if feedback
                 else _observed_dispatch_target(head, token, read_base_tip=owned)
@@ -3675,15 +3681,12 @@ def remediation_discovery_failures(
         if any(not isinstance(run, dict) or run.get("head_sha") != head or not _has_remediation_status(run)
                for run in runs):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        # A complete listing with no failed check or run has no repair hint.
-        # Anything else, including a failed run without a failed check, is
-        # settled by the full inventory below.
+        # No failed check or run means there is nothing to discover.
         if not failures and not any(run["conclusion"] in _REMEDIATION_FAILURES for run in runs):
             return [], ()
-    generation = observe_remediation_ci(repository, head, read, report_jobless=owned)
-    if owned:
-        failures = None if generation.job_inventory_deferred else generation.listed_failures
-        return failures, generation.jobless_failures
+        generation, jobless = _observe_remediation_ci(repository, head, read, report_jobless=True)
+        return (None if generation is None else generation.listed_failures), jobless
+    generation = observe_remediation_ci(repository, head, read)
     observed = {row["id"]: row for row in generation.rows}
     notices = []
     for check in failures:
@@ -3696,7 +3699,7 @@ def remediation_discovery_failures(
 
 
 def observe_remediation_ci(
-    repository: str, head: str, read: Callable[[str], Any], *, report_jobless: bool = False,
+    repository: str, head: str, read: Callable[[str], Any],
 ) -> _RemediationCIGeneration:
     """The single CI proof gate: anything not positively established defers.
 
@@ -3705,6 +3708,14 @@ def observe_remediation_ci(
     own attempt. Rows outside the inventory need a positive app identity and
     keep only their review-status role.
     """
+    generation, _ = _observe_remediation_ci(repository, head, read)
+    return _remediation_proof(generation, _CI_PROOF_UNAVAILABLE)
+
+
+def _observe_remediation_ci(
+    repository: str, head: str, read: Callable[[str], Any], *, report_jobless: bool = False,
+) -> tuple[_RemediationCIGeneration | None, tuple[dict, ...]]:
+    """Discovery can report verified jobless failures even without a full CI generation."""
     prefix = f"repos/{repository}"
     run_fields = ("id", "workflow_id", "run_number", "run_attempt", "check_suite_id",
                   "head_sha", "head_branch", "event", "status", "conclusion")
@@ -3723,25 +3734,16 @@ def observe_remediation_ci(
                        or any(not _positive_id(run.get(key)) for key in run_fields[:5])
                        or any(not isinstance(run.get(key), str) or not run[key] for key in ("head_branch", "event"))
                        or str(_pr_object(run.get("repository")).get("full_name")).casefold() != repository.casefold()
-                       or run.get("status") != "completed" or not _has_remediation_status(run) for run in runs)
+                       or not _has_remediation_status(run)
+                       or (not report_jobless and run["status"] != "completed") for run in runs)
                 or len({run["id"] for run in runs}) != count
                 or len({(run["workflow_id"], run["run_number"]) for run in runs}) != count
                 or sum(run["run_attempt"] for run in runs) > 100):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
         return {run["id"]: {key: run[key] for key in run_fields} for run in runs}
 
-    rows = _read_remediation_checks(repository, head, read)
-    listed = list_runs()
-    newest = {(run["workflow_id"], run["event"], run["head_branch"]): run
-              for run in sorted(listed.values(), key=lambda run: run["run_number"])}
-    current = {run["id"]: run for run in newest.values()}
-
-    # The check-runs count is not a job inventory. Read every listed run
-    # attempt and its own job collection; each attempt carries its own
-    # status, conclusion and check suite.
-    inventory, attempts, by_check = {}, {}, {}
-    jobless_failures = []
-    for run_id, run in listed.items():
+    def read_attempts(run: dict) -> Iterator[tuple[dict, list]]:
+        run_id = run["id"]
         details = get(f"runs/{run_id}")
         if (any(type(details.get(key)) is not type(value) or details[key] != value for key, value in run.items())
                 or str(_pr_object(details.get("repository")).get("full_name")).casefold() != repository.casefold()):
@@ -3756,17 +3758,46 @@ def observe_remediation_ci(
                     or attempt == run["run_attempt"] and any(
                         record[key] != run[key] for key in ("check_suite_id", "status", "conclusion"))):
                 raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            attempts[run_id, attempt] = record
             data = get(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
             batch, total = data.get("jobs"), data.get("total_count")
             # An attempt may run no job, for example a startup failure.
-            if (not isinstance(batch, list) or type(total) is not int or total != len(batch)
-                    or not 0 <= total <= 100 or len(inventory) + total > len(rows)):
+            if not isinstance(batch, list) or type(total) is not int or total != len(batch) or not 0 <= total <= 100:
                 raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            if total == 0 and record["conclusion"] in _REMEDIATION_FAILURES:
-                jobless_failures.append({
-                    **record, "name": record.get("name") or details.get("name"),
-                })
+            yield dict(record, name=record.get("name") or details.get("name")), batch
+
+    rows = _read_remediation_checks(repository, head, read)
+    listed = list_runs()
+    jobless_failures = []
+    if any(run["status"] != "completed" for run in listed.values()):
+        # An unfinished workflow precludes a CI verdict. A completed failure's
+        # own attempt and job list can still prove an operator signal.
+        for run in listed.values():
+            if run["conclusion"] not in _REMEDIATION_FAILURES:
+                continue
+            try:
+                for record, batch in read_attempts(run):
+                    if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
+                        jobless_failures.append(record)
+            except PRRemediationDeferred:
+                continue
+        return None, tuple(jobless_failures)
+
+    newest = {(run["workflow_id"], run["event"], run["head_branch"]): run
+              for run in sorted(listed.values(), key=lambda run: run["run_number"])}
+    current = {run["id"]: run for run in newest.values()}
+
+    # The check-runs count is not a job inventory. Read every listed run
+    # attempt and its own job collection; each attempt carries its own
+    # status, conclusion and check suite.
+    inventory, attempts, by_check = {}, {}, {}
+    for run_id, run in listed.items():
+        for record, batch in read_attempts(run):
+            attempt = record["run_attempt"]
+            attempts[run_id, attempt] = record
+            if len(inventory) + len(batch) > len(rows):
+                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+            if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
+                jobless_failures.append(record)
             for job in batch:
                 job = _pr_object(job)
                 job_id, check_id = job.get("id"), _job_check_run(repository, job)
@@ -3841,10 +3872,11 @@ def observe_remediation_ci(
         effective.extend(slots.values())
     if list_runs() != listed:
         raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    if job_inventory_deferred:
+        return None, tuple(jobless_failures)
     return _RemediationCIGeneration(
         rows, jobs, listed, current, tuple(effective), tuple(external), _current_external_checks(external),
-        tuple(jobless_failures), job_inventory_deferred,
-    )
+    ), tuple(jobless_failures)
 
 
 def _read_remediation_ci(path: str, token: str) -> Any:
@@ -3854,6 +3886,12 @@ def _read_remediation_ci(path: str, token: str) -> Any:
 
 def _live_remediation_ci(head: GithubPRHead, token: str) -> _RemediationCIGeneration:
     return observe_remediation_ci(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
+
+
+def _require_unchanged_ci_checks(head: GithubPRHead, generation: _RemediationCIGeneration, token: str) -> None:
+    closing = _read_remediation_checks(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
+    if {row["id"]: row for row in closing} != {row["id"]: row for row in generation.rows}:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
 
 
 def _retained_ci_jobs(record: dict) -> tuple[GithubCIFailureJob, ...]:
@@ -4477,9 +4515,7 @@ def _read_ci_notice(
     # Close the check observation too: a new external check or a rerun can
     # appear while we are reading the workflow inventory. The base tip can
     # move; the observation must still apply to the same open PR head.
-    closing_checks = _read_remediation_checks(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
-    if {row["id"]: row for row in closing_checks} != {row["id"]: row for row in generation.rows}:
-        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    _require_unchanged_ci_checks(head, generation, token)
     latest, latest_ref, _, pr = _read_dispatch_target(head, token)
     if (latest, latest_ref, pr["state"]) != (head, base_ref, "open"):
         raise PRRemediationDeferred("the live PR target could not be bound")
