@@ -636,12 +636,16 @@ def publishing_leaf_open(state: dict, issue: int, attempt: int) -> tuple[dict, s
     return None
 
 
-def set_leaf_open_stage(home: Path, issue: int, attempt: int, stage: str) -> None:
+def set_leaf_open_stage(
+    home: Path, issue: int, attempt: int, stage: str, *, body_digest: str | None = None,
+) -> None:
     with pr_ledger_transaction(home) as state:
         intent = state["pending_leaves"][f"{issue}/{attempt}"]
         if (intent.get("open_stage"), stage) not in {("prepared", "sending"), ("sending", "not_started")}:
             raise PRControlError("invalid leaf publication stage")
         intent["open_stage"] = stage
+        if body_digest is not None:
+            intent["body_digest"] = body_digest
 
 
 def discard_unstarted_leaf_open(home: Path, issue: int, attempt: int) -> None:
@@ -730,7 +734,30 @@ def bind_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -> 
         state["prs"][key] = _record("leaf", owner, "publishing",
                                      head_repo=pending["head_repo"], head_ref=pending["head_ref"])
         state["leaf_bindings"][owner] = {"key": key, "checkpoint": None, "open": pending}
+        if "body_digest" in pending:
+            state["leaf_bindings"][owner]["body_digest"] = pending["body_digest"]
         del state["pending_leaves"][owner]
+
+
+def leaf_pr_body_baseline(home: Path, repository: str, number: int) -> tuple[str, str | None] | None:
+    """Find the original Worklink leaf and its last published description, if recorded."""
+    key = _pr_key(repository, number)
+    matches = [(owner, binding.get("body_digest"))
+               for owner, binding in read_pr_ledger(home)["leaf_bindings"].items() if binding["key"] == key]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def record_leaf_pr_body(
+    home: Path, repository: str, number: int, baseline: tuple[str, str | None], digest: str,
+) -> None:
+    with pr_ledger_transaction(home) as state:
+        owner, previous = baseline
+        binding = state["leaf_bindings"][owner]
+        if (binding["key"], binding.get("body_digest")) != (_pr_key(repository, number), previous):
+            raise PRControlError("leaf PR body baseline changed")
+        binding["body_digest"] = digest
 
 
 def mark_leaf_ci(

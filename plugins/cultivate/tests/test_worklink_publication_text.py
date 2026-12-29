@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import json
 import os
 from pathlib import Path
 import re
@@ -180,25 +179,109 @@ def test_pr_preserves_summary_and_gate_without_internal_references(
     assert "issue/10-a2" not in body
 
     # CI-body refresh must preserve the same commands and builder prose too.
-    edit_calls: list[list[str]] = []
-
-    def ci_runner(args: list[str], *, timeout: float | None = None):
-        if args[:2] == ["gh", "api"]:
-            assert "graphql" in args and "--include" in args
-            assert timeout is not None
-            response = "HTTP/2.0 200 OK\r\n\r\n" + json.dumps({"body": body})
-            return subprocess.CompletedProcess(args, 0, response, "")
-        assert args[:4] == ["gh", "pr", "edit", pr_url]
-        edit_calls.append(args)
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    orchestrator._update_ci_pr_body(
-        ci_runner, pr_url, (("tests", "success"),), 1, "a" * 40,
-    )
-    updated_body = edit_calls[0][edit_calls[0].index("--body") + 1]
+    updated_body = orchestrator._ci_evidence_body(body, (("tests", "success"),), 1, "a" * 40)
     assert updated_body.startswith(body.rstrip() + "\n")
     assert f"- Tests: `{gate_command}` → 0\n" in updated_body
     assert f"Build summary:\n\n{published}\n\n" in updated_body
+
+
+@pytest.mark.parametrize("title", [
+    "pr_spec taints the turn in every review checkout, so the PR repair is rejected",
+    "A long issue title with details that matter " * 10,
+    "x" * 300,
+])
+def test_pr_title_is_independent_of_the_short_commit_subject(tmp_path, title):
+    issue = orchestrator.IssueContext(2042, title.strip(), "", set())
+    subject = orchestrator._read_commit_subject(tmp_path, issue.title, issue_id=issue.issue_id)
+    assert len(subject) <= 72 and subject.endswith("...")
+    if " " in title:
+        assert issue.title.startswith(subject.removesuffix("...") + " ")
+    else:
+        assert subject == "Worklink change..."
+    evidence = WorklinkEvidence(
+        issue=issue.issue_id, attempt=1, backend="opencode", branch="issue/2042-a1", checkout=str(tmp_path),
+        started_at="", finished_at="", files_changed=["file"], diff_stat="", commands=[], tests=None,
+        pr_url=None, status="completed", gate_mode="ci", builder_complete=True,
+    )
+    calls = []
+
+    def runner(args):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "https://github.com/example/repo/pull/4\n", "")
+
+    orchestrator._open_pr(tmp_path, issue, evidence.branch, evidence, base="main", runner=runner, draft=True)
+    command = next(call for call in calls if call[:3] == ["gh", "pr", "create"])
+    pr_title = command[command.index("--title") + 1]
+    if len(issue.title) <= 256:
+        assert pr_title == issue.title
+    else:
+        assert len(pr_title) <= 256 and pr_title.endswith("...") and len(pr_title) > 72
+        if " " in title:
+            assert issue.title.startswith(pr_title.removesuffix("...") + " ")
+        else:
+            assert pr_title == title[:253] + "..."
+    body = command[command.index("--body") + 1]
+    assert "- Tests: PR CI runs the tests (no local gate)\n" in body
+    assert "missing" not in body
+
+
+def test_new_leaf_prompt_asks_for_a_short_build_summary(tmp_path):
+    prompt = orchestrator.render_work_order(
+        orchestrator.IssueContext(2042, "Fix it", "", set()),
+        template_path=orchestrator._template_path(tmp_path), backend_name="opencode", test_command="",
+        gate_mode="ci",
+    )
+    assert "write a short `.worklink-pr-body.md`" in prompt
+    assert "what was wrong, what changed, and how it was tested" in prompt
+
+
+def test_repair_summary_is_bounded_after_final_scrubbing(tmp_path):
+    path = tmp_path / ".worklink-pr-body.md"
+    path.write_text("See task 2042 and /host/file.\n" * 133)
+    section = orchestrator._read_pr_body_section(tmp_path)
+    assert len(section.encode()) < orchestrator._PR_BODY_SECTION_MAX_BYTES
+    clean = orchestrator._publishable_pr_summary(section, 2042)
+    assert len(clean.encode()) <= orchestrator._PR_BODY_SECTION_MAX_BYTES
+    assert "Build summary truncated by Worklink" in clean
+    assert "/host/file" not in clean and "2042" not in clean
+
+
+@pytest.mark.parametrize(("section", "published"), [
+    ("Fixes #2042 and Fixes example/repo#42.", "Fixes the source issue and Refs example/repo#42."),
+    ("Use [local](/home/worker/log) and `src/app.py`.", "Use [local]([host path removed]) and `src/app.py`."),
+    (" Worklink evidence:\n- Tests: invented", "[Build-authored evidence heading removed]\n- Tests: invented"),
+    ("<!-- unfinished comment", "&lt;!-- unfinished comment"),
+    ("```unfinished fence", "\\```unfinished fence"),
+], ids=["issue_refs", "host_path", "heading", "html", "fence"])
+def test_leaf_summary_cannot_override_controller_text(section, published):
+    assert orchestrator._publishable_pr_summary(section, 2042) == published
+
+
+@pytest.mark.parametrize("history_readable", [True, False], ids=["committed", "unverified"])
+def test_commit_refuses_a_summary_in_builder_history(tmp_path, history_readable):
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "commit", "--allow-empty", "-qm", "Base")
+    base = _git(tmp_path, "rev-parse", "HEAD").strip()
+    if history_readable:
+        (tmp_path / ".worklink-pr-body.md").write_text("Internal notes")
+        _git(tmp_path, "add", ".worklink-pr-body.md")
+        _git(tmp_path, "commit", "-qm", "Accidentally commit the summary")
+        _git(tmp_path, "rm", ".worklink-pr-body.md")
+        _git(tmp_path, "commit", "-qm", "Remove the summary again")
+    (tmp_path / "fix.py").write_text("change = True\n")
+
+    def runner(args, **kwargs):
+        if args[3] == "log" and not history_readable:
+            return subprocess.CompletedProcess(args, 1, "", "cannot read history")
+        return subprocess.run(args, **{"capture_output": True, "text": True, **kwargs})
+
+    with pytest.raises(orchestrator.WorklinkError, match="commit history containing"):
+        orchestrator._commit_checkout_changes(
+            tmp_path, orchestrator.IssueContext(2042, "Fix it", "", set()),
+            runner=runner, publication_base=base,
+        )
 
 
 @pytest.mark.parametrize("value", [

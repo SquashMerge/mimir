@@ -1265,7 +1265,8 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
                 "Original subject\n" if version == 1 else "Repair supplied subject\n"
             )
             (checkout / ".worklink-pr-body.md").write_text(
-                "Original build summary" if version == 1 else "Repair supplied summary"
+                "Original build summary" if version == 1 else
+                f"Repair {version - 1} summary.\n\n- Branch: adjusted the upload path."
             )
             if staged_metadata:
                 git("add", ".worklink-commit-subject", ".worklink-pr-body.md")
@@ -1333,8 +1334,12 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
         assert not git("log", "--format=%H", "--all", "--", name)
     assert len(opened) == 1 and "--draft" in opened[0]
     assert opened[0][opened[0].index("--title") + 1] == "Original subject"
-    assert "Build summary:\n\nOriginal build summary" in forge.body
-    assert "Repair supplied" not in forge.body
+    expected_summary = (
+        "Original build summary" if other_leftover else
+        "Repair 2 summary.\n\n- Branch: adjusted the upload path."
+    )
+    assert f"Build summary:\n\n{expected_summary}\n\nWorklink evidence:" in forge.body
+    assert all("Only if the PR description is wrong" in order.prompt for order in interpretations[1:])
     if other_leftover:
         assert result.reason.startswith(
             "CI repair publication failed: checkout still dirty after Worklink commit"
@@ -1576,18 +1581,30 @@ def test_stop_ci_wait_real_process_identity(tmp_path: Path) -> None:
     assert control.operator_stop_requested(tmp_path, 2050, 1)
 
 
-def test_ci_body_update_removes_legacy_internal_references() -> None:
+def test_ci_body_update_removes_legacy_internal_references(tmp_path) -> None:
+    from mimir_cultivate.worklink import pr_ownership
+
     forge = Forge({A: [check("success")]})
     forge.body += "- Branch: `issue/2050-a1`\n- Transcript run: `2050-1 (gate-77)`\n"
+    pr_ownership.begin_leaf_publication(tmp_path, "acme/widget", "issue/2050-a1", 2050, 1, head_repo="acme/widget")
+    pr_ownership.set_leaf_open_stage(
+        tmp_path, 2050, 1, "sending", body_digest=orchestrator._pr_body_digest(forge.body),
+    )
+    pr_ownership.bind_leaf_publication(tmp_path, 2050, 1, PR)
     checks = tuple((name, "success") for name in ("chainlink-cli-audit", "lint (no std)", "test #12"))
-    orchestrator._update_ci_pr_body(forge, PR, checks, 2, A)
+    orchestrator._update_ci_pr_body(forge, PR, checks, 2, A, home=tmp_path)
     assert "chainlink" not in forge.body.lower() and "2050-1" not in forge.body
     assert "issue/2050-a1" not in forge.body
     assert f"3/3 checks green on {A}" in forge.body
     assert "CI repair rounds: 2" in forge.body
     assert all(name not in forge.body for name, _ in checks)
-    orchestrator._update_ci_pr_body(forge, PR, checks, 3, A)
+    orchestrator._update_ci_pr_body(forge, PR, checks, 3, A, home=tmp_path)
     assert forge.body.count("- CI:") == 1
+    assert "CI repair rounds: 3" in forge.body
+    forge.body += "\nA maintainer edited the description."
+    manual = forge.body
+    orchestrator._update_ci_pr_body(forge, PR, checks, 4, A, home=tmp_path)
+    assert forge.body == manual
 
 
 @pytest.mark.asyncio
