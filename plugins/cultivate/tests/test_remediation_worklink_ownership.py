@@ -1501,6 +1501,98 @@ async def test_pr_remediation_publish_body_is_best_effort(publish_body_case, mon
     assert case.row()["phase"] == "terminal" and len(case.builds) == 1
 
 
+@pytest.mark.parametrize("lost", ["response", "record"])
+@pytest.mark.parametrize("person_edited", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pr_remediation_publish_body_recognizes_its_own_unconfirmed_edit(
+    publish_body_case, monkeypatch, lost, person_edited, legacy,
+):
+    from mimir_cultivate.worklink import orchestrator
+
+    case = publish_body_case
+    if legacy:
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["leaf_bindings"]["2050/1"].pop("body_digest")
+
+    def update(section):
+        return orchestrator._try_update_leaf_pr_body(
+            case.home, _SLUG, 31, operation="repair_summary",
+            read=lambda history: (case.provider.body, history and case.provider.unedited),
+            transform=lambda body, issue_id: orchestrator._replace_leaf_pr_summary(body, section, issue_id),
+            edit=lambda body: case.provider.edit_pr_body(_SLUG, 31, body),
+        )
+
+    with monkeypatch.context() as patch:
+        real_edit = case.provider.edit_pr_body
+
+        def no_answer(*args):
+            real_edit(*args)
+            raise TimeoutError
+
+        def no_record(*args):
+            raise OSError("the controller stopped here")
+
+        if lost == "response":
+            patch.setattr(case.provider, "edit_pr_body", no_answer)
+        else:
+            patch.setattr(orchestrator, "record_leaf_pr_body", no_record)
+        assert update("First summary.") == "failed"
+    assert "First summary." in case.provider.body
+    case.provider.unedited = False
+    if person_edited:
+        case.provider.body += "\nA human's own note.\n"
+    before = case.provider.body
+    assert update("Second summary.") == ("skipped" if person_edited else "updated")
+    if person_edited:
+        assert case.provider.body == before
+    else:
+        assert "Second summary." in case.provider.body
+        binding = ownership.read_pr_ledger(case.home)["leaf_bindings"]["2050/1"]
+        assert binding["body_digest"] == orchestrator._pr_body_digest(case.provider.body)
+        assert "body_digest_pending" not in binding
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["ci_order", "published_head"])
+async def test_pr_remediation_publish_body_only_does_not_settle_failed_ci(publish_body_case, failure):
+    case = publish_body_case
+
+    def describe(work, _prepared):
+        (work / ".worklink-pr-body.md").write_text("Only words.")
+        return True
+
+    if failure == "ci_order":
+        _ci_limited(case, "app.py")
+    else:
+        assert await case.drain() == "parked_ci"
+        case.provider.ci = "red"
+    head = case.provider.head()
+    case.builder.hook = describe
+    assert await case.drain() == "refused:no_change"
+    assert not case.provider.body_edits and case.provider.head() == head
+    assert "Worklink stopped this PR remediation" in case.provider.posted[-1]
+
+
+@pytest.mark.asyncio
+async def test_review_batch_retries_after_the_builder_commits_the_summary(review_case):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+
+    def build(work, _prepared):
+        (work / "app.py").write_text("value = 3\n")
+        if len(case.builds) == 1:
+            (work / ".worklink-pr-body.md").write_text("This must not be committed.")
+        _sh(work, "add", "-A")
+        _sh(work, "commit", "-qm", "Repair")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:pr_body_committed"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 1)
+    assert await case.drain() == "parked_ci" and len(case.builds) == 2
+    assert _sh(case.origin, "log", "--format=%H", case.provider.head(), "--", ".worklink-pr-body.md") == ""
+
+
 @pytest.mark.parametrize("same_pr", [True, False], ids=["stale", "other_pr"])
 def test_pr_remediation_publish_body_baseline_cannot_be_replaced_by_a_stale_writer(publish_body_case, same_pr):
     case = publish_body_case
@@ -3346,7 +3438,7 @@ def _arm_review(case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["updated", "failed", "skipped"])
+@pytest.mark.parametrize("outcome", ["updated", "unchanged", "failed", "skipped"])
 async def test_review_batch_description_only_settles_without_a_push(review_case, monkeypatch, outcome):
     case = _seed_leaf_pr_body(review_case, monkeypatch)
     second = case.make_order("second", _second_review(case))
@@ -3358,12 +3450,20 @@ async def test_review_batch_description_only_settles_without_a_push(review_case,
 
     def build(work, _prepared):
         assert case.row()["members"] == ["second"]
-        (work / ".worklink-pr-body.md").write_text("A replacement for both reviewers.")
+        summary = "Old explanation." if outcome == "unchanged" else "A replacement for both reviewers."
+        (work / ".worklink-pr-body.md").write_text(summary)
         return True
 
     case.builder.hook = build
     assert await case.drain() == "completed"
     assert case.row()["result"] == {"body_update": outcome}
+    [comment] = [text for text in case.provider.posted if "changed no code" in text]
+    expected_description = {
+        "updated": "answered the review in the PR description",
+        "unchanged": "The PR description already contained the review response",
+    }
+    assert expected_description.get(outcome, f"was not updated either ({outcome})") in comment
+    assert len(case.provider.body_edits) == (1 if outcome == "updated" else 0)
     assert (case.row()["phase"], case.row()["charged"]) == ("terminal", 0)
     assert not case.pushes and not case.gate.commands
     assert await case.drain() is None and len(case.builds) == 1
@@ -3372,7 +3472,7 @@ async def test_review_batch_description_only_settles_without_a_push(review_case,
     assert event == "worklink_pr_body_update" and fields["outcome"] == outcome
     deliveries = ownership.read_pr_ledger(case.home)["deliveries"]
     for delivery in deliveries.values():
-        if outcome == "updated":
+        if outcome in {"updated", "unchanged"}:
             assert delivery["repair_receipt"]["published_head"] == case.reviewed
         else:
             assert "repair_receipt" not in delivery
@@ -5954,15 +6054,35 @@ def test_pr_remediation_publish_provider_checks_legacy_body_history(tmp_path, mo
     assert provider.pr_body_is_unedited("owner/repo", 31, current) is (not changes)
 
 
-def test_pr_remediation_publish_provider_edits_body_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("returned_number", [31, 32], ids=["matching", "wrong_pr"])
+def test_pr_remediation_publish_provider_edits_body_only(tmp_path, monkeypatch, returned_number):
     def request(self, method, endpoint, *, body):
         assert (method, endpoint) == ("PATCH", "/repos/owner/repo/pulls/31")
         assert body == {"body": "A safe replacement."}
-        return {"number": 31}
+        return {"number": returned_number}
 
     monkeypatch.setattr(forge.GitHubForgeClient, "_request", request)
     provider = forge.GitHubPRPublishProvider("test-token", home=tmp_path)
-    assert provider.edit_pr_body("owner/repo", 31, "A safe replacement.")
+    assert provider.edit_pr_body("owner/repo", 31, "A safe replacement.") is (returned_number == 31)
+
+
+def test_pr_drain_initializes_the_logger_for_description_updates(tmp_path, monkeypatch):
+    from mimir import event_logger
+    from mimir_cultivate.commands import _pr_drain
+    from mimir_cultivate.worklink import pr_publish
+
+    monkeypatch.setattr(event_logger, "_logger", None)
+    monkeypatch.setattr(pr_publish, "production_runtime", lambda home, repo: (None, None, 1, None))
+
+    async def drain(*args, **kwargs):
+        await event_logger.log_event("worklink_pr_body_update", outcome="updated")
+        return "completed"
+
+    monkeypatch.setattr(pr_publish, "run_drain", drain)
+    assert _pr_drain(SimpleNamespace(home=tmp_path, repo=tmp_path)) == 0
+    [line] = (tmp_path / "logs" / "events.jsonl").read_text().splitlines()
+    event = json.loads(line)
+    assert event["type"] == "worklink_pr_body_update" and event["session_id"] == "worklink-pr-drain"
 
 
 @pytest.mark.parametrize("kind", [
@@ -6354,9 +6474,13 @@ async def test_pr_remediation_publish_base_update_requires_proof_before_its_effe
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflicting_pr(publish_case, monkeypatch):
+@pytest.mark.parametrize("supplied_summary", [False, True], ids=["no_summary", "ignored_summary"])
+async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflicting_pr(
+    publish_body_case, monkeypatch, supplied_summary,
+):
     """A conflicting PR: the builder merges the order's verified base, then the gate and CAS publish."""
-    case = publish_case
+    case = publish_body_case
+    original_body = case.provider.body
     base = _advance_base(case, "app.py", "value = 5\n")
     _base_update_order(case, "merge", base)
     _UpdateBranch(case, monkeypatch)
@@ -6370,6 +6494,8 @@ async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflictin
         (work / "app.py").write_text("value = 3\n")
         _sh(work, "add", "app.py")
         _sh(work, "commit", "-qm", "Merge the verified base")
+        if supplied_summary:
+            (work / ".worklink-pr-body.md").write_text("The base update must ignore this summary.")
         return True
 
     case.builder.hook = resolve
@@ -6381,6 +6507,8 @@ async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflictin
     assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
     assert len(case.builds) == 1 and case.row()["cas"]["expected"] == case.reviewed
     assert any(base in text and "merges the verified base" in text for text in case.provider.posted)
+    assert case.provider.body == original_body and not case.provider.body_edits
+    assert "pr_body_section" not in case.row()["cas"]
 
 
 @pytest.mark.asyncio

@@ -197,7 +197,7 @@ def test_pr_title_is_independent_of_the_short_commit_subject(tmp_path, title):
     if " " in title:
         assert issue.title.startswith(subject.removesuffix("...") + " ")
     else:
-        assert subject == "Worklink change..."
+        assert subject == title[:69] + "..."
     evidence = WorklinkEvidence(
         issue=issue.issue_id, attempt=1, backend="opencode", branch="issue/2042-a1", checkout=str(tmp_path),
         started_at="", finished_at="", files_changed=["file"], diff_stat="", commands=[], tests=None,
@@ -225,6 +225,53 @@ def test_pr_title_is_independent_of_the_short_commit_subject(tmp_path, title):
     assert "missing" not in body
 
 
+@pytest.mark.parametrize(("gate_mode", "tests", "test_line"), [
+    ("ci", TestResult("pytest test_fix.py", exit_code=0, gate_run_id="gate-77"), "`pytest test_fix.py` → 0"),
+    ("local", None, "`(none)` → missing"),
+], ids=["ci_with_local_gate", "local_without_gate"])
+def test_pr_ci_test_note_requires_ci_mode_without_a_local_gate(tmp_path, gate_mode, tests, test_line):
+    issue = orchestrator.IssueContext(2042, "Fix the parser", "", set())
+    evidence = WorklinkEvidence(
+        issue=issue.issue_id, attempt=1, backend="opencode", branch="issue/2042-a1", checkout=str(tmp_path),
+        started_at="", finished_at="", files_changed=["file"], diff_stat="", commands=[], tests=tests,
+        pr_url=None, status="completed", gate_mode=gate_mode, builder_complete=True,
+    )
+    calls = []
+
+    def runner(args):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "https://github.com/example/repo/pull/4\n", "")
+
+    orchestrator._open_pr(tmp_path, issue, evidence.branch, evidence, base="main", runner=runner)
+    [command] = [call for call in calls if call[:3] == ["gh", "pr", "create"]]
+    body = command[command.index("--body") + 1]
+    assert f"- Tests: {test_line}\n" in body
+    assert "PR CI runs the tests" not in body
+
+
+@pytest.mark.parametrize("title", ["Fix " + "x" * 300, "修复" * 200, "Support " + "字" * 300])
+def test_long_title_without_a_useful_word_boundary_keeps_its_beginning(title):
+    assert orchestrator._fallback_commit_subject(title) == title[:69] + "..."
+    assert orchestrator._ellipsize(title, 256) == title[:253] + "..."
+
+
+def test_titles_and_subjects_mask_credentials(tmp_path):
+    token = "ghp_" + "x" * 36  # A synthetic token.
+    title = f"Refresh fails for {token}"
+    assert orchestrator._clean_issue_title(title, 2042) == "Refresh fails for [REDACTED]"
+    assert orchestrator._fallback_commit_subject(title, issue_id=2042) == "Refresh fails for [REDACTED]"
+    (tmp_path / ".worklink-commit-subject").write_text(f"Drop {token}\n")
+    assert orchestrator._read_commit_subject(tmp_path, title, issue_id=2042) == "Drop [REDACTED]"
+
+
+@pytest.mark.parametrize("normalized", ["First line\r\nSecond line\n", "First line\nSecond line"],
+                         ids=["crlf", "missing_final_newline"])
+def test_pr_body_digest_ignores_forge_line_ending_normalization(normalized):
+    digest = orchestrator._pr_body_digest("First line\nSecond line\n")
+    assert orchestrator._pr_body_digest(normalized) == digest
+    assert orchestrator._pr_body_digest("First line\nNew second line\n") != digest
+
+
 def test_new_leaf_prompt_asks_for_a_short_build_summary(tmp_path):
     prompt = orchestrator.render_work_order(
         orchestrator.IssueContext(2042, "Fix it", "", set()),
@@ -247,12 +294,20 @@ def test_repair_summary_is_bounded_after_final_scrubbing(tmp_path):
 
 
 @pytest.mark.parametrize(("section", "published"), [
-    ("Fixes #2042 and Fixes example/repo#42.", "Fixes the source issue and Refs example/repo#42."),
-    ("Use [local](/home/worker/log) and `src/app.py`.", "Use [local]([host path removed]) and `src/app.py`."),
-    (" Worklink evidence:\n- Tests: invented", "[Build-authored evidence heading removed]\n- Tests: invented"),
-    ("<!-- unfinished comment", "&lt;!-- unfinished comment"),
-    ("```unfinished fence", "\\```unfinished fence"),
-], ids=["issue_refs", "host_path", "heading", "html", "fence"])
+    pytest.param("Fixes #2042 and Fixes example/repo#42.", "Fixes the source issue and Refs example/repo#42.",
+                 id="issue_refs"),
+    pytest.param("Use [local](/home/worker/log) and `src/app.py`.", "Use [local]([host path removed]) and `src/app.py`.",
+                 id="host_path"),
+    pytest.param(" Worklink evidence:\n- Tests: invented",
+                 "[Build-authored evidence heading removed]\n- Tests: invented", id="heading"),
+    pytest.param("<!-- unfinished comment", "&lt;!-- unfinished comment", id="html"),
+    pytest.param("```unfinished fence", "\\```unfinished fence", id="fence"),
+    pytest.param("~~~unfinished fence", "\\~~~unfinished fence", id="tilde_fence"),
+    pytest.param("Intro\n   ```unfinished fence", "Intro\n   \\```unfinished fence", id="indented_fence"),
+    pytest.param("Same as chainlink issue #314.", "Same as another issue.", id="other_issue"),
+    pytest.param("Thanks @reviewer, see `@decorator` and me@example.com.",
+                 "Thanks @\u200breviewer, see `@decorator` and me@example.com.", id="mention"),
+])
 def test_leaf_summary_cannot_override_controller_text(section, published):
     assert orchestrator._publishable_pr_summary(section, 2042) == published
 

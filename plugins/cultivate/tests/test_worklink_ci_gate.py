@@ -1183,13 +1183,11 @@ async def test_repair_effect_live_verification_mutant(tmp_path, monkeypatch):
         await test_ci_publication_scenarios(tmp_path, monkeypatch, "repair", ci_race=True)
 
 
-@pytest.mark.parametrize("staged_metadata", [False, True])
-@pytest.mark.parametrize("other_leftover", [False, True])
-@pytest.mark.asyncio
-async def test_ci_repair_consumes_publication_files_before_real_commit(
+async def _run_leaf_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    staged_metadata: bool, other_leftover: bool,
-) -> None:
+    *, staged_metadata: bool = False, other_leftover: bool = False,
+    committed_summary_at: int | None = None, summary_directory: bool = False,
+):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
 
@@ -1214,6 +1212,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     opened = []
     interpretations = []
     committed_paths = []
+    pushes_to_green = 1 if summary_directory else 3
 
     def runner(args, **kwargs):
         if args[0] == "git":
@@ -1222,7 +1221,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
                 forge.head = git("rev-parse", "HEAD")
                 pushed.append(forge.head)
                 forge.heads[forge.head] = [{
-                    **check("failure" if len(pushed) < 3 else "success"), "head_sha": forge.head,
+                    **check("success" if len(pushed) >= pushes_to_green else "failure"), "head_sha": forge.head,
                 }]
                 forge.current[forge.head] = 0
                 return subprocess.CompletedProcess(args, 0, "", "")
@@ -1264,10 +1263,21 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
             (checkout / ".worklink-commit-subject").write_text(
                 "Original subject\n" if version == 1 else "Repair supplied subject\n"
             )
-            (checkout / ".worklink-pr-body.md").write_text(
-                "Original build summary" if version == 1 else
-                f"Repair {version - 1} summary.\n\n- Branch: adjusted the upload path."
-            )
+            summary = checkout / ".worklink-pr-body.md"
+            if summary_directory:
+                if version == 1:
+                    summary.mkdir()
+                    (summary / "draft.md").write_text("Do not publish reserved content.\n")
+            else:
+                summary.write_text(
+                    "Original build summary" if version == 1 else
+                    f"Repair {version - 1} summary.\n\n- Branch: adjusted the upload path."
+                )
+            if version == committed_summary_at:
+                git("add", summary.name)
+                git("commit", "-qm", "Accidentally commit the summary")
+                git("rm", summary.name)
+                git("commit", "-qm", "Remove the summary")
             if staged_metadata:
                 git("add", ".worklink-commit-subject", ".worklink-pr-body.md")
             return RawResult(0, None, "success", None, builder_complete=True)
@@ -1289,9 +1299,12 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     lease = CheckoutLease(2050, 1, checkout, checkout, "issue/2050-a1", base)
 
     async def observe(**kwargs):
+        paths = ["fix.py"]
+        if summary_directory:
+            paths.append(".worklink-pr-body.md/draft.md")
         return validate_evidence(WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch=lease.branch, checkout=str(checkout),
-            started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
+            started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=paths,
             diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
             builder_complete=True,
             gate_mode="ci", diff_observed=True,
@@ -1299,9 +1312,10 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
 
     async def wait_for_ci(*args, **kwargs):
         # Exercise consumption before *each* repair, not just the first one.
+        green = len(pushed) >= pushes_to_green
         return ci_gate.CIResult(
-            "red" if len(pushed) < 3 else "green", "test failed",
-            checks=(("tests", "failure" if len(pushed) < 3 else "success"),),
+            "green" if green else "red", "tests passed" if green else "test failed",
+            checks=(("tests", "success" if green else "failure"),),
         )
 
     monkeypatch.setattr(orchestrator, "observe_evidence", observe)
@@ -1320,26 +1334,44 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="ci",
     )
+    return SimpleNamespace(
+        result=result, git=git, base=base, pushed=pushed, opened=opened, interpretations=interpretations,
+        committed_paths=committed_paths, forge=forge, checkout=checkout,
+    )
+
+
+@pytest.mark.parametrize("staged_metadata", [False, True])
+@pytest.mark.parametrize("other_leftover", [False, True])
+@pytest.mark.asyncio
+async def test_ci_repair_consumes_publication_files_before_real_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    staged_metadata: bool, other_leftover: bool,
+) -> None:
+    run = await _run_leaf_publication(
+        tmp_path, monkeypatch, staged_metadata=staged_metadata, other_leftover=other_leftover,
+    )
+    result, git, forge = run.result, run.git, run.forge
     assert result.status == ("blocked" if other_leftover else "completed"), result.reason
     assert result.review_ready is (not other_leftover)
     assert forge.ready is (not other_leftover)
-    assert len(pushed) == (1 if other_leftover else 3)
-    assert len(interpretations) == (2 if other_leftover else 3)
-    assert committed_paths == [["fix.py"]] * len(interpretations)
-    assert git("log", f"{base}..HEAD", "--format=%s").splitlines() == [
+    assert len(run.pushed) == (1 if other_leftover else 3)
+    assert len(run.interpretations) == (2 if other_leftover else 3)
+    assert run.committed_paths == [["fix.py"]] * len(run.interpretations)
+    assert git("log", f"{run.base}..HEAD", "--format=%s").splitlines() == [
         "Original subject"
-    ] * len(interpretations)
+    ] * len(run.interpretations)
     for name in (".worklink-commit-subject", ".worklink-pr-body.md"):
-        assert not (checkout / name).exists()
+        assert not (run.checkout / name).exists()
         assert not git("log", "--format=%H", "--all", "--", name)
-    assert len(opened) == 1 and "--draft" in opened[0]
-    assert opened[0][opened[0].index("--title") + 1] == "Original subject"
+    [opened] = run.opened
+    assert "--draft" in opened
+    assert opened[opened.index("--title") + 1] == "Original subject"
     expected_summary = (
         "Original build summary" if other_leftover else
         "Repair 2 summary.\n\n- Branch: adjusted the upload path."
     )
     assert f"Build summary:\n\n{expected_summary}\n\nWorklink evidence:" in forge.body
-    assert all("Only if the PR description is wrong" in order.prompt for order in interpretations[1:])
+    assert all("Only if the PR description is wrong" in order.prompt for order in run.interpretations[1:])
     if other_leftover:
         assert result.reason.startswith(
             "CI repair publication failed: checkout still dirty after Worklink commit"
@@ -1348,6 +1380,33 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     else:
         assert not git("status", "--porcelain=v1", "--untracked-files=all")
         assert json.loads(result.evidence_path.read_text())["ci_repair_rounds"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed_summary_at", [1, 2], ids=["new_build", "ci_repair"])
+async def test_leaf_publication_refuses_a_summary_committed_and_removed_since_publication_base(
+    tmp_path, monkeypatch, committed_summary_at,
+):
+    run = await _run_leaf_publication(tmp_path, monkeypatch, committed_summary_at=committed_summary_at)
+    assert len(run.interpretations) == committed_summary_at
+    assert len(run.pushed) == len(run.opened) == committed_summary_at - 1
+    assert "commit history containing the Worklink PR summary file" in run.result.reason
+    if run.pushed:
+        [published] = run.pushed
+        assert not run.git("log", "--format=%H", published, "--", ".worklink-pr-body.md")
+
+
+@pytest.mark.asyncio
+async def test_new_leaf_ignores_a_directory_at_the_reserved_summary_path(tmp_path, monkeypatch):
+    run = await _run_leaf_publication(tmp_path, monkeypatch, summary_directory=True)
+    assert run.result.status == "completed", run.result.reason
+    assert run.result.review_ready
+    [published] = run.pushed
+    [opened] = run.opened
+    assert not run.git("log", "--format=%H", published, "--", ".worklink-pr-body.md")
+    body = opened[opened.index("--body") + 1]
+    assert "Build summary:" not in body and "Do not publish reserved content" not in body
+    assert "- Files changed: 1\n" in body
 
 
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "oversized"])
@@ -1605,6 +1664,37 @@ def test_ci_body_update_removes_legacy_internal_references(tmp_path) -> None:
     manual = forge.body
     orchestrator._update_ci_pr_body(forge, PR, checks, 4, A, home=tmp_path)
     assert forge.body == manual
+
+
+@pytest.mark.parametrize(("stderr", "reason"), [
+    ("HTTP 403: edit denied", "update_refused"),
+    ("HTTP 429: rate limit exceeded", "_RateLimited"),
+])
+def test_leaf_description_edit_failure_does_not_advance_the_baseline(tmp_path, monkeypatch, stderr, reason):
+    from mimir_cultivate.worklink import pr_ownership
+
+    forge = Forge({})
+    forge.body = "Worklink evidence:\n- Base: `main`\n- Files changed: 1\n- Tests: none\n"
+    original = orchestrator._pr_body_digest(forge.body)
+    pr_ownership.begin_leaf_publication(tmp_path, "acme/widget", "issue/2050-a1", 2050, 1, head_repo="acme/widget")
+    pr_ownership.set_leaf_open_stage(tmp_path, 2050, 1, "sending", body_digest=original)
+    pr_ownership.bind_leaf_publication(tmp_path, 2050, 1, PR)
+    edits, events = [], []
+    monkeypatch.setattr(orchestrator, "_log_event", lambda event, **fields: events.append((event, fields)))
+
+    def runner(args, **kwargs):
+        if args[:3] == ["gh", "pr", "edit"]:
+            edits.append(args)
+            return subprocess.CompletedProcess(args, 1, "", stderr)
+        return forge(args, **kwargs)
+
+    orchestrator._update_leaf_pr_summary(tmp_path, runner, PR, "Better description.")
+    [edit] = edits
+    assert edit[:5] == ["gh", "pr", "edit", PR, "--body"] and "Better description." in edit[5]
+    [(event, fields)] = events
+    assert event == "worklink_pr_body_update"
+    assert (fields["outcome"], fields["reason"]) == ("failed", reason)
+    assert pr_ownership.leaf_pr_body_baseline(tmp_path, "acme/widget", 1) == ("2050/1", original)
 
 
 @pytest.mark.asyncio

@@ -788,6 +788,24 @@ def record_leaf_pr_body(
         if (binding["key"], binding.get("body_digest")) != (_pr_key(repository, number), previous):
             raise PRControlError("leaf PR body baseline changed")
         binding["body_digest"] = digest
+        binding.pop("body_digest_pending", None)
+
+
+def leaf_pr_body_pending(home: Path, owner: str) -> str | None:
+    """The description digest of an edit whose outcome was never confirmed."""
+    return read_pr_ledger(home)["leaf_bindings"][owner].get("body_digest_pending")
+
+
+def begin_leaf_pr_body(
+    home: Path, repository: str, number: int, baseline: tuple[str, str | None], digest: str,
+) -> None:
+    """Record an edit before sending it so Worklink can recognize it after a crash."""
+    with pr_ledger_transaction(home) as state:
+        owner, previous = baseline
+        binding = state["leaf_bindings"][owner]
+        if (binding["key"], binding.get("body_digest")) != (_pr_key(repository, number), previous):
+            raise PRControlError("leaf PR body baseline changed")
+        binding["body_digest_pending"] = digest
 
 
 def mark_leaf_ci(

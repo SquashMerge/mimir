@@ -81,7 +81,8 @@ if TYPE_CHECKING:
 MAX_GENERATIONS = 3
 _RETRYABLE_BATCH_REFUSALS = {
     "builder_preparation_failed", "builder_incomplete", "checkout_retire_failed", "commit_failed",
-    "no_change", "evidence_tampered", "evidence_committed", "unverified_merge", "gate_failed", "unverifiable_lineage",
+    "no_change", "evidence_tampered", "evidence_committed", "pr_body_committed", "unverified_merge", "gate_failed",
+    "unverifiable_lineage",
 }
 _MEMBER_BINDING_REFUSALS = {"pr_head_rewritten", "base_rewritten", "foreign_principal"}
 MAX_HEAD_RACES = 2
@@ -1079,7 +1080,11 @@ async def _build(
                             refusal.code, gen.key, refusal, type(exc).__name__)
                 raise refusal from exc
     _resolve(gen.mirror, candidate)
-    if candidate == start and gen.pr_body_section is None:
+    # A description can settle a review, but cannot fix CI for either a CI order
+    # or a generation repairing this owner's own published head.
+    description_only = (gen.pr_body_section is not None and gen.order.ci_limit is None
+                        and not (gen.row["result"] or {}).get("published"))
+    if candidate == start and not description_only:
         raise PRPublishRefused("no_change", "the builder made no change")
     if _mirror_git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
@@ -1485,10 +1490,20 @@ def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
         return
     if cas.get("kind") == "body":
         outcome = _update_pr_summary(gen, cas.get("pr_body_section"), expected_head=cas["expected"])
+        described = outcome in {"updated", "unchanged"}
+        if outcome == "updated":
+            description = "It answered the review in the PR description."
+        elif outcome == "unchanged":
+            description = "The PR description already contained the review response."
+        else:
+            description = f"The PR description was not updated either ({outcome})."
+        _comment(gen, f"description-{gen.generation}", (
+            f"Worklink changed no code for this remediation of `{cas['expected']}`. {description}"
+        ))
         # The description can be the entire review fix. Its failure does not
         # readmit the owner; only a confirmed update earns a review receipt.
         gen.update("terminal", result={"body_update": outcome},
-                   ci={"head": cas["expected"]} if outcome in {"updated", "unchanged"} else None)
+                   ci={"head": cas["expected"]} if described else None)
         return
     if not isinstance(cas.get("gate"), dict) or not isinstance(cas.get("candidate"), str):
         raise PRPublishDeferred("the publication record has no gate evidence")

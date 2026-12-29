@@ -69,10 +69,11 @@ from .autonomy import (
     record_ordinary_launch_quiescence, retire_ordinary_admission, start_ordinary_ci_repair,
 )
 from .pr_ownership import (
-    begin_leaf_publication, bind_leaf_publication, cancel_issue_waiter, claim_identity, claim_lock_identity,
+    begin_leaf_pr_body, begin_leaf_publication, bind_leaf_publication, cancel_issue_waiter, claim_identity,
+    claim_lock_identity,
     discard_unstarted_leaf_open,
     finish_leaf_publication, is_protected_leaf, leaf_ci_recoveries, leaf_open_recovery, leaf_pr_body_baseline,
-    leaf_provider_open_lock,
+    leaf_pr_body_pending, leaf_provider_open_lock,
     mark_leaf_open_marker_retired,
     read_leaf_ci_terminal, read_pr_ledger, record_leaf_ci_terminal, record_leaf_pr_body, retire_leaf_ci,
     retire_leaf_open_marker, set_leaf_open_stage,
@@ -186,8 +187,8 @@ _LEAF_PR_BODY = re.compile(
 
 
 def _public_text(text: str) -> str:
-    """Remove internal tracker references before publishing build-authored text."""
-    return _INTERNAL_REFERENCE_RE.sub("", text)
+    """Mask credentials and remove internal tracker references before publishing text."""
+    return _INTERNAL_REFERENCE_RE.sub("", redact_text(text))
 
 
 _SOURCE_ISSUE = "the source issue"
@@ -204,6 +205,7 @@ def _scrub_issue_id(text: str, issue_id: int) -> str:
     """Replace every recognizable reference to Chainlink issue ``issue_id``."""
     n = re.escape(str(issue_id))
     text = re.sub(rf"(?i)\bchainlink\s+issue\s*#?\s*{n}(?!\d)", _SOURCE_ISSUE, text)
+    text = re.sub(r"(?i)\bchainlink\s+issue\s*#?\s*\d+", "another issue", text)
     text = re.sub(rf"(?i)\bissue/{n}-a\d+\b", "the work branch", text)
     text = re.sub(rf"(?i)\b(?:issue|task|leaf|epic)\s*#?\s*{n}(?!\d)", _SOURCE_ISSUE, text)
     text = re.sub(rf"(?<![\w/])#\s*{n}(?!\d)", _SOURCE_ISSUE, text)
@@ -2566,7 +2568,10 @@ class WorklinkRunner:
             )
             observed = replace(observed, evidence=replace(
                 observed.evidence,
-                files_changed=[p for p in observed.evidence.files_changed if p not in gate_excluded],
+                files_changed=[
+                    p for p in observed.evidence.files_changed
+                    if p not in gate_excluded and _top_level(p) != _PR_BODY_SECTION_FILE
+                ],
                 gate_byproducts_count=len(gate_excluded),
                 gate_byproducts_top_level=sorted({_top_level(p) for p in gate_excluded}),
             ))
@@ -9547,9 +9552,13 @@ def _ensure_clean_checkout(
     publication: ControllerGitPublication | None = None,
     excluded: Iterable[str] = (),
 ) -> None:
-    if _gate_checkout_snapshot(
+    snapshot = _gate_checkout_snapshot(
         checkout, runner=runner, publication=publication, protected=(),
-    ).dirty - set(excluded):
+    )
+    # The builder may have left a directory at the reserved summary path. Its
+    # contents were excluded from the commit and will leave with the checkout.
+    summary_paths = {p for p in snapshot.untracked if _top_level(p) == _PR_BODY_SECTION_FILE}
+    if snapshot.dirty - set(excluded) - summary_paths:
         raise WorklinkError("checkout still dirty after Worklink commit")
 
 
@@ -9854,7 +9863,12 @@ def _try_update_leaf_pr_body(
         else:
             owner, digest = baseline
             body, unedited = read(digest is None)
-            matches = unedited if digest is None else _pr_body_digest(body) == digest
+            live = _pr_body_digest(body)
+            matches = unedited if digest is None else live == digest
+            if not matches and live == leaf_pr_body_pending(home, owner):
+                # The earlier edit landed; only its answer or its record was lost.
+                record_leaf_pr_body(home, repository, number, baseline, live)
+                baseline, matches = (owner, live), True
             if not matches:
                 outcome, reason = "skipped", "description_edited_or_unverified"
             else:
@@ -9863,11 +9877,15 @@ def _try_update_leaf_pr_body(
                     outcome, reason = "skipped", "unsupported_description"
                 elif updated == body:
                     outcome, reason = "unchanged", "already_current"
-                elif edit(updated) is not True:
-                    outcome, reason = "failed", "update_refused"
                 else:
-                    record_leaf_pr_body(home, repository, number, baseline, _pr_body_digest(updated))
-                    outcome, reason = "updated", "published"
+                    intended = _pr_body_digest(updated)
+                    begin_leaf_pr_body(home, repository, number, baseline, intended)
+                    # GitHub has no conditional description edit; a human edit between this read and write can be lost.
+                    if edit(updated) is not True:
+                        outcome, reason = "failed", "update_refused"
+                    else:
+                        record_leaf_pr_body(home, repository, number, baseline, intended)
+                        outcome, reason = "updated", "published"
     except Exception as exc:
         outcome, reason = "failed", type(exc).__name__
     # Log outcomes without exposing builder prose or raw provider errors.
@@ -9955,7 +9973,9 @@ def _ellipsize(text: str, limit: int, *, fallback: str = "Worklink change") -> s
         return text
     prefix = text[:limit - 3]
     if not (prefix[-1].isspace() or text[limit - 3].isspace()):
-        prefix = prefix.rpartition(" ")[0]
+        # Keep a useful prefix when there is no word boundary near the limit.
+        whole = prefix.rpartition(" ")[0]
+        prefix = whole if len(whole) * 2 >= limit else prefix
     return (prefix.rstrip() or fallback.rstrip()) + "..."
 
 
@@ -10055,10 +10075,9 @@ def _read_pr_body_section(checkout: Path) -> str | None:
         char if char in "\n\t" or not unicodedata.category(char).startswith("C") else " "
         for char in text
     )
-    text = redact_text(text).strip()
+    text = _public_text(text).strip()
     # A build-authored lookalike must not precede the canonical parser anchor.
     text = _EVIDENCE_HEADING_RE.sub("[Build-authored evidence heading removed]", text)
-    text = _public_text(text)
     return _bound_pr_summary(text, truncated=len(raw) > _PR_BODY_SECTION_MAX_BYTES) or None
 
 
@@ -10069,6 +10088,8 @@ def _publishable_pr_summary(section: str, issue_id: int) -> str:
     # that follows. Ordinary Markdown prose, links and inline code still work.
     text = text.replace("<", "&lt;")
     text = re.sub(r"(?m)^( {0,3})(?=`{3}|~{3})", r"\1\\", text)
+    # A zero-width space keeps @name readable without notifying anyone.
+    text = re.sub(r"(?<![\w@/`])@(?=[A-Za-z0-9])", "@\u200b", text)
     return _bound_pr_summary(text)
 
 
