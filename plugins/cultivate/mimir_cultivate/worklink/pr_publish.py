@@ -1086,8 +1086,11 @@ async def _build(
                     handle = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
                 if handle is not None and not safe_to_retire:
                     reason = exc if isinstance(exc, ComputeCleanupError) else type(exc).__name__
-                    _retain_checkout(gen, checkout, asdict(handle), reason,
-                                     failed_continuation=failed_continuation)
+                    # A cancellation (a restart, for example) isn't the repair's own
+                    # failure: after the release it is readmitted, not refused.
+                    _retain_checkout(gen, checkout, asdict(handle), reason, failed_continuation=(
+                        None if isinstance(exc, asyncio.CancelledError) else failed_continuation
+                    ))
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     raise _BuilderCleanupPending from exc
@@ -2111,8 +2114,6 @@ def _batch_retry_comment(gen: _Generation, reason: str, *, fallback: bool) -> No
 def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
     row = read_pr_ledger(gen.runtime.home)["prs"][gen.key]
     previous = row["result"] or {}
-    if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
-        previous = {name: value for name, value in previous.items() if name != "builder_cleanup"}
     result = {"refused": refusal.code}
     if isinstance(refusal, _CheckoutRetireFailed):
         result = refusal.result

@@ -821,6 +821,8 @@ _PR_PUBLICATION_CHECK_GUIDANCE = (
     "A check that can only run on the published commit (hosted CI, a real-image check without a "
     "configured local step, or a new review) is not pending builder work. Name that check in your "
     "final text and report complete=true with pending_work=[] once all builder work is done. "
+    "The same applies to a requested step outside this checkout that you can't do, such as editing the "
+    "PR description or commenting on the PR. "
     "Unfinished changes, other failed tests, and queued or running local jobs still count as pending work."
 )
 

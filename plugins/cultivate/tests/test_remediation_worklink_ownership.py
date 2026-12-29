@@ -1439,6 +1439,7 @@ async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit
         assert "A queued job is not a failure" in prompt and "loses its place in the queue" in prompt
         assert "real-image check without a configured local step" in prompt
         assert "Name that check in your final text and report complete=true with pending_work=[]" in prompt
+        assert "a requested step outside this checkout that you can't do, such as editing the PR description" in prompt
         assert "other failed tests, and queued or running local jobs still count as pending work" in prompt
         assert (
             "A failure that this order doesn't ask you to fix and that you reproduced on the unmodified "
@@ -1808,6 +1809,19 @@ async def test_pr_remediation_continuation_refusal_waits_for_cleanup(
     assert case.row()["phase"] == "builder_cleanup_unverified" and work.is_dir()
 
     executor_up = True
+    if fault in {"admission_cancelled", "release_cancelled"}:
+        # The restart ended the continuation, so the repair starts again with a fresh checkout.
+        def rebuild(work, prepared):
+            assert not prepared.continuation
+            (work / "app.py").write_text("value = 3\n")
+            return True
+
+        case.builder.hook = rebuild
+        case.runtime.builder = case.builder
+        assert await case.drain() == "parked_ci"
+        assert (case.row()["launch_generation"], case.row()["charged"]) == (2, 0)
+        assert released == [handle] and not work.exists() and len(case.builds) == 3 and len(case.pushes) == 1
+        return
     assert await case.drain() is None
     row = case.row()
     assert (row["phase"], row["launch_generation"], row["charged"]) == ("terminal", 1, 0)
@@ -1815,6 +1829,52 @@ async def test_pr_remediation_continuation_refusal_waits_for_cleanup(
     assert recovered == ([generation, generation] if fault == "uncertain_admission" else [])
     assert released == [handle] and not work.exists()
     assert len(case.builds) == 2 and not case.pushes and not case.gate.commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolution", ["lands", "expires"])
+async def test_pr_remediation_continuation_refusal_waits_for_an_earlier_send(review_case, monkeypatch, resolution):
+    from mimir_cultivate.worklink import compute, pr_publish
+    from mimir_cultivate.worklink.backends.base import SessionAdmissionError
+
+    case = review_case
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    prior = case.row()["cas"]
+    # The base now conflicts with the unresolved candidate, which needs a new builder.
+    _advance_base(case, "app.py", "value = 9\n")
+    clock = [prior["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    handle = compute.LaunchHandle("opencode_daemon", "ses_continuation", opencode_session_id="ses_continuation")
+
+    def build(work, prepared):
+        if prepared.continuation:
+            raise SessionAdmissionError(uncertain=True, handle=handle)
+        return _pr_builder_result()
+
+    async def release(self, retained_handle):
+        assert retained_handle == handle
+
+    case.builder.hook = build
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", release)
+    assert await case.drain() == "builder_cleanup_unverified"
+    builds = len(case.builds)
+    assert ownership.pr_send_pending(case.row())
+
+    # The earlier send may still land, so the refusal must not end the repair yet.
+    await case.drain()
+    row = case.row()
+    assert row["phase"] == "queued" and ownership.pr_send_pending(row)
+    assert row["result"]["pending_refusal"]["code"] == "builder_incomplete" and "builder_cleanup" not in row["result"]
+    if resolution == "lands":
+        _land_late(case, prior["candidate"], prior["expected"])
+        assert await case.drain() == "parked_ci"
+        assert case.row()["result"]["published"] == prior["candidate"]
+    else:
+        clock[0] = prior["deadline"]
+        assert await case.drain() == "refused:builder_incomplete"
+        assert case.row()["phase"] == "terminal" and case.row()["result"] == {"refused": "builder_incomplete"}
+    assert len(case.builds) == builds and sends == [prior["candidate"]]
 
 
 @pytest.mark.asyncio
