@@ -736,6 +736,7 @@ def _install_runtime_globals(bundle: AgentRuntimeBundle) -> None:
         registry = RepoTestJobRegistry(
             bundle.config.home / "state" / "repo-test-jobs",
             bundle.agent._on_repo_test_complete,
+            wake_deferred_reviews=bundle.agent._wake_deferred_repo_test_reviews,
         )
         set_registry(registry)
         bundle.agent._repo_test_jobs = registry

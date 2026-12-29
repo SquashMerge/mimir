@@ -26,6 +26,16 @@ in the headless compatibility probe. Git and URL plugins need exact sources
 under the stricter policy. See `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`
 for the registration, API and 2.4.4–2.5.1 release review.
 
+The generated config also loads the installed `worklink.job-wait-shell` plugin
+from a local `file:` URL. Its native shell hook passes OpenCode's resolved
+foreground timeout and deadline to `worklink-job wait`. Commands in the same
+shell call share that deadline. Each wait leaves time for the reply; if the
+reserve is all that remains, it reports the current state and advises waiting
+in a fresh shell call. A queued wait can last up to ten minutes and wakes when
+the job starts or is refused. Waits for already-running jobs, or in shells
+without a positive native timeout, are capped at 60 seconds. The image identity
+check verifies deadline propagation through OpenCode's real shell.
+
 The generated config declares no MCP servers and disables project config
 discovery. There is no managed remote MCP connection for OpenCode to pool, so
 it sets no `pool` field. If an operator provisions a stateful remote MCP server
@@ -75,6 +85,29 @@ session ID. Evidence records `opencode_session_id` (null before session creation
 Unverified cancellation retains checkout/controller state; it never kills or
 vacuums the shared daemon. Historical active V1 handles must be safely parked
 and recovered by an operator into a fresh session, never guessed PID resumption.
+
+Worklink treats a leaf or epic's initial dispatch as never started only if it
+is still `uncertain` or `dispatching` under the attempt lock, has no input ID,
+no baseline messages and no operator resume, and at least 180 seconds have passed
+since the persisted dispatch time (first cancellation if that time is missing).
+Cancellation verifies job closure and, after the grace period, interrupts the
+session before checking for an empty inbox and history, an unchanged log
+watermark, and no child sessions or running shells. It rechecks the inbox and
+history after the shell read so a prompt that landed during the read is adopted.
+Release repeats cancellation, deletes the verified empty session in OpenCode to
+refuse late prompts, and checks for running shells again before retiring the
+attempt record. OpenCode has no conditional session deletion. Worklink is giving
+up the order: if its prompt arrives after the final check but before deletion,
+the prompt is deleted with the session and deletion stops any work it started.
+
+On retry, only an explicit session 404 for such a record after grace can
+replace the interrupt and history checks; the log watermark must still match
+the baseline, and shell, job, and recorded process checks still apply.
+Failed deletion or inconclusive checks keep the record. `--confirm-quiescent`
+cannot override this requirement for daemon evidence. An `uncertain` record
+with baseline messages may be released after grace once cancellation is
+verified, without deleting its session. Newly created sessions currently have
+no baseline messages.
 
 Activation is runtime-selected trusted Cultivate **and** the root-owned image
 marker `/opt/cultivate-docker/opencode-enabled` set to `1`. Unselected/core and
@@ -1198,7 +1231,10 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 **Drain** (`worklink/pr_publish.py`). The ready-queue poller kicks `mimir worklink pr-drain` while the ledger holds a non-terminal PR owner. One drain:
 1. recovers dead owners from protected state only;
 2. observes parked CI without holding a slot;
-3. arms one owner through the shared arbiter and cap.
+3. arms owners through the shared arbiter and cap, starting each PR at most once.
+   A failed or deferred PR can retry on a later drain while other PRs get their turn.
+   If checkout retirement fails after candidate capture, its ref is recorded
+   with the failure and the candidate stays in the controller mirror.
 
 **One generation:**
 - builds in a fresh exact checkout;
@@ -1226,9 +1262,41 @@ the pause marker. Repairs continue during the pause.
 
 While CI is parked, a new verified `code_change` order for a changes-requested
 review on that published SHA can take over before the checks finish. One ledger
-transaction marks the published repair `consumed` and queues the review as the new
-owner. The handoff spends no CI retry. Otherwise, red CI readmits a new generation,
-up to three; anything unproven waits for the park deadline.
+transaction marks the published repair's deliveries `consumed` and queues the review
+as the new owner. The handoff spends no CI retry. Otherwise, red CI readmits a new
+generation, up to three; anything unproven waits for the park deadline.
+
+**Review batches.** On handoff and again before the first launch, the controller
+collects compatible, unexpired `code_change` deliveries under the PR ledger lock.
+One builder gets their requested changes and versioned review and comment excerpts.
+The brief identifies the commit each source reviewed (or its admitted head when
+GitHub gives no source commit). The controller verifies the live head and base
+against each delivery's admitted binding. A rewritten head or base, or movement
+by an untrusted principal, settles only the affected delivery as stale. Missing
+proof defers that delivery, and the valid subset can still build. A closed PR,
+a changed head branch or a conclusive permission denial stops the batch. If
+the PR targets a different base branch before a combined build, the controller
+splits the batch into standalone repairs without a charge. If a rewrite
+invalidates a running builder's candidate, the next drain rechecks
+the original bindings before building again. A batch requires the same PR,
+branches, ownership basis, handoff and test suites. CI edit-limit orders and
+base-update orders remain separate.
+
+A batch tracks up to 600 versioned feedback entries. Its brief holds up to eight
+excerpts and 8192 characters of requested changes. It includes CI evidence from
+every included delivery for the actual checkout start commit and counts evidence
+omitted for other commits.
+Repeated versions use one excerpt; an edit to the same source is eligible for its
+own repair. Deliveries beyond the limits stay attached for a subsequent order.
+When the worker request is too small for the full batch, the controller projects
+the brief as a sealed evidence file instead of shortening the selected excerpts.
+Feedback arriving during a run waits. A fresh attempt can take more queued
+reviews if there is no pending or landed send, including after a definitive
+rejection with no earlier send still pending. A destination refusal is retried
+only when the update did not land and the reason can clear. After three charged
+failures of the combined repair, the ledger queues its reviews for standalone
+repair with independent retry budgets. Successful settlement records the same
+published commit for each included delivery; a failed batch earns no receipts.
 
 A `consumed` receipt can also settle a repeat without starting a builder.
 Every incoming review and comment version, including those beyond the excerpt
@@ -1240,11 +1308,19 @@ its own with an excerpt can still get a repair. Moving an inline comment's
 commit or line does not make it new, but editing its body does, even outside the
 excerpt limit. A receipt counts only if its published commit is the order head
 or a proven ancestor of it. When settling attached feedback after a publication,
-Worklink checks ancestry against the newly published commit. Receipts without a
-published commit and unreadable history leave feedback eligible for another
-repair. A rebase can cause extra repairs: feedback from each prior repair whose
-published commit was rewritten can become eligible again. A revert commit leaves
-the published commit in the branch history, so the original repair still counts.
+Worklink checks ancestry against the newly published commit. Before a new build,
+it leaves proven, already repaired feedback out of the brief. A reminder whose
+feedback is entirely covered settles without a builder. A reminder that also
+names a queued review does not add the repaired review back to that batch.
+Receipts without a published commit and unreadable history leave feedback
+eligible for another repair. A rebase can cause extra repairs: feedback from
+each prior repair whose published commit was rewritten can become eligible
+again. A revert commit leaves the published commit in the branch history, so
+the original repair still counts.
+
+The controller can read ledgers from before review batching. Older controllers
+cannot resume repairs from the new ledger state. Finish open PR repairs before
+downgrading and use a ledger compatible with the older controller.
 
 **Offers and limits (#2478).** A repair offer spends one of its three attempts when its turn starts, not when it is queued. A delivery has one live offer at a time.
 - An offer lost before its turn starts is offered again without a charge, up to three losses. An offer that the channel queue or the poller's turn budget refuses was never queued, so it is offered again and counts nowhere.
@@ -1303,14 +1379,14 @@ Afterwards:
 - An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`, and orphan recovery observes it again each cycle. Only positive evidence causes a transition:
   - **Landed:** the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Recognized from the protected record, never as a foreign move.
   - **Cannot land:** the PR is closed, or the authoritative branch tip (Git refs, not the PR's possibly lagging head) moved off the conditional head without our effect. The owner is readmitted.
-  - **Still at the old head after `SEND_SETTLE_SECONDS`:** a resend is a new write and passes every check the original send made. As in the first send, the base is read last: after attestation, destination, checkout, capture and the resend's record, immediately before the write. If that read refuses, nothing is written and the earlier send's record is kept as it was, never withdrawn, because that send may still land.
+  - **Still at the old head after `SEND_SETTLE_SECONDS`:** a resend is a new write. It rechecks the admitted head branch, the destination and the applicable base commit. The review batch's base-branch check applies to combined builds. As in the first send, the base commit is read last: after attestation, destination, checkout, capture and the resend's record, immediately before the write. If that read refuses, nothing is written and the earlier send's record is kept as it was, never withdrawn, because that send may still land.
     - A push resend repeats the recorded candidate with the same lease. Git checks the lease when it updates the ref, so at most one of the original and its resends lands, and none can once the branch leaves the conditional head.
     - If PR repair's base moved, the candidate gated against the old base is never re-sent. The record is marked `superseded` and the owner is readmitted without charge. The next generation resumes from that candidate: it merges the verified new tip and re-gates the exact result, without rebuilding. The superseded send may still land. It is carried as a prior and recognized as ours wherever the owner observes the head: at generation start, when a later send is resolved, and before the owner settles.
     - A base-update order whose base moved settles `stale` (`base_moved`), as above: nothing is sent against a base the order did not verify. The successor order's own proof recognizes a late landing of the earlier send.
     - GitHub queues an accepted update-branch and documents its `expected_head_sha` check only when the request is made, not when it is applied. While the send is pending, Worklink does not replay a request known to have been accepted. Only its landing, a moved head or base, a closed PR, or the send's deadline resolves it. A request whose answer was unknown is replayed, pinned to the same head, until GitHub accepts one.
     - The answer to a resend never resolves the earlier send, which may still land. Accepted, refused or unknown, the owner stays `publishing`, with no charge and no readmission. Nothing is rebuilt. Only conditional pushes have the at-most-once guarantee from the shared lease. GitHub `update-branch` can apply twice; see [known limitation 9](#duplicate-update-branch-application).
-  - **Still at the old head at the send's deadline:** nothing blocks. The deadline is the CI park's `CI_PARK_SECONDS` (6 hours), counted from the first send; resends never extend it. It applies only on a positive read at the conditional head, so an unavailable read still never transitions. The owner settles `stale` (`send_not_applied`) without charge, and a new triage binds a new order. If the earlier update has landed by then, that order's own proof recognizes it as ours, with one report and no second request. If it is still queued, the new order may submit another request.
-- An unavailable or lagging read never causes a transition.
+  - **Still at the old head at the send's deadline:** on a positive read at the conditional head, Worklink records `send_not_applied` without charge. A batch splits into standalone repairs; a standalone owner settles `stale` for fresh triage. The deadline is `CI_PARK_SECONDS` (6 hours) from the first send. A resend can still be in its short settle window at that deadline, so settlement waits for that window too. If the controller stops after recording the deadline outcome, recovery checks the candidate and prior sends for a landing before splitting. If an earlier update has landed by fresh triage, the new order's own proof recognizes it as ours, with one report and no second request. If it is still queued, the new order may submit another request.
+- An unavailable or lagging read, or a failed fetch of an observed head, can keep the send pending past its deadline.
 
 <a name="duplicate-update-branch-application"></a>
 
@@ -1323,7 +1399,16 @@ Either way CI re-gates the result.
 
 A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
 
-**Retry budget.** The bounded generations count only the repair's own failures: red CI on its candidate, or a provider refusal of its update when no earlier request can still land. A refused resend is never charged. A provider outage, an unreadable PR, base or tip, CI that never reports, or a crash retries on a later poller cycle. That retry takes a new fencing generation but is never charged, so outages cannot exhaust an owner.
+**Retry budget.** The bounded generations count the repair's own failures, such
+as a failed combined build or gate, red CI on its candidate, or a retryable
+provider refusal of an update. Worklink charges those failures even while an
+earlier push is unresolved. The same reviews keep ownership until the earlier
+send is seen to have landed, can no longer land, or expires on conclusive
+evidence. A landing is finalized as a publication; otherwise, once the send
+is resolved, a waiting refusal can stop a repair or split a batch.
+A refused resend is never charged. A provider outage, an unreadable PR, base or
+tip, CI that never reports, or a crash retries on a later poller cycle without
+spending the budget.
 
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.

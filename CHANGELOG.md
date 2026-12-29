@@ -8,6 +8,57 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc49] — 2026-12-28
+
+- Keep new `.mimir/` files out of automatic home commits, continue committing tracked `.mimir/` changes, and report unignored embedded repositories skipped during staging (#2552).
+
+- Keep `fetch_channel_history` from blocking otherwise authorized writes when every message read from the current channel is already stored. Unknown messages, edits, attachments, and reads of other channels still count as untrusted input (#2556).
+
+- Settle GitHub CI repair notices after a verified passing rerun, and keep pending or unreadable CI from starting repeated triage turns (#2565).
+
+- Stop a file search timing test from failing on busy CI runners (#2577).
+
+- Fix Cultivate PR repairs when Worklink uses the repository's dedicated base checkout (#2578).
+
+## [1.0.0rc48] — 2026-12-28
+
+- Keep live GitHub PR trust checks off the agent event loop so slow responses no longer stall review tools, chat, or health checks.
+- Cap pinned-review `ls` and `grep` searches at 30 seconds including GitHub checks, keeping their separate 10-second filesystem budget. Non-admin `ls`, `glob`, and `grep` log up to ten per-file denials per reason and call, then summarize any additional denials.
+
+- Keep Worklink session checks and job waits from loading Cultivate's LangChain tools (#2559).
+
+- Precompile third-party Python packages in both PyPI-mode Cultivate environments at image build time, so Worklink helpers reuse bytecode at startup.
+
+- Let OpenAI models reuse the cached conversation across model calls in a turn by keeping the time limit fixed and putting the elapsed clock last on regular requests. Summarization requests keep their summary instruction last (#2575).
+
+## [1.0.0rc47] — 2026-12-28
+
+- Clarify which replies and web requests a Slack turn can make after `list_channels`, which forge tools still work outside Slack, and that listed channel IDs and people must stay out of all public destinations (#2541).
+
+- Apply the service shell read policy to the working directory when a command such as recursive `grep`, `rg`, or `ls` omits its path. When `cwd` is omitted, file commands such as `grep`, `rg`, and `ls` check relative paths against the actual process working directory rather than `MIMIR_HOME`. Commands that bind their own working directory (Git, Chainlink, and configured tests) keep doing so.
+
+- Give Cultivate setup's Docker builds two hours each and report which step timed out without exposing command output. A failed build or Ctrl-C before `docker compose up` restores the previous deployment files, even with `--force`. If the Codex login is missing, setup keeps the new files so you can log in and rerun setup. Retries reuse cached image layers (#2546).
+
+- Release Worklink's OpenCode session and leaf claim after a timed-out initial prompt when the daemon confirms the session stayed empty past the admission grace period (#2557).
+
+- Reuse a random, process-local Codex session ID across turns and model rebuilds so Codex Plus can reuse cached prompts (#2571).
+
+- CI: pull requests can no longer occupy every self-hosted macOS runner. One runner takes jobs only from the merge queue, so merges and releases no longer wait behind pull request tests.
+
+## [1.0.0rc46] — 2026-12-28
+
+- Worklink builders and PR repairs now wait up to ten minutes per queued-job check, wake early when a job starts or ends, and see how much lease wait was credited to their builder window.
+
+- Keep channel notes, configured secrets, and core-memory writes protected across alternate path casing.
+
+- Bound Python `grep` and `ls` on slow filesystems and report incomplete results. Ripgrep keeps its per-root timeout, shows matches on long lines, and retains verified matches when surrounding context is unavailable. File tools support names containing `..`, such as `a..b`, and `grep` returns an error when it refuses an outside-root or protected search path. `ls /` still shows configured roots when the home listing fails. Internal skill discovery loads the full allowed catalog independently of the file tools' deadlines and worker pool.
+
+- Start admitted changes-requested repairs on the published PR head without waiting for hosted CI, and skip repeat deliveries of feedback a repair already addressed (#2529).
+
+- Keep PR checkouts available until same-step subagents and shell calls using them finish. Preserve the checkout if a same-step subagent task fails.
+
+- Run the macOS tests on one Python version for pull requests. The merge queue still runs all three versions. `scripts/ci_verify.sh` only counts the checks of runs that a push to its own branch started, so checks of a pull request on the same commit can't replace them.
+
 ## [1.0.0rc45] — 2026-12-27
 
 - Keep verified Worklink PR remediation receipts from blocking checkout cleanup and PR acknowledgments in the same turn (#2480).

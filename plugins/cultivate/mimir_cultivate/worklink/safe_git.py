@@ -46,9 +46,10 @@ class ExistingPRPushCode(StrEnum):
 
 
 class ExistingPRPushRefusal(SafeGitError):
-    def __init__(self, code: ExistingPRPushCode, message: str) -> None:
+    def __init__(self, code: ExistingPRPushCode, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = retryable
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -610,6 +611,11 @@ _REMOTE_REF_UPDATE_FAILURES = frozenset(f"[remote rejected] ({reason})" for reas
     "reference conflict due to case-insensitive filesystem",
     "unknown failure",
 ))
+_REMOTE_POLICY_REJECTIONS = frozenset(f"[remote rejected] ({reason})" for reason in (
+    "pre-receive hook declined",
+    "protected branch hook declined",
+    "push declined due to repository rule violations",
+))
 
 
 def _check_existing_pr_push(
@@ -636,6 +642,7 @@ def _check_existing_pr_push(
         if status.startswith("[remote rejected]") and status not in _REMOTE_REF_UPDATE_FAILURES:
             raise ExistingPRPushRefusal(
                 ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused the PR head update",
+                retryable=status in _REMOTE_POLICY_REJECTIONS,
             )
     # GitHub can conceal a private repository by returning not found. Require
     # Git's fatal diagnostic for this exact URL, not a remote banner.

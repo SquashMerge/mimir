@@ -142,6 +142,9 @@ def test_runtime_construction_coding_imports(tmp_path, coding_enabled: bool) -> 
             async def _on_repo_test_complete(self, event):
                 return True
 
+            def _wake_deferred_repo_test_reviews(self):
+                pass
+
         async def main():
             home = Path(sys.argv[1])
             from mimir.plugins.manager import load_plugins

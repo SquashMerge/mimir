@@ -19,18 +19,21 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ChannelMessage:
-    id: str
+    id: str | None
     ts: str  # ISO-8601 UTC
     author_id: str | None
     author_display: str | None
     is_bot: bool
     content: str
     attachment_urls: tuple[str, ...] = ()
-    # Platform-specific extras (thread_ts, reply_count, edited flag, etc.).
+    # Platform-specific extras (thread_ts, reply_count, etc.).
     # Optional — the agent reads through the formatted text rendering, so
     # this is mostly for diagnostic logging and future fields we don't
     # want to bake into the type signature yet.
     extra: dict[str, Any] = field(default_factory=dict)
+    # None means the bridge did not check. Attachments may lack visible URLs.
+    edited: bool | None = field(default=None, repr=False)
+    has_attachments: bool | None = field(default=None, repr=False)
 
 
 __all__ = ["ChannelMessage"]

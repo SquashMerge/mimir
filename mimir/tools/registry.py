@@ -50,6 +50,7 @@ from ..bridges._directives import (
     ReactDirective,
     resolve_react_target,
 )
+from ..bridges._history import ChannelMessage
 from ..billing import PRIORITY_LEVELS
 from ..env import env_int_floor1 as _env_int_floor1
 from ..poller_budget import aggregate_poller_turn_usage
@@ -1305,36 +1306,109 @@ async def react(
     return f"react ok: channel={cid} emoji={emoji} message_id={message_id}"
 
 
+def _render_channel_history_readback(
+    history: list[ChannelMessage], channel_id: str, bridge_name: str,
+) -> tuple[str, tuple[Integrity, ...]]:
+    from ..history import get_global_buffer
+
+    buffer = get_global_buffer()
+    if buffer is None:
+        return json.dumps(history, indent=2, ensure_ascii=False, default=str), ()
+
+    stored_by_id = buffer.platform_messages_by_id(channel_id, bridge_name)
+    entries: list[ChannelMessage] = []
+    integrities: list[Integrity] = []
+    for message in history:
+        if (
+            not isinstance(message, ChannelMessage)
+            or message.edited is not False or message.has_attachments is not False
+        ):
+            entries.append(message)
+            continue
+        stored = stored_by_id.get(message.id)
+        if stored is None:
+            entries.append(message)
+            continue
+
+        # Use stored text even for display names, and omit platform extras.
+        entries.append(ChannelMessage(
+            id=stored.msg_id,
+            ts=message.ts,
+            author_id=stored.author,
+            author_display=stored.author_display,
+            is_bot=message.is_bot,
+            content=stored.content,
+        ))
+        integrities.append(
+            Integrity.TRUSTED if stored.integrity == Integrity.TRUSTED else Integrity.UNTRUSTED
+        )
+
+    rendered = json.dumps(entries, indent=2, ensure_ascii=False, default=str)
+    return rendered, tuple(integrities) if len(integrities) == len(entries) else ()
+
+
 @tool
 async def fetch_channel_history(
     channel_id: Optional[str] = None,
     limit: int = 20,
     config: Annotated[RunnableConfig | None, InjectedToolArg] = None,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> str:
     """Fetch recent messages from a channel.
+
+    Fully known history from the channel that triggered this turn is read
+    back from Mimir's stored messages and does not count as untrusted input.
+    Independent write checks still apply. The whole result is treated as
+    untrusted input if any message is unknown (including edits, attachments,
+    or missing IDs), there are no messages to compare, the comparison is
+    unavailable, or you read another channel.
 
     Args:
         channel_id: Channel to read. Defaults to current turn's.
         limit: Max messages to return (1-100, default 20).
     """
-    channels = _STATE["channel_registry"]
-    if channels is None:
-        return "fetch_channel_history failed: no channel registry"
-    cid = _channel_from_config_or_state(channel_id, config)
-    if not cid:
-        return "fetch_channel_history failed: no channel_id and no current"
+    from ..access_control import (
+        ChannelHistoryReadback,
+        invalidate_protected_result_capture,
+        publish_protected_result,
+    )
+
+    attested = False
     try:
-        k = max(1, min(int(limit), 100))
-    except (TypeError, ValueError):
-        k = 20
-    bridge = channels.find(cid)
-    if bridge is None or not hasattr(bridge, "fetch_history"):
-        return f"fetch_channel_history failed: bridge {cid!r} doesn't support history"
-    try:
-        history = await bridge.fetch_history(cid, limit=k)
-    except Exception as exc:
-        return f"fetch_channel_history failed: {exc}"
-    return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+        channels = _STATE["channel_registry"]
+        if channels is None:
+            return "fetch_channel_history failed: no channel registry"
+        cid = _channel_from_config_or_state(channel_id, config)
+        if not cid:
+            return "fetch_channel_history failed: no channel_id and no current"
+        try:
+            k = max(1, min(int(limit), 100))
+        except (TypeError, ValueError):
+            k = 20
+        bridge = channels.find(cid)
+        if bridge is None or not hasattr(bridge, "fetch_history"):
+            return f"fetch_channel_history failed: bridge {cid!r} doesn't support history"
+        try:
+            history = await bridge.fetch_history(cid, limit=k)
+        except Exception as exc:
+            return f"fetch_channel_history failed: {exc}"
+        auth = runtime.context if runtime is not None else None
+        if isinstance(auth, AuthContext) and cid == auth.channel_id:
+            try:
+                rendered, integrities = _render_channel_history_readback(history, cid, bridge.name)
+                if integrities:
+                    publish_protected_result(
+                        (), channel_history_readback=ChannelHistoryReadback(cid, integrities),
+                    )
+                    attested = True
+                return rendered
+            except Exception:
+                log.warning("Stored channel history comparison failed", exc_info=True)
+        return json.dumps(history, indent=2, ensure_ascii=False, default=str)
+    finally:
+        # A retry in the same capture must not inherit proof from an earlier result.
+        if not attested:
+            invalidate_protected_result_capture()
 
 
 # The trusted view accepts only the current bridges' routing namespaces and
@@ -1358,37 +1432,36 @@ _CHANNEL_LIST_KINDS = frozenset({"public", "private", "dm", "guild-meta"})
 async def list_channels(platform: Optional[str] = None, include_names: bool = False) -> str:
     """List known channels and per-person DM routing IDs. Read-only; results are internal.
 
-    The default listing is trusted, internal routing metadata. In a clean,
-    verified interactive Slack admin turn, authorized local forge operations
-    (including checkout and cleanup) and a bound ``pr_submit_review`` still
-    work after the default listing. In those Slack turns, sends to public
-    channels or another person's DM remain restricted, as do other published
-    forge writes such as ``pr_comment``, ``pr_inline_review_comment``, and
-    ``repo_push``. After the default listing in a clean interactive admin turn
-    outside Slack, sends follow ordinary admin permissions, and forge tools,
-    including checkout, are refused.
-    Keep listed channel IDs and people out of published reviews.
+    The default listing is trusted routing metadata. After listing in Slack,
+    only replies in the current private conversation can be sent; from a public
+    channel no send works. Web access is refused. Send or fetch before listing
+    if possible.
 
-    Both views filter out unrecognized channel IDs, DM IDs, and bridge prefixes.
+    In a clean, verified interactive Slack admin turn, authorized local forge
+    operations (including checkout and cleanup) and a bound ``pr_submit_review``
+    still work after the default listing. Other published forge writes (e.g.
+    ``pr_comment``, ``pr_inline_review_comment``, ``repo_push``) are refused.
+
+    After the default listing in a clean interactive admin turn outside Slack,
+    ordinary send and web permissions still apply. Forge writes and new checkouts
+    are refused. ``pr_list`` still works; single-PR reads such as ``pr_diff`` and
+    ``pr_metadata`` require an existing checkout. Keep listed channel IDs and
+    people out of all public destinations.
 
     Args:
-        platform: Optional bridge filter — e.g. ``"slack"`` or ``"discord"``.
-            When set, returns only that bridge's channels, DMs and prefixes.
-        include_names: Add display names and channel notes. This text can
-            come from platform users, so the result is untrusted and can
-            block later writes in this turn. Defaults to false (trusted metadata).
+        platform: Filter by bridge (e.g. ``"slack"`` or ``"discord"``).
+        include_names: Default false. Set true to add display names and channel
+            notes. This untrusted text can block later writes and sends to other
+            conversations.
 
-    Returns JSON with:
-      - ``channels``: known channels (validated channel_id and kind, or null
-        for a kind outside the standard kinds in the default view).
-      - ``dms``: per-person DM channels (canonical person, platform, channel_id),
-        auto-captured the first time each person messaged you on a bridge.
-      - ``live_prefixes``: the channel-id prefixes the connected bridges serve
-        (e.g. ``discord-`` / ``dm-slack-``). A ``channel_id`` must carry one of
-        these or ``send_message`` raises UnknownChannelError.
+    Both views filter unrecognized IDs and prefixes. Returns JSON with:
+      - ``channels``: validated channel_id and kind (null for unknown kinds by default).
+      - ``dms``: canonical person, platform and channel_id, captured on each
+        person's first message on a bridge.
+      - ``live_prefixes``: connected bridges' prefixes (e.g. ``dm-slack-``).
+        ``send_message`` fails for an unserved prefix.
 
-    For an allowed DM, send to the person's ``dms[].channel_id`` (a prefix-qualified id
-    like ``dm-slack-D…``) — never their user id.
+    For an allowed DM, use ``dms[].channel_id`` (e.g. ``dm-slack-D…``), never the user ID.
     """
     resolver = _STATE["identity_resolver"]
     channels = _STATE["channel_registry"]

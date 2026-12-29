@@ -213,8 +213,8 @@ print('real-image setup OpenCode missing-login refusal passed')
 '''
 
 
-# Prove the installed factory loads on the native pinned CLI before replacing
-# only its wire peer below. This requires no provider credentials or model turn.
+# Prove the installed plugins load on the production daemon before replacing
+# its wire peer below. This requires no provider credentials or model turn.
 FACTORY_PLUGIN_PROOF = r'''
 import asyncio
 import os
@@ -228,14 +228,15 @@ async def main():
     async with OpenCodeDaemonClient(base_url=api['url'], username=api['username'], password=api['password']) as client:
         from mimir_cultivate.worklink.tool_pins import OPENCODE_VERSION
         assert (await client.info())['version'] == OPENCODE_VERSION
+        required = {'feature-factory', 'worklink.job-wait-shell'}
         for _ in range(150):
             plugins = (await client._request('GET', '/api/plugin'))['data']
-            factory = next((p for p in plugins if p['id'] == 'feature-factory'), None)
-            if factory is not None and factory['state']['status'] == 'active':
+            active = {p['id'] for p in plugins if p['state']['status'] == 'active'}
+            if required <= active:
                 break
             await asyncio.sleep(0.2)
         else:
-            raise AssertionError('image factory plugin did not register')
+            raise AssertionError(f'image plugins did not register: {sorted(required - active)}')
         agents = {a['id'] for a in (await client._request('GET', '/api/agent'))['data']}
         assert {'feature-factory', 'run-orchestrator', 'backend-builder', 'frontend-builder',
                 'story-writer', 'codebase-researcher', 'design-interpreter',
@@ -244,7 +245,139 @@ async def main():
         assert 'story-reader' not in agents
         assert 'feature' in {s['id'] for s in (await client._request('GET', '/api/skill'))['data']}
         assert 'feature' in {c['name'] for c in (await client._request('GET', '/api/command'))['data']}
-    print(f'real-image OpenCode {OPENCODE_VERSION} factory registration passed (no provider login)')
+    print(f'real-image OpenCode {OPENCODE_VERSION} factory registration passed, including worklink.job-wait-shell')
+
+if __name__ == '__main__':
+    asyncio.run(main())
+'''
+
+
+# The location shell API accepts a native timeout without a model turn. Use
+# the production config verbatim with an isolated daemon so its environment can
+# point the installed worklink-job at a socket owned by this proof.
+JOB_WAIT_SHELL_PROOF = r'''
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import time
+
+from mimir_cultivate.worklink.daemon_client import DaemonClientError, OpenCodeDaemonClient
+from mimir_cultivate.worklink.daemon_config import daemon_environment, resolve_daemon_credentials
+from mimir_cultivate.worklink.daemon_service import SERVE_ARGV
+from mimir_cultivate.worklink.jobs import AUTH_ENV, SOCKET_ENV, address
+from mimir_cultivate.worklink.tool_pins import OPENCODE_VERSION
+
+async def main():
+    assert os.geteuid() == 1002
+    password = secrets.token_urlsafe(24)
+    socket = '@image-shell-proof-' + secrets.token_hex(12)
+    observed = []
+
+    async def accept(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            observed.append((now_ms(), request))
+            if request['id'] == 'hook-first':
+                await asyncio.sleep(1)
+            writer.write(b'{"state":"queued"}\n')
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    with tempfile.TemporaryDirectory(prefix='worklink-shell-proof-') as directory:
+        location = {'location[directory]': directory}
+        env = daemon_environment(resolve_daemon_credentials({}), api_password=password)
+        for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'):
+            path = Path(directory) / key.lower()
+            path.mkdir()
+            env[key] = str(path)
+        env.update({SOCKET_ENV: socket, AUTH_ENV: 'shell-proof'})
+        env['PATH'] = '/opt/mimir-worklink/pytest-guard/bin:' + env['PATH']
+        port = '4097'  # Separate from the production daemon in this proof container.
+        async with await asyncio.start_unix_server(accept, address(socket)):
+            child = await asyncio.create_subprocess_exec(*SERVE_ARGV[:-1], port, cwd=directory, env=env)
+            try:
+                async with OpenCodeDaemonClient(base_url=f'http://127.0.0.1:{port}', username='opencode',
+                                               password=password, timeout=5) as client:
+                    await wait_for_startup(client, child, location)
+                    await check_deadline(client, location, observed)
+            finally:
+                if child.returncode is None:
+                    child.terminate()
+                    try:
+                        await asyncio.wait_for(child.wait(), 5)
+                    except TimeoutError:
+                        child.kill()
+                        await child.wait()
+    print('real-image OpenCode shell hook passed: two job waits used the same native shell deadline')
+
+async def wait_for_startup(client, child, location):
+    last_error = None
+    try:
+        async with asyncio.timeout(45):
+            while True:
+                assert child.returncode is None, 'native shell proof daemon exited during startup'
+                probe = '/api/info'
+                try:
+                    info = await client.info()
+                    assert info['version'] == OPENCODE_VERSION, info['version']
+                    probe = '/api/plugin'
+                    plugins = (await client._request('GET', probe, params=location))['data']
+                except DaemonClientError as exc:
+                    if exc.status != 503 and exc.transport_type is None:
+                        raise
+                    last_error = f'{probe}: {exc}'
+                else:
+                    if any(p['id'] == 'worklink.job-wait-shell' and p['state']['status'] == 'active'
+                           for p in plugins):
+                        return
+                await asyncio.sleep(0.2)
+    except TimeoutError as exc:
+        message = (f'native shell proof daemon did not report OpenCode {OPENCODE_VERSION} '
+                   'with an active worklink.job-wait-shell plugin within 45s')
+        if last_error is not None:
+            message += f'; last startup error: {last_error}'
+        raise TimeoutError(message) from exc
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+async def check_deadline(client, location, observed):
+    timeout = 625000
+    command = ('sleep 1 && worklink-job wait hook-first && worklink-job wait hook-second && '
+               'printf "native-deadline=%s\\n" "$WORKLINK_JOB_SHELL_DEADLINE_MS"')
+    started = now_ms()
+    shell = (await client._request('POST', '/api/shell', params=location,
+                                   payload={'command': command, 'timeout': timeout}))['data']
+    path = '/api/shell/' + shell['id']
+    async with asyncio.timeout(15):
+        while shell['status'] == 'running':
+            await asyncio.sleep(0.1)
+            shell = (await client._request('GET', path, params=location))['data']
+        output = (await client._request('GET', path + '/output', params=location))['data']['output']
+        assert shell['status'] == 'exited' and shell['exit'] == 0, (shell['status'], output)
+        lines = output.splitlines()
+        assert lines and lines[-1].startswith('native-deadline='), f'native hook missed shell deadline: {output}'
+        deadline = lines[-1].removeprefix('native-deadline=')
+        assert deadline.isdecimal(), f'native hook missed shell deadline: {output}'
+        deadline = int(deadline)
+        assert len(observed) == 2, 'installed worklink-job did not send both wait requests'
+        assert started + timeout <= deadline <= observed[0][0] + timeout, (
+            f'native hook passed the wrong shell deadline: {deadline}'
+        )
+        waits = []
+        for (received, request), identifier in zip(observed, ('hook-first', 'hook-second')):
+            seconds = request['timeout']
+            assert request == {'auth': 'shell-proof', 'op': 'wait', 'id': identifier, 'timeout': seconds}
+            assert max(60, (deadline - received) / 1000 - 25) <= seconds <= 599.5, (
+                f'installed worklink-job did not use the remaining shell time: {seconds}'
+            )
+            waits.append(seconds)
+        assert waits[0] - waits[1] >= 0.5, f'second wait reused the first wait budget: {waits}'
 
 if __name__ == '__main__':
     asyncio.run(main())
@@ -841,6 +974,31 @@ print('live PyPI pair, protocol and health proof passed')
 '''
 
 
+PYPI_THIRD_PARTY_BYTECODE_PROOF = r'''
+from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.util import MAGIC_NUMBER, cache_from_source
+from pathlib import Path
+import struct
+import sysconfig
+
+# Resolve packaging.version without executing either it or its parent package.
+site = sysconfig.get_path('purelib')
+package = PathFinder.find_spec('packaging', [site])
+assert package and package.submodule_search_locations, f'packaging missing from {site}'
+module = PathFinder.find_spec('packaging.version', package.submodule_search_locations)
+assert module and isinstance(module.loader, SourceFileLoader), f'packaging.version source missing from {site}'
+source = Path(module.origin)
+cache = Path(cache_from_source(str(source)))
+source_stat = source.stat()
+# CPython's 16-byte timestamp header stores the mtime and size modulo 2**32.
+expected = struct.pack('<4sIII', MAGIC_NUMBER, 0,
+                       int(source_stat.st_mtime) & 0xffffffff, source_stat.st_size & 0xffffffff)
+with cache.open('rb') as stream:
+    header = stream.read(len(expected))
+assert header == expected, f'invalid timestamp bytecode header in {cache}: {header.hex()} != {expected.hex()}'
+'''
+
+
 PYPI_READONLY_IMPORT_PROOF = r'''
 import os
 from pathlib import Path
@@ -875,6 +1033,9 @@ def prove_pypi_runtime(pair: dict) -> None:
     def check(affected: str = '') -> None:
         docker_exec(python, '-c', PYPI_RUNTIME_PROOF, expected, affected, user='mimir')
 
+    docker_exec(python, '-I', '-B', '-c', PYPI_THIRD_PARTY_BYTECODE_PROOF, user='mimir')
+    docker_exec('/opt/mimir-worklink/venv/bin/python', '-I', '-B', '-c',
+                PYPI_THIRD_PARTY_BYTECODE_PROOF, user='worklink')
     docker_exec(python, '-c', PYPI_READONLY_IMPORT_PROOF, user='mimir')
     check()
     mutations = [('/home/mimir/venv/controller-install-identity.json', b'{}', 'controller'),
@@ -1141,6 +1302,7 @@ PY
         # argv, named users, private controller venv and installed CLI are real.
         docker_exec('/opt/mimir-worklink/venv/bin/python', '-c', SETUP_DAEMON_PROOF)
         print(docker_exec('/opt/mimir-worklink/venv/bin/python', '-c', FACTORY_PLUGIN_PROOF, user='mimir'))
+        print(docker_exec('/opt/mimir-worklink/venv/bin/python', '-c', JOB_WAIT_SHELL_PROOF, user='worklink'))
         print(docker_exec('/opt/mimir-worklink/venv/bin/python', '-c', MISSING_LOGIN_PROOF, user='mimir'))
 
         # Replace only the wire peer after proving refusal with real health.

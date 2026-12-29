@@ -56,6 +56,13 @@ class PRRemediationDeferred(ForgeError):
     """An observation could not establish a remediation disposition."""
 
 
+class RemediationCINotice(StrEnum):
+    """CI observations that should not start a triage turn."""
+
+    RESOLVED = "resolved"
+    DEFERRED = "deferred"
+
+
 _Proof = TypeVar("_Proof")
 
 
@@ -3539,6 +3546,13 @@ def _complete_check_rows(payload: object, head_oid: str) -> list[dict]:
 _CI_PROOF_UNAVAILABLE = "current CI checks, workflow runs or jobs could not be verified"
 
 
+def _read_remediation_checks(repository: str, head: str, read: Callable[[str], Any]) -> list[dict]:
+    try:
+        return _complete_check_rows(read(f"repos/{repository}/commits/{head}/check-runs?filter=all&per_page=100"), head)
+    except ForgeError as exc:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
+
+
 def _positive_id(value: Any) -> bool:
     return type(value) is int and value > 0
 
@@ -3686,10 +3700,7 @@ def observe_remediation_ci(
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
         return {run["id"]: {key: run[key] for key in run_fields} for run in runs}
 
-    try:
-        rows = _complete_check_rows(read(f"{prefix}/commits/{head}/check-runs?filter=all&per_page=100"), head)
-    except ForgeError as exc:
-        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
+    rows = _read_remediation_checks(repository, head, read)
     listed = list_runs()
     newest = {(run["workflow_id"], run["event"], run["head_branch"]): run
               for run in sorted(listed.values(), key=lambda run: run["run_number"])}
@@ -3791,12 +3802,13 @@ def observe_remediation_ci(
     )
 
 
-def _live_remediation_ci(head: GithubPRHead, token: str) -> _RemediationCIGeneration:
-    def read(path: str) -> Any:
-        result = _api_pr_read(path, token)
-        return result[1] if result and result[0] == 200 else None
+def _read_remediation_ci(path: str, token: str) -> Any:
+    result = _api_pr_read(path, token)
+    return result[1] if result and result[0] == 200 else None
 
-    return observe_remediation_ci(head.repo, head.head_sha, read)
+
+def _live_remediation_ci(head: GithubPRHead, token: str) -> _RemediationCIGeneration:
+    return observe_remediation_ci(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
 
 
 def _retained_ci_jobs(record: dict) -> tuple[GithubCIFailureJob, ...]:
@@ -4224,8 +4236,8 @@ def review_only_presentation_version(binding: GithubPRReviewBinding, token: str)
     if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is None:
         return None
     if binding.event_type == "pr_ci_failure" and binding.derived_version is None:
-        # An unproven check generation can't establish that this is the
-        # same failure. Keep the existing delivery path in that case.
+        # A current failure that could not bind the hinted version cannot
+        # establish a repeat.
         return None
     head = binding.head
     try:
@@ -4342,6 +4354,61 @@ def _reviewed_diff_proof(
     return proof, (reviewed_ref, reviewed_oid)
 
 
+def _observe_ci_notice(
+    head: GithubPRHead, base_ref: str, token: str,
+) -> _RemediationSource | RemediationCINotice | None:
+    """Share the bound CI observation across copies of a notice in this fire."""
+    from mimir.pollers import _github_fire_attestation
+
+    fire = _github_fire_attestation.get()
+    if fire is None:
+        return _read_ci_notice(head, base_ref, token)
+    # Settlement is bound to an open PR at this head and base ref. Copies
+    # from different base tips share that observation, not repair authority.
+    key = (head, base_ref)
+    if key not in fire.ci_notice_cache:
+        try:
+            fire.ci_notice_cache[key] = _read_ci_notice(head, base_ref, token)
+        except ForgeError:
+            fire.ci_notice_cache[key] = RemediationCINotice.DEFERRED
+    return fire.ci_notice_cache[key]
+
+
+def _read_ci_notice(
+    head: GithubPRHead, base_ref: str, token: str,
+) -> _RemediationSource | RemediationCINotice | None:
+    """Bind a repairable failure, classify a no-turn notice, or leave a failure review-only."""
+    generation = _live_remediation_ci(head, token)
+    failed = generation.failed
+    if failed:
+        # The producer's check listing may include superseded failures. Accept
+        # its aggregate only if it matches the independently covered inventory,
+        # and bind the delivery to the current failing jobs, not that aggregate.
+        return _RemediationSource(
+            remediation_check_version(failed), proof=generation.proof, ci_jobs=generation.failing_jobs,
+            ci_listing_version=remediation_check_version(generation.listed_failures),
+        )
+    conclusions = {row["conclusion"] for row in generation.effective_checks}
+    conclusions.update(run["conclusion"] for run in generation.current_runs.values())
+    if conclusions & _REMEDIATION_FAILURES:
+        return None  # A failed run without jobs or an external failure is review-only.
+    if not conclusions <= {"success", "neutral", "skipped"}:
+        return RemediationCINotice.DEFERRED  # Pending, cancelled, or stale evidence is not a pass.
+    if not generation.listed_failures:
+        return RemediationCINotice.DEFERRED  # The listing doesn't show a failure was superseded.
+
+    # Close the check observation too: a new external check or a rerun can
+    # appear while we are reading the workflow inventory. The base tip can
+    # move; the observation must still apply to the same open PR head.
+    closing_checks = _read_remediation_checks(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
+    if {row["id"]: row for row in closing_checks} != {row["id"]: row for row in generation.rows}:
+        return RemediationCINotice.DEFERRED
+    latest, latest_ref, _, pr = _read_dispatch_target(head, token)
+    if (latest, latest_ref, pr["state"]) != (head, base_ref, "open"):
+        return RemediationCINotice.DEFERRED
+    return RemediationCINotice.RESOLVED
+
+
 def _derived_remediation_source(
     home: Path, kind: str, head: GithubPRHead, base_ref: str, base_sha: str, recipient: str,
     pr: dict, token: str, client: ForgeClient, *, review_hint: str | None = None,
@@ -4350,17 +4417,6 @@ def _derived_remediation_source(
     from mimir.pollers import _github_author_is_trusted
     from .repository import RepositoryInventory
 
-    if kind == "pr_ci_failure":
-        generation = _live_remediation_ci(head, token)
-        if not generation.failed:
-            raise PRRemediationDeferred("the hinted failing CI generation could not be verified")
-        # The producer's check listing may include superseded failures. Accept
-        # its aggregate only if it matches the independently covered inventory,
-        # and bind the delivery to the current failing jobs, not that aggregate.
-        return _RemediationSource(
-            remediation_check_version(generation.failed), proof=generation.proof, ci_jobs=generation.failing_jobs,
-            ci_listing_version=remediation_check_version(generation.listed_failures),
-        )
     trusted_reviews = []
     for row in _remediation_pr_rows(head, "reviews", token):
         actor = _handoff_login(_pr_object(row.get("user")).get("login"))
@@ -4459,8 +4515,8 @@ def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPR
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
     retrying_new_base: bool = False, retry_source: str | None = None, *, raise_unverified_base: bool = False,
-) -> tuple[GithubPRReviewBinding, str] | None:
-    """Bind already-attested feedback to an independently observed open PR."""
+) -> tuple[GithubPRReviewBinding, str] | RemediationCINotice | None:
+    """Bind already-attested feedback to a live PR or return a no-turn CI disposition."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
     from .policy import pr_remediation_repo_target
     from .worklink.pr_ownership import PRControlError, pr_remediation_has_no_live_owner, protected_pr_lock
@@ -4578,8 +4634,10 @@ def bind_remediation_review(
                 raise _UnverifiedRemediationBase("the current PR base tip could not be verified")
             return None
         base_sha = tip
-    if kind not in GITHUB_PR_FEEDBACK_TYPES and item.get("base_sha") != base_sha:
-        return None
+    hinted_base = item.get("base_sha")
+    if kind not in GITHUB_PR_FEEDBACK_TYPES and hinted_base != base_sha:
+        if kind != "pr_ci_failure" or not isinstance(hinted_base, str) or not _SHA.fullmatch(hinted_base):
+            return None
     expiry = int(min(
         offered.get("expires") or feedback_fields.get("feedback_at", _clock.time()) + _HANDOFF_LIFETIME,
         proof.expires_at if proof else float("inf"),
@@ -4591,23 +4649,33 @@ def bind_remediation_review(
     if kind not in GITHUB_PR_FEEDBACK_TYPES:
         try:
             mergeable = _dispatch_mergeability(kind, pr)
-            derived = _derived_remediation_source(
-                home, kind, head, base_ref, base_sha, login, pr, token, _client_for_repository(repo),
-                review_hint=item.get("source_version", ""), reviewed_base=offered.get("reviewed_base"),
-            )
+            if kind == "pr_ci_failure":
+                ci_notice = _observe_ci_notice(head, base_ref, token)
+                if isinstance(ci_notice, RemediationCINotice):
+                    return ci_notice
+                if hinted_base != base_sha:
+                    return None  # A prior base can be acknowledged, but cannot authorize a turn.
+                derived = ci_notice
+            else:
+                derived = _derived_remediation_source(
+                    home, kind, head, base_ref, base_sha, login, pr, token, _client_for_repository(repo),
+                    review_hint=item.get("source_version", ""), reviewed_base=offered.get("reviewed_base"),
+                )
         except _StaleRemediationSource as exc:
             actionable = False
             source_stale = isinstance(exc, _ChangedReviewedDiff)
             cleared_reviews = isinstance(exc, _ClearedBlockingReviews)
             complete = source_stale or cleared_reviews
         except ForgeError:
+            if kind == "pr_ci_failure":
+                return RemediationCINotice.DEFERRED
             actionable = False
         else:
             hinted = item.get("source_version")
-            actionable = hinted == derived.version or (
-                kind == "pr_ci_failure" and hinted == derived.ci_listing_version
-            ) or (
-                retrying_new_base and kind in _MERGEABILITY_KINDS
+            actionable = derived is not None and (
+                hinted == derived.version
+                or kind == "pr_ci_failure" and hinted == derived.ci_listing_version
+                or retrying_new_base and kind in _MERGEABILITY_KINDS
             )
             if kind == "pr_ci_failure" and not actionable:
                 derived = None
@@ -4618,6 +4686,8 @@ def bind_remediation_review(
                     or _dispatch_mergeability(kind, closing) != mergeable):
                 raise PRRemediationDeferred("the live PR target could not be bound")
         except PRRemediationDeferred:
+            if kind == "pr_ci_failure":
+                return RemediationCINotice.DEFERRED
             actionable = complete = source_stale = cleared_reviews = False
             derived = None
     derived_version, source_proof = (derived.version, derived.proof) if derived else (None, None)
@@ -4737,6 +4807,8 @@ def rebind_remediation_review(
             return None
         if bound is None:
             reason = "refused_at_current_head"
+        elif isinstance(bound, RemediationCINotice):
+            reason = "not_confirmed_at_current_head"
         elif replace(bound[0].head, head_sha=head.head_sha) != head:
             return "refused_at_current_head"
         elif binding.feedback_id is None and bound[0].derived_version is None:
@@ -4920,10 +4992,14 @@ def _remediation_reviews(
                 excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
         # Keep blocking-review evidence even when there is no excerpt.
         change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        reviewed_head = raw.get("original_commit_id") if kind == "pr_review_comment" else None
+        if not isinstance(reviewed_head, str) or not _SHA.fullmatch(reviewed_head):
+            reviewed_head = raw.get("commit_id")
         feedback.append(PRRemediationFeedback(
             kind, raw["id"], _remediation_settlement_version(kind, raw),
             changes_requested_at=raw.get("commit_id") if change_request else None,
             has_text=has_text,
+            reviewed_head=reviewed_head.lower() if isinstance(reviewed_head, str) and _SHA.fullmatch(reviewed_head) else None,
         ))
     return tuple(excerpts), tuple(feedback)
 
@@ -5694,11 +5770,18 @@ def pr_trust_verdict(
     context: AuthContext, scope: RepoPRActionScope, client: Any, *, wait: bool | None = None,
 ) -> bool | None:
     """Return the PR's trust verdict, or None when it could not be established."""
+    from mimir.access_control import raise_if_pr_check_cancelled
+
+    raise_if_pr_check_cancelled()
     with github_check(context, scope.canonical_repo, scope.pr_number, wait=wait) as check:
         verdict = _read_pr_trust(context, scope, client)
         if verdict is False:  # Such as a handoff that expired meanwhile.
             check.marks.pop(check.key, None)
-        return verdict
+    # A pinned refusal must still reach the lease guard to invalidate its turn
+    # state. A successful verdict must not authorize work after cancellation.
+    if verdict is True or not scope.pinned_review:
+        raise_if_pr_check_cancelled()
+    return verdict
 
 
 def _read_pr_trust(
@@ -7004,11 +7087,11 @@ def _bind_injected_runtime(forge_tool: StructuredTool) -> StructuredTool:
 
     @wraps(sync_function)
     async def off_loop(*args: Any, **kwargs: Any) -> Any:
-        # Explicitly offload both the forge transport and author attestation.
-        # to_thread propagates the exact call's protected-provenance capture.
+        from mimir.access_control import run_pr_trust_check
+
         # Reads of content may wait for GitHub, but only the trust checks inside mark the PR.
         asking = github_check(None, kwargs.get("repository"), kwargs.get("pull_request"), wait=True)
-        return await asyncio.to_thread(asking(sync_function), *args, **kwargs)
+        return await run_pr_trust_check(asking(sync_function), *args, **kwargs)
 
     forge_tool.coroutine = off_loop
     forge_tool.args_schema = create_schema_from_function(
@@ -7075,7 +7158,7 @@ class GitHubPRPublishProvider:
             "head_ref": f"refs/heads/{head.get('ref')}" if isinstance(head.get("ref"), str) else None,
             "base_ref": f"refs/heads/{base.get('ref')}" if isinstance(base.get("ref"), str) else None,
             "base_oid": base.get("sha"), "author": _pr_object(pr.get("user")).get("login"),
-            "maintainer_can_modify": pr.get("maintainer_can_modify") is True,
+            "maintainer_can_modify": pr.get("maintainer_can_modify"),
         }
         if (pr.get("number") != number or not all(isinstance(values[key], str) for key in (
                 "state", "head_oid", "head_repo", "head_ref", "base_ref", "base_oid"))
@@ -7115,7 +7198,8 @@ class GitHubPRPublishProvider:
 
     def push_target(self, order: Any, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
         from .worklink.safe_git import (
-            GitHubRepositoryAccess, GitHubRepositoryIdentity, VerifiedGitHubPushCredential, VerifiedPRPushTarget,
+            ExistingPRPushCode, ExistingPRPushRefusal, GitHubRepositoryAccess, GitHubRepositoryIdentity,
+            VerifiedGitHubPushCredential, VerifiedPRPushTarget,
         )
 
         principal = _pr_object(self._read("user")).get("id")
@@ -7137,14 +7221,19 @@ class GitHubPRPublishProvider:
         if head is None or base is None:
             return None
         fork = head[0].repository_id != base[0].repository_id
+        opt_in = live.get("maintainer_can_modify")
         # Push to the head repository, or a fork's maintainer edit with base push.
-        if not (head[1].can_push or fork and live.get("maintainer_can_modify") is True and base[1].can_push):
-            return None
+        if not head[1].can_push and fork and base[1].can_push and type(opt_in) is not bool:
+            return None  # A missing opt-in verdict is not a conclusive denial.
+        if not (head[1].can_push or fork and opt_in is True and base[1].can_push):
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the verified GitHub principal cannot push to the PR head",
+            )
         try:
             target = VerifiedPRPushTarget(
                 head_repo=head[0], base_repo=base[0], head_ref=order.head_ref, expected_oid=expected,
                 head_access=head[1], base_access=base[1] if head[0] != base[0] else None,
-                maintainer_edit_eligible=head[0] != base[0] and live.get("maintainer_can_modify") is True,
+                maintainer_edit_eligible=fork and opt_in is True,
             )
         except (TypeError, ValueError):
             return None

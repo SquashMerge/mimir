@@ -1172,6 +1172,8 @@ def _resolve_model(
         from ._langchain_codex_plus_patches import (
             install_codex_plus_transient_retry_patch,
         )
+        from ._codex_session import codex_session_headers
+
         install_codex_plus_transient_retry_patch(ChatCodexPlus)
         model_name = spec.split(":", 1)[1]
         # An unset effort lets the model apply its own default. Explicit
@@ -1180,6 +1182,7 @@ def _resolve_model(
             model=model_name,
             reasoning_effort=_validate_effort("codex-plus", reasoning_effort),
             rate_limit_callback=rate_limit_callback,
+            extra_headers=codex_session_headers("agent"),
         )
     # langchain ``init_chat_model`` resolves provider extras at call time
     # (``anthropic:`` → langchain-anthropic, ``openai:`` → langchain-openai).
@@ -2244,8 +2247,8 @@ class Agent:
                 # that ingestion point, independently of access-control mode.
                 from .tools.fetched_content_inject import FetchedContentReminderMiddleware
                 # chainlink #376 (PR 1): folds queued mid-turn user messages into
-                # the running turn at each model-call boundary. Ordered LAST so
-                # the fold-in is additive and never bypasses the budget gate.
+                # the running turn at each model-call boundary. The fold-in is
+                # additive and runs after the budget gate.
                 # Dormant until the dispatcher feeds the queue (PR 2) — a no-op
                 # (empty queue) on every turn today.
                 from .mid_turn_injection import MidTurnInjectionMiddleware
@@ -2271,7 +2274,6 @@ class Agent:
                     FetchedContentReminderMiddleware(self._config.home),
                     SkillMemoryInjectionMiddleware(skill_sources),
                     MidTurnInjectionMiddleware(),
-                    TurnTimeoutDisplayMiddleware(),
                 )
 
             for middleware in (*self._agent_middleware, self._agent_skills_middleware):
@@ -2284,15 +2286,17 @@ class Agent:
 
             install_subagent_auth_context_patch()
 
+            middleware_stack = list(self._agent_middleware)
+            if skill_sources:
+                middleware_stack.append(self._agent_skills_middleware)
+            # Append the clock after middleware that can add conversation items.
+            middleware_stack.append(TurnTimeoutDisplayMiddleware())
             self._agent = create_deep_agent(
                 model=self._agent_model,
                 tools=self._agent_tools,
                 system_prompt=system_prompt,
                 backend=self._backend,
-                middleware=(
-                    (*self._agent_middleware, self._agent_skills_middleware)
-                    if skill_sources else self._agent_middleware
-                ),
+                middleware=middleware_stack,
                 subagents=build_mimir_subagents(
                     home=self._config.home, policy=self._config.plugin_manager.policy,
                     background_write_todos=self._config.background_write_todos,
@@ -2362,7 +2366,11 @@ class Agent:
                 self._release_repo_test_completion(registry, event)
 
     def _release_repo_test_completion(self, registry, event: AgentEvent) -> None:
-        if registry.release_completion(event.extra.get("job_id")) and self._scheduler is not None:
+        if registry.release_completion(event.extra.get("job_id")):
+            self._wake_deferred_repo_test_reviews()
+
+    def _wake_deferred_repo_test_reviews(self) -> None:
+        if self._scheduler is not None:
             self._scheduler.trigger_poller("github-activity", reason="repo_test_review_deferred")
 
     async def _record_quota_failure(
@@ -2919,7 +2927,7 @@ class Agent:
             from .access_control import (
                 LeaseAttestationReason, ScopedPRGrants, _valid_scoped_pr_grant,
                 consume_scoped_pr_checkout, observe_scoped_pr_checkout,
-                pr_checkout_lease_attestation,
+                pr_checkout_lease_attestation, run_pr_trust_check,
             )
             grants = getattr(auth_ctx, "scoped_pr_grants", None)
             registry = getattr(auth_ctx, "repo_pr_scope_registry", None)
@@ -2936,7 +2944,8 @@ class Agent:
                         scope.owner, scope, protocol.checkout_action.value, checkout=True,
                     ) is None:
                         continue
-                    if not _valid_scoped_pr_grant(
+                    if not await run_pr_trust_check(
+                        _valid_scoped_pr_grant,
                         auth_ctx, scope.owner, protocol.checkout_action, protocol,
                         scope, state, tool_name=protocol.checkout_tool,
                     ):
@@ -2947,7 +2956,7 @@ class Agent:
                     hook = checkout_hooks.get((scope.owner, "pr_checkout"))
                     if hook is None:
                         raise RuntimeError("repository checkout rejected: checkout provider unavailable")
-                    result = await asyncio.to_thread(
+                    result = await run_pr_trust_check(
                         hook, scope.canonical_repo, scope.pr_number,
                         SimpleNamespace(context=auth_ctx, pre_turn_checkout=True),
                     )
@@ -3006,8 +3015,11 @@ class Agent:
                         token = consume_scoped_pr_checkout(auth_ctx, scope, scope.owner)
                         if token is None:
                             raise RuntimeError("repository checkout rejected: refreshed PR scope has no checkout grant")
-                    live = protocol.live_lease(scope, state) if protocol.live_lease is not None else None
-                    attestation = pr_checkout_lease_attestation(auth_ctx, scope, live)
+                    live = (
+                        await run_pr_trust_check(protocol.live_lease, scope, state)
+                        if protocol.live_lease is not None else None
+                    )
+                    attestation = await run_pr_trust_check(pr_checkout_lease_attestation, auth_ctx, scope, live)
                     if not attestation.ok:
                         reason = LeaseAttestationReason(attestation.reason)
                         if reason is LeaseAttestationReason.OK:
@@ -3024,8 +3036,8 @@ class Agent:
                             "reason": reason.value,
                         })
                         continue
-                    if not observe_scoped_pr_checkout(
-                        auth_ctx, scope, state, token, scope.owner, protocol,
+                    if not await run_pr_trust_check(
+                        observe_scoped_pr_checkout, auth_ctx, scope, state, token, scope.owner, protocol,
                     ):
                         raise RuntimeError("repository checkout rejected: lease attestation refused")
                     if live is None or auth_ctx.ifc_state is None:
@@ -3886,7 +3898,6 @@ class Agent:
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
                     clock=display_clock,
-                    live=not claude_code_route.hands_tools_back(self._agent_model),
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is

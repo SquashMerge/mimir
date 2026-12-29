@@ -20,6 +20,7 @@ New in chainlink #866:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import ipaddress
@@ -34,14 +35,15 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar, Token
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from urllib.parse import urlsplit, urlunsplit
 
@@ -52,6 +54,8 @@ from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
+    Integrity,
+    IntegrityEffect,
     NormalizedPullRequestSnapshot,
     SourceKind,
 )
@@ -87,6 +91,151 @@ if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
 
 log = logging.getLogger(__name__)
+
+_PRCheckResult = TypeVar("_PRCheckResult")
+
+
+@dataclass
+class _PRTrustWorker:
+    loop: asyncio.AbstractEventLoop
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    cancelled: bool = False
+    started: bool = False
+    in_flight: Future[str | None] | None = None
+
+
+_pr_trust_worker: ContextVar[_PRTrustWorker | None] = ContextVar(
+    "pr_trust_worker", default=None,
+)
+_pause_pr_search_deadline: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "pause_pr_search_deadline", default=None,
+)
+
+
+@contextmanager
+def pause_search_during_pr_trust(pause: Callable[[], AbstractContextManager[None]]) -> Iterator[None]:
+    token = _pause_pr_search_deadline.set(pause)
+    try:
+        yield
+    finally:
+        _pause_pr_search_deadline.reset(token)
+
+
+@contextmanager
+def live_pr_trust_check() -> Iterator[None]:
+    """Track just live author verification and the recording of its verdict."""
+    from .pollers import github_author_trust_cause
+
+    worker = _pr_trust_worker.get()
+    pause = _pause_pr_search_deadline.get()
+    with pause() if pause is not None else nullcontext():
+        if worker is None:
+            yield
+            return
+        with worker.lock:
+            raise_if_pr_check_cancelled()
+            in_flight = worker.in_flight = Future()
+        try:
+            yield
+        finally:
+            with worker.lock:
+                in_flight.set_result(github_author_trust_cause())
+                worker.in_flight = None
+
+
+def pr_trust_worker_loop() -> asyncio.AbstractEventLoop | None:
+    """The loop that owns telemetry for a check moved off it."""
+    worker = _pr_trust_worker.get()
+    return worker.loop if worker is not None else None
+
+
+def raise_if_pr_check_cancelled() -> None:
+    """Stop a synchronous tool before it can act on a cancelled trust check."""
+    worker = _pr_trust_worker.get()
+    if worker is not None and worker.cancelled:
+        raise asyncio.CancelledError
+
+
+async def run_pr_trust_check(
+    check: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """Await one live check (or a synchronous tool that performs such checks).
+
+    Let the worker settle before continuing or unwinding a checkout lock.
+    Invalidation and any following checks in the worker see the same turn
+    state. Copy back the task-local author cause, even when a check refuses
+    by raising.
+    """
+    return await _run_pr_worker(check, args, kwargs, wait_for_work=True)
+
+
+async def run_pr_file_work(
+    work: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """On cancellation, settle any in-flight trust verdict but drop file IO."""
+    return await _run_pr_worker(work, args, kwargs, wait_for_work=False)
+
+
+async def _run_pr_worker(
+    work: Callable[..., _PRCheckResult], args: tuple[Any, ...], kwargs: dict[str, Any],
+    *, wait_for_work: bool,
+) -> _PRCheckResult:
+    from .pollers import _github_author_trust_cause, github_author_trust_cause
+
+    loop = asyncio.get_running_loop()
+    state = _PRTrustWorker(loop)
+    cause = github_author_trust_cause()
+    provenance = _protected_result_provenance.get()
+
+    def run() -> _PRCheckResult:
+        nonlocal cause, provenance
+        token = _pr_trust_worker.set(state)
+        try:
+            with state.lock:
+                raise_if_pr_check_cancelled()
+                state.started = True
+            return work(*args, **kwargs)
+        finally:
+            cause = github_author_trust_cause()
+            provenance = _protected_result_provenance.get()
+            _pr_trust_worker.reset(token)
+
+    worker = loop.run_in_executor(None, copy_context().run, run)
+    try:
+        await asyncio.wait((worker,))
+    except asyncio.CancelledError:
+        with state.lock:
+            state.cancelled = True
+            started = state.started
+            in_flight = state.in_flight
+        if wait_for_work and started:
+            await _settle_pr_worker(worker)
+            _github_author_trust_cause.set(cause)
+        else:
+            if in_flight is not None:
+                verdict = asyncio.wrap_future(in_flight)
+                await _settle_pr_worker(verdict)
+                _github_author_trust_cause.set(verdict.result())
+            if not worker.cancel() and not worker.cancelled():
+                worker.exception()
+        raise
+    try:
+        return worker.result()
+    finally:
+        _github_author_trust_cause.set(cause)
+        _protected_result_provenance.set(provenance)
+
+
+async def _settle_pr_worker(worker: asyncio.Future) -> None:
+    while not worker.done():
+        try:
+            await asyncio.wait((worker,))
+        except asyncio.CancelledError:
+            # A repeated cancellation cannot release the enclosing lease early.
+            continue
+    if not worker.cancelled():
+        worker.exception()
+
 
 _MAX_REQUESTED_TARGET_LENGTH = 1024
 
@@ -2716,6 +2865,8 @@ class _ShellReadOperandSlots:
     path_token_indexes: tuple[int, ...]
     explicit_paths: tuple[str, ...]
     effective_paths: tuple[str, ...]
+    recursive: bool
+    reads_content: bool
 
 
 def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
@@ -2738,6 +2889,7 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         arguments = arguments[1:]
 
     positional: list[tuple[int, str]] = []
+    flags: set[str] = set()
     options_ended = False
     index = 0
     while index < len(arguments):
@@ -2753,22 +2905,21 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
                 index += 2
                 continue
             if argument in spec.exact_options or argument.startswith(spec.option_prefixes):
+                flags.add(argument)
                 index += 1
                 continue
             return None
         positional.append((argument_offset + index, argument))
         index += 1
 
-    skipped = 0 if command == "rg" and "--files" in arguments else spec.positional_values_before_paths
+    lists_files = command == "rg" and "--files" in flags
+    skipped = 0 if lists_files else spec.positional_values_before_paths
     if len(positional) < skipped:
         return None
     paths = positional[skipped:]
     effective_paths = tuple(value for _index, value in paths)
-    if (
-        command == "grep"
-        and not effective_paths
-        and any(option in arguments for option in ("-r", "--recursive"))
-    ):
+    recursive_grep = command == "grep" and bool(flags & {"-r", "--recursive"})
+    if not effective_paths and recursive_grep:
         effective_paths = (".",)
     if not effective_paths and spec.default_path is not None:
         effective_paths = (spec.default_path,)
@@ -2778,6 +2929,8 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         tuple(index for index, _value in paths),
         tuple(value for _index, value in paths),
         effective_paths,
+        recursive=command == "rg" or recursive_grep,
+        reads_content=spec.reads_content and not lists_files,
     )
 
 
@@ -4336,10 +4489,8 @@ def _operator_read_execution_argv_with_diagnostics(
     except (OSError, RuntimeError, ValueError):
         return None, _OPERATOR_READ_REFUSAL, ServiceShellBindingRule.OPERATOR_READ_OPERAND_POLICY
 
-    recursive = command == "rg" or any(value in argv[1:] for value in ("-r", "--recursive"))
-    reads_content = command not in {"ls"} and not (
-        command == "rg" and "--files" in argv[1:]
-    )
+    recursive = slots.recursive
+    reads_content = slots.reads_content
     canonical: list[Path] = []
     for raw in slots.effective_paths:
         target = _operator_read_target(
@@ -4866,25 +5017,15 @@ def _service_shell_read_operand_refusal(
     """Apply the typed-read boundary, returning a bounded refusal reason."""
     from .read_policy import _memory_read_path_denied
 
-    operands = _shell_read_path_operands(argv)
-    if operands is None:
+    slots = _shell_read_operand_slots(argv)
+    if slots is None:
         return None
-    spec = _SHELL_READ_COMMAND_SPECS[argv[0]]
     base = Path(read_cwd) if read_cwd is not None else None
     if base is None and review_state is not None:
         review_root = getattr(review_state, "root", None)
         if isinstance(review_root, str) and review_root:
             base = Path(review_root)
-    if base is None:
-        home = os.environ.get("MIMIR_HOME", "").strip()
-        base = Path(home) if home else None
-
-    recursive = argv[0] == "rg" or (
-        argv[0] == "grep" and any(value in argv[1:] for value in ("-r", "--recursive"))
-    )
-    reads_content = spec.reads_content and not (
-        argv[0] == "rg" and "--files" in argv[1:]
-    )
+    reads_content = slots.reads_content
     include_hidden = argv[0] != "rg" or (
         "--hidden" in argv[1:]
         or argv[1:].count("-u") >= 2
@@ -4898,11 +5039,16 @@ def _service_shell_read_operand_refusal(
 
     entry_count = 0
     content_bytes = 0
-    for raw in operands:
+    # The effective paths are for preflight only; execution keeps the original argv.
+    for raw in slots.effective_paths:
         candidate = Path(raw)
         if not candidate.is_absolute():
             if base is None:
-                return "a relative filesystem operand has no authoritative execution cwd"
+                # Direct service execution inherits the process cwd when none is bound.
+                try:
+                    base = Path.cwd()
+                except OSError:
+                    return "a relative filesystem operand has no authoritative execution cwd"
             candidate = base / candidate
         try:
             resolved = candidate.resolve(strict=True)
@@ -4917,10 +5063,12 @@ def _service_shell_read_operand_refusal(
             service, tool_name, {"path": str(candidate)}, auth_context=auth_context,
             shell_roots=True,
         ):
+            if candidate == base:
+                return f"the filesystem operand {str(candidate)!r} is outside the read roots or withheld"
             return "a filesystem operand is outside the read roots or withheld"
         if not resolved.is_dir():
             continue
-        if not recursive:
+        if not slots.recursive:
             # Content readers do not accept directory operands unless their
             # admitted recursive mode can be checked entry by entry.
             if reads_content:
@@ -10821,8 +10969,6 @@ class ToolRegistry:
         if not self._shadow_logging_enabled or not auth.would_block:
             return
         try:
-            import asyncio
-
             from .event_logger import log_event
             fields = auth.as_log_fields()
             service = auth.service_principal
@@ -10929,11 +11075,16 @@ class ToolRegistry:
                 ),
                 "service_principal": service.canonical if service else None,
             })
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(
-                log_event("shadow_tool_decision", **fields)
-            )
-            task.add_done_callback(_consume_task_exception)
+
+            def emit() -> None:
+                task = asyncio.get_running_loop().create_task(log_event("shadow_tool_decision", **fields))
+                task.add_done_callback(_consume_task_exception)
+
+            loop = pr_trust_worker_loop()
+            if loop is None:
+                emit()
+            else:
+                loop.call_soon_threadsafe(emit)
         except RuntimeError:
             log.debug("shadow decision logging skipped: no running event loop")
 
@@ -12631,12 +12782,21 @@ def _lease_head_is_author_attested(
 
 
 @dataclass(frozen=True)
+class ChannelHistoryReadback:
+    """Exact fetched channel and stored integrity of every rendered entry."""
+
+    channel_id: str
+    integrities: tuple[Integrity, ...]
+
+
+@dataclass(frozen=True)
 class ProtectedResultProvenance:
     """Non-model-visible provenance for exact sources or a fixed tool result."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
 
 
 @dataclass
@@ -12649,6 +12809,7 @@ class _ProtectedResultCapture:
     invalid: bool = False
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -12669,6 +12830,7 @@ def begin_protected_result_capture() -> Token[_ProtectedResultState]:
 def publish_protected_result(
     sources: tuple["SourceLabel", ...], *, content_free_error: str | None = None,
     pr_remediation_receipt: str | None = None,
+    channel_history_readback: ChannelHistoryReadback | None = None,
 ) -> None:
     """Accumulate exact sources and any fixed result attestation in this capture."""
     from .models import SourceLabel
@@ -12689,13 +12851,17 @@ def publish_protected_result(
                 capture.content_free_error = content_free_error
             if pr_remediation_receipt is not None:
                 capture.pr_remediation_receipt = pr_remediation_receipt
+            if channel_history_readback is not None:
+                capture.channel_history_readback = channel_history_readback
             for source in sources:
                 if source not in capture.seen:
                     capture.seen.add(source)
                     capture.sources.append(source)
         return
     _protected_result_provenance.set(
-        ProtectedResultProvenance(sources, content_free_error, pr_remediation_receipt),
+        ProtectedResultProvenance(
+            sources, content_free_error, pr_remediation_receipt, channel_history_readback,
+        ),
     )
 
 
@@ -12721,6 +12887,7 @@ def end_protected_result_capture(
             result = (
                 ProtectedResultProvenance(
                     tuple(captured.sources), captured.content_free_error, captured.pr_remediation_receipt,
+                    captured.channel_history_readback,
                 )
                 if captured.published and not captured.invalid
                 else None
@@ -14009,6 +14176,10 @@ def classify_protected_result(
                 tool_name=tool_name, auth_context=auth_context,
             )
 
+    # History read-back is attested by the execution capture alone.
+    history_readback = provenance.channel_history_readback if (
+        tool_name == "fetch_channel_history" and provenance is not None
+    ) else None
     artifact = getattr(result, "artifact", None)
     if isinstance(artifact, ProtectedResultProvenance) and (
         provenance is None or not provenance.sources and artifact.sources
@@ -14202,6 +14373,16 @@ def classify_protected_result(
             integrity="untrusted",
             integrity_effect="active_ingest",
         )
+        if (
+            not failed and history_readback is not None
+            and history_readback.channel_id == getattr(auth_context, "channel_id", None)
+        ):
+            labels = InformationFlowLabels()
+            for integrity in history_readback.integrities:
+                labels = labels.with_source(replace(
+                    source, integrity=integrity, integrity_effect=IntegrityEffect.INFORMATIONAL,
+                ))
+            return labels
         return InformationFlowLabels().with_source(source)
 
     if tool_name in _ACP_HANDS_RESULT_TOOLS:
