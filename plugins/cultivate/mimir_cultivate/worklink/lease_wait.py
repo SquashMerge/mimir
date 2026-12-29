@@ -108,6 +108,8 @@ class BuilderDeadlineExceeded(TimeoutError):
     def __init__(self, timeout: BuilderTimeout) -> None:
         super().__init__(str(timeout))
         self.timeout = timeout
+        self.handle: LaunchHandle | None = None
+        self.quiescent = False
 
 
 def with_small_lease_auth(spec: WorkSpec, token: str) -> WorkSpec:
@@ -358,16 +360,20 @@ class BuilderLeaseCompute:
         return BuilderTimeout("daemon_ceiling" if daemon_ceiling else "base_budget", now - started)
 
     async def launch(self, spec: WorkSpec) -> LaunchHandle:
-        from .compute import _heavy_lock_environment, with_worker_environment
+        from .backends.base import SessionAdmissionError
+        from .compute import ComputeLaunchError, _heavy_lock_environment, with_worker_environment
         relay = None
         started = time.monotonic()
         original_timeout = spec.timeout_s
+        admission_started = False
         try:
             if spec.builder_lease_credit:
                 environment = _heavy_lock_environment()
                 if environment:
                     environment.update({name: os.environ[name] for name in _SMALL_LEASE_SETTINGS if name in os.environ})
                     candidate = LeaseRelay(environment)
+                    # A continued PR repair has already spent part of its queue credit.
+                    candidate.cap = max(0, candidate.cap - getattr(self, "_prior_lease_credit_s", 0))
                     await candidate.start()
                     relay = candidate
                     # Inner executors get the maximum budget, not authority to grant
@@ -375,19 +381,40 @@ class BuilderLeaseCompute:
                     spec = with_worker_environment(spec, relay.env)
                     spec = with_small_lease_auth(spec, relay.small_token)
                     spec = replace(spec, timeout_s=spec.timeout_s + int(relay.cap))
+            admission_started = True
             if relay is None:
                 handle = await self._launch(spec)
             else:
                 launch = asyncio.create_task(self._launch(spec))
                 try:
                     handle = await relay.wait(launch, original_timeout)
+                except BuilderDeadlineExceeded as exc:
+                    if spec.pr_remediation_checkout is not None:
+                        # Let the bounded admission finish so the controller can
+                        # release any session that was created before the deadline.
+                        # A typed admission failure carries its own recovery proof.
+                        exc.handle = await launch
+                    raise
                 finally:
                     if not launch.done():
                         launch.cancel()
                         await asyncio.gather(launch, return_exceptions=True)
-        except BaseException:
+        except BaseException as exc:
             if relay is not None:
-                await relay.close()
+                try:
+                    await relay.close()
+                except (OSError, RuntimeError) as close_error:
+                    if spec.pr_remediation_checkout is None:
+                        raise
+                    # The admission failure may carry the only identity with
+                    # which the drain can recover a still-running session.
+                    logger.warning("PR repair lease relay failed to close after launch failure (%s)",
+                                   type(close_error).__name__)
+            if (not admission_started and spec.pr_remediation_checkout is not None
+                    and isinstance(exc, (ComputeLaunchError, OSError, ValueError))):
+                refusal = SessionAdmissionError(uncertain=False, reason="PR repair lease setup failed before admission")
+                refusal.quiescent = True
+                raise refusal from exc
             raise
         if spec.builder_lease_credit:
             if not hasattr(self, "_lease_relays"):
