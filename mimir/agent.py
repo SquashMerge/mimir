@@ -93,7 +93,7 @@ from ._langchain_codex_plus_patches import (
     set_codex_plus_stream_buffering,
 )
 from ._deepagents_summarization import install_offload_traceback_logging_patch
-from ._jsonl_tail import tail_jsonl_records
+from ._jsonl_tail import JsonlReadStatus, tail_jsonl_records
 from ._provider_errors import ProviderErrorKind, classify_provider_error
 from ._provider_errors import TransientTransportError
 from ._reasoning_effort import EFFORT_LEVELS as _EFFORT_LEVELS
@@ -360,9 +360,10 @@ def _turn_record_ts(rec: dict) -> datetime | None:
     if not isinstance(ts_str, str):
         return None
     try:
-        return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def _turn_is_interactive(interactivity: TurnInteractivity | None) -> bool:
@@ -918,6 +919,24 @@ def _filter_session_turns(
     channel_id: str,
     idle_minutes: int = 10,
 ) -> list[dict]:
+    # Old records with no integrity field cannot be proven clean. Only
+    # trusted records may supply content to the synthesis prompt.
+    return [
+        rec for rec in _read_session_turns(
+            turns_path, saga_session_id, channel_id=channel_id, idle_minutes=idle_minutes,
+        )
+        if rec.get("integrity") == Integrity.TRUSTED
+    ]
+
+
+def _read_session_turns(
+    turns_path: Path,
+    saga_session_id: str,
+    *,
+    channel_id: str,
+    idle_minutes: int = 10,
+    read_status: JsonlReadStatus | None = None,
+) -> list[dict]:
     """Return records for the given session and channel in chronological order.
 
     Time-based break: saga ends a session after ``idle_minutes`` of no
@@ -926,34 +945,34 @@ def _filter_session_turns(
     tolerates clock skew + a single out-of-order record at the
     boundary. Walks back at most ``2 * idle_minutes`` worth of file
     activity past the last match — O(session_window) rather than
-    O(file_size). (Ported verbatim from main.)
+    O(file_size).
     """
-    if not turns_path.is_file():
-        return []
     margin_seconds = 2 * idle_minutes * 60
     out: list[dict] = []
     newest_match_ts: datetime | None = None
     try:
-        for rec in tail_jsonl_records(turns_path):
-            rec_ts = _turn_record_ts(rec)
-            if (
-                rec.get("saga_session_id") == saga_session_id
-                and rec.get("channel_id") == channel_id
-            ):
-                # Old records have no integrity field and therefore cannot be
-                # proven clean. Excluding them is the fail-closed compatibility
-                # behavior; ordinary readers still accept either schema.
-                if rec.get("integrity") == Integrity.TRUSTED:
-                    out.append(rec)
-                if rec_ts is not None and (
-                    newest_match_ts is None or rec_ts > newest_match_ts
-                ):
-                    newest_match_ts = rec_ts
-            elif newest_match_ts is not None and rec_ts is not None:
-                if (newest_match_ts - rec_ts).total_seconds() > margin_seconds:
-                    break
-    except OSError:
+        if not turns_path.is_file():
+            return []
+    except OSError as exc:
+        if read_status is not None:
+            read_status.error = exc
         return []
+    for rec in tail_jsonl_records(turns_path, read_status=read_status):
+        if not isinstance(rec, dict):
+            continue
+        rec_ts = _turn_record_ts(rec)
+        if (
+            rec.get("saga_session_id") == saga_session_id
+            and rec.get("channel_id") == channel_id
+        ):
+            out.append(rec)
+            if rec_ts is not None and (
+                newest_match_ts is None or rec_ts > newest_match_ts
+            ):
+                newest_match_ts = rec_ts
+        elif newest_match_ts is not None and rec_ts is not None:
+            if (newest_match_ts - rec_ts).total_seconds() > margin_seconds:
+                break
     out.reverse()  # tail yields newest-first; restore chronological
     return out
 
@@ -4669,10 +4688,9 @@ class Agent:
         # — the next cron tick / poller batch creates its own session via
         # ``SessionManager.touch``). Force-end the session now so the
         # synthesis turn runs immediately after the autonomous work.
-        # ``end_now`` enqueues a ``saga_session_end`` turn via the registered
-        # on-idle callback (see ``server.py:_on_session_idle``), which the
-        # per-channel dispatcher will pick up after this turn returns and
-        # the worker frees up.
+        # The on-idle callback closes empty poller sessions directly. It
+        # enqueues synthesis for sessions that need a summary, to run after
+        # this turn returns and the channel worker frees up.
         if (
             self._sessions is not None
             and event.channel_id

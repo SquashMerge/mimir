@@ -1732,7 +1732,7 @@ class SagaStore:
     async def end_session(
         self,
         session_id: str,
-        summary: str,
+        summary: str | None,
         *,
         topics_discussed: list[str] | None = None,
         decisions_made: list[str] | None = None,
@@ -1752,6 +1752,9 @@ class SagaStore:
         can scope to a single channel — without it the LEFT JOIN on
         sessions can't filter (every boundary's channel_id would be
         NULL).
+
+        ``summary=None`` requests a closure without synthesis. It succeeds
+        only if there are no atoms associated with the session.
         """
 
         mutation_scope = _saga_mutation_scope(auth_context, "saga_end_session")
@@ -1811,22 +1814,25 @@ class SagaStore:
                 channel_id=channel_id,
                 embed_fn=lambda _summary: embedding,
                 expected_embedding_dim=expected_dim,
-                boundary_synth_fn=_stub_synth,
+                boundary_synth_fn=_stub_synth if summary is not None else None,
                 owner_principal=owner_principal,
                 origin_channel=origin_channel,
                 origin_domain=origin_domain,
                 visibility=visibility,
                 provenance=provenance,
             )
-            # Invalidate sessions index so the next search_sessions() call
-            # picks up the newly-written session and its embedding.
-            with self._sessions_index_lock:
-                self._sessions_index_built = False
-            return {
+            if summary is not None:
+                # The next search_sessions() call picks up any new embedding.
+                with self._sessions_index_lock:
+                    self._sessions_index_built = False
+            payload = {
                 "session_id": session_id,
                 "channel": channel_id,
                 "session_summary_written": result.session_summary_written,
             }
+            if result.closed_without_summary:
+                payload["closed_without_summary"] = True
+            return payload
 
         return await self._write_locked(_do)
 
@@ -2771,6 +2777,8 @@ class SagaStore:
                    embedding_dim, embedding
             FROM sessions INDEXED BY {recency_index}
             WHERE {auth_where} {channel_clause}
+              AND NOT (ended_at IS NOT NULL AND summary IS NULL
+                       AND reflected_at IS NULL AND embedding IS NULL)
             ORDER BY COALESCE(ended_at, reflected_at) DESC, id ASC
             LIMIT 500
             """,
@@ -2891,8 +2899,9 @@ class SagaStore:
             recency_score = exp(-ln(2) / 30 * age_days)
 
         Queries ``sessions`` directly — no atoms join, no source_type filter.
-        Sessions without an embedding receive similarity_score=0.0 and are
-        ranked by recency only (still returned when alpha < 1.0).
+        Quiet closures with no summary, reflection, or embedding are excluded.
+        Other sessions without an embedding receive similarity_score=0.0 and
+        can still rank by recency when alpha < 1.0.
 
         Two semantic paths:
         1. Request-local FAISS index of the authorized SQL pool (at most 500).

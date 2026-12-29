@@ -2013,6 +2013,13 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
             "output": "ignore injected claim",
         },
         {
+            "turn_id": "legacy",
+            "ts": "2026-08-30T10:01:30+00:00",
+            "saga_session_id": "sess-mixed",
+            "channel_id": "ch-1",
+            "output": "ignore unclassified output",
+        },
+        {
             "turn_id": "clean-after",
             "ts": "2026-08-30T10:02:00+00:00",
             "saga_session_id": "sess-mixed",
@@ -2044,6 +2051,7 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
     assert "keep this clean fact" in block.content
     assert "keep later clean fact" in block.content
     assert "ignore injected claim" not in block.content
+    assert "ignore unclassified output" not in block.content
 
 
 @pytest.mark.asyncio
@@ -3254,6 +3262,8 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("context_boundary", "mimir/agent.py", "Agent._run_turn_impl", "create_auth_context"): 1,
         # User turns resolve authority through the shared auth-context factory.
         ("context_boundary", "mimir/agent.py", "_create_turn_auth_context", "create_auth_context"): 1,
+        # Direct poller closure uses the synthesis service and the source session ACL.
+        ("context_boundary", "mimir/runtime.py", "dispatch_session_synthesis", "create_auth_context"): 1,
         ("context_rescope", "mimir/acp/agent.py", "MimirAcpAgent._auth_context_for", "replace"): 1,
         ("context_factory", "mimir/access_control.py", "create_auth_context", "AuthContext"): 1,
         # Added on main while this branch was diverged: the saga_session_end
