@@ -169,8 +169,8 @@ async def test_production_builder_finishes_release_on_cancellation(
         await task
     [build] = builds
     assert released == [build.handle.identifier]
-    if fails:
-        assert raised.value.handle == build.handle
+    assert raised.value.handle == build.handle
+    assert raised.value.quiescent is not fails
 
 
 @pytest.mark.asyncio
@@ -189,10 +189,12 @@ async def test_production_builder_releases_session_when_cancelled_during_admissi
 
     monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "launch", launch)
     task = asyncio.create_task(builder(prepared))
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as raised:
         await task
     [build] = builds
     assert build.calls == [("session_release", build.handle.identifier)]
+    assert raised.value.handle == build.handle
+    assert raised.value.quiescent
 
 
 @pytest.mark.asyncio

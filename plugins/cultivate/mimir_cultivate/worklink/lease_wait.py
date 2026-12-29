@@ -360,10 +360,12 @@ class BuilderLeaseCompute:
         return BuilderTimeout("daemon_ceiling" if daemon_ceiling else "base_budget", now - started)
 
     async def launch(self, spec: WorkSpec) -> LaunchHandle:
-        from .compute import _heavy_lock_environment, with_worker_environment
+        from .backends.base import SessionAdmissionError
+        from .compute import ComputeLaunchError, _heavy_lock_environment, with_worker_environment
         relay = None
         started = time.monotonic()
         original_timeout = spec.timeout_s
+        admission_started = False
         try:
             if spec.builder_lease_credit:
                 environment = _heavy_lock_environment()
@@ -379,6 +381,7 @@ class BuilderLeaseCompute:
                     spec = with_worker_environment(spec, relay.env)
                     spec = with_small_lease_auth(spec, relay.small_token)
                     spec = replace(spec, timeout_s=spec.timeout_s + int(relay.cap))
+            admission_started = True
             if relay is None:
                 handle = await self._launch(spec)
             else:
@@ -396,9 +399,22 @@ class BuilderLeaseCompute:
                     if not launch.done():
                         launch.cancel()
                         await asyncio.gather(launch, return_exceptions=True)
-        except BaseException:
+        except BaseException as exc:
             if relay is not None:
-                await relay.close()
+                try:
+                    await relay.close()
+                except (OSError, RuntimeError) as close_error:
+                    if spec.pr_remediation_checkout is None:
+                        raise
+                    # The admission failure may carry the only identity with
+                    # which the drain can recover a still-running session.
+                    logger.warning("PR repair lease relay failed to close after launch failure (%s)",
+                                   type(close_error).__name__)
+            if (not admission_started and spec.pr_remediation_checkout is not None
+                    and isinstance(exc, (ComputeLaunchError, OSError, ValueError))):
+                refusal = SessionAdmissionError(uncertain=False, reason="PR repair lease setup failed before admission")
+                refusal.quiescent = True
+                raise refusal from exc
             raise
         if spec.builder_lease_credit:
             if not hasattr(self, "_lease_relays"):

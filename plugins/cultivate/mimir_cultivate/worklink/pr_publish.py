@@ -120,11 +120,12 @@ class _BuilderCleanupPending(Exception):
 
 
 class _BuilderCleanupCancelled(asyncio.CancelledError):
-    """Cancellation with a session that still needs verified release."""
+    """Cancellation carrying the session identity and whether release was verified."""
 
-    def __init__(self, handle: LaunchHandle) -> None:
-        super().__init__("builder cancelled with unverified session cleanup")
+    def __init__(self, handle: LaunchHandle, *, quiescent: bool = False) -> None:
+        super().__init__("builder cancelled")
         self.handle = handle
+        self.quiescent = quiescent
 
 
 class PRPublishRefused(RuntimeError):
@@ -146,7 +147,7 @@ def _stored_refusal(payload: Any) -> PRPublishRefused:
 
 
 def _continuation_refusal() -> PRPublishRefused:
-    return PRPublishRefused("builder_incomplete", "the continuation could not be started or run within budget")
+    return PRPublishRefused("builder_incomplete", "the continuation did not finish with verified completion")
 
 
 class _CheckoutRetireFailed(PRPublishRefused):
@@ -1027,6 +1028,8 @@ async def _build(
     checkout = None
     safe_to_retire = True  # No builder admitted yet.
     unavailable = False
+    cancelled = False
+    evidence_refused = False
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -1068,34 +1071,36 @@ async def _build(
                 # before admitting another session on the same allocation.
                 await asyncio.sleep(0)
                 prepared = continue_pr_remediation_leaf(prepared, result, timeout_s=remaining)
+            failed_continuation = prepared if prepared.continuation else None
             safe_to_retire = False
             try:
                 result = await runtime.builder(prepared)
-            except (ComputeCleanupError, _BuilderCleanupCancelled) as exc:
-                _retain_checkout(gen, checkout, asdict(exc.handle), exc)
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                raise _BuilderCleanupPending from exc
-            except (SessionAdmissionError, SessionAdmissionCancelled, ComputeLaunchError, BuilderDeadlineExceeded) as exc:
+            except (
+                ComputeCleanupError, _BuilderCleanupCancelled, SessionAdmissionError,
+                SessionAdmissionCancelled, ComputeLaunchError, BuilderDeadlineExceeded,
+            ) as exc:
                 safe_to_retire = getattr(exc, "quiescent", False)
                 handle = getattr(exc, "handle", None)
                 if (handle is None and isinstance(exc, (SessionAdmissionError, SessionAdmissionCancelled))
                         and exc.uncertain and exc.launch_generation is not None):
                     handle = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
                 if handle is not None and not safe_to_retire:
-                    failed_continuation = prepared if turn and not isinstance(exc, asyncio.CancelledError) else None
-                    _retain_checkout(gen, checkout, asdict(handle), type(exc).__name__,
+                    reason = exc if isinstance(exc, ComputeCleanupError) else type(exc).__name__
+                    _retain_checkout(gen, checkout, asdict(handle), reason,
                                      failed_continuation=failed_continuation)
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     raise _BuilderCleanupPending from exc
-                if not turn or isinstance(exc, asyncio.CancelledError):
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if turn or safe_to_retire:
+                    _verify_builder_evidence(checkout, prepared.projection)
+                if not turn:
                     raise
                 # The first builder ended early, so this repair ends as it would
                 # without a continuation. Without proof that no session runs,
                 # leave the checkout on disk.
                 log.warning("PR remediation continuation failed for %s (%s)", gen.key, type(exc).__name__)
-                _verify_builder_evidence(checkout, prepared.projection)
                 raise _continuation_refusal() from exc
             safe_to_retire = True
             _verify_builder_evidence(checkout, prepared.projection)
@@ -1134,20 +1139,31 @@ async def _build(
     except _ReclaimUnavailable:
         unavailable = True
         raise
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except PRPublishRefused as exc:
+        evidence_refused = exc.code == "evidence_tampered"
+        raise
     finally:
         if checkout is not None and safe_to_retire:
             try:
                 checkout.retire()
             except Exception as exc:
-                if unavailable:
+                if evidence_refused:
+                    log.warning("Could not retire released PR builder checkout %s (%s)",
+                                checkout.path, type(exc).__name__)
+                elif unavailable or cancelled:
                     # Removing the builder's directories can need the same
                     # executor. Its outage must not settle the repair.
                     _retain_checkout(gen, checkout, None, type(exc).__name__)
-                    raise _BuilderCleanupPending from exc
-                refusal = _CheckoutRetireFailed(gen.candidate_ref)
-                log.warning("PR remediation %s for %s: %s (%s)",
-                            refusal.code, gen.key, refusal, type(exc).__name__)
-                raise refusal from exc
+                    if not cancelled:
+                        raise _BuilderCleanupPending from exc
+                else:
+                    refusal = _CheckoutRetireFailed(gen.candidate_ref)
+                    log.warning("PR remediation %s for %s: %s (%s)",
+                                refusal.code, gen.key, refusal, type(exc).__name__)
+                    raise refusal from exc
     _resolve(gen.mirror, candidate)
     if candidate == start:
         raise PRPublishRefused("no_change", "the builder made no change")
@@ -2324,7 +2340,7 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
                     raise
                 raise ComputeCleanupError(handle, type(exc).__name__) from exc
             if cancelled is not None:
-                raise cancelled
+                raise _BuilderCleanupCancelled(handle, quiescent=True) from cancelled
             if deadline is not None:
                 deadline.quiescent = True
         return replace(result, run_duration_s=elapsed)
