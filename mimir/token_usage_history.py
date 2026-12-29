@@ -35,30 +35,122 @@ only ones aggregated. Other providers (OpenAI's ``prompt_tokens`` /
 because both production deployments (Anthropic Max + Minimax via
 anthropic-compat) emit Anthropic-shaped usage.
 
-Pure-data module — no I/O, no async. The dashboard caller passes
-already-loaded turn records; tests pass synthetic dicts.
+The full Ops dashboard passes already-loaded turn records. The Usage endpoint
+uses ``TokenUsageLog`` to reuse the small per-turn projection across requests.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+import json
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable
 
+from ._jsonl_tail import _tail_lines
 
-def _parse_ts(text: str) -> datetime | None:
+
+_TOKEN_FIELDS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+# The largest supported turn log has 50,000 records plus 10% trim hysteresis.
+_MAX_CACHED_TURNS = 60_000
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnUsage:
+    ts: datetime
+    tokens: tuple[int | float, ...]
+    cost: int | float | None
+
+
+def _parse_ts(text: Any) -> datetime | None:
     """Parse an ISO timestamp; tolerate the ``Z`` suffix."""
-    if not text:
+    if not isinstance(text, str):
         return None
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+    except ValueError:
         return None
 
 
-def _day_key(ts: datetime) -> str:
-    """Return the ISO calendar-day key for a UTC timestamp."""
-    return ts.astimezone(timezone.utc).date().isoformat()
+def _number_or_none(value: Any) -> int | float | None:
+    return value if isinstance(value, (int, float)) else None
+
+
+def _project_turn(turn: dict[str, Any], ts: datetime) -> _TurnUsage:
+    usage = turn.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    return _TurnUsage(
+        ts=ts,
+        tokens=tuple(_number_or_none(usage.get(field)) or 0 for field in _TOKEN_FIELDS),
+        cost=_number_or_none(turn.get("total_cost_usd")),
+    )
+
+
+def _decode_turn_usage(line: str) -> _TurnUsage | None:
+    try:
+        turn = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(turn, dict):
+        return None
+    ts = _parse_ts(turn.get("ts"))
+    if ts is None or ts.tzinfo is None:
+        return None
+    return _project_turn(turn, ts)
+
+
+class TokenUsageLog:
+    """A bounded cache of turn projections for one Usage endpoint.
+
+    Each request still walks the current log, newest first. A digest keys the
+    projection to the line's content, not a file offset or a day window:
+    appends need only decode new lines, and a trim or rewrite can't leave
+    removed turns in the result. The lock prevents concurrent requests from
+    decoding the same uncached lines.
+    """
+
+    def __init__(self, path: Path, *, max_records: int = _MAX_CACHED_TURNS) -> None:
+        self._path = path
+        self._max_records = max_records
+        self._lock = Lock()
+        self._records: OrderedDict[bytes, _TurnUsage | None] = OrderedDict()
+
+    def history(self, cutoff: datetime) -> list[dict[str, Any]]:
+        """Apply the same tail cutoff and oldest-first rollup as Ops."""
+        newest_first: list[_TurnUsage] = []
+        with self._lock:
+            try:
+                for line in _tail_lines(self._path):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    key = sha256(line.encode("utf-8")).digest()
+                    if key in self._records:
+                        turn = self._records[key]
+                        self._records.move_to_end(key)
+                    else:
+                        turn = _decode_turn_usage(line)
+                        self._records[key] = turn
+                        if len(self._records) > self._max_records:
+                            self._records.popitem(last=False)
+                    if turn is None:
+                        continue
+                    if turn.ts < cutoff:
+                        break
+                    newest_first.append(turn)
+            except OSError:
+                # Treat an unavailable log like the ordinary tail reader.
+                pass
+        return _roll_up_turns(reversed(newest_first))
 
 
 def compute_token_usage_history(
@@ -81,6 +173,14 @@ def compute_token_usage_history(
     available (silent partial-data is the right default; the operator
     can cross-reference total_cost_usd presence via ``turn_count``).
     """
+    return _roll_up_turns(
+        _project_turn(turn, ts)
+        for turn in turns
+        if (ts := _parse_ts(turn.get("ts") or turn.get("timestamp"))) is not None
+    )
+
+
+def _roll_up_turns(turns: Iterable[_TurnUsage]) -> list[dict[str, Any]]:
     buckets: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
             "input_tokens": 0,
@@ -93,30 +193,16 @@ def compute_token_usage_history(
     )
 
     for turn in turns:
-        ts = _parse_ts(turn.get("ts") or turn.get("timestamp") or "")
-        if ts is None:
-            continue
-        key = _day_key(ts)
+        key = turn.ts.astimezone(timezone.utc).date().isoformat()
         bucket = buckets[key]
         bucket["turn_count"] += 1
 
-        usage = turn.get("usage")
-        if isinstance(usage, dict):
-            for field in (
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-                "output_tokens",
-            ):
-                value = usage.get(field)
-                if isinstance(value, (int, float)):
-                    bucket[field] += int(value)
-
-        cost = turn.get("total_cost_usd")
-        if isinstance(cost, (int, float)):
+        for field, value in zip(_TOKEN_FIELDS, turn.tokens, strict=True):
+            bucket[field] += int(value)
+        if turn.cost is not None:
             if bucket["total_cost_usd"] is None:
                 bucket["total_cost_usd"] = 0.0
-            bucket["total_cost_usd"] += float(cost)
+            bucket["total_cost_usd"] += float(turn.cost)
 
     # Emit chronological order (oldest first) so the chart x-axis
     # reads naturally left-to-right.

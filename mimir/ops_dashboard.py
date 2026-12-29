@@ -1,6 +1,6 @@
 """Live ops dashboard — reads ``logs/events.jsonl`` on demand and renders
-an operational overview at ``/ops``. No caching; every request recomputes
-from the log so what you see is always current.
+an operational overview at ``/ops``. The Usage endpoint reads the same logs
+and reuses per-turn token projections for its charts.
 
 Adapted from open-strix's ``ops_dashboard.py`` (commit ``fee7d1d``,
 2026-04-25). Mimir's event vocabulary differs from open-strix's, so the
@@ -29,10 +29,13 @@ import subprocess
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ._jsonl_tail import tail_jsonl_records
 from .feedback import FeedbackLog
+
+if TYPE_CHECKING:
+    from .token_usage_history import TokenUsageLog
 
 log = logging.getLogger(__name__)
 
@@ -70,16 +73,19 @@ _RESOLUTION_EVENT_KINDS = (
 )
 
 
-def _parse_ts(text: str) -> datetime | None:
-    if not text:
+def _parse_ts(text: Any) -> datetime | None:
+    if not isinstance(text, str):
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return ts if ts.tzinfo is not None else None
 
 
-def _load_events(events_log: Path, days: int) -> list[dict[str, Any]]:
+def _load_events(
+    events_log: Path, days: int, *, line_filter: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
     """Stream the event log from the tail; keep records inside the
     cutoff window.
 
@@ -106,8 +112,10 @@ def _load_events(events_log: Path, days: int) -> list[dict[str, Any]]:
     if not events_log.exists():
         return []
     out: list[dict[str, Any]] = []
-    for record in tail_jsonl_records(events_log):
-        ts = _parse_ts(record.get("timestamp", ""))
+    for record in tail_jsonl_records(events_log, line_filter=line_filter):
+        if not isinstance(record, dict):
+            continue
+        ts = _parse_ts(record.get("timestamp"))
         if ts is None:
             # Malformed / missing ts — keep scanning. Worst case, a
             # long stretch of malformed records walks us to BOF
@@ -141,7 +149,9 @@ def _load_turns(turns_log: Path, days: int) -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     for record in tail_jsonl_records(turns_log):
-        ts = _parse_ts(record.get("ts", ""))
+        if not isinstance(record, dict):
+            continue
+        ts = _parse_ts(record.get("ts"))
         if ts is None:
             continue
         if ts < cutoff:
@@ -527,6 +537,25 @@ async def build_dashboard_payload_async(
     return stats
 
 
+def build_usage_payload(
+    events_log: Path,
+    days: int,
+    *,
+    token_usage_log: TokenUsageLog,
+    active_provider: str | None = None,
+) -> dict[str, Any]:
+    """Build just the quota and token charts for the Usage page."""
+    from .usage_history import compute_usage_history, filter_history_to_provider, may_be_quota_event
+
+    now = datetime.now(timezone.utc)
+    events = _load_events(events_log, days, line_filter=may_be_quota_event)
+    return {
+        "generated_at": now.isoformat(),
+        "usage_history": filter_history_to_provider(compute_usage_history(events), active_provider),
+        "token_usage_history": token_usage_log.history(now - timedelta(days=days)),
+    }
+
+
 def _build_algedonic_signals(events_log: Path, turns_log: Path) -> dict[str, Any]:
     """Render feedback plus owner-only issue notices, never fed to the agent.
 
@@ -542,7 +571,8 @@ def _build_algedonic_signals(events_log: Path, turns_log: Path) -> dict[str, Any
     # FeedbackLog: its output is also injected into later model prompts.
     from .prompt_safety import sanitize_prompt_field
 
-    notices = [event for event in _load_events(events_log, 1)
+    recent_events = _load_events(events_log, 1)
+    notices = [event for event in recent_events
                if event.get("type") == "github_issue_notice"][-30:]
     if notices:
         lines = ["Owner-only GitHub issue notices:"]
@@ -553,7 +583,7 @@ def _build_algedonic_signals(events_log: Path, turns_log: Path) -> dict[str, Any
             )
             lines.append(f"- {repo}#{number}: {title} (by @{author}) {url}")
         block = "\n\n".join(part for part in (block, "\n".join(lines)) if part)
-    tracker_notices = [event for event in _load_events(events_log, 1)
+    tracker_notices = [event for event in recent_events
                        if event.get("type") == "tracker_issue_withheld"][-30:]
     if tracker_notices:
         lines = ["Owner-only tracker issue notices:"]

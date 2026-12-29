@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import React from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { getOpsDashboard } from "../api";
+import { getOpsDashboard, getOpsUsage, type OpsUsageResponse } from "../api";
 import { drilldownHref } from "../routeState";
 import {
   Button,
@@ -21,6 +21,7 @@ import {
   mapToRows,
   quotaRows,
   safeOpsDashboardData,
+  safeOpsUsageData,
   schedulerEventRows,
   tokenUsageRows,
   type SafeOpsDashboardData
@@ -169,7 +170,7 @@ function clamp01(value: number) {
   return Math.max(0, Math.min(1, value));
 }
 
-function QuotaTrendChart({ data }: { data: SafeOpsDashboardData }) {
+function QuotaTrendChart({ data }: { data: OpsUsageResponse }) {
   const providers = Object.entries(data.usage_history);
   if (!providers.length) {
     return (
@@ -317,7 +318,7 @@ function TokenUsageChart({ rows }: { rows: OpsTokenUsageRow[] }) {
 }
 
 
-function UsagePanel({ data }: { data: SafeOpsDashboardData }) {
+function UsagePanel({ data }: { data: OpsUsageResponse }) {
   const tokens = tokenUsageRows(data.token_usage_history);
 
   return (
@@ -604,7 +605,7 @@ function OpsContent({ data: rawData, PullRequests }: { data: unknown; PullReques
 
 
 function UsageContent({ data: rawData }: { data: unknown }) {
-  const data = safeOpsDashboardData(rawData);
+  const data = safeOpsUsageData(rawData);
   return (
     <div className="ops-route">
       <UsagePanel data={data} />
@@ -619,7 +620,7 @@ export function UsageRoute() {
   const validDays = Number.isFinite(days) && days > 0 ? days : 7;
   const query = useQuery({
     queryKey: ["usage-dashboard", validDays],
-    queryFn: async () => (await getOpsDashboard({ days: validDays }, { cache: "no-store" })).data
+    queryFn: async () => (await getOpsUsage({ days: validDays }, { cache: "no-store" })).data
   });
 
   return (

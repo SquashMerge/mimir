@@ -21,7 +21,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ def tail_jsonl_records(
     max_records: int | None = None,
     max_lines: int | None = None,
     read_status: JsonlReadStatus | None = None,
+    line_filter: Callable[[str], bool] | None = None,
 ) -> Iterator[dict]:
     """Yield JSON-decoded records from ``path`` newest-first.
 
@@ -59,6 +60,7 @@ def tail_jsonl_records(
     after yielding that many decoded records. ``max_lines`` bounds scanned
     lines, including malformed records. Callers that need to distinguish an
     unreadable file from an empty one can provide ``read_status``.
+    ``line_filter`` can reject raw candidate lines before JSON decoding.
     """
     if max_records is not None and max_records <= 0:
         return
@@ -80,7 +82,7 @@ def tail_jsonl_records(
             if max_lines is not None and scanned > max_lines:
                 break
             line = line.strip()
-            if not line:
+            if not line or (line_filter is not None and not line_filter(line)):
                 continue
             try:
                 yield json.loads(line)

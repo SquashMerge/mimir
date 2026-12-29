@@ -12,14 +12,18 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, get_ident
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aiohttp import web
 
+from mimir import _jsonl_tail, ops_dashboard, token_usage_history, web_ui
 from mimir.ops_dashboard import (
     build_dashboard_payload,
     build_dashboard_payload_async,
@@ -27,7 +31,9 @@ from mimir.ops_dashboard import (
     parse_days_param,
     render_dashboard_html,
 )
+from mimir.usage_history import compute_usage_history
 from mimir.web_ui import register_routes
+from tests.timing import HANG_GUARD_SECONDS
 
 
 def _ts(offset_days: float = 0.0) -> str:
@@ -39,6 +45,12 @@ def _write_events(path: Path, records: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
+
+
+def _quota_event(kind: str, ts: str, utilization: float = 0.25) -> dict[str, Any]:
+    window = "minimax_five_hour" if kind == "minimax_usage_ok" else "five_hour"
+    field = "windows" if kind == "codex_plus_usage_ok" else "recorded"
+    return {"timestamp": ts, "type": kind, field: {window: {"utilization": utilization}}}
 
 
 # ─── parse_days_param ────────────────────────────────────────────────
@@ -185,6 +197,69 @@ def test_build_dashboard_payload_respects_cutoff(tmp_path: Path):
     assert payload["summary"]["events_queued"] == 1
     assert payload["queued_by_trigger"].get("user_message") == 1
     assert "scheduled_tick" not in payload["queued_by_trigger"]
+
+
+def test_usage_quota_history_prefilters_before_decoding(tmp_path: Path, monkeypatch):
+    log = tmp_path / "events.jsonl"
+    old = json.dumps(_quota_event("oauth_usage_ok", _ts(8), 0.9))
+    quota = [
+        json.dumps(_quota_event("oauth_usage_ok", _ts(0.4))),
+        json.dumps(_quota_event("minimax_usage_ok", _ts(0.3)), separators=(",", ":")),
+        json.dumps(_quota_event("codex_plus_usage_ok", _ts(0.2)))
+        .replace('"type"', r'"\u0074ype"')
+        .replace('"codex_plus_usage_ok"', r'"\u0063odex_plus_usage_ok"'),
+    ]
+    broken_quota_line = '{"type": "oauth_usage_ok", nonsense'
+    log.write_text("\n".join([
+        old,
+        json.dumps({"timestamp": _ts(0.5), "type": "tool_call", "text": "oauth_usage_ok"}),
+        "not json",
+        quota[0],
+        "",
+        "[]",
+        quota[1],
+        broken_quota_line,
+        quota[2],
+    ]) + "\n", encoding="utf-8")
+    expected = compute_usage_history(ops_dashboard._load_events(log, 7))
+    assert set(expected) == {"anthropic", "minimax", "codex_plus"}
+    assert len(expected["anthropic"]["five_hour"]) == 1
+
+    decoded = []
+
+    def track_loads(line):
+        decoded.append(line)
+        return json.loads(line)
+
+    monkeypatch.setattr(
+        _jsonl_tail, "json", SimpleNamespace(loads=track_loads, JSONDecodeError=json.JSONDecodeError),
+    )
+    usage = ops_dashboard.build_usage_payload(
+        log, 7, token_usage_log=token_usage_history.TokenUsageLog(tmp_path / "turns.jsonl"),
+    )
+    assert usage["usage_history"] == expected
+    assert decoded == [quota[2], broken_quota_line, quota[1], quota[0], old]
+
+
+def test_algedonic_signals_loads_one_event_window_for_both_notices(tmp_path: Path, monkeypatch):
+    events_log = tmp_path / "events.jsonl"
+    turns_log = tmp_path / "turns.jsonl"
+    calls = []
+
+    def load_events(path, days):
+        calls.append((path, days))
+        return [
+            {"type": "github_issue_notice", "repo": "acme/widget", "number": 7,
+             "title": "A GitHub notice", "author": "reporter"},
+            {"type": "tracker_issue_withheld", "adapter": "github_issues",
+             "ref": "acme/widget#8", "reason": "untrusted_latest_activity"},
+        ]
+
+    monkeypatch.setattr(ops_dashboard, "_load_events", load_events)
+    signals = ops_dashboard._build_algedonic_signals(events_log, turns_log)
+    assert calls == [(events_log, 1)]
+    assert "acme/widget#7: A GitHub notice (by @reporter)" in signals["block"]
+    assert "github_issues acme/widget#8 (untrusted_latest_activity)" in signals["block"]
 
 
 # ─── compute_stats: summary + buckets ────────────────────────────────
@@ -670,6 +745,91 @@ async def test_route_api_ops_returns_json(web_app, aiohttp_client):
     body = await resp.json()
     assert body["summary"]["events_queued"] == 1
     assert body["window_days"] == 7
+
+
+@pytest.mark.asyncio
+async def test_usage_route_matches_full_ops_charts_without_building_ops(tmp_path, aiohttp_client, monkeypatch):
+    events_log = tmp_path / "events.jsonl"
+    turns_log = tmp_path / "turns.jsonl"
+    _write_events(events_log, [
+        _quota_event("oauth_usage_ok", _ts(0.3)),
+        _quota_event("codex_plus_usage_ok", _ts(0.2)),
+    ])
+    _write_events(turns_log, [
+        {"ts": _ts(3), "usage": {"input_tokens": 123}},
+        {"ts": _ts(0.3), "usage": {"cache_read_input_tokens": 42}, "total_cost_usd": 0.5},
+        {"ts": _ts(0.1), "usage": {"input_tokens": 3, "output_tokens": 1}},
+    ])
+    expected = build_dashboard_payload(events_log, 2, active_provider="codex_plus")
+    app = web.Application()
+    register_routes(
+        app, turns_log=turns_log, events_log=events_log,
+        home=tmp_path, active_usage_provider="codex_plus",
+    )
+
+    for name in ("compute_stats", "_build_algedonic_signals", "_load_chainlink_issues",
+                 "_load_chainlink_issues_sync", "FeedbackLog"):
+        def unexpected(*args, _name=name, **kwargs):
+            pytest.fail(f"Usage called {_name}")
+        monkeypatch.setattr(ops_dashboard, name, unexpected)
+
+    loop_thread = get_ident()
+
+    def build_on_worker(*args, **kwargs):
+        assert get_ident() != loop_thread
+        return ops_dashboard.build_usage_payload(*args, **kwargs)
+
+    monkeypatch.setattr(web_ui, "build_usage_payload", build_on_worker)
+    client = await aiohttp_client(app)
+    response = await client.get("/api/v1/ops/usage?days=2")
+    assert response.status == 200
+    assert "no-store" in response.headers["Cache-Control"]
+    body = await response.json()
+    assert body["ok"] is True and body["version"] == "v1"
+    data = body["data"]
+    assert set(data) == {"generated_at", "usage_history", "token_usage_history"}
+    assert datetime.fromisoformat(data["generated_at"]).tzinfo is not None
+    assert data["usage_history"] == expected["usage_history"]
+    assert set(data["usage_history"]) == {"codex_plus"}
+    assert data["token_usage_history"] == expected["token_usage_history"]
+    assert sum(day["turn_count"] for day in data["token_usage_history"]) == 2
+
+    response = await client.get("/api/v1/ops/usage?days=366")
+    assert response.status == 400
+    assert (await response.json())["error"]["code"] == "invalid_days"
+
+
+@pytest.mark.asyncio
+async def test_two_simultaneous_usage_requests_share_turn_projections(web_app, aiohttp_client, monkeypatch):
+    app, turns_log, events_log = web_app
+    _write_events(turns_log, [
+        {"ts": _ts(0.3), "usage": {"input_tokens": 10}, "events": [{"type": "tool_call"}]},
+        {"ts": _ts(0.2), "usage": {"input_tokens": 24}, "total_cost_usd": 0.25},
+    ])
+    expected = build_dashboard_payload(events_log, 7)["token_usage_history"]
+    both_requests = Barrier(2, timeout=HANG_GUARD_SECONDS)
+    decode_turn = token_usage_history._decode_turn_usage
+    decoded = []
+
+    def build_together(*args, **kwargs):
+        both_requests.wait()
+        return ops_dashboard.build_usage_payload(*args, **kwargs)
+
+    def track_decode(line):
+        decoded.append(line)
+        return decode_turn(line)
+
+    monkeypatch.setattr(web_ui, "build_usage_payload", build_together)
+    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
+    client = await aiohttp_client(app)
+    responses = await asyncio.gather(
+        client.get("/api/v1/ops/usage"),
+        client.get("/api/v1/ops/usage"),
+    )
+    for response in responses:
+        assert response.status == 200
+        assert (await response.json())["data"]["token_usage_history"] == expected
+    assert len(decoded) == 2
 
 
 @pytest.mark.asyncio

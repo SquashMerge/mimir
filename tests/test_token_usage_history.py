@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
+from dataclasses import fields
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from mimir.token_usage_history import compute_token_usage_history
+from mimir import token_usage_history
+from mimir.ops_dashboard import _load_turns
+from mimir.token_usage_history import TokenUsageLog, compute_token_usage_history
+from mimir.turn_logger import TurnLogger
 
 
 def _turn(
@@ -164,3 +169,110 @@ def test_non_dict_usage_silently_skipped():
     assert len(out) == 1
     assert out[0]["turn_count"] == 2
     assert out[0]["input_tokens"] == 0
+
+
+def _log_turn(days_ago: float, *, seq: int, input_tokens: int) -> dict:
+    ts = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+    return {
+        **_turn(ts, input_tokens=input_tokens, output_tokens=2, total_cost_usd=0.1),
+        "seq": seq,
+        "events": [{"type": "tool_call", "args": "large trace " * 1_000}],
+    }
+
+
+def _write_turns(path, turns, mode="w"):
+    with path.open(mode, encoding="utf-8") as stream:
+        for turn in turns:
+            stream.write(json.dumps(turn) + "\n")
+
+
+def test_turn_cache_only_decodes_new_content_on_refresh_or_append(tmp_path, monkeypatch):
+    path = tmp_path / "turns.jsonl"
+    first_turn = _log_turn(0.4, seq=1, input_tokens=5)
+    second_turn = _log_turn(0.2, seq=2, input_tokens=123)
+    _write_turns(path, [first_turn])
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    decode = token_usage_history._decode_turn_usage
+    decoded = []
+
+    def track_decode(line):
+        decoded.append(line)
+        return decode(line)
+
+    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
+    assert cache.history(cutoff) == compute_token_usage_history([first_turn])
+    assert cache.history(cutoff) == compute_token_usage_history([first_turn])
+    assert decoded == [json.dumps(first_turn)]
+
+    _write_turns(path, [second_turn, second_turn], mode="a")
+    # A cache hit for identical bytes still counts each occurrence in the log.
+    assert cache.history(cutoff) == compute_token_usage_history([first_turn, second_turn, second_turn])
+    assert decoded == [json.dumps(first_turn), json.dumps(second_turn)]
+    assert len(cache._records) == 2
+    for turn in cache._records.values():
+        assert {field.name for field in fields(turn)} == {"ts", "tokens", "cost"}
+    assert all(type(key) is bytes and len(key) == 32 for key in cache._records)
+
+
+@pytest.mark.parametrize("change", ["trim", "replace", "truncate", "truncate_regrow", "remove"])
+def test_turn_cache_matches_fresh_after_log_changes(tmp_path, change):
+    path = tmp_path / "turns.jsonl"
+    turns = [_log_turn(0.4, seq=1, input_tokens=100), _log_turn(0.3, seq=2, input_tokens=200)]
+    _write_turns(path, turns)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    before = cache.history(cutoff)
+    assert before == compute_token_usage_history(turns)
+
+    if change == "trim":
+        TurnLogger(path, max_turns=1)._trim_sync()
+        assert len(_load_turns(path, 7)) == 1
+    elif change == "replace":
+        replacement = path.with_suffix(".tmp")
+        updated_usage = {**turns[0]["usage"], "input_tokens": 999}
+        _write_turns(replacement, [{**turns[0], "usage": updated_usage}, turns[1]])
+        assert replacement.stat().st_size == path.stat().st_size
+        replacement.replace(path)
+    elif change == "truncate":
+        with path.open("r+b") as stream:
+            stream.truncate(len(json.dumps(turns[0])) + 1)
+    elif change == "truncate_regrow":
+        inode = path.stat().st_ino
+        size = path.stat().st_size
+        _write_turns(path, [*turns[1:], _log_turn(0.2, seq=3, input_tokens=2222)])
+        assert path.stat().st_ino == inode
+        assert path.stat().st_size > size
+    else:
+        path.unlink()
+
+    fresh = compute_token_usage_history(_load_turns(path, 7))
+    assert fresh != before
+    assert cache.history(cutoff) == fresh
+
+
+def test_turn_cache_reapplies_rolling_cutoff_and_window_length(tmp_path):
+    now = datetime.now(timezone.utc)
+    path = tmp_path / "turns.jsonl"
+    _write_turns(path, [
+        _turn((now - timedelta(days=3)).isoformat(), input_tokens=100),
+        _turn((now - timedelta(hours=20)).isoformat(), input_tokens=200),
+        _turn((now - timedelta(hours=4)).isoformat(), input_tokens=300),
+    ])
+    cache = TokenUsageLog(path)
+    for days in (1, 7, 1, 7):
+        assert cache.history(now - timedelta(days=days)) == compute_token_usage_history(
+            _load_turns(path, days),
+        )
+    # Move the cutoff with no change to the file or requested window length.
+    result = cache.history(now + timedelta(hours=5) - timedelta(days=1))
+    assert sum(day["input_tokens"] for day in result) == 300
+
+
+def test_turn_cache_bound_does_not_shorten_chart(tmp_path):
+    path = tmp_path / "turns.jsonl"
+    turns = [_log_turn(0.3, seq=seq, input_tokens=seq) for seq in range(1, 5)]
+    _write_turns(path, turns)
+    cache = TokenUsageLog(path, max_records=2)
+    assert cache.history(datetime.now(timezone.utc) - timedelta(days=7)) == compute_token_usage_history(turns)
+    assert len(cache._records) == 2
