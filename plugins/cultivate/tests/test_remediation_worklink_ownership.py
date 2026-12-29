@@ -6837,8 +6837,8 @@ async def test_batch_resend_allows_a_new_base_branch_but_rechecks_the_gated_comm
     if base_commit_moves:
         real_capture = safe_git.ControllerGitPublication.capture
 
-        def capture(*args):
-            publication = real_capture(*args)
+        def capture(*args, **kwargs):
+            publication = real_capture(*args, **kwargs)
             _advance_base(case, "late.txt", "base moved during resend preparation\n")
             return publication
 
