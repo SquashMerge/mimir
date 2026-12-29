@@ -5392,10 +5392,6 @@ class _HomeGitRead:
                     metadata = path.stat()
                 except (FileNotFoundError, NotADirectoryError):
                     return False
-                if stat.S_ISREG(metadata.st_mode):
-                    self.live_bytes += metadata.st_size
-                    if self.live_bytes > _HOME_GIT_BYTE_LIMIT:
-                        raise _UnverifiedHomeGitRead
             allowed = _trigger_service_read_target_is_allowed(
                 self.service, "read_file", {"path": str(self.home / name)},
                 auth_context=self.auth_context, shell_roots=True,
@@ -5406,6 +5402,12 @@ class _HomeGitRead:
                     self.service, "read_file", {"path": str(self.worktree / name)},
                     auth_context=self.auth_context, shell_roots=True,
                 )
+            # Count only readable files: a refusal must not show that a withheld
+            # file matched.
+            if allowed and live and stat.S_ISREG(metadata.st_mode):
+                self.live_bytes += metadata.st_size
+                if self.live_bytes > _HOME_GIT_BYTE_LIMIT:
+                    raise _UnverifiedHomeGitRead
             self.path_decisions[key] = allowed
         return self.path_decisions[key]
 
@@ -5636,22 +5638,23 @@ def _home_git_grep_read(
         *pathspecs, empty_exit=True,
     )
     fields = _git_nul_records(matched)
-    if len(fields) > _HOME_GIT_PATH_LIMIT:
-        raise _UnverifiedHomeGitRead
-    records: list[_GitPathRecord] = []
+    live = not pinned and "--cached" not in flags
+    readable: list[tuple[str, str]] = []
     for field in fields:
-        if pinned:
-            rev, sep, raw_name = field.partition(b":")
-            if not sep or rev.decode("ascii") not in pinned:
-                raise _UnverifiedHomeGitRead
-            name = _git_read_path(raw_name)
-            oid = git.object_id(f"{rev.decode('ascii')}:{name}") if git.path_allowed(name, live=False) else None
-        else:
-            name = _git_read_path(field)
-            oid = b""
-            if "--cached" in flags:
-                oid = git.object_id(f":{name}") if git.path_allowed(name, live=False) else None
-        records.append(((name, oid),))
+        rev, sep, raw_name = field.partition(b":") if pinned else (b"", b":", field)
+        if not sep or (pinned and rev.decode("ascii") not in pinned):
+            raise _UnverifiedHomeGitRead
+        name = _git_read_path(raw_name)
+        if time.monotonic() > git.deadline:
+            raise _UnverifiedHomeGitRead
+        if git.path_allowed(name, live=live):
+            readable.append((rev.decode("ascii"), name))
+    # Withheld matches don't count: a refusal would reveal them.
+    if len(readable) > _HOME_GIT_PATH_LIMIT:
+        raise _UnverifiedHomeGitRead
+    records: list[_GitPathRecord] = [
+        ((name, b"" if live else git.object_id(f"{rev}:{name}")),) for rev, name in readable
+    ]
     allowed, _withheld = git.classify(records)
     filtered = _home_git_filtered_pathspecs(allowed)
     return [*base, *flags, "-e", pattern, *pinned, "--", *filtered]

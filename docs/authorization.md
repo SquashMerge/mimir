@@ -642,10 +642,10 @@ selector such as `HEAD:state/notes.md`; a bare blob ID does not establish read
 authority. Use a checked `git diff` instead of `git status --verbose`.
 
 One command can cover at most 512 paths, 512 commits, and 8 MiB of content
-within 8 seconds; withheld paths count too. Larger reads are refused, so narrow
-them with a revision range or a path after `--`. Commits are fixed before the
-check. In a `git log` or a range, a selected commit is shown even if all of its
-files are withheld.
+within 8 seconds; withheld paths count too, except in `git grep`. Larger reads
+are refused, so narrow them with a revision range or a path after `--`. Commits
+are fixed before the check. In a `git log` or a range, a selected commit is
+shown even if all of its files are withheld.
 Files in the working tree and the index are checked just before Git reads them,
 as for `cat`; a write in between is not caught.
 

@@ -17706,6 +17706,51 @@ def test_service_shell_home_git_withholds_grep_and_blame(
         assert "memory/channels/other" not in result.content
 
 
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("limit", ["_HOME_GIT_PATH_LIMIT", "_HOME_GIT_BYTE_LIMIT"])
+@pytest.mark.parametrize("where", ["", "--cached", "HEAD"])
+def test_service_shell_home_git_grep_limits_do_not_reveal_withheld_matches(
+    limit: str, where: str, shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    for name in ("one", "two"):
+        (home / f"state/{name}.md").write_text("padding\n", encoding="utf-8")
+    (home / "memory/channels/other/ongoing.md").write_text("withheld code 7\n" + "q" * 6000 + "\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "limits")
+    monkeypatch.setattr(access_control, limit, 2 if limit.endswith("PATH_LIMIT") else 5000)
+    flag, revision = (where, "") if where.startswith("--") else ("", where)
+    matched, unmatched = (
+        _call_github_home_git(home, f"git grep {flag} -n -E '^padding|^withheld.code.{digit}' {revision}")
+        for digit in (7, 8)
+    )
+    assert unmatched.status == "success", unmatched.content
+    assert (matched.status, matched.content) == (unmatched.status, unmatched.content)
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+def test_service_shell_home_git_grep_stops_at_the_deadline(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = shell_reader_home
+    for name in ("one", "two"):
+        (home / f"state/{name}.md").write_text("padding\n", encoding="utf-8")
+    service_shell_home_git("add", "-A")
+    allowed = access_control._HomeGitRead.path_allowed
+    checked = []
+
+    def slow(self, name, *, live):
+        checked.append(name)
+        self.deadline = 0
+        return allowed(self, name, live=live)
+
+    monkeypatch.setattr(access_control._HomeGitRead, "path_allowed", slow)
+    result = _call_github_home_git(home, "git grep padding", execute=False)
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+    assert len(checked) == 1
+
+
 def test_service_shell_home_git_worktree_and_index(
     shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
