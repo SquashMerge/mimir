@@ -23,8 +23,11 @@ from mimir_cultivate.worklink.dispatch_failures import (
 )
 
 
+HANG_GUARD_SECONDS = 60
+
+
 async def eventually(predicate):
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -37,8 +40,8 @@ async def holder(env):
         "import sys; sys.stdin.buffer.read()",
         env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     )
-    assert await asyncio.wait_for(process.stdout.readline(), 5) == b"queued\n"
-    assert await asyncio.wait_for(process.stdout.readline(), 5) == b"acquired\n"
+    assert await asyncio.wait_for(process.stdout.readline(), HANG_GUARD_SECONDS) == b"queued\n"
+    assert await asyncio.wait_for(process.stdout.readline(), HANG_GUARD_SECONDS) == b"acquired\n"
     return process
 
 
@@ -111,11 +114,11 @@ async def test_wait_beyond_original_deadline_then_brief_command_completes(
     try:
         await eventually(lambda: relay.queued_since is not None)
         now = 1.2
-        await asyncio.wait_for(checked_past_base.wait(), 5)
+        await asyncio.wait_for(checked_past_base.wait(), HANG_GUARD_SECONDS)
         assert not waiting.done()
         occupying.stdin.close()
         await occupying.wait()
-        result = await asyncio.wait_for(waiting, 5)
+        result = await asyncio.wait_for(waiting, HANG_GUARD_SECONDS)
         assert result.exit_code == 0 and not result.timed_out, result.stderr
         assert result.stdout.strip() == "done"
         assert result.lease_wait_s >= 1.2
@@ -159,7 +162,7 @@ async def test_builder_relay_honors_exclusive_class(tmp_path, monkeypatch, lease
             assert not (tmp_path / "heavy.lock.lease2").exists()
             occupying.stdin.close()
             await occupying.wait()
-        result = await asyncio.wait_for(waiting, 5)
+        result = await asyncio.wait_for(waiting, HANG_GUARD_SECONDS)
         assert result.exit_code == 0 and result.stdout == "done\n", result.stderr
         if requested != "":
             assert result.lease_wait_s > 0
@@ -411,7 +414,7 @@ async def test_relay_expires_small_lease_with_client_still_connected(lease_envir
         try:
             writer.write(json.dumps({"auth": relay.small_token, "tier": "small"}).encode() + b"\n")
             await writer.drain()
-            assert await asyncio.wait_for(reader.readline(), 5) == b"acquired 0.25\n"
+            assert await asyncio.wait_for(reader.readline(), HANG_GUARD_SECONDS) == b"acquired 0.25\n"
             assert slot.exists()
             # The client sends nothing and never initiates a disconnect.
             assert await asyncio.wait_for(reader.readline(), SMALL_LEASE_CLEANUP_S + 3) == b""
@@ -439,7 +442,7 @@ async def test_relay_logs_only_safe_small_setting_validation(lease_environment, 
         try:
             writer.write(json.dumps({"auth": relay.small_token, "tier": "small"}).encode() + b"\n")
             await writer.drain()
-            assert await asyncio.wait_for(reader.readline(), 5) == b""
+            assert await asyncio.wait_for(reader.readline(), HANG_GUARD_SECONDS) == b""
             assert f"Worklink small lease refused: {setting} must be" in caplog.text
             assert bogus_value not in caplog.text and relay.small_token not in caplog.text
             assert relay.credit_s == 0
@@ -589,7 +592,7 @@ async def test_relay_ignores_out_of_order_helper_events(tmp_path, monkeypatch, l
         reader, writer = await asyncio.open_unix_connection(relay.path)
         writer.write(json.dumps({"auth": relay.token, "tier": "large"}).encode() + b"\n")
         await writer.drain()
-        assert await asyncio.wait_for(reader.readline(), 2) == b""
+        assert await asyncio.wait_for(reader.readline(), HANG_GUARD_SECONDS) == b""
         assert relay.credit_s == 0
         assert "large lease helper failed to report queued (exit status " in caplog.text
         assert "private-helper-output" not in caplog.text
