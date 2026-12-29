@@ -3708,6 +3708,9 @@ def _upgrade_workspace_git_execution_argv(argv: list[str]) -> list[str] | None:
     if arguments[:1] != ["-C"] or len(arguments) < 3:
         return None
     requested_root = arguments[1]
+    # Preserve the Git binder's operand check before making the path absolute.
+    if requested_root.startswith("-"):
+        return None
     remaining = arguments[2:]
     if remaining[:1] == ["--no-pager"]:
         remaining = remaining[1:]
@@ -3718,11 +3721,11 @@ def _upgrade_workspace_git_execution_argv(argv: list[str]) -> list[str] | None:
     if proposal_root is None:
         return None
     try:
-        resolve_within_roots([proposal_root], requested_root)
+        root = resolve_within_roots([proposal_root], requested_root)
     except (OSError, PathOutsideHomeError, RuntimeError):
         return None
     return _maintenance_git_execution_argv(
-        ["git", "-C", requested_root, *remaining]
+        ["git", "-C", str(root), *remaining]
     )
 
 

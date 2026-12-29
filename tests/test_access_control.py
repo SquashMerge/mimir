@@ -14142,6 +14142,37 @@ def test_upgrade_service_writes_are_limited_to_proposals(
     assert denied.allowed is False
 
 
+@pytest.mark.parametrize(("directory", "subcommand"), [(".", "log"), ("sub", "status")])
+def test_upgrade_workspace_git_uses_proposal_relative_directory(
+    directory: str,
+    subcommand: str,
+    maintenance_git_home: Path,
+) -> None:
+    proposals = maintenance_git_home / "scratch" / "proposals"
+    (proposals / "sub").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(proposals)], check=True)
+    # Make the same relative paths usable under home so a wrong binding still
+    # returns an argv and is caught by the directory assertion.
+    (maintenance_git_home / "sub").mkdir()
+
+    argv = parse_service_shell_argv(f"git -C {directory} {subcommand}", "upgrade_workspace")
+
+    assert argv is not None
+    assert argv[1:3] == ["-C", str((proposals / directory).resolve())]
+
+
+@pytest.mark.parametrize("directory", ["..", "outside-link", "-sub"])
+def test_upgrade_workspace_git_refuses_escaping_or_option_like_directory(
+    directory: str,
+    maintenance_git_home: Path,
+) -> None:
+    proposals = maintenance_git_home / "scratch" / "proposals"
+    (proposals / "-sub").mkdir(parents=True)
+    (proposals / "outside-link").symlink_to(maintenance_git_home, target_is_directory=True)
+
+    assert parse_service_shell_argv(f"git -C {directory} status", "upgrade_workspace") is None
+
+
 def test_upgrade_workspace_git_is_proposal_scoped_and_read_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
