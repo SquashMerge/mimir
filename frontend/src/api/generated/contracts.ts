@@ -173,8 +173,13 @@ export interface OpsTokenUsagePoint {
   [key: string]: unknown;
 }
 
-export interface OpsDashboardData {
+export interface OpsUsageData {
   generated_at: string;
+  usage_history: Record<string, Record<string, OpsUsagePoint[]>>;
+  token_usage_history: OpsTokenUsagePoint[];
+}
+
+export interface OpsDashboardData extends OpsUsageData {
   window_days: number;
   summary: Record<string, number>;
   by_event: Record<string, number>;
@@ -212,8 +217,6 @@ export interface OpsDashboardData {
     truncated?: boolean;
     total_count?: number;
   };
-  usage_history: Record<string, Record<string, OpsUsagePoint[]>>;
-  token_usage_history: OpsTokenUsagePoint[];
   algedonic_signals: {
     title: string;
     window_hours: number;

@@ -808,7 +808,7 @@ def _is_auth_exempt(method: str, path: str) -> bool:
 _ADMIN_REQUIRED_PREFIXES: tuple[str, ...] = (
     "/api/v1/admin",
     "/api/ops",
-    "/api/v1/ops",
+    "/api/v1/ops",  # includes the Usage charts at /api/v1/ops/usage
     "/api/v1/scheduler",
     "/api/v1/chainlink-board",
     "/api/v1/saga",

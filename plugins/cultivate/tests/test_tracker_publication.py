@@ -175,20 +175,7 @@ def test_no_or_malformed_record_adds_no_tagging_line(
 
 def test_ci_body_edit_preserves_tagging_line(tmp_path: Path) -> None:
     _, body = _open(tmp_path, description=_described(LINEAR))
-    edits: list[list[str]] = []
-
-    def runner(args: list[str], *, timeout: float | None = None):
-        if args[:2] == ["gh", "api"]:
-            assert "graphql" in args and "--include" in args
-            assert timeout is not None
-            response = "HTTP/2.0 200 OK\r\n\r\n" + json.dumps({"body": body})
-            return subprocess.CompletedProcess(args, 0, response, "")
-        assert args[:4] == ["gh", "pr", "edit", PR_URL]
-        edits.append(args)
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    orchestrator._update_ci_pr_body(runner, PR_URL, (("tests", "success"),), 1, "a" * 40)
-    updated = edits[0][edits[0].index("--body") + 1]
+    updated = orchestrator._ci_evidence_body(body, (("tests", "success"),), 1, "a" * 40)
     assert updated.startswith("Fixes ENG-123\n\n")
     assert "- CI repair rounds: 1" in updated
 

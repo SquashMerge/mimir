@@ -444,6 +444,9 @@ def _patch_factory(
             events.append(("repo_test_complete", event))
             return True
 
+        def _wake_deferred_repo_test_reviews(self) -> None:
+            pass
+
     monkeypatch.setattr(mimir.turn_logger, "TurnLogger", TurnLogger)
     monkeypatch.setattr(mimir.history, "MessageBuffer", MessageBuffer)
     monkeypatch.setattr(mimir.index, "IndexGenerator", IndexGenerator)
@@ -1124,6 +1127,8 @@ async def test_runtime_preflight_never_retries_permanent_identity_latch(
     bundle = await runtime.create_agent_runtime(
         config, _core(tmp_path), _adapters(events),
     )
+    registry = bundle.agent._repo_test_jobs
+    assert registry._wake_deferred_reviews == bundle.agent._wake_deferred_repo_test_reviews
 
     await bundle.adapters.dispatcher._run_turn(object())
     await bundle.adapters.dispatcher._run_turn(object())
@@ -1270,7 +1275,7 @@ async def test_dispatcher_and_session_callback_parity_and_order(
     monkeypatch.setattr(
         mimir.access_control,
         "builtin_trigger_service_principal",
-        lambda name, home: (name, home),
+        lambda name, home, *, policy=None: (name, home, policy),
     )
     monkeypatch.setattr(
         mimir.models,
@@ -1369,6 +1374,7 @@ async def test_dispatcher_and_session_callback_parity_and_order(
     queued = [value for kind, value in events if kind == "enqueue"][-1]
     assert queued.trigger == "saga_session_end"
     assert queued.channel_id == "session-channel"
+    assert queued.service_authority == ("session-boundary", Path("."), None)
     assert queued.extra == {"saga_session_id": "saga-session"}
     assert queued.source_session_acl == {"operator"}
     assert queued.ifc_labels is None
@@ -1376,6 +1382,58 @@ async def test_dispatcher_and_session_callback_parity_and_order(
     assert bundle.sessions.is_busy("idle") is False
 
     await bundle.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_idle_callback_closes_quiet_poller_session_in_saga(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import mimir.saga_client
+    from mimir.event_logger import log_event
+    from mimir.session_manager import ChannelSession
+
+    make_saga_client = mimir.saga_client.make_saga_client
+    events: list[tuple[str, Any]] = []
+    _patch_factory(monkeypatch, events)
+    monkeypatch.setattr(mimir.saga_client, "make_saga_client", make_saga_client)
+    event_log = AsyncMock(spec=log_event)
+    monkeypatch.setattr("mimir.event_logger.log_event", event_log)
+
+    config = _config(tmp_path)
+    config.access_control_enforced = True
+    session = ChannelSession(
+        saga_session_id="quiet-session", channel_id="poller:github-activity",
+        started_at=0, last_message_at=0, turn_count=1,
+    )
+    config.turns_log.parent.mkdir(parents=True)
+    config.turns_log.write_text(json.dumps({
+        "turn_id": "quiet-turn", "ts": "2026-12-28T00:00:00+00:00",
+        "saga_session_id": session.saga_session_id, "channel_id": session.channel_id,
+        "integrity": "trusted", "trigger": "poller", "tool_call_count": 0,
+        "output": "", "events": [], "error": None, "saga_atom_ids": [],
+        "injected_inputs": [], "events_partial": False,
+    }) + "\n")
+
+    bundle = await runtime.create_agent_runtime(config, _core(tmp_path), _adapters(events))
+    try:
+        await bundle.sessions.on_idle(session)
+
+        event_log.assert_any_await(
+            "saga_session_closed_without_summary",
+            saga_session_id=session.saga_session_id,
+            channel_id=session.channel_id,
+            reason="no_activity",
+        )
+        assert not any(kind == "enqueue" for kind, _ in events)
+        row = bundle.saga_client.connection().execute(
+            "SELECT ended_at, summary FROM sessions WHERE id = ?", (session.saga_session_id,),
+        ).fetchone()
+        assert row is not None
+        ended_at, summary = row
+        assert ended_at is not None
+        assert summary is None
+    finally:
+        await bundle.aclose()
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from collections import Counter
 from typing import Any
@@ -13,7 +12,6 @@ from .event_logger import log_durable_event_sync
 from .models import AuthContext, InformationFlowLabels, InformationFlowState, SourceKind
 from .operator_approval import _is_authenticated_operator
 
-_TRUST_REPLY = re.compile(r"^(trust|keep)\s+(trust-[a-z2-7]{4})$", re.I)
 _DOMAINS = frozenset({
     "filesystem", "channel", "repository", "client_provider", "mcp",
     "shell", "web", "memory", "saga", "channel_history",
@@ -80,7 +78,7 @@ async def complete_reply(event: Any, resolution: Any, resolver: Any) -> str:
     """The sole chat setter: an authenticated, exact-channel, one-shot reply."""
     entry = resolution.entry
     action = event.extra.pop("_trust_action", None)
-    match = _TRUST_REPLY.fullmatch((event.content or "").strip())
+    match = approval_requests.match_trust_reply(event.content)
     if (entry is None or entry.kind != "trust" or entry.channel_id != event.channel_id
             or match is None or match.group(2).lower() != entry.approval_id
             or not _is_authenticated_operator(event, resolver, allow_web=True)

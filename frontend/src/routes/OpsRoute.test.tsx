@@ -1,17 +1,31 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type React from "react";
 
 import { opsDashboardFixture } from "../fixtures/api";
-import { getOpsDashboard } from "../api";
 import { OpsRoute, UsageRoute } from "./OpsRoute";
 
-vi.mock("../api", () => ({
-  getOpsDashboard: vi.fn(async () => ({ ok: true, version: "v1", data: opsDashboardFixture }))
-}));
+const usageFixture = {
+  generated_at: opsDashboardFixture.generated_at,
+  usage_history: opsDashboardFixture.usage_history,
+  token_usage_history: opsDashboardFixture.token_usage_history
+};
+
+beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const path = String(url).split("?")[0];
+    if (path === "/api/v1/ops/usage") {
+      return Response.json({ ok: true, version: "v1", data: usageFixture });
+    }
+    if (path === "/api/v1/ops") {
+      return Response.json({ ok: true, version: "v1", data: opsDashboardFixture });
+    }
+    throw new Error(`Unexpected dashboard API request: ${url}`);
+  });
+});
 
 function renderUsageRoute(initialEntry = "/usage") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -57,11 +71,11 @@ describe("UsageRoute dashboard (#573)", () => {
       ["2026-09-04", "Sep 4"],
       ["2026-09-06", "Sep 6"]
     ] as const;
-    vi.mocked(getOpsDashboard).mockResolvedValueOnce({
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({
       ok: true,
       version: "v1",
       data: {
-        ...opsDashboardFixture,
+        ...usageFixture,
         token_usage_history: buckets.map(([date]) => ({
           date, turn_count: 1, input_tokens: 110_271_350,
           cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
@@ -75,7 +89,7 @@ describe("UsageRoute dashboard (#573)", () => {
           }
         }
       }
-    });
+    }));
     renderUsageRoute();
     const chart = await screen.findByLabelText("Daily token volume by token type with token-count axis");
     for (const [date, label] of buckets) {
@@ -90,7 +104,7 @@ describe("UsageRoute dashboard (#573)", () => {
   });
 
   it("renders usage as its own top-level surface with only usage information", async () => {
-    renderUsageRoute("/usage");
+    renderUsageRoute("/usage?days=14");
 
     expect(await screen.findByRole("heading", { name: "Usage Dashboard" })).toBeTruthy();
     expect(screen.queryByRole("tab")).toBeNull();
@@ -103,6 +117,14 @@ describe("UsageRoute dashboard (#573)", () => {
     expect(screen.queryByText(/five hour: 12\.0% · projected 20\.0% · reset .* ago · clear/)).toBeNull();
     expect(screen.getByText(/seven day: 42\.0% · projected 84\.0% · reset.* · tight/)).toBeTruthy();
     expect(screen.queryByText("Scheduler, Poller, and Job Signals")).toBeNull();
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/ops/usage?days=14", expect.objectContaining({
+      cache: "no-store"
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/ops/usage?days=14", expect.objectContaining({
+      cache: "no-store"
+    }));
   });
 });
 
@@ -116,6 +138,9 @@ describe("OpsRoute", () => {
     expect(screen.queryByRole("tab", { name: "Chainlink" })).toBeNull();
     expect(await screen.findByRole("tab", { name: "Overview" })).toBeTruthy();
     expect(await screen.findByRole("tab", { name: "Signals" })).toBeTruthy();
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/ops?days=7", expect.objectContaining({
+      cache: "no-store"
+    }));
   });
 
   it("renders the Signals sub-page from the agent feedback block", async () => {

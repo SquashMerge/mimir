@@ -185,6 +185,28 @@ async def test_global_dashboard_routes_are_admin_only(tmp_path: Path) -> None:
             assert master.status == 200, path
 
 
+async def test_usage_route_requires_authenticated_admin(tmp_path: Path) -> None:
+    user_key = issue_web_key(tmp_path, "alice", roles=["user"])
+    admin_key = issue_web_key(tmp_path, "ops", roles=["admin"])
+    app = web.Application(middlewares=[_make_auth_middleware("master-secret")])
+    app["identity_resolver"] = _resolver(tmp_path)
+    web_ui.register_routes(app, turns_log=tmp_path / "turns.jsonl", events_log=tmp_path / "events.jsonl")
+    async with TestClient(TestServer(app)) as client:
+        for path in ("/api/v1/ops", "/api/v1/ops/usage"):
+            for key, status in (("", 401), ("invalid", 401), (user_key, 403),
+                                (admin_key, 200), ("master-secret", 200)):
+                response = await client.get(path, headers={"X-API-Key": key})
+                assert response.status == status, (path, status)
+
+
+async def test_usage_route_requires_credentials_in_keyless_mode(tmp_path: Path) -> None:
+    app = web.Application(middlewares=[_make_auth_middleware("")])
+    web_ui.register_routes(app, turns_log=tmp_path / "turns.jsonl", events_log=tmp_path / "events.jsonl")
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get("/api/v1/ops/usage")
+        assert response.status == 401
+
+
 async def test_board_pagination_and_selected_detail_remain_admin_only(tmp_path: Path, monkeypatch) -> None:
     from mimir import chainlink_board
 

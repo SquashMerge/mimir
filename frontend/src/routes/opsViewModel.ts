@@ -1,4 +1,4 @@
-import type { OpsDashboardResponse } from "../api/ops";
+import type { OpsDashboardResponse, OpsUsageResponse } from "../api/ops";
 
 export type OpsMetric = {
   key: string;
@@ -178,8 +178,6 @@ export type SafeOpsDashboardData = Omit<OpsDashboardResponse,
   | "backlog"
   | "chainlink_issues"
   | "pr_board"
-  | "usage_history"
-  | "token_usage_history"
   | "algedonic_signals"
 > & {
   summary: Record<string, number>;
@@ -218,10 +216,21 @@ export type SafeOpsDashboardData = Omit<OpsDashboardResponse,
     truncated?: boolean;
     total_count?: number;
   };
-  usage_history: OpsDashboardResponse["usage_history"];
-  token_usage_history: OpsDashboardResponse["token_usage_history"];
   algedonic_signals: OpsAlgedonicSignals;
 };
+
+export function safeOpsUsageData(data: unknown): OpsUsageResponse {
+  const source = recordFrom(data);
+  return {
+    generated_at: stringFrom(source.generated_at),
+    usage_history: Object.fromEntries(
+      Object.entries(recordFrom(source.usage_history)).map(([provider, windows]) => [provider, recordFrom(windows)])
+    ) as OpsUsageResponse["usage_history"],
+    token_usage_history: Array.isArray(source.token_usage_history)
+      ? source.token_usage_history as OpsUsageResponse["token_usage_history"]
+      : []
+  };
+}
 
 export function safeOpsDashboardData(data: unknown): SafeOpsDashboardData {
   const source = recordFrom(data);
@@ -232,7 +241,7 @@ export function safeOpsDashboardData(data: unknown): SafeOpsDashboardData {
   const algedonicSignals = recordFrom(source.algedonic_signals);
   return {
     ...(coreData as unknown as OpsDashboardResponse),
-    generated_at: stringFrom(source.generated_at),
+    ...safeOpsUsageData(source),
     window_days: numberFrom(source.window_days),
     summary: numericRecordFrom(source.summary),
     by_event: numericRecordFrom(source.by_event),
@@ -281,12 +290,6 @@ export function safeOpsDashboardData(data: unknown): SafeOpsDashboardData {
       truncated: typeof chainlinkIssues.truncated === "boolean" ? chainlinkIssues.truncated : false,
       total_count: typeof chainlinkIssues.total_count === "number" ? chainlinkIssues.total_count : undefined
     },
-    usage_history: Object.fromEntries(
-      Object.entries(recordFrom(source.usage_history)).map(([provider, windows]) => [provider, recordFrom(windows)])
-    ) as OpsDashboardResponse["usage_history"],
-    token_usage_history: Array.isArray(source.token_usage_history)
-      ? source.token_usage_history as OpsDashboardResponse["token_usage_history"]
-      : [],
     algedonic_signals: {
       title: stringFrom(algedonicSignals.title, "Recent feedback signals"),
       windowHours: numberFrom(algedonicSignals.window_hours) || 24,

@@ -4514,6 +4514,90 @@ async def test_run_turn_poller_ends_session_immediately(tmp_path: Path):
     assert fake_sessions.end_now_calls == ["poller:github-activity"]
 
 
+async def test_quiet_poller_session_end_records_boundary_without_synthesis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import AsyncMock
+
+    from mimir.event_logger import log_event
+    from mimir.runtime import dispatch_session_synthesis
+    from mimir.saga.client import SagaStore
+    from mimir.session_manager import SessionManager
+
+    channel = "poller:github-activity"
+    sessions = SessionManager()
+    model = _FakeAgent([AIMessage(content="")])
+    agent = _build_agent(tmp_path, fake_agent=model, session_manager=sessions)
+    agent._config.recent_boundaries = 1
+    store = SagaStore(db_path=tmp_path / "saga.db")
+    agent._saga = store
+    dispatcher = SimpleNamespace(enqueue=AsyncMock(return_value=True))
+
+    async def on_idle(session):
+        await dispatch_session_synthesis(
+            session, config=agent._config, dispatcher=dispatcher,
+            log_event_fn=log_event, saga_client=store,
+        )
+
+    sessions.set_on_idle(on_idle)
+    admin = AuthContext(
+        principal="test-admin", canonical_principal="test-admin", roles=("admin",),
+        event_ingress="test", trigger="test", channel_id=channel, interactivity=None,
+        saga_session_id="earlier-session",
+    )
+    try:
+        monkeypatch.setattr("mimir.saga.client._embed_text_sync", lambda _text: None)
+        await store.end_session(
+            "earlier-session", "Earlier useful summary.", channel_id=channel,
+            auth_context=admin,
+        )
+
+        def unexpected_embedding(_text):
+            pytest.fail("An unsummarized closure must not call the embedding provider")
+
+        monkeypatch.setattr("mimir.saga.client._embed_text_sync", unexpected_embedding)
+        record = await agent.run_turn(AgentEvent(
+            trigger="poller", channel_id=channel, source="system", author="poller",
+            content="No new activity.",
+        ))
+
+        assert record.error is None
+        assert record.output == ""
+        assert record.saga_session_id is not None
+        assert len(model.invocations) == 1
+        dispatcher.enqueue.assert_not_awaited()
+        assert await sessions.end_now(channel) is None
+
+        boundary = store.connection().execute(
+            "SELECT ended_at, summary, reflected_at, embedding, owner_principal, visibility "
+            "FROM sessions WHERE id = ?", (record.saga_session_id,),
+        ).fetchone()
+        assert boundary is not None
+        assert boundary[0] is not None
+        assert tuple(boundary[1:]) == (None, None, None, "poller", "private")
+        events = [
+            json.loads(line)
+            for line in (agent._config.home / "logs" / "events.jsonl").read_text().splitlines()
+        ]
+        boundaries = [
+            event for event in events
+            if event.get("saga_session_id") == record.saga_session_id
+        ]
+        assert [event["type"] for event in boundaries] == [
+            "saga_session_started", "saga_session_ended", "saga_session_closed_without_summary",
+        ]
+        assert boundaries[-1]["reason"] == "no_activity"
+
+        # The quiet closure must not occupy the only recent-summary slot.
+        block = await agent._assemble_session_summaries(channel_id=channel, auth_context=admin)
+        assert block is not None
+        assert "Earlier useful summary." in block.content
+        assert "(no summary)" not in block.content
+    finally:
+        await sessions.shutdown()
+        await store.close()
+
+
 async def test_run_turn_user_message_does_not_end_session_immediately(tmp_path: Path):
     """``user_message`` triggers a real conversation. The session must
     stay alive so follow-up messages on the same channel keep adding to

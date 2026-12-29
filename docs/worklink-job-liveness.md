@@ -19,9 +19,11 @@ infrastructure:
 - **`JobExecutionError`:** the RPC service admitted the job, then a downstream
   stage failed (for example, the controller lease relay or local compile
   scheduler). Logs name the failed stage and exception class without credentials
-  or raw OS exception bodies. An unreachable admission dependency marks job
-  health degraded even while the RPC listener responds, arming the idle watchdog
-  if no jobs remain active; a subsequent successful admission clears it.
+  or raw OS exception bodies. Failed local scheduler startup diagnostics may
+  also include redacted starter stderr. An unreachable controller lease relay
+  marks job health degraded even while the RPC listener responds, arming the
+  idle watchdog if no jobs remain active; a subsequent successful admission
+  clears it. A job whose local scheduler admission failed can be started again.
 - **Upstream registry/network errors:** a command's own download failure (such
   as npm `EIDLETIMEOUT` on `registry.npmjs.org:443`) is a dependency outage, not
   a session job-service failure. Retry transient registry failures rather than

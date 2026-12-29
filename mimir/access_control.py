@@ -20,6 +20,7 @@ New in chainlink #866:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import ipaddress
@@ -34,14 +35,15 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar, Token
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from urllib.parse import urlsplit, urlunsplit
 
@@ -52,6 +54,8 @@ from .github_checks import github_trust_unanswered
 from .identities import AccessMetadata
 from .memory_proposals import is_protected_model_path
 from .models import (
+    Integrity,
+    IntegrityEffect,
     NormalizedPullRequestSnapshot,
     SourceKind,
 )
@@ -87,6 +91,151 @@ if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
 
 log = logging.getLogger(__name__)
+
+_PRCheckResult = TypeVar("_PRCheckResult")
+
+
+@dataclass
+class _PRTrustWorker:
+    loop: asyncio.AbstractEventLoop
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    cancelled: bool = False
+    started: bool = False
+    in_flight: Future[str | None] | None = None
+
+
+_pr_trust_worker: ContextVar[_PRTrustWorker | None] = ContextVar(
+    "pr_trust_worker", default=None,
+)
+_pause_pr_search_deadline: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "pause_pr_search_deadline", default=None,
+)
+
+
+@contextmanager
+def pause_search_during_pr_trust(pause: Callable[[], AbstractContextManager[None]]) -> Iterator[None]:
+    token = _pause_pr_search_deadline.set(pause)
+    try:
+        yield
+    finally:
+        _pause_pr_search_deadline.reset(token)
+
+
+@contextmanager
+def live_pr_trust_check() -> Iterator[None]:
+    """Track just live author verification and the recording of its verdict."""
+    from .pollers import github_author_trust_cause
+
+    worker = _pr_trust_worker.get()
+    pause = _pause_pr_search_deadline.get()
+    with pause() if pause is not None else nullcontext():
+        if worker is None:
+            yield
+            return
+        with worker.lock:
+            raise_if_pr_check_cancelled()
+            in_flight = worker.in_flight = Future()
+        try:
+            yield
+        finally:
+            with worker.lock:
+                in_flight.set_result(github_author_trust_cause())
+                worker.in_flight = None
+
+
+def pr_trust_worker_loop() -> asyncio.AbstractEventLoop | None:
+    """The loop that owns telemetry for a check moved off it."""
+    worker = _pr_trust_worker.get()
+    return worker.loop if worker is not None else None
+
+
+def raise_if_pr_check_cancelled() -> None:
+    """Stop a synchronous tool before it can act on a cancelled trust check."""
+    worker = _pr_trust_worker.get()
+    if worker is not None and worker.cancelled:
+        raise asyncio.CancelledError
+
+
+async def run_pr_trust_check(
+    check: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """Await one live check (or a synchronous tool that performs such checks).
+
+    Let the worker settle before continuing or unwinding a checkout lock.
+    Invalidation and any following checks in the worker see the same turn
+    state. Copy back the task-local author cause, even when a check refuses
+    by raising.
+    """
+    return await _run_pr_worker(check, args, kwargs, wait_for_work=True)
+
+
+async def run_pr_file_work(
+    work: Callable[..., _PRCheckResult], /, *args: Any, **kwargs: Any,
+) -> _PRCheckResult:
+    """On cancellation, settle any in-flight trust verdict but drop file IO."""
+    return await _run_pr_worker(work, args, kwargs, wait_for_work=False)
+
+
+async def _run_pr_worker(
+    work: Callable[..., _PRCheckResult], args: tuple[Any, ...], kwargs: dict[str, Any],
+    *, wait_for_work: bool,
+) -> _PRCheckResult:
+    from .pollers import _github_author_trust_cause, github_author_trust_cause
+
+    loop = asyncio.get_running_loop()
+    state = _PRTrustWorker(loop)
+    cause = github_author_trust_cause()
+    provenance = _protected_result_provenance.get()
+
+    def run() -> _PRCheckResult:
+        nonlocal cause, provenance
+        token = _pr_trust_worker.set(state)
+        try:
+            with state.lock:
+                raise_if_pr_check_cancelled()
+                state.started = True
+            return work(*args, **kwargs)
+        finally:
+            cause = github_author_trust_cause()
+            provenance = _protected_result_provenance.get()
+            _pr_trust_worker.reset(token)
+
+    worker = loop.run_in_executor(None, copy_context().run, run)
+    try:
+        await asyncio.wait((worker,))
+    except asyncio.CancelledError:
+        with state.lock:
+            state.cancelled = True
+            started = state.started
+            in_flight = state.in_flight
+        if wait_for_work and started:
+            await _settle_pr_worker(worker)
+            _github_author_trust_cause.set(cause)
+        else:
+            if in_flight is not None:
+                verdict = asyncio.wrap_future(in_flight)
+                await _settle_pr_worker(verdict)
+                _github_author_trust_cause.set(verdict.result())
+            if not worker.cancel() and not worker.cancelled():
+                worker.exception()
+        raise
+    try:
+        return worker.result()
+    finally:
+        _github_author_trust_cause.set(cause)
+        _protected_result_provenance.set(provenance)
+
+
+async def _settle_pr_worker(worker: asyncio.Future) -> None:
+    while not worker.done():
+        try:
+            await asyncio.wait((worker,))
+        except asyncio.CancelledError:
+            # A repeated cancellation cannot release the enclosing lease early.
+            continue
+    if not worker.cancelled():
+        worker.exception()
+
 
 _MAX_REQUESTED_TARGET_LENGTH = 1024
 
@@ -2718,6 +2867,7 @@ class _ShellReadOperandSlots:
     effective_paths: tuple[str, ...]
     recursive: bool
     reads_content: bool
+    positional_value: str | None
 
 
 def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
@@ -2782,6 +2932,7 @@ def _shell_read_operand_slots(argv: list[str]) -> _ShellReadOperandSlots | None:
         effective_paths,
         recursive=command == "rg" or recursive_grep,
         reads_content=spec.reads_content and not lists_files,
+        positional_value=positional[0][1] if skipped else None,
     )
 
 
@@ -2789,6 +2940,55 @@ def _shell_read_path_operands(argv: list[str]) -> tuple[str, ...] | None:
     """Validate one filesystem reader and return only its path operands."""
     slots = _shell_read_operand_slots(argv)
     return slots.explicit_paths if slots is not None else None
+
+
+_JQ_CODE_TOKEN = re.compile(
+    r'#[^\r\n]*|[ \t]+|\$?[A-Za-z_][A-Za-z_0-9]*|'
+    r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'
+    r'\.\.|\.[A-Za-z_][A-Za-z_0-9]*|[."@!?=;,:\[\]{}()|+*/%$<>\-]'
+)
+_JQ_STRING_TOKEN = re.compile(r'[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt(]|u[0-9a-fA-F]{4})|"')
+_JQ_CLOSING_TOKENS = {"(": ")", "[": "]", "{": "}", '"': '"'}
+_JQ_OBJECT_KEY_SEPARATOR = re.compile(r"[ \t]*:(?!:)")
+_JQ_FILTER_GUIDANCE = "Use an inline filter over checked inputs, such as `jq '.name' input.json`."
+
+
+def _jq_filter_refusal(program: str) -> str | None:
+    """Scan jq code, distinguishing field tokens and strings from executable names."""
+    expected: list[str] = []
+    offset = 0
+    while offset < len(program):
+        in_string = expected[-1:] == ['"']
+        lexer = _JQ_STRING_TOKEN if in_string else _JQ_CODE_TOKEN
+        match = lexer.match(program, offset)
+        if match is None:
+            break
+        token = match[0]
+        offset = match.end()
+        if in_string:
+            if token == r"\(":
+                # Interpolation switches back to code until its matching ')'.
+                expected.append(")")
+            elif token == '"':
+                expected.pop()
+        elif token in {"import", "include", "modulemeta"}:
+            # A bare key followed by ':' inside an object is a literal. jq
+            # requires parentheses around computed key expressions.
+            if expected[-1:] == ["}"] and _JQ_OBJECT_KEY_SEPARATOR.match(program, offset):
+                continue
+            return (
+                f"jq filter uses {token}, which can load modules or data outside "
+                f"the checked input operands. {_JQ_FILTER_GUIDANCE}"
+            )
+        elif token in _JQ_CLOSING_TOKENS:
+            expected.append(_JQ_CLOSING_TOKENS[token])
+        elif token in {")", "]", "}"}:
+            if not expected or expected.pop() != token:
+                break
+    else:
+        if not expected:
+            return None
+    return f"jq filter syntax could not be checked for module loading. {_JQ_FILTER_GUIDANCE}"
 
 
 def _target_matches_read_only_shell_command(argv: list[str]) -> bool:
@@ -2803,8 +3003,6 @@ def _target_matches_read_only_shell_command(argv: list[str]) -> bool:
 
     if command == "pwd":
         return set(arguments) <= {"-L", "-P"}
-    # jq filters are intentionally unconstrained. direct_exec_env() gives the
-    # child a minimal environment instead of trying to denylist its language.
     # rg requires --no-config so ambient configuration cannot inject --pre.
     if command in _READ_ONLY_SHELL_READ_COMMANDS:
         return _shell_read_path_operands(argv) is not None
@@ -3551,30 +3749,68 @@ def _maintenance_git_execution_argv(argv: list[str]) -> list[str] | None:
     return execution_argv
 
 
-def _upgrade_workspace_git_execution_argv(argv: list[str]) -> list[str] | None:
-    """Harden read-only Git after binding ``-C`` to ``scratch/proposals``."""
+def _upgrade_workspace_git_execution_argv(argv: list[str]) -> tuple[list[str] | None, str]:
+    """Return hardened Git argv or guidance when the proposal directory is refused."""
     if not argv or argv[0] != "git":
-        return None
+        return None, ""
     arguments = _git_arguments_without_restrictive_global_options(argv[1:])
     if arguments[:1] != ["-C"] or len(arguments) < 3:
-        return None
-    requested_root = arguments[1]
-    remaining = arguments[2:]
-    if remaining[:1] == ["--no-pager"]:
-        remaining = remaining[1:]
+        return None, ""
+    remaining = _git_arguments_without_restrictive_global_options(arguments[2:])
+    if not _maintenance_git_subcommand_allowed(remaining):
+        return None, ""
 
-    from ._paths import PathOutsideHomeError, resolve_within_roots
-
-    proposal_root = _upgrade_proposals_root()
-    if proposal_root is None:
-        return None
-    try:
-        resolve_within_roots([proposal_root], requested_root)
-    except (OSError, PathOutsideHomeError, RuntimeError):
-        return None
-    return _maintenance_git_execution_argv(
-        ["git", "-C", requested_root, *remaining]
+    directory_refusal = (
+        "Git inspection with `-C` requires a directory in a proposal worktree. "
+        "A relative path starts at `scratch/proposals`, not at the home folder: "
+        "use `git -C upgrade/upgrade_defaults status --short`, or an absolute path."
     )
+    requested_root = arguments[1]
+    # Preserve the Git binder's operand check before making the path absolute.
+    if requested_root.startswith("-"):
+        return None, directory_refusal
+
+    from ._paths import resolve_within_roots
+
+    try:
+        proposal_root = _upgrade_proposals_root()
+        if proposal_root is None:
+            return None, directory_refusal
+        root = resolve_within_roots([proposal_root], requested_root)
+    except (OSError, RuntimeError, ValueError):
+        return None, directory_refusal
+    execution_argv = _maintenance_git_execution_argv(
+        ["git", "-C", str(root), *remaining]
+    )
+    if (
+        execution_argv is None
+        or execution_argv[2] != str(root)
+        or not _git_worktree_is_within(proposal_root, root, execution_argv[0])
+    ):
+        return None, directory_refusal
+    return execution_argv, ""
+
+
+def _git_worktree_is_within(boundary: Path, directory: Path, git_executable: str) -> bool:
+    """Check Git's selected worktree, since discovery can walk up to home."""
+    try:
+        result = subprocess.run(
+            [
+                git_executable, "-C", str(directory), *_MAINTENANCE_GIT_BASE_OVERRIDES,
+                "-c", f"safe.directory={directory}", "rev-parse", "--show-toplevel",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            env=_maintenance_git_probe_env(),
+        )
+        if result.returncode != 0:
+            return False
+        worktree = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+        return worktree.is_absolute() and worktree.resolve(strict=True).is_relative_to(boundary)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _maintenance_pin_is_service_writable(expected: Path) -> bool:
@@ -4562,8 +4798,8 @@ def service_shell_argv_for_log(target: str) -> tuple[list[str], bool]:
     return redacted, truncated
 
 
-def _service_shell_git_subcommand(argv: list[str]) -> str | None:
-    """Find a display-safe Git subcommand past global options and their values."""
+def _service_shell_git_subcommand_index(argv: list[str]) -> int | None:
+    """Locate the Git subcommand past known global options and their values."""
     index = 1
     while index < len(argv):
         token = argv[index]
@@ -4575,16 +4811,25 @@ def _service_shell_git_subcommand(argv: list[str]) -> str | None:
         elif (token.startswith(("-C", "-c")) and len(token) > 2
               or token.startswith(("--git-dir=", "--work-tree=", "--namespace=",
                                    "--super-prefix=", "--config-env=", "--exec-path="))
-              or token in {"--no-pager", "--paginate", "--no-ext-diff",
-                           "--no-replace-objects", "--literal-pathspecs"}):
+               or token in {"--no-pager", "--no-optional-locks", "--paginate", "--no-ext-diff",
+                            "--no-replace-objects", "--literal-pathspecs"}):
             index += 1
         elif token.startswith("-"):
             # An unknown option may consume the next token; do not mistake its
             # value for a subcommand or disclose it in the refusal.
             return None
         else:
-            return token if token in _SERVICE_SHELL_DISPLAY_SUBCOMMANDS else "<value>"
+            return index
     return None
+
+
+def _service_shell_git_subcommand(argv: list[str]) -> str | None:
+    """Find a display-safe Git subcommand."""
+    index = _service_shell_git_subcommand_index(argv)
+    if index is None:
+        return None
+    token = argv[index]
+    return token if token in _SERVICE_SHELL_DISPLAY_SUBCOMMANDS else "<value>"
 
 
 def _service_shell_command_shape(argv: list[str], destination: str) -> str:
@@ -4987,6 +5232,60 @@ def _service_shell_read_operand_refusal(
     return None
 
 
+def _service_git_diff_execution_arguments(arguments: list[str]) -> list[str] | None:
+    """Require repository diff semantics and revisions before the separator."""
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    if any(token == "-" or token.startswith(("/", "./", "../")) for token in arguments[:separator]):
+        return None
+
+    # In a repository, --no-walk is a revision option that does not affect
+    # diff output. The separate no-index parser rejects it before opening any
+    # files, even if repository discovery fails between admission and exec.
+    # A separator also forces Git to interpret everything before it as options
+    # or revisions, including a revision-shaped name that also exists on disk.
+    return ["--no-walk", *arguments, *(["--"] if separator == len(arguments) else [])]
+
+
+def _service_shell_reader_execution_argv(
+    argv: list[str], destination: str, service: ServicePrincipal,
+    *, auth_context: AuthContext | None, read_cwd: str | Path | None,
+) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+    """Constrain secondary file reads on the execution argv of built-in profiles."""
+    executable = Path(argv[0]).name
+    if executable == "jq":
+        reader_argv = ["jq", *argv[1:]]
+        slots = _shell_read_operand_slots(reader_argv)
+        if slots is None or slots.positional_value is None:
+            refusal = f"jq needs a checked inline filter and input operands. {_JQ_FILTER_GUIDANCE}"
+        else:
+            refusal = _jq_filter_refusal(slots.positional_value)
+            if refusal is None:
+                refusal = _service_shell_read_operand_refusal(
+                    service, reader_argv, auth_context=auth_context, read_cwd=read_cwd,
+                )
+        if refusal is not None:
+            return None, refusal, ServiceShellBindingRule.READ_OPERAND_POLICY
+    elif executable == "git":
+        index = _service_shell_git_subcommand_index(argv)
+        if index is not None and argv[index] == "diff":
+            arguments = _service_git_diff_execution_arguments(argv[index + 1:])
+            if arguments is not None:
+                return [*argv[:index + 1], *arguments], "", None
+        elif index is not None or "diff" not in argv[1:]:
+            return argv, "", None
+        # Fail closed if the execution argv could be a diff but its subcommand
+        # could not be located.
+        example = {
+            "scheduler_read_only": "git diff --no-ext-diff --no-textconv HEAD~1..HEAD",
+            "repo_review": "git diff HEAD~1..HEAD",
+        }.get(destination, "git -C <checkout> diff HEAD~1..HEAD")
+        return None, (
+            "git diff refuses file operands and ambiguous arguments. "
+            f"Use repository revisions, for example `{example}`."
+        ), ServiceShellBindingRule.READ_OPERAND_POLICY
+    return argv, "", None
+
+
 def parse_service_shell_argv_with_diagnostics(
     target: str, destination: str, *, review_state: Any = None,
     declared: tuple["DeclaredShellCommand", ...] = (),
@@ -4997,10 +5296,11 @@ def parse_service_shell_argv_with_diagnostics(
 ) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
     """Return the admitted argv, refusal reason, and stable rejecting rule.
 
-    The returned argv is both the authorization artifact and the execution
-    artifact. Callers must exec it directly with ``shell=False``; handing the
-    original string to a shell would reintroduce an expansion layer the profile
-    did not validate.
+    Without a service principal this checks the profile's argv shape. The
+    service binder supplies the principal and execution cwd to check secondary
+    reads and obtain the final argv. Callers must exec that argv directly with
+    ``shell=False``; handing the original string to a shell would reintroduce
+    an expansion layer the profile did not validate.
 
     On refusal the second element says why. It is produced at the same branch
     that refuses, so an explanation can never disagree with the decision it
@@ -5061,12 +5361,24 @@ def parse_service_shell_argv_with_diagnostics(
     if argv[0] == "/usr/local/bin/chainlink":
         argv[0] = "chainlink"
 
+    def admit_builtin(
+        execution_argv: list[str],
+    ) -> tuple[list[str] | None, str, ServiceShellBindingRule | None]:
+        # The final service binder supplies the principal and authoritative
+        # cwd. Operator argv preparation uses the shape parser only.
+        if service is not None:
+            return _service_shell_reader_execution_argv(
+                execution_argv, destination, service,
+                auth_context=auth_context, read_cwd=read_cwd,
+            )
+        return execution_argv, "", None
+
     # Production cutover: no generic grant may bypass the typed repo/PR tools.
     # Return on both admission and refusal before project tests or declarations.
     if destination == "repo_review":
         git_argv = _repo_review_git_execution_argv(argv, review_state)
         if git_argv is not None:
-            return git_argv, "", None
+            return admit_builtin(git_argv)
         return (
             None,
             _service_shell_not_admitted_reason(argv, destination, service=service),
@@ -5090,7 +5402,7 @@ def parse_service_shell_argv_with_diagnostics(
     if declared_argv is not None:
         return declared_argv, "", None
 
-    if service is not None and _shell_read_path_operands(argv) is not None:
+    if service is not None and argv[0] != "jq" and _shell_read_path_operands(argv) is not None:
         read_refusal = _service_shell_read_operand_refusal(
             service, argv, auth_context=auth_context,
             read_cwd=read_cwd, review_state=review_state,
@@ -5119,20 +5431,21 @@ def parse_service_shell_argv_with_diagnostics(
                     _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return git_argv, "", None
+            return admit_builtin(git_argv)
         allowed = _target_matches_maintenance_shell_command(argv)
     elif destination == "session_boundary":
         allowed = _target_matches_session_boundary_shell_command(argv)
     elif destination == "upgrade_workspace":
         if argv[0] == "git":
-            git_argv = _upgrade_workspace_git_execution_argv(argv)
+            git_argv, directory_refusal = _upgrade_workspace_git_execution_argv(argv)
             if git_argv is None:
                 return (
                     None,
-                    _service_shell_not_admitted_reason(argv, destination, service=service),
+                    directory_refusal
+                    or _service_shell_not_admitted_reason(argv, destination, service=service),
                     ServiceShellBindingRule.PROFILE_ALLOWLIST,
                 )
-            return git_argv, "", None
+            return admit_builtin(git_argv)
         allowed = _target_matches_read_only_shell_command(argv) or (
             argv[0] == "uv"
             and argv[1:] in (["lock"], ["sync"])
@@ -5155,7 +5468,7 @@ def parse_service_shell_argv_with_diagnostics(
         )
     pinned, reason = _maintenance_pinned_execution_argv_with_reason(argv)
     return (
-        (pinned, "", None)
+        admit_builtin(pinned)
         if pinned is not None
         else (None, reason, ServiceShellBindingRule.EXECUTABLE_PIN)
     )
@@ -10820,8 +11133,6 @@ class ToolRegistry:
         if not self._shadow_logging_enabled or not auth.would_block:
             return
         try:
-            import asyncio
-
             from .event_logger import log_event
             fields = auth.as_log_fields()
             service = auth.service_principal
@@ -10928,11 +11239,16 @@ class ToolRegistry:
                 ),
                 "service_principal": service.canonical if service else None,
             })
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(
-                log_event("shadow_tool_decision", **fields)
-            )
-            task.add_done_callback(_consume_task_exception)
+
+            def emit() -> None:
+                task = asyncio.get_running_loop().create_task(log_event("shadow_tool_decision", **fields))
+                task.add_done_callback(_consume_task_exception)
+
+            loop = pr_trust_worker_loop()
+            if loop is None:
+                emit()
+            else:
+                loop.call_soon_threadsafe(emit)
         except RuntimeError:
             log.debug("shadow decision logging skipped: no running event loop")
 
@@ -12630,12 +12946,21 @@ def _lease_head_is_author_attested(
 
 
 @dataclass(frozen=True)
+class ChannelHistoryReadback:
+    """Exact fetched channel and stored integrity of every rendered entry."""
+
+    channel_id: str
+    integrities: tuple[Integrity, ...]
+
+
+@dataclass(frozen=True)
 class ProtectedResultProvenance:
     """Non-model-visible provenance for exact sources or a fixed tool result."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
 
 
 @dataclass
@@ -12648,6 +12973,7 @@ class _ProtectedResultCapture:
     invalid: bool = False
     content_free_error: str | None = None
     pr_remediation_receipt: str | None = None
+    channel_history_readback: ChannelHistoryReadback | None = None
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -12668,6 +12994,7 @@ def begin_protected_result_capture() -> Token[_ProtectedResultState]:
 def publish_protected_result(
     sources: tuple["SourceLabel", ...], *, content_free_error: str | None = None,
     pr_remediation_receipt: str | None = None,
+    channel_history_readback: ChannelHistoryReadback | None = None,
 ) -> None:
     """Accumulate exact sources and any fixed result attestation in this capture."""
     from .models import SourceLabel
@@ -12688,13 +13015,17 @@ def publish_protected_result(
                 capture.content_free_error = content_free_error
             if pr_remediation_receipt is not None:
                 capture.pr_remediation_receipt = pr_remediation_receipt
+            if channel_history_readback is not None:
+                capture.channel_history_readback = channel_history_readback
             for source in sources:
                 if source not in capture.seen:
                     capture.seen.add(source)
                     capture.sources.append(source)
         return
     _protected_result_provenance.set(
-        ProtectedResultProvenance(sources, content_free_error, pr_remediation_receipt),
+        ProtectedResultProvenance(
+            sources, content_free_error, pr_remediation_receipt, channel_history_readback,
+        ),
     )
 
 
@@ -12720,6 +13051,7 @@ def end_protected_result_capture(
             result = (
                 ProtectedResultProvenance(
                     tuple(captured.sources), captured.content_free_error, captured.pr_remediation_receipt,
+                    captured.channel_history_readback,
                 )
                 if captured.published and not captured.invalid
                 else None
@@ -14008,6 +14340,10 @@ def classify_protected_result(
                 tool_name=tool_name, auth_context=auth_context,
             )
 
+    # History read-back is attested by the execution capture alone.
+    history_readback = provenance.channel_history_readback if (
+        tool_name == "fetch_channel_history" and provenance is not None
+    ) else None
     artifact = getattr(result, "artifact", None)
     if isinstance(artifact, ProtectedResultProvenance) and (
         provenance is None or not provenance.sources and artifact.sources
@@ -14201,6 +14537,16 @@ def classify_protected_result(
             integrity="untrusted",
             integrity_effect="active_ingest",
         )
+        if (
+            not failed and history_readback is not None
+            and history_readback.channel_id == getattr(auth_context, "channel_id", None)
+        ):
+            labels = InformationFlowLabels()
+            for integrity in history_readback.integrities:
+                labels = labels.with_source(replace(
+                    source, integrity=integrity, integrity_effect=IntegrityEffect.INFORMATIONAL,
+                ))
+            return labels
         return InformationFlowLabels().with_source(source)
 
     if tool_name in _ACP_HANDS_RESULT_TOOLS:

@@ -9,7 +9,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, closing, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import errno
 import hashlib
@@ -24,6 +25,7 @@ import signal
 import socket
 import subprocess
 import sys
+from threading import Event
 import time
 from typing import NotRequired, TypedDict
 
@@ -53,6 +55,7 @@ MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
 JOB_SERVICE_READY_HANG_GUARD_S = 60.0
 _JOB_SERVICE_STARTUP_STDERR_BYTES = 16 * 1024
 _LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
+_LOCAL_SLOT_CANCEL: ContextVar[Event | None] = ContextVar("_LOCAL_SLOT_CANCEL", default=None)
 
 
 def failure_cause(exc: BaseException) -> str:
@@ -84,6 +87,84 @@ def local_job_key(environment: dict[str, str] | None = None) -> str:
                            environment.get("MIMIR_HEAVY_LOCK_FILE", "")).encode()).hexdigest()[:32]
 
 
+class _LocalSchedulerStartupError(OSError):
+    """A safe diagnostic from the installed scheduler's startup."""
+
+
+def _start_local_scheduler(key: str) -> subprocess.Popen:
+    # Installed code only; no checkout imports, builder credentials or
+    # authority-bearing environment reach the admission broker.
+    broker = subprocess.Popen(
+        [sys.executable, "-I", "-c",
+         f"import signal; signal.alarm({int(2 * JOB_SERVICE_READY_HANG_GUARD_S)}); "
+         "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
+         "local_scheduler_main()", key],
+        env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
+                         if process.poll() is None]
+    identity = _process(broker.pid)
+    if identity is not None:
+        _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
+    return broker
+
+
+class _LocalSchedulerStartup:
+    """Track one client's starter and readiness deadline across handshakes."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.deadline = time.monotonic() + JOB_SERVICE_READY_HANG_GUARD_S
+        self.broker: subprocess.Popen | None = None
+        self.captured = bytearray()
+
+    def close(self) -> None:
+        if self.broker is not None:
+            self.broker.stderr.close()
+            self.broker = None
+
+    def wait_for_socket(self, connection: socket.socket, endpoint: str, cancelled: Event) -> None:
+        retry_at = None
+        while not cancelled.is_set() and (now := time.monotonic()) < self.deadline:
+            if self.broker is None:
+                self.broker = _start_local_scheduler(self.key)
+                os.set_blocking(self.broker.stderr.fileno(), False)
+            status = self.broker.poll()
+            # Drain even after filling the capture buffer. A blocking pipe
+            # could otherwise keep the starter from listening or exiting.
+            chunk = self.broker.stderr.read(_JOB_SERVICE_STARTUP_STDERR_BYTES + 1)
+            if chunk:
+                remaining = _JOB_SERVICE_STARTUP_STDERR_BYTES + 1 - len(self.captured)
+                self.captured.extend(chunk[:remaining])
+            if status not in {None, 0}:
+                diagnostic = _startup_stderr(self.captured, [])
+                raise _LocalSchedulerStartupError(f"local scheduler startup exited {status}: {diagnostic}")
+            try:
+                connection.connect(endpoint)
+            except ConnectionRefusedError:
+                # A clean exit means another starter may have won the bind.
+                # Give that owner a chance to listen; it may have retired too.
+                if status == 0:
+                    if retry_at is None:
+                        retry_at = now + 1.0
+                    elif now >= retry_at:
+                        self.close()
+                        self.captured.clear()
+                        retry_at = None
+                        continue
+                if not chunk:
+                    cancelled.wait(0.01)
+            else:
+                return
+        if cancelled.is_set():
+            raise asyncio.CancelledError
+        raise _LocalSchedulerStartupError(
+            f"local scheduler socket not ready after {JOB_SERVICE_READY_HANG_GUARD_S:g}s; "
+            f"stderr: {_startup_stderr(self.captured, [])}"
+        )
+
+
 class LocalJobSlot:
     """Connection-owned admission to the shared local scheduler.
 
@@ -99,68 +180,45 @@ class LocalJobSlot:
         self.tier = tier
         self.position = 0
         self.closed = False
+        self._connect(key)
+
+    def _connect(self, key: str) -> None:
+        cancelled = _LOCAL_SLOT_CANCEL.get() or Event()
+        endpoint = "\0wl-local-jobs-" + key
         # A broker can retire/die between connect and ready. Retry the complete
         # handshake with a NEW socket, not just connect on the failed transport.
         # Never change namespaces or kill an unresponsive owner: either could
         # admit extra work while that owner's existing slots are still in use.
-        for attempt in range(2):
-            try:
-                self._connect(key)
-                return
-            except (OSError, ValueError):
-                if attempt == 1:
-                    raise
-
-    def _connect(self, key: str) -> None:
-        self.connection = socket.socket(socket.AF_UNIX)
-        endpoint = "\0wl-local-jobs-" + key
-        try:
-            self.connection.settimeout(3)
-            try:
-                self.connection.connect(endpoint)
-            except ConnectionRefusedError:
-                # Installed code only; no checkout imports, builder credentials
-                # or authority-bearing environment reach the admission broker.
-                broker = subprocess.Popen(
-                    [sys.executable, "-I", "-c",
-                     "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
-                     "local_scheduler_main()", key],
-                    env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                )
-                _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
-                                     if process.poll() is None]
-                identity = _process(broker.pid)
-                if identity is not None:
-                    _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
-                deadline = time.monotonic() + 3
-                try:
-                    while True:
-                        try:
-                            self.connection.connect(endpoint)
-                            break
-                        except ConnectionRefusedError:
-                            status = broker.poll()
-                            if status not in {None, 0}:
-                                diagnostic = broker.stderr.read(2048).decode("utf-8", "replace")
-                                raise OSError(
-                                    f"local scheduler startup exited {status}: {diagnostic}"
-                                ) from None
-                            if time.monotonic() >= deadline:
-                                raise
-                            time.sleep(0.01)
-                finally:
-                    broker.stderr.close()
-            self.stream = self.connection.makefile("rwb", buffering=0)
-            self.stream.write((self.tier + "\n").encode())
-            if self.stream.readline(128) != b"ready\n":
-                raise ValueError("local scheduler refused admission")
-        except BaseException:
-            if hasattr(self, "stream"):
-                self.stream.close()
-                del self.stream
-            self.connection.close()
-            raise
+        startup = None
+        with ExitStack() as cleanup:
+            for attempt in range(2):
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                with ExitStack() as transport:
+                    connection = socket.socket(socket.AF_UNIX)
+                    transport.callback(connection.close)
+                    connection.settimeout(3)
+                    try:
+                        connection.connect(endpoint)
+                    except ConnectionRefusedError:
+                        if startup is None:
+                            startup = cleanup.enter_context(closing(_LocalSchedulerStartup(key)))
+                        startup.wait_for_socket(connection, endpoint, cancelled)
+                    if cancelled.is_set():
+                        raise asyncio.CancelledError
+                    try:
+                        stream = connection.makefile("rwb", buffering=0)
+                        transport.callback(stream.close)
+                        stream.write((self.tier + "\n").encode())
+                        if stream.readline(128) != b"ready\n":
+                            raise ValueError("local scheduler refused admission")
+                    except (OSError, ValueError):
+                        if attempt == 1:
+                            raise
+                    else:
+                        self.connection, self.stream = connection, stream
+                        transport.pop_all()
+                        return
 
     def poll(self) -> bool:
         if self.closed:
@@ -172,7 +230,7 @@ class LocalJobSlot:
 
     async def acquire(self, checkpoint=None) -> None:
         previous_position = None
-        while not self.poll():
+        while not await asyncio.to_thread(self.poll):
             if checkpoint is not None and self.position != previous_position:
                 checkpoint(state="queued", queue_position=self.position, tier=self.tier)
             previous_position = self.position
@@ -183,8 +241,39 @@ class LocalJobSlot:
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            # Wake a poll that was still reading when its job was cancelled.
+            with suppress(OSError):
+                self.connection.shutdown(socket.SHUT_RDWR)
             self.stream.close()
             self.connection.close()
+
+
+async def _connect_job_slot(key: str, tier: str) -> LocalJobSlot:
+    # Keep the service responsive through both socket startup and the handshake.
+    # Join the connection attempt on cancellation so a late slot cannot leak.
+    cancelled = Event()
+    token = _LOCAL_SLOT_CANCEL.set(cancelled)
+    try:
+        # The task and to_thread carry this job's cancellation event into the
+        # synchronous client without changing how other callers connect.
+        pending = asyncio.create_task(asyncio.to_thread(LocalJobSlot, key, tier))
+    finally:
+        _LOCAL_SLOT_CANCEL.reset(token)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        cancelled.set()
+        while not pending.cancelled():
+            try:
+                slot = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except (OSError, ValueError):
+                break
+            else:
+                slot.close()
+                break
+        raise
 
 
 @asynccontextmanager
@@ -225,7 +314,7 @@ async def repository_job_admission(environment: dict[str, str]) -> AsyncIterator
                 for expected in (b"queued\n", b"acquired\n"):
                     if await holder.stdout.readline() != expected:
                         raise RuntimeError("repository job heavy lease unavailable")
-        slot = LocalJobSlot(local_job_key(environment), tier)
+        slot = await _connect_job_slot(local_job_key(environment), tier)
         async with asyncio.timeout(float(lease_env.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
             await slot.acquire()
         environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
@@ -257,6 +346,7 @@ class LocalScheduler:
     def __init__(self) -> None:
         self.entries: dict[object, dict] = {}
         self.activity = asyncio.Event()
+        self.retiring = False
 
     def status(self, owner: object) -> dict:
         entries = self.entries
@@ -273,7 +363,7 @@ class LocalScheduler:
         self.activity.set()
         try:
             tier = await asyncio.wait_for(reader.readline(), 3)
-            if tier not in {b"medium\n", b"large\n"}:
+            if tier not in {b"medium\n", b"large\n"} or self.retiring:
                 return
             self.entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
             writer.write(b"ready\n")
@@ -287,12 +377,15 @@ class LocalScheduler:
             self.entries.pop(writer, None)
             self.activity.set()
             writer.close()
-            await writer.wait_closed()
+            with suppress(OSError):
+                await writer.wait_closed()
 
 
-async def _serve_local_scheduler(key: str) -> None:
+async def _serve_local_scheduler(key: str, *, startup_alarm: bool = False) -> None:
     scheduler = LocalScheduler()
     try:
+        if startup_alarm:
+            signal.alarm(0)
         server = await asyncio.start_unix_server(scheduler.accept, "\0wl-local-jobs-" + key, limit=1024)
     except OSError as exc:
         # Concurrent first clients can both spawn; only the socket owner serves.
@@ -306,18 +399,22 @@ async def _serve_local_scheduler(key: str) -> None:
                 await asyncio.wait_for(scheduler.activity.wait(), 5)
             except TimeoutError:
                 if not scheduler.entries:
+                    # A connection may still be handshaking. Do not admit it
+                    # after releasing the address to another scheduler.
+                    scheduler.retiring = True
                     return
 
 
 def local_scheduler_main() -> None:
     try:
-        asyncio.run(_serve_local_scheduler(sys.argv[1]))
+        asyncio.run(_serve_local_scheduler(sys.argv[1], startup_alarm=True))
     except (OSError, ValueError) as exc:
-        from mimir.redaction import redact_text
+        from mimir.redaction import redact_text, redact_url_userinfo
 
         # Put the cause first, not behind a traceback which can fill the startup
         # pipe or push the useful diagnostic outside the parent's bounded read.
-        print(redact_text(f"{type(exc).__name__}: {exc}")[:1024], file=sys.stderr)
+        diagnostic = redact_text(redact_url_userinfo(f"{type(exc).__name__}: {exc}"))
+        print(diagnostic[:1024], file=sys.stderr)
         raise SystemExit(1) from None
 
 
@@ -483,7 +580,7 @@ class JobService:
         self.infrastructure: list[list[int]] = []
         self.listener_lock = asyncio.Lock()
         self.recover = None
-        self.admission_error: str | None = None
+        self.admission_error: tuple[str, str] | None = None
 
     def command_descendants(self) -> list[list[int]]:
         return [w for w in command_descendants() if w not in self.infrastructure]
@@ -595,7 +692,7 @@ class JobService:
                         # Small steps use the shared scheduler across sessions
                         # instead, so their queue time is credited.
                         stage = "local compile scheduler"
-                        slot = LocalJobSlot(self.local_key, job.tier)
+                        slot = await _connect_job_slot(self.local_key, job.tier)
                         await slot.acquire(checkpoint)
                     self.admission_error = None
                     stage = "command execution"
@@ -699,12 +796,12 @@ class JobService:
                 return
             # This is a downstream admission/command failure, not a failed
             # connection from the CLI to this service. Never conflate the two.
-            self.append(job, f"worklink-job: JobExecutionError: {stage}: {failure_cause(exc)}; "
-                        "command not retried; inspect the named service\n".encode())
+            cause = str(exc) if isinstance(exc, _LocalSchedulerStartupError) else failure_cause(exc)
+            guidance = ("this job can be started again" if stage == "local compile scheduler"
+                        else "command not retried; inspect the named service")
+            self.append(job, f"worklink-job: JobExecutionError: {stage}: {cause}; {guidance}\n".encode())
             if stage in {"controller lease relay", "local compile scheduler"}:
-                # The listener can still be healthy while its job infrastructure
-                # is unreachable (the original class-only job-log incident).
-                self.admission_error = f"{stage}: {failure_cause(exc)}; job admission unavailable"
+                self.admission_error = (stage, cause)
             job.exit_code = 1
         finally:
             if pump is not None and not pump.done():
@@ -766,7 +863,10 @@ class JobService:
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
                       "jobs": len(self.jobs)}
             if self.admission_error:
-                result["service_error"] = self.admission_error
+                stage, cause = self.admission_error
+                result["service_error"] = f"{stage}: {cause}; job admission unavailable"
+                if stage == "local compile scheduler":
+                    result["service_error_retryable"] = True
             return result
         if op == "close":
             self.stopping = True  # Fence admission before cancelling anything.
@@ -955,7 +1055,7 @@ def _startup_stderr(captured: bytearray, sensitive: list[str]) -> str:
         text = text.replace(value, "<redacted>")
     text = redact_text(redact_url_userinfo(text))
     text = " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
-    return text[:768] or "<empty>"
+    return text[-768:] or "<empty>"
 
 
 async def start_service(controller: Path, session: str, *, policy: list[str], checkout: Path,
@@ -1091,7 +1191,10 @@ async def session_jobs(controller: Path, session: str, *, close: bool = False,
         try:
             async with asyncio.timeout(RECOVERY_TIMEOUT_S + 4):
                 status = await rpc(reference, "active")
-            if not status["active"] and status.get("service_error"):
+            # Scheduler admission is attempted afresh for each job. Its last
+            # failure is diagnostic, not a reason to retire the session.
+            if (not status["active"] and status.get("service_error")
+                    and status.get("service_error_retryable") is not True):
                 raise JobServiceUnavailable(
                     "JobServiceUnavailable: " + status["service_error"] +
                     "; no command replayed; inspect named dependency or stop with work preserved")

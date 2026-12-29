@@ -10,11 +10,314 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from mimir.event_logger import EventLogger
+from mimir.runtime import dispatch_session_synthesis
+from mimir.saga.client import SagaStore
 from mimir.session_boundary_log import render_session_summaries
+from mimir.session_manager import ChannelSession
+
+
+@pytest.fixture
+async def poller_session_end(tmp_path: Path):
+    session = ChannelSession(
+        saga_session_id="poller-session", channel_id="poller:github-activity",
+        started_at=0, last_message_at=0, turn_count=2,
+    )
+    config = SimpleNamespace(
+        turns_log=tmp_path / "turns.jsonl", saga_session_idle_minutes=10,
+        access_control_enforced=True,
+    )
+    dispatcher = SimpleNamespace(enqueue=AsyncMock(return_value=True))
+    events = EventLogger(tmp_path / "events.jsonl", session_id="test")
+    store = SagaStore(db_path=tmp_path / "saga.db")
+
+    def turn(turn_id, **changes):
+        return {
+            "turn_id": turn_id, "ts": "2026-12-28T00:00:00+00:00",
+            "saga_session_id": session.saga_session_id, "channel_id": session.channel_id,
+            "integrity": "trusted", "trigger": "poller", "tool_call_count": 0,
+            "output": "", "events": [], "error": None, "saga_atom_ids": [],
+            "injected_inputs": [], "events_partial": False,
+            **changes,
+        }
+
+    async def close():
+        await dispatch_session_synthesis(
+            session, config=config, dispatcher=dispatcher, log_event_fn=events.log,
+            saga_client=store,
+        )
+
+    try:
+        yield SimpleNamespace(
+            session=session, config=config, turns_log=config.turns_log, turn=turn,
+            close=close, store=store, enqueue=dispatcher.enqueue,
+        )
+    finally:
+        await store.close()
+
+
+def _write_turns(path, *turns):
+    path.write_text("".join(json.dumps(turn) + "\n" for turn in turns))
+
+
+def _assert_synthesis_enqueued(closing):
+    closing.enqueue.assert_awaited_once()
+    (event,) = closing.enqueue.call_args.args
+    assert event.trigger == "saga_session_end"
+    assert event.channel_id == closing.session.channel_id
+    assert event.extra["saga_session_id"] == closing.session.saga_session_id
+    _assert_session_not_closed(closing)
+
+
+def _assert_session_not_closed(closing):
+    assert closing.store.connection().execute(
+        "SELECT 1 FROM sessions WHERE id = ?", (closing.session.saga_session_id,),
+    ).fetchone() is None
+
+
+@pytest.mark.parametrize(
+    "activity",
+    [
+        pytest.param({"trigger": "user_message"}, id="user-message"),
+        pytest.param({"tool_call_count": 1}, id="tool-count"),
+        pytest.param({"events": [{"type": "tool_call", "name": "repo_status"}]}, id="refused-tool"),
+        pytest.param({"permission_denials": [{"tool": "x"}]}, id="permission-denial"),
+        pytest.param({"events": [{"type": "reasoning", "source": "other"}]}, id="other-reasoning"),
+        pytest.param(
+            {"events": [{"type": "text", "source": "model_thinking_block"}]},
+            id="thinking-block-text",
+        ),
+        pytest.param({"output": "Review completed."}, id="output"),
+        pytest.param({"saga_atom_ids": ["cited-atom"]}, id="cited-atom"),
+        pytest.param({"injected_inputs": [{"text": "An injected message."}]}, id="injected-message"),
+        pytest.param({"error": "Stream interrupted"}, id="failed-turn"),
+        pytest.param({"result_is_error": True}, id="failed-result"),
+        pytest.param({"events_partial": True}, id="partial-events"),
+        pytest.param({"events_truncated": True}, id="incomplete-evidence"),
+    ],
+)
+async def test_poller_session_end_preserves_synthesis_for_activity(poller_session_end, activity):
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier", **activity), closing.turn("latest"))
+
+    await closing.close()
+
+    _assert_synthesis_enqueued(closing)
+
+
+async def test_poller_session_end_requires_trusted_content_for_synthesis(poller_session_end):
+    closing = poller_session_end
+    _write_turns(
+        closing.turns_log,
+        closing.turn("earlier", integrity=None, output="Legacy unclassified output."),
+        closing.turn("latest", integrity="untrusted", output="Untrusted output."),
+    )
+
+    await closing.close()
+
+    closing.enqueue.assert_not_awaited()
+
+
+@pytest.mark.parametrize("has_untrusted_record", [False, True], ids=["empty", "untrusted-only"])
+async def test_poller_session_end_skips_synthesis_with_missing_records_and_no_trusted_turns(
+    poller_session_end, has_untrusted_record,
+):
+    closing = poller_session_end
+    if has_untrusted_record:
+        _write_turns(closing.turns_log, closing.turn("latest", integrity="untrusted"))
+    else:
+        _write_turns(closing.turns_log)
+
+    await closing.close()
+
+    closing.enqueue.assert_not_awaited()
+    _assert_session_not_closed(closing)
+
+
+async def test_poller_session_end_falls_back_when_direct_close_lacks_provenance(
+    poller_session_end, monkeypatch,
+):
+    from mimir.models import InformationFlowLabels
+
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+    monkeypatch.setattr(
+        "mimir.agent._initialize_ifc_labels", lambda *args, **kwargs: InformationFlowLabels(),
+    )
+
+    await closing.close()
+
+    _assert_synthesis_enqueued(closing)
+
+
+async def test_poller_session_end_falls_back_when_direct_storage_raises(
+    poller_session_end, monkeypatch,
+):
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+    end_session = AsyncMock(side_effect=OSError("SAGA storage unavailable"))
+    monkeypatch.setattr(closing.store, "end_session", end_session)
+
+    await closing.close()
+
+    end_session.assert_awaited_once()
+    _assert_synthesis_enqueued(closing)
+
+
+async def test_poller_session_direct_close_uses_configured_policy(poller_session_end, monkeypatch):
+    from mimir.plugins.core import (
+        core_policy_registry,
+        policy_scope,
+        register_core_tools,
+        selected_policy_registry,
+    )
+    from mimir.plugins.registry import PolicyRegistry
+
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+    policy = PolicyRegistry()
+    register_core_tools(policy)
+    closing.config.plugin_manager = SimpleNamespace(policy=policy.freeze())
+    end_session = closing.store.end_session
+    observed_policies = []
+
+    async def record_policy(*args, **kwargs):
+        observed_policies.append(selected_policy_registry())
+        return await end_session(*args, **kwargs)
+
+    monkeypatch.setattr(closing.store, "end_session", record_policy)
+    with policy_scope(core_policy_registry()):
+        await closing.close()
+
+    (observed_policy,) = observed_policies
+    assert observed_policy is policy
+    closing.enqueue.assert_not_awaited()
+
+
+async def test_poller_session_end_without_summary_keeps_unproven_acl_private(poller_session_end):
+    from mimir.models import SessionACL
+
+    closing = poller_session_end
+    closing.session.source_acl = SessionACL(
+        owner_principal="unproven", origin_channel=closing.session.channel_id,
+        origin_domain="system", visibility="public", provenance_complete=False,
+    )
+    _write_turns(
+        closing.turns_log,
+        closing.turn("earlier", events=[{"type": "reasoning", "source": "model_thinking_block"}]),
+        closing.turn("latest"),
+    )
+
+    await closing.close()
+
+    closing.enqueue.assert_not_awaited()
+    row = closing.store.connection().execute(
+        "SELECT owner_principal, visibility FROM sessions WHERE id = ?",
+        (closing.session.saga_session_id,),
+    ).fetchone()
+    assert row is not None
+    assert tuple(row) == ("legacy_admin", "legacy_admin")
+
+
+async def test_repeat_quiet_poller_session_end_keeps_first_closure_time(
+    poller_session_end, monkeypatch,
+):
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+
+    first_close = "2026-12-28T00:10:00+00:00"
+    now = first_close
+    reflect_module = import_module("mimir.saga.reflect")
+    monkeypatch.setattr(reflect_module, "_utc_now_iso", lambda: now)
+    await closing.close()
+    now = "2026-12-28T00:20:00+00:00"
+    await closing.close()
+
+    closing.enqueue.assert_not_awaited()
+    row = closing.store.connection().execute(
+        "SELECT ended_at, summary, reflected_at FROM sessions WHERE id = ?",
+        (closing.session.saga_session_id,),
+    ).fetchone()
+    assert row is not None
+    assert tuple(row) == (first_close, None, None)
+
+
+@pytest.mark.parametrize("association", ["created", "accessed"])
+async def test_poller_session_end_preserves_synthesis_for_atoms_in_saga(poller_session_end, association):
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+    sid = closing.session.saga_session_id
+    conn = closing.store.connection()
+    with conn:
+        conn.execute(
+            "INSERT INTO atoms(id, content, content_hash, created_at, session_id) "
+            "VALUES ('atom', 'Remember this', 'atom-hash', '2026-12-28', ?)",
+            (sid if association == "created" else "some-other-session",),
+        )
+        if association == "accessed":
+            conn.execute(
+                "INSERT INTO access_events(atom_id, ts, source, session_id) "
+                "VALUES ('atom', '2026-12-28', 'retrieval', ?)", (sid,),
+            )
+
+    await closing.close()
+
+    _assert_synthesis_enqueued(closing)
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "corrupt", "duplicate", "extra-record", "wrong-channel", "wrong-session",
+])
+async def test_poller_session_end_synthesizes_with_trusted_but_incomplete_turn_evidence(
+    poller_session_end, damage,
+):
+    closing = poller_session_end
+    latest = closing.turn("latest")
+    if damage == "missing":
+        _write_turns(closing.turns_log, latest)
+    elif damage == "corrupt":
+        closing.turns_log.write_text("{partial\n" + json.dumps(latest) + "\n")
+    elif damage == "duplicate":
+        _write_turns(closing.turns_log, latest, latest)
+    elif damage == "extra-record":
+        # Two unique IDs match the session's count, but three records do not.
+        _write_turns(closing.turns_log, closing.turn("earlier"), latest, latest)
+    elif damage == "wrong-channel":
+        _write_turns(closing.turns_log, closing.turn("earlier", channel_id="foreign"), latest)
+    elif damage == "wrong-session":
+        _write_turns(closing.turns_log, closing.turn("earlier", saga_session_id="foreign"), latest)
+
+    await closing.close()
+
+    _assert_synthesis_enqueued(closing)
+
+
+@pytest.mark.parametrize("read_records", [False, True], ids=["complete-failure", "interrupted"])
+async def test_poller_session_end_synthesizes_if_log_read_fails(
+    poller_session_end, monkeypatch, read_records,
+):
+    from mimir._jsonl_tail import _tail_lines
+
+    closing = poller_session_end
+    _write_turns(closing.turns_log, closing.turn("earlier"), closing.turn("latest"))
+
+    def fail_read(path):
+        if read_records:
+            yield from _tail_lines(path)
+        raise OSError("read interrupted")
+
+    monkeypatch.setattr("mimir._jsonl_tail._tail_lines", fail_read)
+
+    await closing.close()
+
+    _assert_synthesis_enqueued(closing)
 
 
 # ---- render_session_summaries -----------------------------------------

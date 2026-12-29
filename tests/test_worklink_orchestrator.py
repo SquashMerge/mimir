@@ -2747,7 +2747,7 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
             completed = False
 
             def open_pr(self, home, repository, branch, issue_id, attempt, create, **kwargs):
-                return create(lambda: None)
+                return create(lambda body_digest: None)
 
         monkeypatch.setattr(
             module, "_leaf_publication",
@@ -16764,6 +16764,7 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             self.closed = 0
             self.calls = []
             self.commit_seen = False
+            self.initial_head = "b" * 40
 
         def reclaim_checkout(self):
             assert self.closed == 0
@@ -17720,7 +17721,7 @@ async def test_contained_leaf_and_ci_repair_retirement_boundaries(tmp_path, monk
     monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/jasoncarreira/mimir/pull/1")
     monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
-    monkeypatch.setattr(orch, "_update_ci_pr_body", lambda *args: None)
+    monkeypatch.setattr(orch, "_update_ci_pr_body", lambda *args, home: None)
     monkeypatch.setattr("mimir_cultivate.worklink.ci_gate._head", lambda *args: "abc123")
 
     async def ready(*args):

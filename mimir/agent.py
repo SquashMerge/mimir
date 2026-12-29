@@ -93,7 +93,7 @@ from ._langchain_codex_plus_patches import (
     set_codex_plus_stream_buffering,
 )
 from ._deepagents_summarization import install_offload_traceback_logging_patch
-from ._jsonl_tail import tail_jsonl_records
+from ._jsonl_tail import JsonlReadStatus, tail_jsonl_records
 from ._provider_errors import ProviderErrorKind, classify_provider_error
 from ._provider_errors import TransientTransportError
 from ._reasoning_effort import EFFORT_LEVELS as _EFFORT_LEVELS
@@ -360,9 +360,10 @@ def _turn_record_ts(rec: dict) -> datetime | None:
     if not isinstance(ts_str, str):
         return None
     try:
-        return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def _turn_is_interactive(interactivity: TurnInteractivity | None) -> bool:
@@ -918,6 +919,24 @@ def _filter_session_turns(
     channel_id: str,
     idle_minutes: int = 10,
 ) -> list[dict]:
+    # Old records with no integrity field cannot be proven clean. Only
+    # trusted records may supply content to the synthesis prompt.
+    return [
+        rec for rec in _read_session_turns(
+            turns_path, saga_session_id, channel_id=channel_id, idle_minutes=idle_minutes,
+        )
+        if rec.get("integrity") == Integrity.TRUSTED
+    ]
+
+
+def _read_session_turns(
+    turns_path: Path,
+    saga_session_id: str,
+    *,
+    channel_id: str,
+    idle_minutes: int = 10,
+    read_status: JsonlReadStatus | None = None,
+) -> list[dict]:
     """Return records for the given session and channel in chronological order.
 
     Time-based break: saga ends a session after ``idle_minutes`` of no
@@ -926,34 +945,34 @@ def _filter_session_turns(
     tolerates clock skew + a single out-of-order record at the
     boundary. Walks back at most ``2 * idle_minutes`` worth of file
     activity past the last match — O(session_window) rather than
-    O(file_size). (Ported verbatim from main.)
+    O(file_size).
     """
-    if not turns_path.is_file():
-        return []
     margin_seconds = 2 * idle_minutes * 60
     out: list[dict] = []
     newest_match_ts: datetime | None = None
     try:
-        for rec in tail_jsonl_records(turns_path):
-            rec_ts = _turn_record_ts(rec)
-            if (
-                rec.get("saga_session_id") == saga_session_id
-                and rec.get("channel_id") == channel_id
-            ):
-                # Old records have no integrity field and therefore cannot be
-                # proven clean. Excluding them is the fail-closed compatibility
-                # behavior; ordinary readers still accept either schema.
-                if rec.get("integrity") == Integrity.TRUSTED:
-                    out.append(rec)
-                if rec_ts is not None and (
-                    newest_match_ts is None or rec_ts > newest_match_ts
-                ):
-                    newest_match_ts = rec_ts
-            elif newest_match_ts is not None and rec_ts is not None:
-                if (newest_match_ts - rec_ts).total_seconds() > margin_seconds:
-                    break
-    except OSError:
+        if not turns_path.is_file():
+            return []
+    except OSError as exc:
+        if read_status is not None:
+            read_status.error = exc
         return []
+    for rec in tail_jsonl_records(turns_path, read_status=read_status):
+        if not isinstance(rec, dict):
+            continue
+        rec_ts = _turn_record_ts(rec)
+        if (
+            rec.get("saga_session_id") == saga_session_id
+            and rec.get("channel_id") == channel_id
+        ):
+            out.append(rec)
+            if rec_ts is not None and (
+                newest_match_ts is None or rec_ts > newest_match_ts
+            ):
+                newest_match_ts = rec_ts
+        elif newest_match_ts is not None and rec_ts is not None:
+            if (newest_match_ts - rec_ts).total_seconds() > margin_seconds:
+                break
     out.reverse()  # tail yields newest-first; restore chronological
     return out
 
@@ -2247,8 +2266,8 @@ class Agent:
                 # that ingestion point, independently of access-control mode.
                 from .tools.fetched_content_inject import FetchedContentReminderMiddleware
                 # chainlink #376 (PR 1): folds queued mid-turn user messages into
-                # the running turn at each model-call boundary. Ordered LAST so
-                # the fold-in is additive and never bypasses the budget gate.
+                # the running turn at each model-call boundary. The fold-in is
+                # additive and runs after the budget gate.
                 # Dormant until the dispatcher feeds the queue (PR 2) — a no-op
                 # (empty queue) on every turn today.
                 from .mid_turn_injection import MidTurnInjectionMiddleware
@@ -2274,7 +2293,6 @@ class Agent:
                     FetchedContentReminderMiddleware(self._config.home),
                     SkillMemoryInjectionMiddleware(skill_sources),
                     MidTurnInjectionMiddleware(),
-                    TurnTimeoutDisplayMiddleware(),
                 )
 
             for middleware in (*self._agent_middleware, self._agent_skills_middleware):
@@ -2287,15 +2305,17 @@ class Agent:
 
             install_subagent_auth_context_patch()
 
+            middleware_stack = list(self._agent_middleware)
+            if skill_sources:
+                middleware_stack.append(self._agent_skills_middleware)
+            # Append the clock after middleware that can add conversation items.
+            middleware_stack.append(TurnTimeoutDisplayMiddleware())
             self._agent = create_deep_agent(
                 model=self._agent_model,
                 tools=self._agent_tools,
                 system_prompt=system_prompt,
                 backend=self._backend,
-                middleware=(
-                    (*self._agent_middleware, self._agent_skills_middleware)
-                    if skill_sources else self._agent_middleware
-                ),
+                middleware=middleware_stack,
                 subagents=build_mimir_subagents(
                     home=self._config.home, policy=self._config.plugin_manager.policy,
                     background_write_todos=self._config.background_write_todos,
@@ -2365,7 +2385,11 @@ class Agent:
                 self._release_repo_test_completion(registry, event)
 
     def _release_repo_test_completion(self, registry, event: AgentEvent) -> None:
-        if registry.release_completion(event.extra.get("job_id")) and self._scheduler is not None:
+        if registry.release_completion(event.extra.get("job_id")):
+            self._wake_deferred_repo_test_reviews()
+
+    def _wake_deferred_repo_test_reviews(self) -> None:
+        if self._scheduler is not None:
             self._scheduler.trigger_poller("github-activity", reason="repo_test_review_deferred")
 
     async def _record_quota_failure(
@@ -2432,7 +2456,7 @@ class Agent:
         from .memory_proposals import complete_reply, is_mp_reply, sync_pending
         from .pairing_approval import complete_reply as complete_pairing_reply, sync_pending as sync_pairings
         from .approval_requests import (
-            is_non_turn_bound_reply, pending as pending_approvals, resolve as resolve_approval,
+            is_bare_reply, is_non_turn_bound_reply, pending as pending_approvals, resolve as resolve_approval,
         )
         from .commitment_proposals import handle_reply as handle_closure_reply
         closure_notice = await handle_closure_reply(self._config.home, event, self._identity_resolver)
@@ -2576,7 +2600,7 @@ class Agent:
                     pass
                 raise
 
-        bare_reply = (event.content or "").strip().lower() in {"approve", "decline"}
+        bare_reply = is_bare_reply(event.content)
         named_reply = is_non_turn_bound_reply(event)
         # When no request is known, providers with preflight hooks still guard
         # turns that look like replies. Empty providers have no hook to invoke:
@@ -2922,7 +2946,7 @@ class Agent:
             from .access_control import (
                 LeaseAttestationReason, ScopedPRGrants, _valid_scoped_pr_grant,
                 consume_scoped_pr_checkout, observe_scoped_pr_checkout,
-                pr_checkout_lease_attestation,
+                pr_checkout_lease_attestation, run_pr_trust_check,
             )
             grants = getattr(auth_ctx, "scoped_pr_grants", None)
             registry = getattr(auth_ctx, "repo_pr_scope_registry", None)
@@ -2939,7 +2963,8 @@ class Agent:
                         scope.owner, scope, protocol.checkout_action.value, checkout=True,
                     ) is None:
                         continue
-                    if not _valid_scoped_pr_grant(
+                    if not await run_pr_trust_check(
+                        _valid_scoped_pr_grant,
                         auth_ctx, scope.owner, protocol.checkout_action, protocol,
                         scope, state, tool_name=protocol.checkout_tool,
                     ):
@@ -2950,7 +2975,7 @@ class Agent:
                     hook = checkout_hooks.get((scope.owner, "pr_checkout"))
                     if hook is None:
                         raise RuntimeError("repository checkout rejected: checkout provider unavailable")
-                    result = await asyncio.to_thread(
+                    result = await run_pr_trust_check(
                         hook, scope.canonical_repo, scope.pr_number,
                         SimpleNamespace(context=auth_ctx, pre_turn_checkout=True),
                     )
@@ -3009,8 +3034,11 @@ class Agent:
                         token = consume_scoped_pr_checkout(auth_ctx, scope, scope.owner)
                         if token is None:
                             raise RuntimeError("repository checkout rejected: refreshed PR scope has no checkout grant")
-                    live = protocol.live_lease(scope, state) if protocol.live_lease is not None else None
-                    attestation = pr_checkout_lease_attestation(auth_ctx, scope, live)
+                    live = (
+                        await run_pr_trust_check(protocol.live_lease, scope, state)
+                        if protocol.live_lease is not None else None
+                    )
+                    attestation = await run_pr_trust_check(pr_checkout_lease_attestation, auth_ctx, scope, live)
                     if not attestation.ok:
                         reason = LeaseAttestationReason(attestation.reason)
                         if reason is LeaseAttestationReason.OK:
@@ -3027,8 +3055,8 @@ class Agent:
                             "reason": reason.value,
                         })
                         continue
-                    if not observe_scoped_pr_checkout(
-                        auth_ctx, scope, state, token, scope.owner, protocol,
+                    if not await run_pr_trust_check(
+                        observe_scoped_pr_checkout, auth_ctx, scope, state, token, scope.owner, protocol,
                     ):
                         raise RuntimeError("repository checkout rejected: lease attestation refused")
                     if live is None or auth_ctx.ifc_state is None:
@@ -3889,7 +3917,6 @@ class Agent:
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
                     clock=display_clock,
-                    live=not claude_code_route.hands_tools_back(self._agent_model),
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is
@@ -4661,10 +4688,9 @@ class Agent:
         # — the next cron tick / poller batch creates its own session via
         # ``SessionManager.touch``). Force-end the session now so the
         # synthesis turn runs immediately after the autonomous work.
-        # ``end_now`` enqueues a ``saga_session_end`` turn via the registered
-        # on-idle callback (see ``server.py:_on_session_idle``), which the
-        # per-channel dispatcher will pick up after this turn returns and
-        # the worker frees up.
+        # The on-idle callback closes empty poller sessions directly. It
+        # enqueues synthesis for sessions that need a summary, to run after
+        # this turn returns and the channel worker frees up.
         if (
             self._sessions is not None
             and event.channel_id

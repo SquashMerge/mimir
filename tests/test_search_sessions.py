@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 
 import pytest
 
@@ -187,6 +188,32 @@ async def test_search_sessions_recency_ordering(store):
         "more-recent session should rank higher with alpha=0"
     )
     assert test_results[0]["recency_score"] > test_results[1]["recency_score"]
+
+
+@pytest.mark.asyncio
+async def test_search_sessions_quiet_closures_do_not_displace_summary(store, monkeypatch):
+    now = datetime.now(tz=timezone.utc)
+    older = (now - timedelta(days=1)).isoformat()
+    reflect_module = import_module("mimir.saga.reflect")
+    monkeypatch.setattr(reflect_module, "_utc_now_iso", lambda: older)
+    await store.end_session(
+        "summarized", "Investigated the lease queue timeout.",
+        channel_id="poller:github-activity", auth_context=_end_auth("summarized"),
+    )
+
+    monkeypatch.setattr(reflect_module, "_utc_now_iso", lambda: now.isoformat())
+    for i in range(3):
+        session_id = f"quiet-{i}"
+        closure = await store.end_session(
+            session_id, None, channel_id="poller:github-activity",
+            auth_context=_end_auth(session_id),
+        )
+        assert closure["closed_without_summary"] is True
+
+    results = await store.search_sessions(
+        "lease queue timeout", alpha=0.0, limit=3, auth_context=ADMIN_SCOPE,
+    )
+    assert [result["session_id"] for result in results] == ["summarized"]
 
 
 @pytest.mark.asyncio

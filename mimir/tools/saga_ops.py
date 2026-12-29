@@ -261,11 +261,8 @@ async def saga_end_session(
     during this session — the prompt builder substring-matches them
     and drops resolved items from later renderings.
     """
-    from ..access_control import (
-        can_write_saga,
-        get_provenance_from_auth_context,
-        saga_mutation_taint_refusal,
-    )
+    from ..access_control import can_write_saga, saga_mutation_taint_refusal
+    from ..session_boundary_log import session_boundary_ownership
 
     client = _MEMORY_STATE["client"]
     if client is None:
@@ -299,29 +296,6 @@ async def saga_end_session(
     if auth_context.saga_session_id != session_id:
         return "saga_end_session failed: session write denied"
 
-    # Execution authority comes from the synthesis service carrier. Resource
-    # ownership comes independently from the server-accumulated source ACL;
-    # missing or mixed provenance is permanently admin/service-only.
-    source_acl = auth_context.source_session_acl
-    if source_acl is not None and source_acl.provenance_complete:
-        channel_id = source_acl.origin_channel
-        owner_principal = source_acl.owner_principal
-        origin_domain = source_acl.origin_domain
-        visibility = source_acl.visibility
-        provenance = {
-            "created_by": owner_principal,
-            "derived_by": get_provenance_from_auth_context(auth_context).get("created_by"),
-            "source_session_acl": True,
-        }
-        if source_acl.slack_channel_type is not None:
-            provenance["slack_channel_type"] = source_acl.slack_channel_type
-    else:
-        channel_id = auth_context.channel_id
-        owner_principal = "legacy_admin"
-        origin_domain = None
-        visibility = "legacy_admin"
-        provenance = {}
-
     try:
         payload = await client.end_session(
             session_id=session_id,
@@ -331,13 +305,8 @@ async def saga_end_session(
             unfinished=_clean(unfinished),
             emotional_state=(emotional_state or "").strip() or None,
             closed_since=_clean(closed_since),
-            channel_id=channel_id,
-            owner_principal=owner_principal,
-            origin_channel=channel_id,
-            origin_domain=origin_domain,
-            visibility=visibility,
-            provenance=provenance,
             auth_context=auth_context,
+            **session_boundary_ownership(auth_context),
         )
     except Exception as exc:  # noqa: BLE001
         return f"saga_end_session failed: {exc}"

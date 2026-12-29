@@ -55,6 +55,57 @@ def reply(text, *, reference=None, author="discord-99", source="discord", trigge
     )
 
 
+def test_match_reply_accepts_single_interior_backtick_only_in_bare_edit():
+    text = "approve mp-abcd: a ` b"
+    match = requests.match_reply(text)
+    assert match is not None
+    assert match.groups() == ("approve", "mp-abcd", "a ` b")
+    assert requests.match_reply(f"`{text}`") is None
+
+
+@pytest.mark.parametrize("line", [
+    "trust trust-abcd",
+    "`approve op-abcd`",
+    "decline cp-abcd cp-efgh",
+])
+def test_match_reply_rejects_named_command_after_edit_separator(line):
+    assert requests.match_reply(f"approve mp-abcd:\n{line}\nMore text") is None
+
+
+@pytest.mark.parametrize("edit", [
+    pytest.param("decline mp-abcd", id="first-edit-line"),
+    pytest.param("Rules\ndecline", id="lone-verb"),
+    pytest.param("Example:\n```sh\nuv --version\n```", id="ordinary-code-block"),
+    pytest.param("Rules\nkeep trust-abcd: notes", id="trust-edit-suffix"),
+    pytest.param("Rules\nkeep\nread-only\nUse uv", id="split-keep-with-wrong-id"),
+    pytest.param("Rules\ndecline\nmp-abcd: notes", id="split-id-with-suffix"),
+    pytest.param("Rules\ndecline\n\nmp-abcd", id="nonadjacent-id"),
+])
+def test_match_reply_preserves_ordinary_edit_text(edit):
+    match = requests.match_reply(f"approve mp-abcd: {edit}")
+    assert match is not None
+    assert match.groups() == ("approve", "mp-abcd", edit)
+
+
+@pytest.mark.parametrize("edit", [
+    pytest.param("a\ndecline mp-abcd\nNote: x", id="colon-after-command"),
+    pytest.param("Example:\n```\ndecline mp-abcd\n```", id="command-in-code-block"),
+    pytest.param("Rules\nApprove one-time: codes", id="named-command-with-edit"),
+    pytest.param("Rules\nKeep\ntrust-abcd", id="split-trust-command"),
+    pytest.param("Rules\nUse uv\ndecline mp-abcd", id="command-after-ordinary-line"),
+    pytest.param("Rules\r\n  DECLINE  \r\n  MP-ABCD  \r\nUse uv", id="split-indented-uppercase-command-crlf"),
+])
+def test_match_reply_rejects_a_complete_command_on_later_edit_lines(edit):
+    assert requests.match_reply(f"approve mp-abcd: {edit}") is None
+
+
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_is_bare_reply_requires_approve_or_decline_without_id(wrapper):
+    assert requests.is_bare_reply(wrapper.format("APPROVE"))
+    for text in ("approve mp-abcd", "trust", "keep"):
+        assert not requests.is_bare_reply(wrapper.format(text))
+
+
 def test_typed_ids_bare_ambiguity_and_named_resolution(registry):
     identity, calls, add = registry
     op, mp = add("op"), add("mp", supports_edits=True)
@@ -65,23 +116,26 @@ def test_typed_ids_bare_ambiguity_and_named_resolution(registry):
     assert op.approval_id in ambiguous.message and mp.approval_id in ambiguous.message
     assert "op request" in ambiguous.message and "mp request" in ambiguous.message
     assert calls == []
-    assert requests.resolve(reply(f"approve {mp.approval_id}: revised"), identity, now=102).status == "granted"
-    assert calls == [("approve", "revised")]
+    edit = "revised `code`"
+    assert requests.resolve(reply(f"approve {mp.approval_id}: {edit}"), identity, now=102).status == "granted"
+    assert calls == [("approve", edit)]
     assert [e.approval_id for e in requests.pending("discord-1", now=102)] == [op.approval_id]
     assert requests.resolve(reply("approve"), identity, now=103).status == "granted"
     again = requests.resolve(reply(f"approve {mp.approval_id}"), identity, now=104)
     assert again.status == "already_resolved" and "already resolved" in again.message
-    assert calls == [("approve", "revised"), ("approve", None)]
+    assert calls == [("approve", edit), ("approve", None)]
 
 
-def test_unknown_expired_wrong_channel_and_no_id_reuse(registry):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_unknown_expired_wrong_channel_and_no_id_reuse(registry, wrapper):
     identity, calls, add = registry
     op = add("op", expires_at=101)
     mp = add("mp", expires_at=500)
-    assert requests.resolve(reply("approve op-aaaa"), identity, now=100).message == "no pending request op-aaaa"
-    expired = requests.resolve(reply(f"approve {op.approval_id}"), identity, now=102)
+    unknown = requests.resolve(reply(wrapper.format("approve unknown-aaaa")), identity, now=100)
+    assert unknown.message == "no pending request unknown-aaaa"
+    expired = requests.resolve(reply(wrapper.format(f"approve {op.approval_id}")), identity, now=102)
     assert expired.status == "no_pending_request" and expired.message == f"no pending request {op.approval_id}"
-    other = reply(f"approve {mp.approval_id}")
+    other = reply(wrapper.format(f"approve {mp.approval_id}"))
     other.channel_id = "discord-2"
     assert requests.resolve(other, identity, now=102).status == "no_pending_request"
     assert calls == []
@@ -140,12 +194,29 @@ def test_missing_resolver_cannot_authorize_named_reply(registry):
     {"source": "stdin"}, {"source": ""}, {"trigger": "scheduled_tick"},
     {"extra": {HTTP_EVENT_INGRESS_EXTRA_KEY: HTTP_EVENT_INGRESS_EXTRA_VALUE}},
 ])
-def test_unauthenticated_ingress_cannot_resolve_named_request(registry, changes):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+def test_unauthenticated_ingress_cannot_resolve_named_request(registry, changes, wrapper):
     identity, calls, add = registry
     mp = add("mp")
-    event = reply(f"approve {mp.approval_id}", **changes)
+    event = reply(wrapper.format(f"approve {mp.approval_id}"), **changes)
     assert requests.resolve(event, identity, now=101).status == "unauthenticated_operator"
     assert requests.pending("discord-1", now=101) == (mp,)
+    assert calls == []
+
+
+def test_wrapped_nontrust_reply_cannot_resolve_in_operators_web_channel(registry):
+    from mimir.bridges.web_chat import _web_channel_for
+
+    identity, calls, _ = registry
+    channel = _web_channel_for("operator")
+    entry = requests.register(
+        kind="op", channel_id=channel, description="request", now=100, expires_at=400,
+        resolver=lambda *args: calls.append(args) or "granted",
+    )
+    event = reply(f"`approve {entry.approval_id}`", source="web", author="operator")
+    event.channel_id = channel
+    assert requests.resolve(event, identity, now=101).status == "unauthenticated_operator"
+    assert requests.pending(channel, now=101) == (entry,)
     assert calls == []
 
 

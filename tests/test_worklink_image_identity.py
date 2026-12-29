@@ -133,6 +133,11 @@ def test_pypi_protocol_proof_uses_controller_uid_and_root_only_for_mutations(mon
 
     monkeypatch.setitem(prove.__globals__, 'docker_exec', execute)
     prove({'distributions': {'agent': {'wheel': 'agent.whl'}, 'cultivate': {'wheel': 'cultivate.whl'}}})
+    bytecode_proof = namespace['PYPI_THIRD_PARTY_BYTECODE_PROOF']
+    assert calls[:2] == [
+        (('/home/mimir/venv/bin/python', '-I', '-B', '-c', bytecode_proof), 'mimir'),
+        (('/opt/mimir-worklink/venv/bin/python', '-I', '-B', '-c', bytecode_proof), 'worklink'),
+    ]
     checks = [(args, user) for args, user in calls if args[2] == namespace['PYPI_RUNTIME_PROOF']]
     assert len(checks) == 13  # initial plus failure/recovery for all six mutations
     assert all(user == 'mimir' for _, user in checks)
@@ -150,6 +155,45 @@ def test_pypi_protocol_proof_uses_controller_uid_and_root_only_for_mutations(mon
         if args[3].endswith('.py'):
             assert base64.b64decode(args[4]) == b'# altered installed content\n'
             assert 'path.read_bytes() + data' in args[2]
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param("missing", id="missing"),
+    pytest.param("truncated", id="truncated"),
+    pytest.param(0, id="wrong-magic"),
+    pytest.param(4, id="hash-mode"),
+    pytest.param(8, id="wrong-timestamp"),
+    pytest.param(12, id="wrong-size"),
+])
+def test_pypi_third_party_bytecode_proof_rejects_bad_cache(tmp_path, monkeypatch, damage):
+    from importlib.util import cache_from_source
+    import py_compile
+    import sysconfig
+
+    payload = runpy.run_path(str(PROOF))["PYPI_THIRD_PARTY_BYTECODE_PROOF"]
+    source = tmp_path / "packaging/version.py"
+    source.parent.mkdir()
+    source.with_name("__init__.py").touch()
+    source.write_text("value = 1\n")
+    monkeypatch.setattr(sysconfig, "get_path", lambda name: str(tmp_path))
+    cache = Path(cache_from_source(str(source)))
+    if damage == "missing":
+        with pytest.raises(FileNotFoundError, match=r"version\..*\.pyc"):
+            exec(payload, {})
+        assert not cache.exists()
+        return
+
+    py_compile.compile(
+        str(source), str(cache), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
+    contents = bytearray(cache.read_bytes())
+    if damage == "truncated":
+        del contents[15:]
+    else:
+        contents[damage] ^= 1
+    cache.write_bytes(contents)
+    with pytest.raises(AssertionError, match="invalid timestamp bytecode header"):
+        exec(payload, {})
 
 
 def test_pypi_runtime_proof_refuses_root_before_protocol(monkeypatch):

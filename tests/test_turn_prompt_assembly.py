@@ -71,10 +71,7 @@ from mimir.turn_logger import TurnLogger
 def _make_agent(
     tmp_path: Path, *, turn_timeout_display_clock: Callable[[], float] | None = None,
 ) -> Agent:
-    """Construct an Agent rooted at ``tmp_path``. Skips
-    ``_build_agent_if_needed`` — these tests drive
-    ``_build_turn_prompt`` directly without invoking the model.
-    """
+    """Construct an Agent rooted at ``tmp_path`` for prompt and graph tests."""
     os.environ["MIMIR_HOME"] = str(tmp_path)
     cfg = Config.from_env()
     (cfg.home / "logs").mkdir(parents=True, exist_ok=True)
@@ -154,66 +151,177 @@ async def test_github_brief_skips_auto_skill_lookup(tmp_path, monkeypatch, trigg
     assert ("Full sample skill" in prompt) is not uses_brief
 
 
-@pytest.mark.parametrize(("timeout", "show_usage"), [(77, True), (77, False), (0, True)])
-async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_path, monkeypatch, timeout, show_usage):
+@pytest.mark.parametrize(("route", "timeout", "show_usage"), [
+    ("openai", 77, True),
+    ("codex-plus", 77, False),
+    ("openai", 0, True),
+    ("openai-compatible", 77, True),
+])
+async def test_turn_timeout_preserves_model_request_prefix(tmp_path, monkeypatch, route, timeout, show_usage):
     from unittest.mock import AsyncMock, Mock
 
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_codex_plus import ChatCodexPlus
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_openai import ChatOpenAI
 
+    from mimir.mid_turn_injection import inject_message
+
+    channel = "web:clock"
     requests = []
-    model_call_index = 0
 
-    class RecordingModel(GenericFakeChatModel):
-        def bind_tools(self, tools, **kwargs):
-            return self
+    def respond(body):
+        requests.append(json.loads(json.dumps(body)))
+        index = len(requests)
+        if index == 1:
+            followup = AgentEvent(trigger="user_message", channel_id=channel, content="a follow-up while tools run")
+            assert inject_message(channel, followup) == "injected"
+        answer = (
+            AIMessage(content="", tool_calls=[{
+                "name": "write_todos", "args": {"todos": []}, "id": f"call_{index}", "type": "tool_call",
+            }])
+            if index < 3 else AIMessage(content="done")
+        )
+        return ChatResult(generations=[ChatGeneration(message=answer)])
 
-        async def _agenerate(self, messages, *args, **kwargs):
-            nonlocal model_call_index
-            requests.append(next(message.content for message in reversed(messages)
-                                 if isinstance(message, HumanMessage)))
-            result = await super()._agenerate(messages, *args, **kwargs)
-            model_call_index += 1
-            return result
+    # Capture complete provider payloads using the real serializers and tool
+    # binding. Only the model replies are scripted.
+    if route == "codex-plus":
+        async def generate(self, messages, **kwargs):
+            return respond(self._build_body(
+                messages, tools_override=kwargs.get("tools"), tool_choice_override=kwargs.get("tool_choice"),
+            ))
 
-    def sample_clock():
-        # Use an exact epoch and advance only when the fake model answers.
-        # Keep the second sample away from the whole-second truncation boundary.
-        return 100.0 + 19.5 * model_call_index
+        model = ChatCodexPlus(model="gpt-6.2-sol", disable_streaming=True)
+    else:
+        async def generate(self, messages, run_manager=None, **kwargs):
+            return respond(self._get_request_payload(messages, **kwargs))
 
-    model = RecordingModel(messages=iter([
-        AIMessage(content="", tool_calls=[{
-            "name": "write_todos", "args": {"todos": []}, "id": "todos", "type": "tool_call",
-        }]),
-        AIMessage(content="done"),
-    ]), disable_streaming=True)
+        monkeypatch.setenv(
+            "OPENAI_BASE_URL",
+            "https://api.openai.com.evil.example/v1" if route == "openai-compatible" else "https://api.openai.com/v1",
+        )
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        model = ChatOpenAI(model="gpt-5.4", api_key="test-key", use_responses_api=True, disable_streaming=True)
+    monkeypatch.setattr(type(model), "_agenerate", generate)
     monkeypatch.setattr("mimir.agent.resolve_model_from_config", lambda *args, **kwargs: model)
     # The clock is exercised through the real graph and its built-in todo
     # tool; plugin CLI prerequisites are unrelated to this model boundary.
     monkeypatch.setattr("mimir.tools.all_mimir_tools", lambda **kwargs: [])
     monkeypatch.setattr("mimir.agent.log_event", AsyncMock())
     monkeypatch.setattr("mimir.agent.log_event_sync", Mock())
-    agent = _make_agent(tmp_path, turn_timeout_display_clock=sample_clock)
-    agent._config = replace(agent._config, turn_timeout_seconds=timeout, resend_nudge_channels=())
+    agent = _make_agent(tmp_path, turn_timeout_display_clock=lambda: 100.0 + 19.5 * len(requests))
+    agent._config = replace(agent._config, turn_timeout_seconds=timeout, max_turn_iterations=4, resend_nudge_channels=())
+    skill_dir = tmp_path / "skills" / "cache-probe"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: cache-probe\ndescription: Skill for cache checks\n---\n")
     monkeypatch.setattr(
         agent, "_assemble_usage_block",
         lambda _: (_block("Usage figures") if show_usage else None, []),
     )
-    record = await agent.run_turn(AgentEvent(trigger="user_message", channel_id="web:clock", content="hello"))
+    record = await agent.run_turn(AgentEvent(trigger="user_message", channel_id=channel, content="hello"))
 
-    assert record.error is None
-    assert len(requests) == 2
-    for call_index, (prompt, elapsed) in enumerate(zip(requests, (0, 19), strict=True), start=1):
-        _, header, body = prompt.partition("## Resource usage\n\n")
-        usage = header + body.split("\n\n## ", 1)[0]
-        failure = f"Model call {call_index} Resource usage:\n{usage or '<missing>'}"
-        clock = (
-            f"{elapsed} s elapsed / {timeout} s limit for the model stream."
-            if timeout else f"disabled ({elapsed} s elapsed in the model stream)."
+    assert record.error is None and record.output == "done"
+    assert len(requests) == 3
+    previous = None
+    for index, (body, elapsed) in enumerate(zip(requests, (0, 19, 39), strict=True)):
+        items = body["input"]
+        if route != "openai-compatible":
+            assert items[-1]["role"] == "user"
+            text = f"Turn clock: {elapsed} s elapsed in the model stream."
+            expected_content = [{"type": "input_text", "text": text}] if route == "codex-plus" else text
+            assert items[-1]["content"] == expected_content
+            items = items[:-1]
+        request_without_clock = {**body, "input": items}
+        serialized = json.dumps(request_without_clock)
+        assert " s elapsed" not in serialized
+        assert "Skill for cache checks" in serialized and body["tools"]
+        assert ("a follow-up while tools run" in serialized) == (index >= 1)
+        assert ("3/4 model steps" in serialized) == (index == 2)
+        outputs = [item["output"] for item in items if item.get("type") == "function_call_output"]
+        assert outputs == ["Updated todo list to []"] * index
+        if previous is not None:
+            prefix = {**body, "input": items[:len(previous["input"])]}
+            assert json.dumps(previous) == json.dumps(prefix)
+        previous = request_without_clock
+
+        turn_prompt = next(item["content"] for item in items if item.get("role") == "user")
+        if route == "codex-plus":
+            turn_prompt = turn_prompt[0]["text"]
+        _, header, rest = turn_prompt.partition("## Resource usage\n\n")
+        usage = header + rest.split("\n\n## ", 1)[0]
+        limit = (
+            f"{timeout} s for the model stream, counted from the start of this turn."
+            if timeout else "disabled."
         )
-        assert usage.startswith(f"## Resource usage\n\nTurn timeout: {clock}"), failure
-        assert prompt.count("Turn timeout:") == 1, failure
-        assert ("Usage figures" in usage) == show_usage, failure
+        assert usage.startswith(f"## Resource usage\n\nTurn timeout: {limit}")
+        assert turn_prompt.count("Turn timeout:") == 1
+        assert ("Usage figures" in usage) == show_usage
+
+
+async def test_summary_request_ends_with_its_instruction(monkeypatch):
+    from deepagents import create_deep_agent
+    from deepagents.backends import StateBackend
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_openai import ChatOpenAI
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.prompts import TurnTimeoutDisplay, TurnTimeoutDisplayMiddleware
+
+    payloads = []
+    replies = iter(["Compacted earlier conversation", "done"])
+
+    async def generate(self, messages, run_manager=None, **kwargs):
+        payloads.append(self._get_request_payload(messages, **kwargs))
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=next(replies)))])
+
+    monkeypatch.setattr(ChatOpenAI, "_agenerate", generate)
+    model = ChatOpenAI(
+        model="gpt-5.4", api_key="test-key", base_url="https://api.openai.com/v1",
+        use_responses_api=True, disable_streaming=True,
+    )
+    backend = StateBackend()
+    # Trigger the real shared-prompt summarization with a short history.
+    summarization = SummarizationMiddleware(
+        model, backend=backend, trigger=("messages", 3), keep=("messages", 1),
+    )
+    graph = create_deep_agent(
+        model=model, backend=backend, middleware=[summarization, TurnTimeoutDisplayMiddleware()],
+    )
+    turn_message = HumanMessage(content="Continue the task", id="current-turn")
+    ctx = _make_ctx(AgentEvent(trigger="user_message", channel_id="web:clock"))
+    display = TurnTimeoutDisplay(
+        limit_s=77, started_at=100.0, message_id=turn_message.id, usage_offset=0,
+        stable_prefix_chars=0, clock=lambda: 100.0 + 5 * len(payloads),
+    )
+    ctx.turn_timeout_display = display
+    token = set_current_turn(ctx)
+    try:
+        result = await graph.ainvoke({
+            "messages": [
+                HumanMessage(content="Earlier question"),
+                AIMessage(content="Earlier answer"),
+                turn_message,
+            ],
+        })
+    finally:
+        reset_current_turn(token)
+
+    assert result["messages"][-1].content == "done"
+    summary_request, regular_request = payloads
+    assert "Turn clock:" not in json.dumps(summary_request)
+    summary_items = summary_request["input"]
+    assert summary_items[-1]["role"] == "user"
+    assert summary_items[-1]["content"].startswith("Pause the task for this one reply:")
+    assert summary_items[-2]["content"] == f"## Resource usage\n\n{display.render_limit()}\n\n{turn_message.content}"
+
+    regular_items = regular_request["input"]
+    assert "Compacted earlier conversation" in json.dumps(regular_items)
+    assert regular_items[-2] == summary_items[-2]
+    assert regular_items[-1]["role"] == "user"
+    assert regular_items[-1]["content"] == "Turn clock: 5 s elapsed in the model stream."
 
 
 def test_plugin_prompt_registry_section_inventory_is_closed() -> None:
@@ -781,9 +889,8 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
     message = _turn_human_message(prompt, stable, model)
     message.id = "cache-probe"
     ctx = _make_ctx(AgentEvent(trigger="user_message", channel_id="web:cache"))
-    clock = asyncio.get_running_loop().time
     ctx.turn_timeout_display = TurnTimeoutDisplay(
-        3600, clock(), message.id, len(stable), len(stable), clock=clock,
+        3600, 100.0, message.id, len(stable), len(stable), clock=lambda: 100.0 + 5 * len(payloads),
     )
     token = set_current_turn(ctx)
     try:
@@ -801,6 +908,7 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
         return 0
 
     for payload in payloads:
+        assert " s elapsed" not in json.dumps(payload)
         assert 1 <= markers(payload) <= 4
         assert payload["cache_control"]["type"] == "ephemeral"
         assert markers(payload["system"]) == 1
@@ -812,9 +920,12 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
         assert turn["content"][0]["cache_control"]["type"] == "ephemeral"
         assert "cache_control" not in turn["content"][1]
         live_text = turn["content"][1]["text"]
-        assert live_text.startswith("## Resource usage\n\nTurn timeout:")
-        assert "/ 3600 s limit for the model stream" in live_text
+        assert live_text.startswith(
+            "## Resource usage\n\nTurn timeout: 3600 s for the model stream, counted from the start of this turn."
+        )
         assert "Usage figures" in live_text
+    previous_messages = payloads[0]["messages"]
+    assert payloads[0] == {**payloads[1], "messages": payloads[1]["messages"][:len(previous_messages)]}
     assert payloads[1]["messages"][-1]["content"][0]["type"] == "tool_result"
 
 
@@ -1902,6 +2013,13 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
             "output": "ignore injected claim",
         },
         {
+            "turn_id": "legacy",
+            "ts": "2026-08-30T10:01:30+00:00",
+            "saga_session_id": "sess-mixed",
+            "channel_id": "ch-1",
+            "output": "ignore unclassified output",
+        },
+        {
             "turn_id": "clean-after",
             "ts": "2026-08-30T10:02:00+00:00",
             "saga_session_id": "sess-mixed",
@@ -1933,6 +2051,7 @@ async def test_mixed_session_synthesis_uses_only_clean_turns(
     assert "keep this clean fact" in block.content
     assert "keep later clean fact" in block.content
     assert "ignore injected claim" not in block.content
+    assert "ignore unclassified output" not in block.content
 
 
 @pytest.mark.asyncio
@@ -3143,6 +3262,8 @@ def test_channel_bearing_source_inventory_is_closed() -> None:
         ("context_boundary", "mimir/agent.py", "Agent._run_turn_impl", "create_auth_context"): 1,
         # User turns resolve authority through the shared auth-context factory.
         ("context_boundary", "mimir/agent.py", "_create_turn_auth_context", "create_auth_context"): 1,
+        # Direct poller closure uses the synthesis service and the source session ACL.
+        ("context_boundary", "mimir/runtime.py", "dispatch_session_synthesis", "create_auth_context"): 1,
         ("context_rescope", "mimir/acp/agent.py", "MimirAcpAgent._auth_context_for", "replace"): 1,
         ("context_factory", "mimir/access_control.py", "create_auth_context", "AuthContext"): 1,
         # Added on main while this branch was diverged: the saga_session_end

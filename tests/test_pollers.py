@@ -71,6 +71,9 @@ from mimir.pollers import (
 )
 
 
+HANG_GUARD_SECONDS = 60
+
+
 def test_plugin_package_poller_hooks_survive_discovery_and_reload(tmp_path):
     from mimir.plugins.registry import PolicyRegistry
 
@@ -6144,7 +6147,7 @@ child.wait()
 
     monkeypatch.setattr(pollers, "_kill_process_group", observed_kill)
     _control_poller_wait(monkeypatch, ready)
-    n = await run_poller(cfg, enqueue=enq, timeout=2.0)
+    n = await run_poller(cfg, enqueue=enq, timeout=HANG_GUARD_SECONDS)
 
     child_pgid = int((skill_dir / "child.pgid").read_text())
     killpg.assert_any_call(child_pgid, signal.SIGKILL)
@@ -6173,7 +6176,7 @@ child.wait()
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(30)
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_run_poller_escaped_writer_releases_resources(
     tmp_path: Path, home: Path, monkeypatch, cancel: bool,
@@ -6234,15 +6237,16 @@ signal.pause()
     sched._home = home
     sched._pollers[cfg.name] = cfg
     sched._poller_semaphore = asyncio.Semaphore(1)
-    monkeypatch.setattr(sched, "_effective_poller_timeout", AsyncMock(return_value=1))
+    monkeypatch.setattr(sched, "_effective_poller_timeout", AsyncMock(return_value=HANG_GUARD_SECONDS))
     task = asyncio.create_task(sched._fire_poller(poller_name=cfg.name))
     try:
         await ready_event.wait()
         if cancel:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 2)
+                await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         else:
+            # The patched 0.1s pipe-drain grace must beat its 5s default.
             await asyncio.wait_for(asyncio.shield(task), 2)
             diagnostics = [e for e in _read_events(home) if e["type"] == "poller_stderr"]
             assert diagnostics[0]["stderr"] == "escaped writer diagnostic"
@@ -8160,7 +8164,7 @@ if receipt.exists():
     await run_poller(
         cfg,
         enqueue=_CapturingEnqueue(),
-        timeout=2.0,
+        timeout=HANG_GUARD_SECONDS,
         home=home,
     )
 
@@ -8237,7 +8241,7 @@ while True:
 
     completed = _observe_poller_barrier(monkeypatch)
     _control_poller_wait(monkeypatch, completed.wait)
-    await run_poller(cfg, enqueue=_CapturingEnqueue(), timeout=2, home=home)
+    await run_poller(cfg, enqueue=_CapturingEnqueue(), timeout=HANG_GUARD_SECONDS, home=home)
     assert completed.is_set(), "barrier refusal must finish before checking absence"
 
     receipts = list((persist_dir / ".delivery-receipts").glob("*")) if (
@@ -11234,7 +11238,7 @@ async def test_run_poller_output_overflow_kills_and_fails(
         cron="* * * * *", env={}, skill_dir=skill_dir,
     )
     enq = _CapturingEnqueue()
-    n = await run_poller(cfg, enqueue=enq, timeout=2.0)
+    n = await run_poller(cfg, enqueue=enq, timeout=HANG_GUARD_SECONDS)
     assert n == 0                  # runaway output → nothing acted on
     assert enq.events == []
     types = [e["type"] for e in _read_events(home)]

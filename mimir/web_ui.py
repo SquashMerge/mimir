@@ -62,6 +62,7 @@ from .chainlink_board import (
 from .live_events import read_live_event_items_since
 from .ops_dashboard import (
     build_dashboard_payload_async,
+    build_usage_payload,
     parse_days_param,
     render_dashboard_html,
 )
@@ -90,6 +91,7 @@ from .saga_dashboard import (
     render_saga_html,
 )
 from .session_browser import build_sessions_payload
+from .token_usage_history import TokenUsageLog
 from .web_contracts import json_error, json_success, list_meta
 from .wiki_backlinks import (
     _category_of,
@@ -1708,6 +1710,23 @@ def register_routes(
         )
         return json_success(payload)
 
+    # Use the same log as the full dashboard's token chart.
+    token_usage_log = TokenUsageLog(events_log.with_name("turns.jsonl"))
+
+    async def usage_data_v1(request: web.Request) -> web.Response:
+        try:
+            days = parse_days_param(request.query.get("days"))
+        except ValueError as exc:
+            return json_error("invalid_days", str(exc), status=400)
+        payload = await asyncio.to_thread(
+            build_usage_payload,
+            events_log,
+            days,
+            token_usage_log=token_usage_log,
+            active_provider=active_usage_provider,
+        )
+        return json_success(payload, headers=_no_store_headers())
+
     async def chainlink_board_data_v1(request: web.Request) -> web.Response:
         try:
             offset = int(request.query.get("offset", "0"))
@@ -2426,6 +2445,7 @@ def register_routes(
         return [
             DashboardBackendRoute("GET", "/api/ops", ops_data),
             DashboardBackendRoute("GET", "/api/v1/ops", ops_data_v1),
+            DashboardBackendRoute("GET", "/api/v1/ops/usage", usage_data_v1),
         ]
 
     def chainlink_board_backend_routes() -> list[DashboardBackendRoute]:

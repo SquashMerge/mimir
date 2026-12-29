@@ -444,7 +444,7 @@ def sync_pending(home: Path) -> None:
 
 
 def is_mp_reply(event: Any) -> bool:
-    return _NAMED_MP.fullmatch((event.content or "").strip()) is not None
+    return approval_requests.match_reply(event.content, _NAMED_MP) is not None
 
 
 async def complete_reply(home: Path, event: Any, resolution: Any, resolver: Any) -> str | None:
@@ -471,9 +471,9 @@ async def _complete_reply(home: Path, event: Any, resolution: Any, resolver: Any
     if not _is_authenticated_operator(event, resolver):
         return None
     if resolution.entry is None or resolution.entry.kind != "mp":
-        if not is_mp_reply(event):
+        match = approval_requests.match_reply(event.content, _NAMED_MP)
+        if match is None:
             return resolution.message
-        match = _NAMED_MP.fullmatch((event.content or "").strip())
         proposal_id = match.group(1).lower()
         record = next((r for r in _records(home) if r.get("id") == proposal_id), None)
         channel = _APPROVAL_BACKENDS.get(home, (None, None))[0]
