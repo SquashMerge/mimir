@@ -632,7 +632,9 @@ only in Git history. Historical blob content is checked for credentials too.
 Job-bound scheduled ticks keep their existing cross-channel memory grant.
 
 Patch and search output is limited to checked files. When paths are withheld,
-the tool reports their count without naming them. A read whose paths cannot
+the tool reports their count without naming them. A `git grep` always says that
+it searched only readable files, without a count, because a count would show
+whether the pattern matches withheld content. A read whose paths cannot
 be verified is refused with an example of a narrower read. For example, the
 read-only profile can use `git diff --no-ext-diff --no-textconv HEAD~1..HEAD --
 state/notes.md` from the repository root. A blob read needs a path-qualified
@@ -642,7 +644,8 @@ authority. Use a checked `git diff` instead of `git status --verbose`.
 One command can cover at most 512 paths, 512 commits, and 8 MiB of content
 within 8 seconds; withheld paths count too. Larger reads are refused, so narrow
 them with a revision range or a path after `--`. Commits are fixed before the
-check, and a selected commit is shown even if all of its files are withheld.
+check. In a `git log` or a range, a selected commit is shown even if all of its
+files are withheld.
 Files in the working tree and the index are checked just before Git reads them,
 as for `cat`; a write in between is not caught.
 

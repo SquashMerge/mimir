@@ -17295,6 +17295,71 @@ def _heartbeat_home_git(home: Path, command: str):
     )
 
 
+def test_service_shell_home_git_show_range_keeps_every_commit(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    note, hidden = home / "state/visible note.md", home / "memory/channels/other/ongoing.md"
+    for number in (1, 2):
+        note.write_text(f"trailing {number} \n", encoding="utf-8")
+        git("commit", "-qam", f"visible {number}")
+    hidden.write_text("withheld change\n", encoding="utf-8")
+    git("commit", "-qam", "hidden only")
+
+    def subjects(command: str) -> list[str]:
+        content = _custom_home_git(home, command).content
+        assert "withheld change" not in content
+        assert "ongoing.md" not in content
+        return re.findall("^    (.*)", content, re.M)
+
+    everything = ["hidden only", "visible 2", "visible 1"]
+    for option in ("--check", "--exit-code", "--stat", "--name-only"):
+        assert subjects(f"show {option} HEAD~3..HEAD") == everything, option
+    assert subjects("show HEAD~3..HEAD -- ':(top)'") == everything
+    assert subjects("show --max-count=1 HEAD~1 HEAD~2") == ["visible 2"]
+
+    # A merge in a range keeps its combined diff.
+    base = git("rev-parse", "HEAD").strip()
+    parents = []
+    for text in ("one\n", "two\n"):
+        note.write_text(text, encoding="utf-8")
+        parents.append(_merge_home_git(git, base, message="side"))
+    note.write_text("resolved\n", encoding="utf-8")
+    merge = _merge_home_git(git, *parents)
+    assert "++resolved" in _custom_home_git(home, f"show {base}..{merge}").content
+
+
+def test_service_shell_home_git_refuses_a_file_it_cannot_select_again(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = shell_reader_home
+    (home / "state/second.md").write_text("second\n", encoding="utf-8")
+    (home / "state/visible note.md").write_text("changed\n", encoding="utf-8")
+    (home / "memory/channels/other/ongoing.md").write_text("withheld change\n", encoding="utf-8")
+    service_shell_home_git("add", "-A")
+    service_shell_home_git("commit", "-qm", "several")
+    assert _custom_home_git(home, "show HEAD").status == "success"
+    exact = access_control._git_exact_pathspec
+    monkeypatch.setattr(
+        access_control, "_git_exact_pathspec",
+        lambda path: exact("state/gone.md" if path == "state/second.md" else path),
+    )
+    result = _custom_home_git(home, "show HEAD", execute=False)
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+
+
+def test_service_shell_home_git_refusal_suggests_an_admitted_form(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    custom = _custom_home_git(home, "show HEAD:state", execute=False)
+    assert "put paths after `--`" in custom.content
+    heartbeat = _heartbeat_home_git(home, "show HEAD:state")
+    assert "Git could not verify the paths" in heartbeat.content
+    assert "put paths" not in heartbeat.content
+
+
 def test_service_shell_home_git_withholds_a_secret_a_merge_removed(
     shell_reader_home: Path, service_shell_home_git,
 ) -> None:
@@ -17538,7 +17603,8 @@ def test_service_shell_home_git_checks_blame_and_index_content(
     git("add", "-A")
     body.write_text("staged but clean\n", encoding="utf-8")
     cached = _call_github_home_git(home, "git grep --cached staged")
-    assert "Git left out 1 path" in cached.content
+    assert "Git searched only files" in cached.content
+    assert "body.md" not in cached.content
     assert "ghp_" not in cached.content
 
     monkeypatch.setattr(access_control, "_HOME_GIT_PATH_LIMIT", 1)
@@ -17609,18 +17675,23 @@ def test_service_shell_home_git_withholds_grep_and_blame(
     for command in ("git grep -n after", "git grep --cached -n after", "git grep -n after HEAD"):
         result = invoke(command)
         assert result.status == "success", (command, result.content)
-        assert "Git left out 1 path" in result.content
+        assert "Git searched only files that this turn may read." in result.content
         assert "needle visible after" in result.content
         assert "needle withheld" not in result.content
         assert "memory/channels/other" not in result.content
     no_visible_match = invoke("git grep -n retired HEAD~1")
-    assert "Git left out 1 path" in no_visible_match.content
+    assert "Git searched only files that this turn may read." in no_visible_match.content
     assert "retired.md" not in no_visible_match.content
     assert "needle withheld" not in no_visible_match.content
     historical_secret = invoke("git grep -n ghp_ HEAD~1")
-    assert "Git left out 1 path" in historical_secret.content
+    assert "Git searched only files that this turn may read." in historical_secret.content
     assert "body.md" not in historical_secret.content
     assert "ghp_" not in historical_secret.content
+
+    # The answer must not depend on whether withheld content matches.
+    matched, unmatched = (invoke(f"git grep -n -E '^needle withheld {word}' HEAD") for word in ("after", "nothing"))
+    assert matched.content == unmatched.content
+    assert "left out" not in matched.content
 
     blame = invoke("git blame HEAD -- 'state/visible note.md'")
     assert blame.status == "success", blame.content

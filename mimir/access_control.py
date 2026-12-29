@@ -5560,11 +5560,13 @@ def _home_git_patch_read(
     # Check revision lists with Git after resolution. In particular, no diff
     # operand can be a standalone blob whose bytes ignore a pathspec.
     base = [subcommand, "--no-relative", "--submodule=short", "--no-ext-diff", "--no-textconv"]
+    walk = subcommand == "log"
     if subcommand != "diff":
         if subcommand == "show" and not any(".." in rev or rev.startswith("^") for rev in pinned):
             # Keep an annotated tag, so that its message is shown as well.
             commits = [git.object_id(rev).decode("ascii") for rev in revisions] or [git.commit("HEAD")]
         else:
+            walk = True
             # Fix the commits first. Filtering their paths then can't bring in
             # others, and neither can a ref or the clock that moves meanwhile.
             commits = git.run(
@@ -5572,11 +5574,17 @@ def _home_git_patch_read(
             ).decode("ascii").splitlines()
             if len(commits) > _HOME_GIT_PATH_LIMIT:
                 raise _UnverifiedHomeGitRead
-        # Without commits, Git would show HEAD.
-        selection, pinned = ([], commits) if commits else (["--max-count=0"], [])
-        if subcommand == "log":
+        # Without commits, Git would show HEAD. A show of single commits still
+        # applies its own count and merge options.
+        selection, pinned = ([] if walk else selection, commits) if commits else (["--max-count=0"], [])
+        if walk:
             base.append("--no-walk=unsorted")
-        if subcommand == "log" or not pathspecs:
+            if subcommand == "show":
+                # Given a list, show stops after the first commit with a result
+                # for --check or --exit-code. A log of the list goes on.
+                base[0] = "log"
+                base.append("--cc")
+        if walk or not pathspecs:
             # Show a selected commit even if all of its files are withheld, and
             # keep comparing a merge with its real parents.
             base.extend(["--full-history", "--sparse"])
@@ -5586,7 +5594,7 @@ def _home_git_patch_read(
 
     def classify(specs: list[str]) -> tuple[set[str], set[str]]:
         operands = pinned
-        if subcommand == "show":  # A tag would print its message here.
+        if not walk and subcommand == "show":  # A tag would print its message here.
             operands = [git.commit(rev) for rev in pinned]
         records = _git_patch_path_records(git.run(*base, *selection, *raw, *operands, "--", *specs))
         if subcommand == "show" and {"--check", "--stat"}.intersection(display):
@@ -5604,17 +5612,17 @@ def _home_git_patch_read(
         return [*base, *display, *selection, *pinned, "--"], 0
 
     filtered = _home_git_filtered_pathspecs(allowed)
-    # Rename detection can pair files differently once some are left out.
-    # Check the exact filtered selection too.
+    # Rename detection can pair files differently once some are left out, and a
+    # name can fail to match itself again. Check the exact filtered selection.
     selected, denied = classify(filtered)
-    if denied or not selected <= allowed:
+    if denied or selected != allowed:
         raise _UnverifiedHomeGitRead
     return [*base, *display, *selection, *pinned, "--", *filtered], len(withheld)
 
 
 def _home_git_grep_read(
     git: _HomeGitRead, options: list[str], pathspecs: list[str],
-) -> tuple[list[str], int]:
+) -> list[str]:
     flags = [arg for arg in options if arg.startswith("-")]
     operands = [arg for arg in options if not arg.startswith("-")]
     if not operands:
@@ -5644,9 +5652,9 @@ def _home_git_grep_read(
             if "--cached" in flags:
                 oid = git.object_id(f":{name}") if git.path_allowed(name, live=False) else None
         records.append(((name, oid),))
-    allowed, withheld = git.classify(records)
+    allowed, _withheld = git.classify(records)
     filtered = _home_git_filtered_pathspecs(allowed)
-    return [*base, *flags, "-e", pattern, *pinned, "--", *filtered], len(withheld)
+    return [*base, *flags, "-e", pattern, *pinned, "--", *filtered]
 
 
 def _home_git_blame_read(
@@ -5724,6 +5732,8 @@ def _service_home_git_read(
         example = "git -C upgrade/upgrade_defaults show HEAD:state/notes.md"
     else:
         example = "git show HEAD:state/notes.md"
+    # The other profiles refuse a separator.
+    paths_hint = " and put paths after `--`" if destination in {"scheduler_read_only", "repo_review"} else ""
     rule = ServiceShellBindingRule.READ_OPERAND_POLICY
     try:
         home = Path(home_value).resolve()
@@ -5787,13 +5797,15 @@ def _service_home_git_read(
         if subcommand in _HOME_GIT_PATCH_COMMANDS:
             checked, count = _home_git_patch_read(git, subcommand, options, pathspecs)
         elif subcommand == "grep":
-            checked, count = _home_git_grep_read(git, options, pathspecs)
+            # A count would tell whether a pattern matches withheld content.
+            checked = _home_git_grep_read(git, options, pathspecs)
+            return [*git.prefix, *checked], "Git searched only files that this turn may read.", None
         else:
             checked, count = _home_git_blame_read(git, options, pathspecs)
     except (_UnverifiedHomeGitRead, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None, (
             f"Git could not verify the paths this `{subcommand}` would print. "
-            f"Narrow the read and put paths after `--`, for example `{example}`."
+            f"Narrow the read{paths_hint}, for example `{example}`."
         ), rule
 
     paths = "path" if count == 1 else "paths"
