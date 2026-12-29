@@ -17,6 +17,7 @@ def registry(monkeypatch, tmp_path):
     monkeypatch.setattr(requests, "_PENDING", {})
     monkeypatch.setattr(requests, "_RECENT", {})
     monkeypatch.setattr(requests, "_EXPIRED", set())
+    monkeypatch.setattr(requests, "_RECENT_PROMPTS", {})
     (tmp_path / "state").mkdir()
     state = tmp_path / "state" / "identities.yaml"
     state.write_text("""people:
@@ -53,6 +54,44 @@ def reply(text, *, reference=None, author="discord-99", source="discord", trigge
         trigger=trigger, channel_id="discord-1", content=text, author=author,
         source=source, extra={**({"reply_to_message_id": reference} if reference else {}), **(extra or {})},
     )
+
+
+@pytest.mark.parametrize("ended_by", ["cancel", "expiry", "reply"])
+def test_reply_to_a_settled_prompt_never_selects_another_request(registry, monkeypatch, ended_by):
+    identity, calls, add = registry
+    monkeypatch.setattr(requests.time, "monotonic", lambda: 101.0)
+    settled = add("op", expires_at=102.0)
+    requests.set_prompt_message_id(settled.approval_id, "111")
+    if ended_by == "cancel":
+        requests.cancel(settled.approval_id)
+    elif ended_by == "reply":
+        assert requests.resolve(reply("decline", reference="111"), identity, now=101).status == "declined"
+    calls.clear()
+    other = add("mp")
+
+    stale = requests.resolve(reply("approve", reference="111"), identity, now=103)
+
+    assert stale.status == "already_resolved"
+    assert stale.message == f"already resolved {settled.approval_id}"
+    assert calls == []
+    # A reply to any other message still selects the only request.
+    assert requests.resolve(reply("approve", reference="999"), identity, now=104).entry == other
+    # The prompt is forgotten together with its request.
+    requests.pending("discord-1", now=103 + requests._RECENT_SECONDS + 1)
+    assert settled.approval_id not in requests._RECENT_PROMPTS
+
+
+def test_settled_prompt_of_another_channel_does_not_block_a_reply(registry):
+    identity, _calls, add = registry
+    elsewhere = requests.register(
+        kind="op", channel_id="discord-2", description="other channel", now=100.0,
+        expires_at=400.0, resolver=lambda *_args: "granted",
+    )
+    requests.set_prompt_message_id(elsewhere.approval_id, "111")
+    requests.cancel(elsewhere.approval_id)
+    entry = add("mp")
+
+    assert requests.resolve(reply("approve", reference="111"), identity, now=101).entry == entry
 
 
 def test_match_reply_accepts_single_interior_backtick_only_in_bare_edit():

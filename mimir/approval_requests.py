@@ -109,6 +109,8 @@ _PENDING: dict[str, ApprovalEntry] = {}
 # receive the same answer as an unknown ID.
 _RECENT: dict[str, tuple[float, str]] = {}
 _EXPIRED: set[str] = set()
+# Prompts of the requests in _RECENT: a reply to one must not select another request.
+_RECENT_PROMPTS: dict[str, str] = {}
 _LOCK = threading.Lock()
 
 
@@ -125,15 +127,23 @@ def mint_id(kind: str, *, excluded: frozenset[str] = frozenset()) -> str:
     raise RuntimeError("approval IDs exhausted")
 
 
+def _retire(entry: ApprovalEntry, now: float) -> None:
+    """Remember a request that left ``_PENDING``. Call it under ``_LOCK``."""
+    _RECENT[entry.approval_id] = (now + _RECENT_SECONDS, entry.channel_id)
+    if entry.prompt_message_id is not None:
+        _RECENT_PROMPTS[entry.approval_id] = entry.prompt_message_id
+
+
 def _expire(now: float) -> None:
     for approval_id, entry in tuple(_PENDING.items()):
         if entry.expires_at <= now:
             _PENDING.pop(approval_id, None)
-            _RECENT[approval_id] = (now + _RECENT_SECONDS, entry.channel_id)
+            _retire(entry, now)
             _EXPIRED.add(approval_id)
     for approval_id, (until, _channel_id) in tuple(_RECENT.items()):
         if until <= now:
             _RECENT.pop(approval_id, None)
+            _RECENT_PROMPTS.pop(approval_id, None)
             _EXPIRED.discard(approval_id)
 
 
@@ -177,7 +187,7 @@ def cancel(approval_id: str, *, expired: bool = False) -> None:
     with _LOCK:
         entry = _PENDING.pop(approval_id, None)
         if entry is not None:
-            _RECENT[approval_id] = (time.monotonic() + _RECENT_SECONDS, entry.channel_id)
+            _retire(entry, time.monotonic())
             if expired:
                 _EXPIRED.add(approval_id)
 
@@ -251,8 +261,13 @@ def resolve(
             reference = event.extra.get("reply_to_message_id") if event.source == "discord" else None
             referenced = next((e for e in entries if reference is not None
                                and e.prompt_message_id == str(reference)), None)
+            settled = next((approval_id for approval_id, (_until, channel_id) in _RECENT.items()
+                            if reference is not None and channel_id == event.channel_id
+                            and _RECENT_PROMPTS.get(approval_id) == str(reference)), None)
             if referenced is not None:
                 entry = referenced
+            elif settled is not None:
+                return Resolution("already_resolved", message=f"already resolved {settled}")
             elif len(entries) == 1:
                 entry = entries[0]
             elif len(entries) > 1:
@@ -268,7 +283,7 @@ def resolve(
         if entry.kind == "pair" and named_id is None:
             return Resolution("no_pending_request", message="specify a pair-xxxx request id")
         _PENDING.pop(entry.approval_id)
-        _RECENT[entry.approval_id] = (now + _RECENT_SECONDS, entry.channel_id)
+        _retire(entry, now)
     status = entry.resolver(decision.lower(), edit, event, identity_resolver, now,
                             approval_event, reply_source)
     return Resolution(status, entry)

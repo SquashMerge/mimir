@@ -160,26 +160,6 @@ def _snapshot_inflight(
     return leftovers, folded, deferred
 
 
-def inject_startup_messages(channel_id: str | None, events: list["AgentEvent"]) -> int:
-    """Queue startup-drained follow-ups for the active turn (chainlink #383).
-
-    Unlike :func:`inject_message`, this path runs inside ``run_turn`` after
-    :func:`register_inflight` has armed the channel and after the dispatcher has
-    removed the events from its per-channel FIFO. A concurrent ``deactivate``
-    race cannot happen on this path, but keep the same active-entry check so a
-    setup-phase failure never silently parks events on a stale registry. Returns
-    the number accepted.
-    """
-    if not channel_id or not events:
-        return 0
-    with _LOCK:
-        inflight = _REGISTRY.get(channel_id)
-        if inflight is None or not inflight.active:
-            return 0
-        inflight.queue.extend(events)
-        return len(events)
-
-
 def inject_message(channel_id: str, event: "AgentEvent") -> str:
     """Queue a user-message ``event`` for the in-flight turn on ``channel_id``.
 
@@ -251,43 +231,53 @@ def inject_authenticated_message(
     event: "AgentEvent",
     resolver: Any,
 ) -> str:
-    """Inject only a same-principal event, then record any operator consent."""
+    """Resolve replies joining the turn, and queue only model-visible events."""
     with _LOCK:
         inflight = _REGISTRY.get(channel_id)
         if inflight is None or not inflight.active:
             return "no_active_turn"
         if not can_inject_authenticated_message(channel_id, event, resolver):
             return "principal_mismatch"
-        from .agent import _initialize_ifc_labels
-        from .approval_requests import is_bare_reply, pending, resolve
-
-        bare_mp_reply = (is_bare_reply(event.content)
-                         and any(entry.kind == "mp" for entry in pending(channel_id)))
-        event_labels = _initialize_ifc_labels(event, resolver=resolver)
-        reply_source = event_labels.sources[-1] if event_labels.sources else None
-        resolution = resolve(
-            event,
-            resolver,
-            approval_event=event,
-            reply_source=reply_source,
-        )
-        from .memory_proposals import is_mp_reply
-        if (resolution.entry is not None and not resolution.entry.inject_into_turn
-                or resolution.entry is None and (is_mp_reply(event) or bare_mp_reply)):
-            event.extra["_memory_proposal_resolution"] = resolution
+        if _consume_approval_reply(channel_id, inflight, event, resolver):
             return "consumed"
-        if resolution.message:
-            event.extra["operator_approval_reply"] = resolution.message
-        if resolution.status == "granted" and resolution.entry is not None and resolution.entry.kind == "op":
-            # The resolver has removed the pending request; use the grant's
-            # immutable binding rather than another channel's request.
-            from .operator_approval import _GRANTS
-
-            grant = _GRANTS.get(resolution.entry.approval_id)
-            if grant is not None and grant.sink_category is not None:
-                inflight.authenticated_grants[id(event)] = grant
         inflight.queue.append(event)
         return "injected"
+
+
+def _consume_approval_reply(
+    channel_id: str, inflight: _Inflight, event: "AgentEvent", resolver: Any,
+) -> bool:
+    """Handle the approval part of authenticated injection under ``_LOCK``."""
+    from .agent import _initialize_ifc_labels
+    from .approval_requests import is_bare_reply, match_reply, pending, resolve
+    from .memory_proposals import is_mp_reply
+
+    if getattr(event, "_approval_reply_checked", False) or match_reply(event.content) is None:
+        return False
+    # Leftovers may start or join another turn. Never resolve the same reply
+    # against that turn's pending requests. This attribute is server-owned.
+    event._approval_reply_checked = True
+    bare_mp_reply = (is_bare_reply(event.content)
+                     and any(entry.kind == "mp" for entry in pending(channel_id)))
+    event_labels = _initialize_ifc_labels(event, resolver=resolver)
+    reply_source = event_labels.sources[-1] if event_labels.sources else None
+    resolution = resolve(event, resolver, approval_event=event, reply_source=reply_source)
+    entry = resolution.entry
+    if (entry is not None and not entry.inject_into_turn
+            or entry is None and (is_mp_reply(event) or bare_mp_reply)):
+        event.extra["_consumed_approval_resolution"] = resolution
+        return True
+    if resolution.message:
+        event.extra["operator_approval_reply"] = resolution.message
+    if resolution.status == "granted" and entry is not None and entry.kind == "op":
+        # The resolver has removed the pending request; use the grant's
+        # immutable binding rather than another channel's request.
+        from .operator_approval import _GRANTS
+
+        grant = _GRANTS.get(entry.approval_id)
+        if grant is not None and grant.sink_category is not None:
+            inflight.authenticated_grants[id(event)] = grant
+    return False
 
 
 def _drain(channel_id: str | None) -> list["AgentEvent"]:
