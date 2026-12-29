@@ -8,6 +8,18 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc49] — 2026-12-28
+
+- Keep new `.mimir/` files out of automatic home commits, continue committing tracked `.mimir/` changes, and report unignored embedded repositories skipped during staging (#2552).
+
+- Keep `fetch_channel_history` from blocking otherwise authorized writes when every message read from the current channel is already stored. Unknown messages, edits, attachments, and reads of other channels still count as untrusted input (#2556).
+
+- Settle GitHub CI repair notices after a verified passing rerun, and keep pending or unreadable CI from starting repeated triage turns (#2565).
+
+- Stop a file search timing test from failing on busy CI runners (#2577).
+
+- Fix Cultivate PR repairs when Worklink uses the repository's dedicated base checkout (#2578).
+
 ## [1.0.0rc48] — 2026-12-28
 
 - Keep live GitHub PR trust checks off the agent event loop so slow responses no longer stall review tools, chat, or health checks.
