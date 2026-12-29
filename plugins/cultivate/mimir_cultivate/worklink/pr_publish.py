@@ -53,6 +53,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -75,7 +76,7 @@ from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
 
 if TYPE_CHECKING:
     from .checkout import ExactPRCheckout
-    from .compute import PRRemediationCI
+    from .compute import ComputeResult, PRRemediationCI, PreparedPRRemediation
     from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
@@ -170,7 +171,7 @@ class PRPublishRuntime:
     provider: PRPublishProvider
     backend: Any
     # A return certifies cleanup, even when the builder did not report completion.
-    builder: Callable[[Any], Awaitable[bool]]
+    builder: Callable[[PreparedPRRemediation], Awaitable[ComputeResult]]
     gate_compute: Any
     origin_url: str
     identity_repo: Path
@@ -968,7 +969,7 @@ async def _build(
     gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
     base_tip: str | None = None,
 ) -> str:
-    """Run one ordinary builder generation and capture its candidate into the mirror.
+    """Build and capture one candidate; a clean early exit can continue on the same checkout.
 
     ``base_oid`` (a conflicting-base order) is fetched into the checkout, the
     builder is told to merge it unless ``start`` already contains it, and the
@@ -977,7 +978,10 @@ async def _build(
     builder resolves that merge first, and the candidate must contain it.
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
-    from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .compute import (
+        ComputeCleanupError, cleanup_pr_remediation_evidence, continue_pr_remediation_leaf,
+        prepare_pr_remediation_leaf, verify_pr_remediation_evidence,
+    )
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
@@ -1018,19 +1022,42 @@ async def _build(
             # controller configuration; report only the exception class.
             log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
             raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
-        safe_to_retire = False
-        try:
-            complete = await runtime.builder(prepared)
-        except ComputeCleanupError as exc:
-            _retain_checkout(gen, checkout, asdict(exc.handle), exc)
-            raise _BuilderCleanupPending from exc
-        safe_to_retire = True  # A builder return includes successful cleanup.
+        complete = False
+        for turn in range(2):
+            if turn:
+                # The first session is released. Deliver a pending cancellation
+                # before admitting another session on the same allocation.
+                await asyncio.sleep(0)
+                prepared = continue_pr_remediation_leaf(prepared, result, timeout_s=remaining)
+            safe_to_retire = False
+            try:
+                result = await runtime.builder(prepared)
+            except ComputeCleanupError as exc:
+                _retain_checkout(gen, checkout, asdict(exc.handle), exc)
+                raise _BuilderCleanupPending from exc
+            safe_to_retire = True
+            try:
+                verify_pr_remediation_evidence(checkout, prepared.projection)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
+            raw = await runtime.backend.interpret(prepared.work_order, result)
+            outcome = result.session_outcome
+            if (raw.backend_status != "success" or raw.exit_code != 0
+                    or (outcome is not None and outcome.cancellation_state != "none")):
+                break
+            if raw.builder_complete:
+                complete = True
+                break
+            active_s = max(0, result.run_duration_s - result.lease_extension_s)
+            remaining = math.floor(prepared.spec.timeout_s - active_s)
+            if remaining <= 0:
+                break
+        if not complete:
+            raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
         except RuntimeError as exc:
             raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
-        if not complete:
-            raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         with _capture_publication(gen, checkout) as publication:
             _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
@@ -2145,19 +2172,26 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     if not isinstance(backend, OpenCodeBackend):
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
 
-    async def builder(prepared: Any) -> bool:
+    async def builder(prepared: PreparedPRRemediation) -> ComputeResult:
         compute = OpenCodeDaemonComputeBackend(report_home=home)
+        started = time.monotonic()
         handle = await compute.launch(prepared.spec)
         try:
-            result = await compute.wait(handle, prepared.spec.timeout_s)
+            result = await compute.wait(handle, prepared.spec.timeout_s, prior_lease_credit_s=prepared.prior_lease_credit_s)
+            elapsed = result.run_duration_s or (time.monotonic() - started)
         finally:
             try:
-                await compute.cleanup(handle)
+                cleanup = asyncio.create_task(compute.cleanup(handle))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
             except ComputeCleanupError:
                 raise
             except Exception as exc:
                 raise ComputeCleanupError(handle, type(exc).__name__) from exc
-        return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
+        return replace(result, run_duration_s=elapsed)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     metadata = home / ".mimir" / "cultivate" / "pr-publication"

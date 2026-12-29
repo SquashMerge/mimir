@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 
 import pytest
@@ -70,8 +71,9 @@ def production_builder(tmp_path, monkeypatch, prepared):
                 self.calls.append(("launch", spec))
                 return self.handle
 
-            async def wait(self, handle, timeout_s):
+            async def wait(self, handle, timeout_s, *, prior_lease_credit_s):
                 self.calls.append(("wait", handle, timeout_s))
+                assert prior_lease_credit_s == prepared.prior_lease_credit_s
                 outcome = next(outcomes)
                 if isinstance(outcome, Exception):
                     raise outcome
@@ -97,17 +99,18 @@ def production_builder(tmp_path, monkeypatch, prepared):
 
 
 @pytest.mark.asyncio
-async def test_production_builder_interprets_completion_with_fresh_compute(production_builder, prepared):
-    # Both sessions succeeded; only one reported builder completion.
-    builder, builds = production_builder(
-        compute.ComputeResult(
-            0, _COMPLETE, "", session_outcome=SessionOutcome("ses_complete", "succeeded", stdout=_COMPLETE),
-        ),
-        compute.ComputeResult(0, "", "", session_outcome=SessionOutcome("ses_incomplete", "succeeded")),
+async def test_production_builder_returns_observed_result_with_fresh_compute(production_builder, prepared):
+    complete = compute.ComputeResult(
+        0, _COMPLETE, "", session_outcome=SessionOutcome("ses_complete", "succeeded", stdout=_COMPLETE),
+        run_duration_s=35, lease_wait_s=25, lease_extension_s=25,
     )
+    incomplete = compute.ComputeResult(0, "", "", session_outcome=SessionOutcome("ses_incomplete", "succeeded"))
+    builder, builds = production_builder(complete, incomplete)
 
-    assert await builder(prepared) is True
-    assert await builder(prepared) is False
+    assert await builder(prepared) == complete
+    result = await builder(prepared)
+    assert result.session_outcome == incomplete.session_outcome
+    assert result.stdout == "" and result.run_duration_s > 0
 
     first, second = builds
     assert first is not second
@@ -137,6 +140,28 @@ async def test_production_builder_cleans_up_when_wait_raises(production_builder,
 
 
 @pytest.mark.asyncio
+async def test_production_builder_finishes_release_on_cancellation(production_builder, prepared, monkeypatch):
+    builder, builds = production_builder(compute.ComputeResult(
+        0, "", "", session_outcome=SessionOutcome("ses_incomplete", "succeeded"),
+    ))
+    released = []
+
+    async def release(client, operation, payload):
+        assert operation == "session_release"
+        asyncio.get_running_loop().call_soon(task.cancel)
+        await asyncio.sleep(0)
+        released.append(payload["opencode_session_id"])
+        return {"released": True}
+
+    monkeypatch.setattr(WorkerClient, "_session_rpc", release)
+    task = asyncio.create_task(builder(prepared))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [build] = builds
+    assert released == [build.handle.identifier]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["timeout_once", "timeout_twice", "unexpected_cleanup_error"])
 async def test_production_builder_handles_session_release_failure(production_builder, prepared, fault):
     timeout = SessionOperationError("session_release", "TimeoutExpired", "executor helper timed out")
@@ -153,7 +178,7 @@ async def test_production_builder_handles_session_release_failure(production_bui
     )
 
     if fault == "timeout_once":
-        assert await builder(prepared) is True
+        assert (await builder(prepared)).stdout == _COMPLETE
     else:
         with pytest.raises(compute.ComputeCleanupError) as raised:
             await builder(prepared)
