@@ -286,6 +286,22 @@ _GITHUB_PR_EVENT_TYPES = frozenset(
 )
 _DELIVERY_RECEIPTS_DIR = ".delivery-receipts"
 _PR_TRIAGE_HINT_KEY = re.compile(r"github-pr-triage-hint:[0-9a-f]{64}")
+PR_TRIAGE_HINT_FIELDS = (
+    "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo", "head_remote",
+    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review", "source_version", "ci_check_ids",
+)
+
+
+def pr_triage_hint_key(event: dict) -> str:
+    identity = {key: event[key] for key in PR_TRIAGE_HINT_FIELDS if key in event}
+    kind = identity.get("event_type")
+    if kind in GITHUB_PR_FEEDBACK_TYPES and identity.get("source_version"):
+        identity = {key: identity.get(key) for key in ("repo", "number", "event_type", "url", "source_version")}
+    elif kind == "pr_ci_failure":
+        # The IDs locate rows already covered by source_version.
+        identity.pop("ci_check_ids", None)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"github-pr-triage-hint:{digest}"
 
 
 def _prune_delivery_receipts(poller: PollerConfig, home: Path | None = None) -> None:
@@ -614,6 +630,7 @@ class _GithubFireAttestation:
         default_factory=dict,
     )
     ci_notice_cache: dict[tuple[GithubPRHead, str], Any] = dataclasses.field(default_factory=dict)
+    ci_generation_cache: dict[tuple[GithubPRHead, str], Any] = dataclasses.field(default_factory=dict)
 
 
 _github_fire_attestation: contextvars.ContextVar[_GithubFireAttestation | None] = (
@@ -729,6 +746,7 @@ class GithubPRReviewBinding:
     delivery_transport: str | None = None
     checkout_deferred: bool = False
     cleared_blocking_reviews: bool = False
+    ci_review_version: str | None = None
 
 
 def github_delivery_returns(event: AgentEvent, repository: str, number: int, *, started: bool) -> bool:
@@ -4446,10 +4464,15 @@ async def run_poller(
     rejected_count = 0
     triage_presentations: dict[str, _PrTriagePresentation] | None = None
     review_rechecks = []
+    replaced_ci_notices = []
+    ci_review_fallbacks = []
 
     async def acknowledge_producer(keys: list[object]) -> None:
         for key in keys:
             await asyncio.to_thread(_write_delivery_receipt, persist_dir, key)
+
+    async def ci_replacement_delivered(key: str) -> bool:
+        return await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file)
 
     def watch_remediation_offer(transport: str) -> _PrRemediationOffer:
         async def start(event: AgentEvent) -> bool | dict[str, Any] | None:
@@ -4701,6 +4724,21 @@ async def run_poller(
                                 keys.append(hint_key)
                             await acknowledge_producer(keys)
                         continue
+                    if isinstance(verified, pr_review_backend.ReplacedCINotice):
+                        keys = [item_extras.get("delivery_key")]
+                        hint_key = item_extras.get("triage_hint_key")
+                        if hint_key == pr_triage_hint_key(item_extras):
+                            keys.append(hint_key)
+                        if await ci_replacement_delivered(verified.delivery_key):
+                            await acknowledge_producer(keys)
+                            continue
+                        # A retained notice can arrive before its replacement
+                        # in the same fire. Give the new notice first delivery.
+                        replaced_ci_notices.append((verified.delivery_key, keys))
+                        item["ci_replacement_key"] = verified.delivery_key
+                        verified = verified.fallback
+                        if verified is None:
+                            continue
                     if verified is not None:
                         # Keep transport receipts, but do not forward subprocess
                         # prose, context, or presentation fields for this route.
@@ -4828,10 +4866,12 @@ async def run_poller(
                     source = pr_triage_presentation_source(
                         head.repo, head.number, binding.event_type, binding.feedback_id,
                     )
-                    fingerprint = hashlib.sha256(json.dumps((
-                        source, head.head_sha, head.head_repo, head.head_ref, binding.base_ref, binding.base_sha,
-                        version,
-                    )).encode()).hexdigest()
+                    identity = (source, head.head_sha, head.head_repo, head.head_ref)
+                    if binding.ci_review_version is None:
+                        identity += (binding.base_ref, binding.base_sha)
+                    fingerprint = hashlib.sha256(json.dumps((*identity, version)).encode()).hexdigest()
+                    if binding.ci_review_version is not None:
+                        source = fingerprint  # Do not let another CI state or a repair overwrite this repeat.
                     last = triage_presentations.get(source)
                     if (
                         fingerprints.get(source) == fingerprint
@@ -4945,13 +4985,21 @@ async def run_poller(
             remediation_receipt, producer_keys, fingerprints, review_only_batch and len(fingerprints) == len(batch),
             start_offer,
         )
-        if recheck_count == len(batch):
+        if len(batch) == 1 and (replacement_key := batch[0].get("ci_replacement_key")) is not None:
+            ci_review_fallbacks.append((replacement_key, dispatch))
+        elif recheck_count == len(batch):
             review_rechecks.append(dispatch)
         else:
             await dispatch_batch(*dispatch)
 
     for dispatch in review_rechecks:
         await dispatch_batch(*dispatch)
+    for replacement_key, dispatch in ci_review_fallbacks:
+        if not await ci_replacement_delivered(replacement_key):
+            await dispatch_batch(*dispatch)
+    for replacement_key, keys in replaced_ci_notices:
+        if await ci_replacement_delivered(replacement_key):
+            await acknowledge_producer(keys)
 
     # ``events_emitted`` counts AgentEvents enqueued (= batches that
     # the dispatcher accepted). Pre-batching it counted parsed JSONL

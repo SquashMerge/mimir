@@ -63,6 +63,14 @@ class RemediationCINotice(StrEnum):
     DEFERRED = "deferred"
 
 
+@dataclass(frozen=True)
+class ReplacedCINotice:
+    """A notice that can be retired after the successor's delivery is acknowledged."""
+
+    delivery_key: str
+    fallback: tuple[GithubPRReviewBinding, str] | None
+
+
 _Proof = TypeVar("_Proof")
 
 
@@ -156,6 +164,17 @@ class _RemediationCIGeneration:
     def green(self) -> bool:
         return (bool(self.current_jobs) and all(run["conclusion"] == "success" for run in self.current_runs.values())
                 and all(job.conclusion == "success" for job in self.current_jobs))
+
+    @property
+    def actions_conclusions(self) -> set[str]:
+        return {job.conclusion for job in self.current_jobs} | {
+            run["conclusion"] for run in self.current_runs.values()
+        }
+
+    @property
+    def conclusions(self) -> set[str | None]:
+        external = _remediation_proof(self.external_current, _CI_PROOF_UNAVAILABLE)
+        return self.actions_conclusions | {row["conclusion"] for row in external}
 
     @property
     def proof(self) -> str:
@@ -2559,6 +2578,7 @@ _MERGEABILITY_KINDS = frozenset({"pr_mergeability_rebase", "pr_mergeability_conf
 _FRESH_HANDOFF = "exact PR review refused; fresh feedback or collaborator handoff required"
 _FAILED_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required", "cancelled"})
 _REMEDIATION_FAILURES = _FAILED_JOB_CONCLUSIONS - {"cancelled"}
+_PASSING_CI = frozenset({"success", "neutral", "skipped"})
 
 
 def _bounded_remediation_excerpt(text: str) -> tuple[str, bool]:
@@ -2592,6 +2612,12 @@ def remediation_check_version(rows: list[dict]) -> str:
         and row.get("status") == "completed" and row.get("conclusion") in _REMEDIATION_FAILURES
     })
     return hashlib.sha256(json.dumps(failures).encode()).hexdigest()
+
+
+def remediation_ci_delivery_key(repo: str, number: int, head_sha: str, failures: list[dict]) -> str:
+    failure_set = sorted(f"{check.get('name', '')}\0{check.get('conclusion', '')}" for check in failures)
+    digest = hashlib.sha256(json.dumps(failure_set).encode()).hexdigest()
+    return f"github-pr-ci:{repo.lower()}:{number}:{head_sha.lower()}:{digest}"
 
 
 def remediation_cancelled_runs(runs: list[dict], head: str) -> list[dict]:
@@ -3096,6 +3122,7 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
         mergeable = _dispatch_mergeability(kind, pr)
         deferral = record.get("checkout_deferral")
         stale = pr["state"] == "closed" or actual != head or live_ref != base_ref
+        generation = None
         if not stale:
             try:
                 if feedback:
@@ -3106,10 +3133,14 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                     if deferral or retained_at and raw.get("state") == "CHANGES_REQUESTED":
                         stale = not _deferred_review_is_current(head, raw["id"], record["recipient"], token)
                 elif kind == "pr_ci_failure" and owned:
-                    _require_current_ci(
-                        _live_remediation_ci(head, token), record.get("source_proof"),
-                        _retained_ci_jobs(record),
-                    )
+                    generation = _observe_ci_generation(head, base_ref, token)
+                    expected, jobs = record.get("source_proof"), _retained_ci_jobs(record)
+                    if generation.conclusions <= _PASSING_CI | _REMEDIATION_FAILURES:
+                        if generation.actions_conclusions <= _PASSING_CI:
+                            successors = _ci_job_successors(generation, jobs)
+                            stale = bool(expected and successors and all(job.conclusion == "success" for job in successors))
+                        elif generation.failed:
+                            _require_current_ci(generation, expected, jobs)
                 elif owned:
                     version = _remediation_proof(item.get("source_version"), "the original source version is unavailable")
                     if kind == "pr_changes_requested_stale":
@@ -3135,6 +3166,8 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
                 )
                 stale = stale or not verdict
         if stale:
+            if generation is not None:
+                _require_unchanged_ci_checks(head, generation, token)
             latest, latest_ref, latest_oid, closing_pr = (
                 _read_dispatch_target(head, token) if feedback
                 else _observed_dispatch_target(head, token, read_base_tip=owned)
@@ -3624,12 +3657,14 @@ def _job_check_run(repository: str, job: dict) -> int | None:
 def remediation_discovery_failures(
     repository: str, head: str, checks_data: dict, runs: list[dict], read: Callable[[str], Any],
     *, owned: bool,
-) -> list[dict]:
+) -> tuple[list[dict] | None, tuple[dict, ...]]:
     """Select hints through the same CI observation the server binds against.
 
     Owned PRs return the observation's all-attempts failure inventory, so a
-    hint is exactly what the server can later verify. Notifications for other
-    authors drop only a failure proven to belong to a cancelled run attempt.
+    hint is exactly what the server can later verify, or None when job
+    discovery must defer. Verified jobless failures can still be reported.
+    Notifications for other authors drop only a failure proven to belong to
+    a cancelled run attempt.
     """
     failures = [
         check for check in checks_data["check_runs"] if isinstance(check, dict)
@@ -3637,7 +3672,7 @@ def remediation_discovery_failures(
         and check["conclusion"] in _REMEDIATION_FAILURES
     ]
     if not owned and (not failures or not remediation_cancelled_runs(runs, head)):
-        return failures
+        return failures, ()
     if owned:
         try:
             _complete_check_rows(checks_data, head)
@@ -3646,14 +3681,35 @@ def remediation_discovery_failures(
         if any(not isinstance(run, dict) or run.get("head_sha") != head or not _has_remediation_status(run)
                for run in runs):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        # A complete listing with no failed check or run has no repair hint.
-        # Anything else, including a failed run without a failed check, is
-        # settled by the full inventory below.
-        if not failures and not any(run["conclusion"] in _REMEDIATION_FAILURES for run in runs):
-            return []
+        # A running or successful rerun can still have a failed earlier attempt.
+        if not failures and all(
+            type(run.get("run_attempt")) is int and run["run_attempt"] == 1
+            and run["conclusion"] not in _REMEDIATION_FAILURES for run in runs
+        ):
+            return [], ()
+        # Share run and attempt reads, including failures, but always refresh listings.
+        run_prefix = f"repos/{repository}/actions/runs/"
+        answers: dict[str, Any] = {}
+
+        def read_once(path: str) -> Any:
+            if not path.startswith(run_prefix):
+                return read(path)
+            if path not in answers:
+                try:
+                    answers[path] = read(path)
+                except ForgeError as exc:
+                    answers[path] = exc
+            answer = answers[path]
+            if isinstance(answer, ForgeError):
+                raise answer
+            return answer
+
+        jobless = _jobless_ci_failures(repository, head, read_once)
+        try:
+            return observe_remediation_ci(repository, head, read_once).listed_failures, jobless
+        except PRRemediationDeferred:
+            return None, jobless
     generation = observe_remediation_ci(repository, head, read)
-    if owned:
-        return generation.listed_failures
     observed = {row["id"]: row for row in generation.rows}
     notices = []
     for check in failures:
@@ -3662,7 +3718,83 @@ def remediation_discovery_failures(
         job = generation.jobs.get(check["id"])
         if job is None or job.attempt_conclusion != "cancelled":
             notices.append(check)
-    return notices
+    return notices, ()
+
+
+_REMEDIATION_RUN_FIELDS = ("id", "workflow_id", "run_number", "run_attempt", "check_suite_id",
+                           "head_sha", "head_branch", "event", "status", "conclusion")
+
+
+def _read_remediation_actions(repository: str, path: str, read: Callable[[str], Any]) -> dict:
+    try:
+        return _pr_object(read(f"repos/{repository}/actions/{path}"))
+    except ForgeError as exc:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
+
+
+def _list_remediation_runs(repository: str, head: str, read: Callable[[str], Any]) -> dict[int, dict]:
+    data = _read_remediation_actions(repository, f"runs?head_sha={head}&per_page=100", read)
+    runs, count = data.get("workflow_runs"), data.get("total_count")
+    if (not isinstance(runs, list) or type(count) is not int or count != len(runs) or count > 100
+            or any(not isinstance(run, dict) or run.get("head_sha") != head
+                   or any(not _positive_id(run.get(key)) for key in _REMEDIATION_RUN_FIELDS[:5])
+                   or any(not isinstance(run.get(key), str) or not run[key] for key in ("head_branch", "event"))
+                   or str(_pr_object(run.get("repository")).get("full_name")).casefold() != repository.casefold()
+                   or not _has_remediation_status(run) for run in runs)
+            or len({run["id"] for run in runs}) != count
+            or len({(run["workflow_id"], run["run_number"]) for run in runs}) != count
+            or sum(run["run_attempt"] for run in runs) > 100):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return {run["id"]: {key: run[key] for key in _REMEDIATION_RUN_FIELDS} for run in runs}
+
+
+def _read_remediation_run(repository: str, run: dict, read: Callable[[str], Any]) -> dict:
+    details = _read_remediation_actions(repository, f"runs/{run['id']}", read)
+    if (any(key not in details or type(details[key]) is not type(value) or details[key] != value
+            for key, value in run.items())
+            or str(_pr_object(details.get("repository")).get("full_name")).casefold() != repository.casefold()):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return details
+
+
+def _read_remediation_attempt(
+    repository: str, run: dict, attempt: int, read: Callable[[str], Any],
+) -> tuple[dict, list]:
+    """Read one completed run attempt and its own job collection."""
+    path = f"runs/{run['id']}/attempts/{attempt}"
+    record = _read_remediation_actions(repository, path, read)
+    if (any(type(record.get(key)) is not type(run[key]) or record[key] != run[key]
+            for key in ("id", "workflow_id", "run_number", "head_sha", "head_branch", "event"))
+            or type(record.get("run_attempt")) is not int or record["run_attempt"] != attempt
+            or record.get("status") != "completed" or not _has_remediation_status(record)
+            or str(_pr_object(record.get("repository")).get("full_name")).casefold() != repository.casefold()
+            or attempt == run["run_attempt"] and any(
+                record.get(key) != run[key] for key in ("check_suite_id", "status", "conclusion"))):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    data = _read_remediation_actions(repository, f"{path}/jobs?per_page=100", read)
+    batch, total = data.get("jobs"), data.get("total_count")
+    # An attempt may run no job, for example a startup failure.
+    if not isinstance(batch, list) or type(total) is not int or total != len(batch) or not 0 <= total <= 100:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return record, batch
+
+
+def _jobless_ci_failures(repository: str, head: str, read: Callable[[str], Any]) -> tuple[dict, ...]:
+    """Report only what each failed attempt and its empty job list prove."""
+    failures = []
+    for run in _list_remediation_runs(repository, head, read).values():
+        try:
+            details = _read_remediation_run(repository, run, read)
+        except PRRemediationDeferred:
+            continue
+        for attempt in range(1, run["run_attempt"] + 1):
+            try:
+                record, batch = _read_remediation_attempt(repository, run, attempt, read)
+            except PRRemediationDeferred:
+                continue
+            if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
+                failures.append(dict(record, name=record.get("name") or details.get("name")))
+    return tuple(failures)
 
 
 def observe_remediation_ci(
@@ -3675,30 +3807,11 @@ def observe_remediation_ci(
     own attempt. Rows outside the inventory need a positive app identity and
     keep only their review-status role.
     """
-    prefix = f"repos/{repository}"
-    run_fields = ("id", "workflow_id", "run_number", "run_attempt", "check_suite_id",
-                  "head_sha", "head_branch", "event", "status", "conclusion")
-
-    def get(path: str) -> dict:
-        try:
-            return _pr_object(read(f"{prefix}/actions/{path}"))
-        except ForgeError as exc:
-            raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
-
     def list_runs() -> dict[int, dict]:
-        data = get(f"runs?head_sha={head}&per_page=100")
-        runs, count = data.get("workflow_runs"), data.get("total_count")
-        if (not isinstance(runs, list) or type(count) is not int or count != len(runs) or count > 100
-                or any(not isinstance(run, dict) or run.get("head_sha") != head
-                       or any(not _positive_id(run.get(key)) for key in run_fields[:5])
-                       or any(not isinstance(run.get(key), str) or not run[key] for key in ("head_branch", "event"))
-                       or str(_pr_object(run.get("repository")).get("full_name")).casefold() != repository.casefold()
-                       or run.get("status") != "completed" or not _has_remediation_status(run) for run in runs)
-                or len({run["id"] for run in runs}) != count
-                or len({(run["workflow_id"], run["run_number"]) for run in runs}) != count
-                or sum(run["run_attempt"] for run in runs) > 100):
+        runs = _list_remediation_runs(repository, head, read)
+        if any(run["status"] != "completed" for run in runs.values()):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        return {run["id"]: {key: run[key] for key in run_fields} for run in runs}
+        return runs
 
     rows = _read_remediation_checks(repository, head, read)
     listed = list_runs()
@@ -3711,26 +3824,11 @@ def observe_remediation_ci(
     # status, conclusion and check suite.
     inventory, attempts, by_check = {}, {}, {}
     for run_id, run in listed.items():
-        details = get(f"runs/{run_id}")
-        if (any(type(details.get(key)) is not type(value) or details[key] != value for key, value in run.items())
-                or str(_pr_object(details.get("repository")).get("full_name")).casefold() != repository.casefold()):
-            raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+        _read_remediation_run(repository, run, read)
         for attempt in range(1, run["run_attempt"] + 1):
-            record = get(f"runs/{run_id}/attempts/{attempt}")
-            if (any(type(record.get(key)) is not type(run[key]) or record[key] != run[key]
-                    for key in ("id", "workflow_id", "run_number", "head_sha", "head_branch", "event"))
-                    or record.get("run_attempt") != attempt or type(record["run_attempt"]) is not int
-                    or record.get("status") != "completed" or not _has_remediation_status(record)
-                    or str(_pr_object(record.get("repository")).get("full_name")).casefold() != repository.casefold()
-                    or attempt == run["run_attempt"] and any(
-                        record[key] != run[key] for key in ("check_suite_id", "status", "conclusion"))):
-                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+            record, batch = _read_remediation_attempt(repository, run, attempt, read)
             attempts[run_id, attempt] = record
-            data = get(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-            batch, total = data.get("jobs"), data.get("total_count")
-            # An attempt may run no job, for example a startup failure.
-            if (not isinstance(batch, list) or type(total) is not int or total != len(batch)
-                    or not 0 <= total <= 100 or len(inventory) + total > len(rows)):
+            if len(inventory) + len(batch) > len(rows):
                 raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
             for job in batch:
                 job = _pr_object(job)
@@ -3755,7 +3853,7 @@ def observe_remediation_ci(
         run, attempt = listed.get(run_id), job_row["run_attempt"]
         if row["status"] != "completed" or run is None:
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        job = get(f"jobs/{job_id}")
+        job = _read_remediation_actions(repository, f"jobs/{job_id}", read)
         # Both the inventory entry and the job read must name this row's
         # locator, its run and the attempt whose suite the row belongs to.
         if (attempts.get((run_id, attempt), {}).get("check_suite_id") != suite or any(
@@ -3811,6 +3909,12 @@ def _live_remediation_ci(head: GithubPRHead, token: str) -> _RemediationCIGenera
     return observe_remediation_ci(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
 
 
+def _require_unchanged_ci_checks(head: GithubPRHead, generation: _RemediationCIGeneration, token: str) -> None:
+    closing = _read_remediation_checks(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
+    if {row["id"]: row for row in closing} != {row["id"]: row for row in generation.rows}:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+
+
 def _retained_ci_jobs(record: dict) -> tuple[GithubCIFailureJob, ...]:
     try:
         return tuple(GithubCIFailureJob(**job) for job in record.get("ci_jobs", ()))
@@ -3825,32 +3929,41 @@ def _require_current_ci(
 ) -> None:
     if expected and expected_jobs and generation.proof == expected and generation.failing_jobs == expected_jobs and not green:
         return
-    successors = []
-    for original in expected_jobs:
-        if any(job.version != original for job in generation.jobs.values()
-               if job.check_id == original.check_id or job.job_id == original.job_id):
-            break
-        candidates = [job for job in generation.current_jobs
-                      if job.slot == (original.app_id, original.workflow_id, original.event, original.branch, original.name)]
-        if len(candidates) != 1:
-            break
-        job = candidates[0]
-        if (job.check_id == original.check_id or job.job_id == original.job_id or not (
-            job.run_id == original.run_id and job.run_number == original.run_number and job.attempt > original.attempt
-            or job.run_id != original.run_id and job.run_number > original.run_number
-        )):
-            break
-        successors.append(job.check_id)
-    replaced = bool(expected and successors and len(successors) == len(expected_jobs) == len(set(successors)))
-    _remediation_proof(True if replaced else None, "the previously failing CI generation has no verified successor")
+    successors = _ci_job_successors(generation, expected_jobs)
+    _remediation_proof(True if expected and successors else None,
+                       "the previously failing CI generation has no verified successor")
     if generation.green:
         if green:
             return
         raise _StaleRemediationSource("the scoped CI has passed")
     failed_checks = {row["id"] for row in generation.failed}
-    if not green and failed_checks.intersection(successors):
+    if not green and any(job.check_id in failed_checks for job in successors):
         raise _StaleRemediationSource("the scoped failing check generation changed")
     raise PRRemediationDeferred("no conclusive failing or green CI replacement on the reviewed head")
+
+
+def _ci_job_successors(
+    generation: _RemediationCIGeneration, originals: tuple[GithubCIFailureJob, ...], *, distinct: bool = True,
+) -> tuple[_RemediationCIJob, ...]:
+    successors = []
+    for original in originals:
+        if any(job.version != original for job in generation.jobs.values()
+               if job.check_id == original.check_id or job.job_id == original.job_id):
+            return ()
+        candidates = [job for job in generation.current_jobs
+                      if job.slot == (original.app_id, original.workflow_id, original.event, original.branch, original.name)]
+        if len(candidates) != 1:
+            return ()
+        job = candidates[0]
+        if (job.check_id == original.check_id or job.job_id == original.job_id or not (
+            job.run_id == original.run_id and job.run_number == original.run_number and job.attempt > original.attempt
+            or job.run_id != original.run_id and job.run_number > original.run_number
+        )):
+            return ()
+        successors.append(job)
+    if distinct and len(successors) != len({job.check_id for job in successors}):
+        return ()
+    return tuple(successors)
 
 
 def _comment_belongs(head: GithubPRHead, kind: str, raw: dict) -> bool:
@@ -4236,9 +4349,9 @@ def review_only_presentation_version(binding: GithubPRReviewBinding, token: str)
     if binding.event_type in GITHUB_PR_FEEDBACK_TYPES and binding.feedback_version is None:
         return None
     if binding.event_type == "pr_ci_failure" and binding.derived_version is None:
-        # A current failure that could not bind the hinted version cannot
-        # establish a repeat.
-        return None
+        # An unmatched notice is review-only; its repeat is defined by the
+        # verified CI state, independently of other discussion or deliveries.
+        return binding.ci_review_version
     head = binding.head
     try:
         reviews = _remediation_pr_rows(head, "reviews", token)
@@ -4354,31 +4467,46 @@ def _reviewed_diff_proof(
     return proof, (reviewed_ref, reviewed_oid)
 
 
+def _observe_ci_generation(head: GithubPRHead, base_ref: str, token: str) -> _RemediationCIGeneration:
+    """Binding and protected retry settlement share one inventory per fire."""
+    from mimir.pollers import _github_fire_attestation
+
+    fire = _github_fire_attestation.get()
+    if fire is None:
+        return _live_remediation_ci(head, token)
+    key = (head, base_ref)
+    if key not in fire.ci_generation_cache:
+        try:
+            fire.ci_generation_cache[key] = _live_remediation_ci(head, token)
+        except ForgeError:
+            fire.ci_generation_cache[key] = None
+    return _remediation_proof(fire.ci_generation_cache[key], _CI_PROOF_UNAVAILABLE)
+
+
 def _observe_ci_notice(
-    head: GithubPRHead, base_ref: str, token: str,
+    head: GithubPRHead, base_ref: str, token: str, *, generation: _RemediationCIGeneration | None = None,
 ) -> _RemediationSource | RemediationCINotice | None:
     """Share the bound CI observation across copies of a notice in this fire."""
     from mimir.pollers import _github_fire_attestation
 
     fire = _github_fire_attestation.get()
-    if fire is None:
-        return _read_ci_notice(head, base_ref, token)
     # Settlement is bound to an open PR at this head and base ref. Copies
     # from different base tips share that observation, not repair authority.
     key = (head, base_ref)
-    if key not in fire.ci_notice_cache:
+    cache = fire.ci_notice_cache if fire is not None else {}
+    if key not in cache:
         try:
-            fire.ci_notice_cache[key] = _read_ci_notice(head, base_ref, token)
+            cache[key] = _read_ci_notice(
+                head, base_ref, token, generation or _observe_ci_generation(head, base_ref, token),
+            )
         except ForgeError:
-            fire.ci_notice_cache[key] = RemediationCINotice.DEFERRED
-    return fire.ci_notice_cache[key]
+            cache[key] = RemediationCINotice.DEFERRED
+            if fire is not None:
+                fire.ci_generation_cache[key] = None
+    return cache[key]
 
 
-def _read_ci_notice(
-    head: GithubPRHead, base_ref: str, token: str,
-) -> _RemediationSource | RemediationCINotice | None:
-    """Bind a repairable failure, classify a no-turn notice, or leave a failure review-only."""
-    generation = _live_remediation_ci(head, token)
+def _ci_failure_source(generation: _RemediationCIGeneration) -> _RemediationSource | None:
     failed = generation.failed
     if failed:
         # The producer's check listing may include superseded failures. Accept
@@ -4388,11 +4516,19 @@ def _read_ci_notice(
             remediation_check_version(failed), proof=generation.proof, ci_jobs=generation.failing_jobs,
             ci_listing_version=remediation_check_version(generation.listed_failures),
         )
-    conclusions = {row["conclusion"] for row in generation.effective_checks}
-    conclusions.update(run["conclusion"] for run in generation.current_runs.values())
+    return None
+
+
+def _read_ci_notice(
+    head: GithubPRHead, base_ref: str, token: str, generation: _RemediationCIGeneration,
+) -> _RemediationSource | RemediationCINotice | None:
+    """Bind a repairable failure, classify a no-turn notice, or leave a failure review-only."""
+    if (source := _ci_failure_source(generation)) is not None:
+        return source
+    conclusions = generation.conclusions
     if conclusions & _REMEDIATION_FAILURES:
         return None  # A failed run without jobs or an external failure is review-only.
-    if not conclusions <= {"success", "neutral", "skipped"}:
+    if not conclusions <= _PASSING_CI:
         return RemediationCINotice.DEFERRED  # Pending, cancelled, or stale evidence is not a pass.
     if not generation.listed_failures:
         return RemediationCINotice.DEFERRED  # The listing doesn't show a failure was superseded.
@@ -4400,13 +4536,47 @@ def _read_ci_notice(
     # Close the check observation too: a new external check or a rerun can
     # appear while we are reading the workflow inventory. The base tip can
     # move; the observation must still apply to the same open PR head.
-    closing_checks = _read_remediation_checks(head.repo, head.head_sha, lambda path: _read_remediation_ci(path, token))
-    if {row["id"]: row for row in closing_checks} != {row["id"]: row for row in generation.rows}:
-        return RemediationCINotice.DEFERRED
+    _require_unchanged_ci_checks(head, generation, token)
     latest, latest_ref, _, pr = _read_dispatch_target(head, token)
     if (latest, latest_ref, pr["state"]) != (head, base_ref, "open"):
-        return RemediationCINotice.DEFERRED
+        raise PRRemediationDeferred("the live PR target could not be bound")
     return RemediationCINotice.RESOLVED
+
+
+def _ci_replacement_notice(head: GithubPRHead, item: dict, generation: _RemediationCIGeneration) -> str | None:
+    """Find the exact successor notice for a fully superseded, verified failure set."""
+    listed = generation.listed_failures
+    current_ids = {row["id"] for row in generation.failed}
+    if not current_ids:
+        return None
+    hinted = item.get("source_version")
+    ids = item.get("ci_check_ids")
+    if ids is None:
+        # Older retained hints did not keep the IDs. Recover an exact match
+        # from chronological prefixes of the historical failures.
+        ordered = sorted(
+            (row for row in listed if row["id"] not in current_ids),
+            key=lambda row: (_pr_timestamp(row["completed_at"]), row["id"]),
+        )
+        rows = next((ordered[:end] for end in range(1, len(ordered) + 1)
+                     if remediation_check_version(ordered[:end]) == hinted), [])
+    elif isinstance(ids, list) and 0 < len(ids) <= len(listed) and all(_positive_id(i) for i in ids):
+        ids = set(ids)
+        rows = [row for row in listed if row["id"] in ids]
+        if len(rows) != len(ids):
+            return None
+    else:
+        return None
+    original_key = remediation_ci_delivery_key(head.repo, head.number, head.head_sha, rows)
+    if not rows or remediation_check_version(rows) != hinted or item.get("delivery_key") != f"{original_key}:{hinted}":
+        return None
+    successors = _ci_job_successors(
+        generation, tuple(generation.jobs[row["id"]].version for row in rows), distinct=False,
+    )
+    if not successors or any(job.check_id not in current_ids for job in successors):
+        return None
+    return (f"{remediation_ci_delivery_key(head.repo, head.number, head.head_sha, listed)}:"
+            f"{remediation_check_version(listed)}")
 
 
 def _derived_remediation_source(
@@ -4515,7 +4685,7 @@ def _bind_feedback_retry(binding: GithubPRReviewBinding, token: str) -> GithubPR
 def bind_remediation_review(
     home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
     retrying_new_base: bool = False, retry_source: str | None = None, *, raise_unverified_base: bool = False,
-) -> tuple[GithubPRReviewBinding, str] | RemediationCINotice | None:
+) -> tuple[GithubPRReviewBinding, str] | RemediationCINotice | ReplacedCINotice | None:
     """Bind already-attested feedback to a live PR or return a no-turn CI disposition."""
     from mimir.pollers import _github_author_is_trusted, github_feedback_locator
     from .policy import pr_remediation_repo_target
@@ -4646,15 +4816,20 @@ def bind_remediation_review(
     source_stale = False
     cleared_reviews = False
     mergeable = None
+    ci_review_version = ci_replacement_key = None
     if kind not in GITHUB_PR_FEEDBACK_TYPES:
         try:
             mergeable = _dispatch_mergeability(kind, pr)
             if kind == "pr_ci_failure":
-                ci_notice = _observe_ci_notice(head, base_ref, token)
+                generation = _observe_ci_generation(head, base_ref, token)
+                ci_notice = (
+                    _ci_failure_source(generation) if retry_source is not None
+                    else _observe_ci_notice(head, base_ref, token, generation=generation)
+                )
                 if isinstance(ci_notice, RemediationCINotice):
                     return ci_notice
-                if hinted_base != base_sha:
-                    return None  # A prior base can be acknowledged, but cannot authorize a turn.
+                if retry_source is not None and ci_notice is None:
+                    return RemediationCINotice.DEFERRED  # The retry can only settle or re-offer a protected key.
                 derived = ci_notice
             else:
                 derived = _derived_remediation_source(
@@ -4677,9 +4852,18 @@ def bind_remediation_review(
                 or kind == "pr_ci_failure" and hinted == derived.ci_listing_version
                 or retrying_new_base and kind in _MERGEABILITY_KINDS
             )
-            if kind == "pr_ci_failure" and not actionable:
-                derived = None
-    if actionable or complete:
+            if kind == "pr_ci_failure":
+                if not actionable:
+                    if retry_source is not None:
+                        return RemediationCINotice.DEFERRED
+                    ci_review_version = generation.review_version
+                    ci_replacement_key = _ci_replacement_notice(head, item, generation)
+                    derived = None
+                if hinted_base != base_sha:
+                    actionable = False
+                    if ci_replacement_key is None:
+                        return None  # A prior base can be acknowledged, but cannot authorize a turn.
+    if actionable or complete or ci_replacement_key is not None:
         try:
             latest, latest_ref, latest_sha, closing = _observed_dispatch_target(head, token, read_base_tip=owned)
             if ((latest, latest_ref, latest_sha, closing["state"]) != (head, base_ref, base_sha, "open")
@@ -4690,6 +4874,8 @@ def bind_remediation_review(
                 return RemediationCINotice.DEFERRED
             actionable = complete = source_stale = cleared_reviews = False
             derived = None
+    if ci_replacement_key is not None and hinted_base != base_sha:
+        return ReplacedCINotice(ci_replacement_key, None)
     derived_version, source_proof = (derived.version, derived.proof) if derived else (None, None)
     source_version = feedback_fields.get("feedback_version") or (base_sha.lower(), derived_version, source_proof)
     delivery_id = hashlib.sha256(json.dumps(
@@ -4704,6 +4890,7 @@ def bind_remediation_review(
         discovery_complete=complete or actionable and configured is False, source_proof=source_proof,
         reviewed_base=derived.reviewed_base if derived else None,
         ci_jobs=derived.ci_jobs if derived else (), source_stale=source_stale,
+        ci_review_version=ci_review_version,
         checkout_deferred=checkout_deferred, cleared_blocking_reviews=cleared_reviews, **feedback_fields,
     )
     if binding.candidate_id is not None and kind in GITHUB_PR_FEEDBACK_TYPES:
@@ -4746,11 +4933,12 @@ def bind_remediation_review(
             "your findings and questions on this head are settled, and CI alone prevents approval, "
             "submit a new review with it. A reply alone neither stops nor starts the approval."
         )
-    return binding, (
+    result = binding, (
         f"Review-only triage for {repo}#{number} at {head.head_sha}. "
         f"Start with `repo_checkout` before scoped PR reads. {goal} "
         f"Leave edits and publication to Worklink.{limitation}{owner_guidance}{ci_guidance}{feedback_text}"
     )
+    return ReplacedCINotice(ci_replacement_key, result) if ci_replacement_key is not None else result
 
 
 _REBIND_IDENTITY = {
@@ -4807,7 +4995,7 @@ def rebind_remediation_review(
             return None
         if bound is None:
             reason = "refused_at_current_head"
-        elif isinstance(bound, RemediationCINotice):
+        elif isinstance(bound, (RemediationCINotice, ReplacedCINotice)):
             reason = "not_confirmed_at_current_head"
         elif replace(bound[0].head, head_sha=head.head_sha) != head:
             return "refused_at_current_head"
