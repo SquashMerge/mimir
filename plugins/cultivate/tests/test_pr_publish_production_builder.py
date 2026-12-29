@@ -11,6 +11,7 @@ import pytest
 from mimir_cultivate import server
 from mimir_cultivate.worklink import compute, pr_publish
 from mimir_cultivate.worklink.backends.base import LaunchHandle, SessionOutcome, WorkOrder
+from mimir_cultivate.worklink.lease_wait import BuilderDeadlineExceeded, BuilderTimeout
 from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
 from mimir_cultivate.worklink.worker_client import WorkerClient
 
@@ -38,7 +39,7 @@ def prepared(tmp_path):
         spec.issue_id, checkout, spec.prompt, spec.rules, spec.timeout_s,
         transcript_root=tmp_path / "transcripts",
     )
-    return compute.PreparedPRRemediation(work_order=order, spec=spec, suites=())
+    return compute.PreparedPRRemediation(work_order=order, spec=spec, suites=(), prior_lease_credit_s=25)
 
 
 @pytest.fixture
@@ -61,8 +62,9 @@ def production_builder(tmp_path, monkeypatch, prepared):
         builds = []
 
         class RecordingDaemonCompute(compute.OpenCodeDaemonComputeBackend):
-            def __init__(self, *, report_home=None, pr_remediation_continuation=False):
-                super().__init__(report_home=report_home, pr_remediation_continuation=pr_remediation_continuation)
+            def __init__(self, *, report_home=None, pr_remediation_continuation=False, prior_lease_credit_s=0.0):
+                super().__init__(report_home=report_home, pr_remediation_continuation=pr_remediation_continuation,
+                                 prior_lease_credit_s=prior_lease_credit_s)
                 self.handle = LaunchHandle("opencode_daemon", "ses_builder", opencode_session_id="ses_builder",
                                            launch_generation="daemon-generation")
                 self.calls = []
@@ -70,11 +72,11 @@ def production_builder(tmp_path, monkeypatch, prepared):
             async def launch(self, spec):
                 builds.append(self)
                 self.calls.append(("launch", spec))
+                assert self._prior_lease_credit_s == prepared.prior_lease_credit_s
                 return self.handle
 
-            async def wait(self, handle, timeout_s, *, prior_lease_credit_s):
+            async def wait(self, handle, timeout_s):
                 self.calls.append(("wait", handle, timeout_s))
-                assert prior_lease_credit_s == prepared.prior_lease_credit_s
                 outcome = next(outcomes)
                 if isinstance(outcome, Exception):
                     raise outcome
@@ -142,7 +144,10 @@ async def test_production_builder_cleans_up_when_wait_raises(production_builder,
 
 
 @pytest.mark.asyncio
-async def test_production_builder_finishes_release_on_cancellation(production_builder, prepared, monkeypatch):
+@pytest.mark.parametrize(("cancels", "fails"), [(1, False), (3, False), (3, True)])
+async def test_production_builder_finishes_release_on_cancellation(
+    production_builder, prepared, monkeypatch, cancels, fails,
+):
     builder, builds = production_builder(compute.ComputeResult(
         0, "", "", session_outcome=SessionOutcome("ses_incomplete", "succeeded"),
     ))
@@ -150,17 +155,67 @@ async def test_production_builder_finishes_release_on_cancellation(production_bu
 
     async def release(client, operation, payload):
         assert operation == "session_release"
-        asyncio.get_running_loop().call_soon(task.cancel)
-        await asyncio.sleep(0)
+        for _ in range(cancels):
+            task.cancel()
+            await asyncio.sleep(0)
         released.append(payload["opencode_session_id"])
+        if fails:
+            raise RuntimeError("session release unverified")
         return {"released": True}
 
     monkeypatch.setattr(WorkerClient, "_session_rpc", release)
     task = asyncio.create_task(builder(prepared))
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as raised:
         await task
     [build] = builds
     assert released == [build.handle.identifier]
+    if fails:
+        assert raised.value.handle == build.handle
+
+
+@pytest.mark.asyncio
+async def test_production_builder_releases_session_when_cancelled_during_admission(
+    production_builder, prepared, monkeypatch,
+):
+    builder, builds = production_builder()
+
+    async def launch(compute_backend, spec):
+        assert spec == prepared.spec
+        builds.append(compute_backend)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        return compute_backend.handle
+
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "launch", launch)
+    task = asyncio.create_task(builder(prepared))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [build] = builds
+    assert build.calls == [("session_release", build.handle.identifier)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_error", [False, True])
+async def test_production_builder_preserves_continuation_deadline_during_release(
+    production_builder, prepared, wait_error,
+):
+    timeout = BuilderTimeout("base_budget", 30, 0, 0)
+    if wait_error:
+        timed_out = compute.ComputeCleanupError(LaunchHandle("opencode_daemon", "ses_builder"))
+        timed_out.builder_timeout = timeout
+        builder, builds = production_builder(timed_out)
+    else:
+        result = compute.ComputeResult(124, "", "", timed_out=True, builder_timeout=timeout)
+        builder, builds = production_builder(result, release_outcomes=(RuntimeError("release unavailable"),))
+
+    with pytest.raises(BuilderDeadlineExceeded) as raised:
+        await builder(replace(prepared, continuation=True))
+    [build] = builds
+    assert raised.value.timeout == timeout
+    assert raised.value.quiescent is wait_error
+    assert raised.value.handle == (None if wait_error else build.handle)
+    assert build.calls[-1] == ("session_release", build.handle.identifier)
 
 
 @pytest.mark.asyncio

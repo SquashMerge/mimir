@@ -808,8 +808,9 @@ _PR_TEST_REPAIR_GUIDANCE = (
     "A queued job is not a failure. Wait for it; do not cancel and restart it, because that loses "
     "its place in the queue. Only controller-witnessed queue time is credited against the deadline.\n"
     "A failure your changed code, tests or fixtures caused is part of the fix: diagnose and fix it, "
-    "re-run the same configured tests, and continue. Stop short only with a class and evidence: "
-    "unrelated pre-existing (same failure on the unmodified reviewed head), infrastructure (runner or "
+    "re-run the same configured tests, and continue. A failure that this order doesn't ask you to fix and "
+    "that you reproduced on the unmodified reviewed head is not pending work: name it with that evidence in "
+    "your final text. Stop short only with a class and evidence: infrastructure (runner or "
     "environment failure), or requirement conflict (conflicting requirements and the decision needed). "
     "Otherwise keep fixing within budget; to stop, report complete=false with that class and evidence, "
     "or the last result and next step, in pending_work.\n"
@@ -819,7 +820,7 @@ _PR_PUBLICATION_CHECK_GUIDANCE = (
     "A check that can only run on the published commit (hosted CI, a real-image check without a "
     "configured local step, or a new review) is not pending builder work. Name that check in your "
     "final text and report complete=true with pending_work=[] once all builder work is done. "
-    "Unfinished changes, failed tests, and queued or running local jobs still count as pending work."
+    "Unfinished changes, other failed tests, and queued or running local jobs still count as pending work."
 )
 
 
@@ -1172,12 +1173,13 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
 
     def __init__(self, checkout: CheckoutCapability | None = None, *, client: WorkerClient | None = None,
                  stdout_limit: int | None = None, report_home: Path | None = None,
-                 pr_remediation_continuation: bool = False) -> None:
+                 pr_remediation_continuation: bool = False, prior_lease_credit_s: float = 0.0) -> None:
         if stdout_limit is not None and (type(stdout_limit) is not int or not 0 < stdout_limit <= 64 * 1024 * 1024):
             raise ValueError("invalid session stdout limit")
         self._stdout_limit = stdout_limit
         self._report_home = report_home
         self._pr_remediation_continuation = pr_remediation_continuation
+        self._prior_lease_credit_s = prior_lease_credit_s
         self._bind_on_launch = client is None and checkout is None
         if client is None:
             from .worker_client import WorkerClient
@@ -1306,16 +1308,6 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
             raise ComputeLaunchError("OpenCode daemon session admission unavailable") from exc
         self._deadlines[handle.identifier] = deadline
         return handle
-
-    async def wait(
-        self, handle: LaunchHandle, timeout_s: float, *, prior_lease_credit_s: float = 0.0,
-    ) -> ComputeResult:
-        if prior_lease_credit_s and (entry := getattr(self, "_lease_relays", {}).get(handle.identifier)):
-            # The daemon ceiling is only a backstop. The controller relay
-            # enforces the repair's remaining queue credit across both sessions.
-            relay, _ = entry
-            relay.cap = max(0, relay.cap - prior_lease_credit_s)
-        return await super().wait(handle, timeout_s)
 
     async def _wait(self, handle: LaunchHandle, timeout_s: int) -> ComputeResult:
         deadline = self._deadlines.get(handle.identifier, float("inf"))

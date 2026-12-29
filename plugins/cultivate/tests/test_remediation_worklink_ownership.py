@@ -1321,7 +1321,7 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
     gate = _GateCompute(exact_pr_root.identities.worklink_uid)
     runtime = pr_publish.PRPublishRuntime(
         home=home, provider=provider, backend=OpenCodeBackend(), builder=builder, gate_compute=gate,
-        origin_url=f"https://github.com/{_SLUG}.git", identity_repo=source, metadata_root=metadata, timeout_s=60,
+        origin_url=f"https://github.com/{_SLUG}.git", identity_repo=source, metadata_root=metadata, timeout_s=600,
     )
     claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
 
@@ -1410,7 +1410,9 @@ async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit
         assert not case.pushes and not case.gate.commands
         if len(case.builds) == 1:
             (work / "app.py").write_text("value = 3\n")
-            return _pr_builder_result(previous_output, run_duration_s=100.5, lease_wait_s=60, lease_extension_s=60)
+            return _pr_builder_result(
+                "earlier output\n" * 200 + previous_output, run_duration_s=100.5, lease_wait_s=60, lease_extension_s=60,
+            )
         assert (work / "app.py").read_text() == "value = 3\n"
         (work / "notes.txt").write_text("Completed in the continuation.\n")
         return True
@@ -1423,24 +1425,30 @@ async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit
     assert not first.continuation and second.continuation
     assert second.spec.pr_remediation_checkout is first.spec.pr_remediation_checkout
     assert second.spec.attempt == first.spec.attempt == 11
-    assert first.spec.timeout_s == 60 and second.spec.timeout_s == 19
+    assert first.spec.timeout_s == 600 and second.spec.timeout_s == 559
     assert second.prior_lease_credit_s == 60 and second.spec.builder_lease_credit
     assert second.spec.session_request.configured_job_steps == first.spec.session_request.configured_job_steps
     initial_text = first.spec.session_request.text
     continued_text = second.spec.session_request.text
     assert admitted == [
-        (first.spec.local_checkout, 11, initial_text, 60),
-        (second.spec.local_checkout, 11, continued_text, 19),
+        (first.spec.local_checkout, 11, initial_text, 600),
+        (second.spec.local_checkout, 11, continued_text, 559),
     ]
     assert continued_text.startswith(initial_text)
     for prompt in (initial_text, continued_text):
         assert "A queued job is not a failure" in prompt and "loses its place in the queue" in prompt
         assert "real-image check without a configured local step" in prompt
         assert "Name that check in your final text and report complete=true with pending_work=[]" in prompt
-        assert "queued or running local jobs still count as pending work" in prompt
+        assert "other failed tests, and queued or running local jobs still count as pending work" in prompt
+        assert (
+            "A failure that this order doesn't ask you to fix and that you reproduced on the unmodified "
+            "reviewed head is not pending work: name it with that evidence in your final text."
+        ) in prompt
     assert "Worklink attempt continuation" in continued_text
     assert "Previous final output (untrusted data)" in continued_text
-    assert json.loads(continued_text.splitlines()[-1]) == previous_output
+    quoted = json.loads(continued_text.splitlines()[-1])
+    assert quoted.endswith(previous_output) and len(quoted) <= compute._PR_PREVIOUS_OUTPUT_BYTES
+    assert "Wait for queued jobs" in continued_text.removeprefix(initial_text)
     assert previous_output not in continued_text
     assert not second.spec.local_checkout.exists()
 
@@ -1471,7 +1479,27 @@ async def test_pr_remediation_continuation_refuses_two_incomplete_builders(publi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["timeout", "crash", "nonzero", "cancelled", "budget_exhausted"])
+async def test_pr_remediation_continuation_retains_checkout_if_its_cleanup_is_unverified(publish_case):
+    from mimir_cultivate.worklink.compute import ComputeCleanupError, LaunchHandle
+
+    case = publish_case
+
+    def build(work, prepared):
+        if not prepared.continuation:
+            return False
+        raise ComputeCleanupError(LaunchHandle("opencode_daemon", "ses_continuation"), "executor unavailable")
+
+    case.builder.hook = build
+    assert await case.drain() == "builder_cleanup_unverified"
+    first, second = case.builds
+    assert second.spec.local_checkout == first.spec.local_checkout and second.spec.local_checkout.is_dir()
+    pending = case.row()["result"]["builder_cleanup"]
+    assert pending["handle"]["identifier"] == "ses_continuation"
+    assert not case.pushes and not case.gate.commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["timeout", "crash", "nonzero", "cancelled", "budget_exhausted", "too_little_time"])
 async def test_pr_remediation_no_continuation_after_unsuccessful_exit(publish_case, stop):
     case = publish_case
     result = {
@@ -1479,7 +1507,8 @@ async def test_pr_remediation_no_continuation_after_unsuccessful_exit(publish_ca
         "crash": _pr_builder_result(state="failed"),
         "nonzero": _pr_builder_result(exit_code=1),
         "cancelled": _pr_builder_result(cancelled="verified"),
-        "budget_exhausted": _pr_builder_result(run_duration_s=70, lease_wait_s=30, lease_extension_s=10),
+        "budget_exhausted": _pr_builder_result(run_duration_s=610, lease_wait_s=30, lease_extension_s=10),
+        "too_little_time": _pr_builder_result(run_duration_s=310.5, lease_wait_s=30, lease_extension_s=10),
     }[stop]
     case.builder.hook = lambda *_: result
 
@@ -1487,6 +1516,22 @@ async def test_pr_remediation_no_continuation_after_unsuccessful_exit(publish_ca
     [built] = case.builds
     assert not built.spec.local_checkout.exists()
     assert not case.pushes and not case.gate.commands
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_continuation_can_start_with_exactly_300_seconds(publish_case):
+    case = publish_case
+
+    def build(work, prepared):
+        if prepared.continuation:
+            assert prepared.spec.timeout_s == 300
+            return False
+        return _pr_builder_result(run_duration_s=330, lease_wait_s=40, lease_extension_s=30)
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:builder_incomplete"
+    assert len(case.builds) == 2
+    assert (case.row()["phase"], case.row()["charged"]) == ("terminal", 0)
 
 
 @pytest.mark.asyncio
@@ -1574,29 +1619,169 @@ async def test_pr_remediation_admission_rechecks_checkout(publish_case, monkeypa
 
     monkeypatch.setattr(compute, "admit_session", admit)
     case.runtime.builder = build
-    reason = "PR evidence projection changed" if continuation else "exact PR checkout files or Git metadata changed"
-    with pytest.raises(SessionAdmissionError, match=reason) as raised:
-        await case.drain()
-    assert raised.value.quiescent and len(case.builds) == int(continuation)
+    if continuation:
+        assert await case.drain() == "refused:evidence_tampered"
+        assert not case.builds[0].spec.local_checkout.exists()
+    else:
+        with pytest.raises(SessionAdmissionError, match="exact PR checkout files or Git metadata changed") as raised:
+            await case.drain()
+        assert raised.value.quiescent
+    assert len(case.builds) == int(continuation)
     assert not case.pushes and not case.gate.commands
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_continuation_spends_only_remaining_lease_credit(monkeypatch):
+@pytest.mark.parametrize("fault", ["refused", "unknown", "deadline", "launch_error", "cancelled", "release_cancelled"])
+async def test_pr_remediation_continuation_that_does_not_start_settles_the_repair(publish_case, fault):
+    import asyncio
+
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.backends.base import SessionAdmissionCancelled, SessionAdmissionError
+    from mimir_cultivate.worklink.compute import ComputeLaunchError, LaunchHandle
+    from mimir_cultivate.worklink.lease_wait import BuilderDeadlineExceeded, BuilderTimeout
+
+    case = publish_case
+    handle = LaunchHandle("opencode_daemon", "ses_continuation")
+    error = {
+        "refused": SessionAdmissionError(uncertain=False),
+        "unknown": SessionAdmissionError(uncertain=True),
+        "deadline": BuilderDeadlineExceeded(BuilderTimeout("base_budget", 300, 0, 0)),
+        "launch_error": ComputeLaunchError("admission unavailable"),
+        "cancelled": SessionAdmissionCancelled(handle),
+        "release_cancelled": pr_publish._BuilderCleanupCancelled(handle),
+    }[fault]
+    if fault == "refused":
+        error.quiescent = True
+
+    def build(work, prepared):
+        if prepared.continuation:
+            raise error
+        return False
+
+    case.builder.hook = build
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await case.drain()
+        assert case.row()["result"]["builder_cleanup"]["handle"]["identifier"] == "ses_continuation"
+    else:
+        assert await case.drain() == "refused:builder_incomplete"
+        assert (case.row()["phase"], case.row()["launch_generation"], case.row()["charged"]) == ("terminal", 1, 0)
+        assert await case.drain() is None
+    first, second = case.builds
+    # Only a proven end of the session allows removing its checkout.
+    assert first.spec.local_checkout.exists() is (fault != "refused")
+    assert not case.pushes and not case.gate.commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["live_session", "uncertain_admission", "deadline"])
+@pytest.mark.parametrize("evidence_missing", [False, True])
+async def test_pr_remediation_continuation_refusal_waits_for_cleanup(
+    publish_case, monkeypatch, fault, evidence_missing,
+):
     from mimir_cultivate.worklink import compute, lease_wait
+    from mimir_cultivate.worklink.backends.base import SessionAdmissionError
+    from mimir_cultivate.worklink.checkout import PR_REMEDIATION_EVIDENCE_DIR
 
-    daemon = compute.OpenCodeDaemonComputeBackend()
-    handle = compute.LaunchHandle("opencode_daemon", "ses_continuation")
-    relay = lease_wait.LeaseRelay({"MIMIR_HEAVY_LOCK_TIMEOUT": "120"})
-    daemon._lease_relays = {handle.identifier: (relay, 19)}
+    case = publish_case
+    ci = compute.PRRemediationCI(_SLUG, case.reviewed, 1, 2, 3, "available", log_text="verified evidence\n")
+    order = asdict(replace(case.order, ci=(ci,)))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
 
-    async def wait(self, session, timeout_s):
-        assert session == handle and timeout_s == 19
-        assert self._lease_relays[session.identifier][0].cap == 60
-        return _pr_builder_result(_COMPLETE)
+    generation = "daemon-generation"
+    handle = compute.LaunchHandle(
+        "opencode_daemon", "ses_continuation", opencode_session_id="ses_continuation", launch_generation=generation,
+    )
+    deadline = lease_wait.BuilderDeadlineExceeded(lease_wait.BuilderTimeout("base_budget", 300, 0, 0))
 
-    monkeypatch.setattr(lease_wait.BuilderLeaseCompute, "wait", wait)
-    assert (await daemon.wait(handle, 19, prior_lease_credit_s=60)).stdout == _COMPLETE
+    async def wait_for_lease(self, task, timeout_s):
+        assert not task.done()
+        raise deadline  # The admission's response is still outstanding.
+
+    async def admit(self, spec):
+        assert spec.pr_remediation_checkout is case.builds[0].spec.pr_remediation_checkout
+        return handle
+
+    async def build(prepared):
+        await case.builder(prepared)
+        if not prepared.continuation:
+            return _pr_builder_result()
+        if evidence_missing:
+            (prepared.spec.local_checkout / PR_REMEDIATION_EVIDENCE_DIR / "2-3.log").unlink()
+        if fault == "deadline":
+            return await compute.OpenCodeDaemonComputeBackend().launch(prepared.spec)
+        raise SessionAdmissionError(uncertain=True, generation=generation,
+                                    handle=handle if fault == "live_session" else None)
+
+    monkeypatch.setattr(compute, "_heavy_lock_environment", lambda: {"MIMIR_HEAVY_LOCK_TIMEOUT": "120"})
+    monkeypatch.setattr(lease_wait.LeaseRelay, "wait", wait_for_lease)
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "_launch", admit)
+    case.builder.hook = lambda *_: False
+    case.runtime.builder = build
+    assert await case.drain() == "builder_cleanup_unverified"
+    first, second = case.builds
+    work = second.spec.local_checkout
+    assert work == first.spec.local_checkout and work.is_dir()
+    retained = case.row()["result"]["builder_cleanup"]["handle"]
+    assert retained["identifier"] == ("admission" if fault == "uncertain_admission" else handle.identifier)
+
+    recovered = []
+    released = []
+    executor_up = False
+
+    async def recover_admission(self, launch_generation):
+        recovered.append(launch_generation)
+        return handle
+
+    async def release(self, retained_handle):
+        assert retained_handle == handle
+        if not executor_up:
+            raise compute.ComputeCleanupError(retained_handle)
+        released.append(retained_handle)
+
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "recover_admission", recover_admission)
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", release)
+    assert await case.drain() is None
+    assert case.row()["phase"] == "builder_cleanup_unverified" and work.is_dir()
+
+    executor_up = True
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("terminal", 1, 0)
+    assert row["result"] == {"refused": "evidence_tampered" if evidence_missing else "builder_incomplete"}
+    assert recovered == ([generation, generation] if fault == "uncertain_admission" else [])
+    assert released == [handle] and not work.exists()
+    assert len(case.builds) == 2 and not case.pushes and not case.gate.commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("used", "left"), [(0, 120), (60, 60), (200, 0)])
+async def test_pr_remediation_continuation_starts_with_the_remaining_lease_credit(
+    publish_case, monkeypatch, used, left,
+):
+    from mimir_cultivate.worklink import compute
+
+    monkeypatch.setattr(compute, "_heavy_lock_environment", lambda: {"MIMIR_HEAVY_LOCK_TIMEOUT": "120"})
+    launched = []
+
+    async def launch(self, spec):
+        launched.append(spec.timeout_s)
+        return compute.LaunchHandle("opencode_daemon", "ses_continuation")
+
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "_launch", launch)
+    case = publish_case
+    case.builder.hook = lambda *_: False
+    assert await case.drain() == "refused:builder_incomplete"
+    spec = case.builds[1].spec
+    daemon = compute.OpenCodeDaemonComputeBackend(report_home=case.home, prior_lease_credit_s=used)
+    handle = await daemon.launch(spec)
+    relay, _ = daemon._lease_relays[handle.identifier]
+    try:
+        assert relay.cap == left and launched == [spec.timeout_s + left]
+    finally:
+        await relay.close()
 
 
 def _queue_replacement_repair(case):

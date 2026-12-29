@@ -1374,7 +1374,7 @@ def update_pr_owner(
     # generation, so a stale process cannot keep acting on the old one.
     transitions = {
         "running": {"running", "publishing", "parked_ci", "queued", "terminal", BUILDER_CLEANUP_UNVERIFIED},
-        BUILDER_CLEANUP_UNVERIFIED: {"queued"},
+        BUILDER_CLEANUP_UNVERIFIED: {"queued", "terminal"},
         "publishing": {"publishing", "parked_ci", "queued", "terminal"},
         "parked_ci": {"parked_ci", "queued", "terminal"},
     }

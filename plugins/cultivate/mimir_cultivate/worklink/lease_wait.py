@@ -108,6 +108,8 @@ class BuilderDeadlineExceeded(TimeoutError):
     def __init__(self, timeout: BuilderTimeout) -> None:
         super().__init__(str(timeout))
         self.timeout = timeout
+        self.handle: LaunchHandle | None = None
+        self.quiescent = False
 
 
 def with_small_lease_auth(spec: WorkSpec, token: str) -> WorkSpec:
@@ -368,6 +370,8 @@ class BuilderLeaseCompute:
                 if environment:
                     environment.update({name: os.environ[name] for name in _SMALL_LEASE_SETTINGS if name in os.environ})
                     candidate = LeaseRelay(environment)
+                    # A continued PR repair has already spent part of its queue credit.
+                    candidate.cap = max(0, candidate.cap - getattr(self, "_prior_lease_credit_s", 0))
                     await candidate.start()
                     relay = candidate
                     # Inner executors get the maximum budget, not authority to grant
@@ -381,6 +385,13 @@ class BuilderLeaseCompute:
                 launch = asyncio.create_task(self._launch(spec))
                 try:
                     handle = await relay.wait(launch, original_timeout)
+                except BuilderDeadlineExceeded as exc:
+                    if spec.pr_remediation_checkout is not None:
+                        # Let the bounded admission finish so the controller can
+                        # release any session that was created before the deadline.
+                        # A typed admission failure carries its own recovery proof.
+                        exc.handle = await launch
+                    raise
                 finally:
                     if not launch.done():
                         launch.cancel()
