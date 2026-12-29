@@ -368,7 +368,9 @@ For each repo in `GITHUB_REPOS`:
   positively proven holds the window and repair cursor. The CI-only review
   follow-up re-observes CI after its bounded job-log read and acts, reruns or
   records its marker only when that closing observation is complete and
-  unchanged.
+  unchanged. A failed Actions run on the bot's own PR that started no jobs
+  emits one `pr_ci_run_failure` operator signal per attempt, with the workflow
+  name. It supplies no repair candidate.
 - **Cancelled CI without a known replacement** — on trusted-author open PRs,
   the poller deterministically requests one Actions `rerun-failed-jobs` rerun of
   the cancelled runs per repository/PR/head SHA. This also reruns cancelled jobs.
@@ -483,10 +485,16 @@ or external-signal log can earn a receipt. For an owned CI failure notice, the
 framework also writes the delivery and triage-hint receipts without starting a
 turn when a complete, unchanged CI listing shows a passing rerun superseded a
 listed failure on the same open PR head and base ref. That also settles copies
-from earlier tips of the same base ref. Pending, cancelled, or unreadable CI
-silently defers the notice without a turn or either receipt. A missing receipt
-makes the same claim retry-eligible after five minutes, while atomic files
-under `.delivery-claims/` suppress concurrent poll overlap.
+from earlier tips of the same base ref. If all of a notice's jobs were replaced
+by newer failures, the old notice is retired after the replacement notice is
+acknowledged. Otherwise a notice that cannot bind to a CI version can start at
+most one review-only turn for that PR head and CI state during the retry window.
+A protected repair retry shares a CI inventory read with settlement: its
+original jobs must have successful successors, and other current jobs, checks
+and runs may be successful, neutral or skipped. Pending, cancelled, or unreadable
+CI does not settle a repair. A missing receipt makes the same claim retry-eligible
+after five minutes, while atomic files under `.delivery-claims/` suppress
+concurrent poll overlap.
 The per-PR `:review_ci` entry dedupes CI-only completion by head, reviewer, and
 failure snapshot, and preserves its one infrastructure-rerun budget.
 The per-PR `:attention` entry records `head_sha`, `rerun_attempted`, `rerun_ok`,

@@ -145,10 +145,10 @@ _ensure_mimir_import_path()
 # the poller must fail rather than run without the filter, because "no filter"
 # means auto-reviewing every author's PR — the exact behaviour #1022 removed.
 from mimir.pollers import (
-    _github_api_attestation,
+    PR_TRIAGE_HINT_FIELDS as _TRIAGE_HINT_FIELDS, _github_api_attestation,
     _github_author_is_trusted, _github_content_author, github_author_trust_cause,
     bounded_github_author_cause, _github_author_diagnostic_sink,
-    pr_triage_presentation_source, read_pr_triage_presentations,
+    pr_triage_hint_key, pr_triage_presentation_source, read_pr_triage_presentations,
 )
 from mimir.prompt_safety import sanitize_prompt_field
 from mimir.github_identity import own_conflict_pr_author, publisher_triage_author, same_github_pr_url
@@ -161,6 +161,7 @@ from mimir_cultivate.forge import (
     remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
     remediation_cancelled_runs, remediation_check_in_runs, remediation_discovery_failures,
 )
+from mimir_cultivate.forge import remediation_ci_delivery_key as _delivery_key
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, BASE_MERGE_LIMIT_EVENT, RepositoryInventory
 from mimir_cultivate.worklink.ci_gate import QUEUED_JOB_TOO_YOUNG
@@ -173,10 +174,6 @@ _TRIAGE_HINT_LIMIT = 256
 _TRIAGE_HINT_FILE_BYTES = 512 * 1024
 _persist_triage_hints = False
 _triage_hint_write_failed = False
-_TRIAGE_HINT_FIELDS = (
-    "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo", "head_remote",
-    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review", "source_version",
-)
 POLLER_NAME = os.environ.get("POLLER_NAME", "github-activity")
 POLLER_MANIFEST = Path(__file__).resolve().parents[1] / "pollers.json"
 
@@ -558,15 +555,6 @@ def _write_state_json(path: Path, value: dict) -> None:
             pass
 
 
-def _delivery_key(repo: str, number: int, head_sha: str, failures: list[dict]) -> str:
-    failure_set = sorted(
-        f"{check.get('name', '')}\0{check.get('conclusion', '')}"
-        for check in failures
-    )
-    digest = hashlib.sha256(json.dumps(failure_set).encode()).hexdigest()
-    return f"github-pr-ci:{repo.lower()}:{number}:{head_sha.lower()}:{digest}"
-
-
 def _delivery_receipt_exists(delivery_key: str) -> bool:
     digest = hashlib.sha256(delivery_key.encode()).hexdigest()
     return (STATE_DIR / _DELIVERY_RECEIPTS_DIR / digest).is_file()
@@ -603,11 +591,7 @@ def _remember_triage_hint(event: dict) -> str | None:
     # This is only a discovery hint. The server independently binds the
     # provider version, ownership and exact head before offering dispatch.
     item = {key: event[key] for key in _TRIAGE_HINT_FIELDS if key in event}
-    identity = item
-    if item.get("event_type") in {"issue_comment", "pr_review_comment", "pr_review"} and item.get("source_version"):
-        identity = {key: item.get(key) for key in ("repo", "number", "event_type", "url", "source_version")}
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    key = f"github-pr-triage-hint:{digest}"
+    key = pr_triage_hint_key(item)
     if _delivery_receipt_exists(key):
         return key
     records = _pending_triage_hints()
@@ -3644,6 +3628,9 @@ def _check_pr_ci_failures(
         key = str(number)
         attention_key = f"{key}:attention"
         review_ci_key = f"{key}:review_ci"
+        jobless_key = f"{key}:jobless_ci"
+        if jobless_key in prior:
+            new[jobless_key] = prior[jobless_key]
         if review_ci_key in prior:
             new[review_ci_key] = prior[review_ci_key]
         # Preserve delivery cursors until this PR's listings are complete.
@@ -3666,6 +3653,7 @@ def _check_pr_ci_failures(
         if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
             new.pop(attention_key, None)
             new.pop(review_ci_key, None)
+            new.pop(jobless_key, None)
             continue
         owned = _framework_triage_ownership(repo, me, pr)
         if owned is None:
@@ -3724,7 +3712,7 @@ def _check_pr_ci_failures(
                 new[key] = prior[key]
             continue
         try:
-            failures = remediation_discovery_failures(repo, head_sha, checks_data, runs, read_ci, owned=owned)
+            failures, jobless = remediation_discovery_failures(repo, head_sha, checks_data, runs, read_ci, owned=owned)
         except PRRemediationDeferred:
             collection_complete = False
             if key in prior:
@@ -3734,6 +3722,20 @@ def _check_pr_ci_failures(
             # We can still report independently observed external cancellations,
             # but not tell whether the failing checks belong to them.
             failures = None
+        if owned:
+            emitted, jobless_entry = _report_jobless_ci(
+                repo, number, head_sha, jobless, prior.get(jobless_key), observed_at, since_dt,
+            )
+            count += emitted
+            if jobless_entry["delivery_keys"]:
+                new[jobless_key] = jobless_entry
+            else:
+                new.pop(jobless_key, None)
+            if failures is None:
+                collection_complete = False
+                if key in prior:
+                    new[key] = prior[key]
+                continue
         if owned and failures:
             emitted, delivery_entry = _deliver_pr_ci(
                 repo, pr, token, me, failures, prior.get(key), observed_at, since_dt,
@@ -3982,6 +3984,10 @@ def _check_pr_ci_failures(
         if not isinstance(old_entry, dict):
             continue
         current_entry = new.get(key)
+        if key.endswith(":jobless_ci"):
+            current_keys = current_entry["delivery_keys"] if isinstance(current_entry, dict) else []
+            for delivery_key in set(old_entry.get("delivery_keys", [])) - set(current_keys):
+                _remove_delivery_artifacts(delivery_key)
         if (
             not isinstance(current_entry, dict)
             or current_entry.get("delivery_key") != old_entry.get("delivery_key")
@@ -3989,6 +3995,34 @@ def _check_pr_ci_failures(
             _remove_delivery_artifacts(old_entry.get("delivery_key"))
     new["_last_checked"] = observed_iso if collection_complete and not _triage_hint_write_failed else window_since
     return count, new
+
+
+def _report_jobless_ci(
+    repo: str, number: int, head_sha: str, runs: tuple[dict, ...],
+    entry: object, observed_at: datetime, since_dt: datetime | None,
+) -> tuple[int, dict]:
+    """Report Actions failures that produced no job, using a receipt per run attempt."""
+    known = set(entry.get("delivery_keys", [])) if isinstance(entry, dict) and entry.get("head_sha") == head_sha else set()
+    count = 0
+    for run in runs:
+        run_id = run["id"]
+        key = f"github-pr-ci-jobless:{repo.lower()}:{number}:{head_sha}:{run_id}:{run['run_attempt']}"
+        updated = run.get("updated_at")
+        completed = _parse_utc_datetime(updated) if isinstance(updated, str) else None
+        if key not in known and since_dt is not None and completed is not None and completed <= since_dt:
+            continue
+        known.add(key)
+        if _delivery_receipt_exists(key) or not _claim_delivery(key, observed_at):
+            continue
+        name = run.get("name")
+        _emit_signal(
+            "pr_ci_run_failure", operator_visible=True, repo=repo, number=number, head_sha=head_sha,
+            url=f"https://github.com/{repo}/actions/runs/{run_id}", run_attempt=run["run_attempt"],
+            workflow_name=clean_log_tail(BytesIO(name.encode()), 1024).decode() if isinstance(name, str) else f"Run {run_id}",
+            conclusion=run["conclusion"], delivery_key=key,
+        )
+        count += 1
+    return count, {"head_sha": head_sha, "delivery_keys": sorted(known)}
 
 
 def _deliver_pr_ci(
@@ -4169,6 +4203,7 @@ def _deliver_pr_ci(
             base_ref=base.get("ref"),
             base_sha=event_base_sha,
             source_version=generation,
+            ci_check_ids=sorted(check["id"] for check in failures),
             **common,
         ) is False:
             return 0, entry or {}
