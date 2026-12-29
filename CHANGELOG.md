@@ -8,6 +8,35 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc50] — 2026-12-29
+
+- Batch open PR reviews and comments into one Worklink repair, with one builder brief and publication for the included feedback (#2534).
+
+- Let Worklink repairs refresh pull request summaries without overwriting manual edits, and give new pull requests full-length titles and clearer CI evidence.
+
+- Keep PR repair edits through one same-checkout continuation when the builder exits without a completion report and at least five minutes of active budget remain. A continuation that cannot launch or finish within budget ends the repair as incomplete after any required session cleanup; a cancellation, such as a restart, lets the repair start again. Builders must wait for queued local tests. Checks that need the published commit, steps outside the checkout such as editing the PR description, and out-of-scope failures reproduced on the unmodified reviewed head aren't pending work. Changed or missing evidence refuses a repair even when its builder reports completion.
+
+- Harden built-in service-shell profiles: block module-loading `jq` filters and ignore the user's jq startup file, and require repository semantics for `git diff` so it cannot fall back to comparing local files.
+
+- Fix Worklink repair checkout retirement when files disappear or arrive during cleanup. Disable automatic maintenance in controller-run repair commands and pack shared PR mirrors in the foreground when Git's threshold is reached. Clean up temporary pack files before maintenance and after a failed run or 600-second timeout. Failures and timeouts pause maintenance for that mirror for 24 hours while repairs continue. Retry temporary mirror setup failures and keep checking other parked PRs when one CI observation is deferred (#2549).
+
+- Resolve relative `git -C` paths in upgrade turns against `scratch/proposals` for both authorization and execution, and refuse directories where Git cannot find a worktree within that root (#2551).
+
+- Give ACP, Worklink, and other async test hang guards more time on busy CI runners while preserving the deadlines the tests verify (#2554).
+- Cancelling a job just as it finishes no longer leaves its lease behind on macOS.
+
+- Accept chat approval replies copied with a single pair of backticks, including trust decisions and commitment approvals. A reply whose edit contains a second complete command on a later line is an ordinary message and approves nothing.
+
+- Let Worklink jobs wait for a slow local scheduler and retry a failed start without ending the builder session (#2561).
+
+- Keep GitHub poller events waiting when actor or collaborator attestation is unavailable. Recovery retries without holding up unrelated events, reserves read budget for fresh activity, and reports lookups that go unanswered for 48 hours. Feedback retries store only locators and revalidate them against GitHub before delivery. Recovery deduplicates producer re-offers by feedback locator or delivery key (#2566).
+
+- Settle protected PR repair retries after passing reruns with skipped or neutral CI, stop repeating superseded notices, and report failed workflows that never started a job.
+
+- Speed up the Usage dashboard by loading only its charts and reusing decoded token and cost data across refreshes.
+
+- Close poller sessions with no recorded activity or SAGA atoms without a model turn, and keep them out of recent session summaries (#2572).
+
 ## [1.0.0rc49] — 2026-12-28
 
 - Keep new `.mimir/` files out of automatic home commits, continue committing tracked `.mimir/` changes, and report unignored embedded repositories skipped during staging (#2552).
