@@ -53,6 +53,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -74,8 +75,8 @@ from .pr_ownership import (
 from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
 
 if TYPE_CHECKING:
-    from .checkout import ExactPRCheckout
-    from .compute import PRRemediationCI
+    from .checkout import ExactPRCheckout, PREvidenceProjection
+    from .compute import ComputeResult, LaunchHandle, PRRemediationCI, PreparedPRRemediation
     from .safe_git import ControllerGitPublication
 
 MAX_GENERATIONS = 3
@@ -94,6 +95,8 @@ UPDATE_BRANCH_POLL_SECONDS = 3.0
 # A send whose outcome is unknown is proven not to have landed only by the
 # authoritative branch tip, read after the send has had this long to settle.
 SEND_SETTLE_SECONDS = 300
+# Leave time for session admission (a helper may take 120 seconds) and useful work.
+MIN_CONTINUATION_SECONDS = 300
 _SEQUENCE_STRIDE = 10
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
@@ -117,6 +120,15 @@ class _BuilderCleanupPending(Exception):
     """The protected owner is waiting for the executor to release its builder session or checkout."""
 
 
+class _BuilderCleanupCancelled(asyncio.CancelledError):
+    """Cancellation carrying the session identity and whether release was verified."""
+
+    def __init__(self, handle: LaunchHandle, *, quiescent: bool = False) -> None:
+        super().__init__("builder cancelled")
+        self.handle = handle
+        self.quiescent = quiescent
+
+
 class PRPublishRefused(RuntimeError):
     """A conclusive safety refusal; the owner settles without publication."""
 
@@ -133,6 +145,10 @@ def _stored_refusal(payload: Any) -> PRPublishRefused:
             or type(payload["retryable"]) is not bool):
         raise PRControlError("invalid protected publication refusal")
     return PRPublishRefused(payload["code"], payload["message"], retryable=payload["retryable"])
+
+
+def _continuation_refusal() -> PRPublishRefused:
+    return PRPublishRefused("builder_incomplete", "the continuation did not finish with verified completion")
 
 
 class _CheckoutRetireFailed(PRPublishRefused):
@@ -173,7 +189,7 @@ class PRPublishRuntime:
     provider: PRPublishProvider
     backend: Any
     # A return certifies cleanup, even when the builder did not report completion.
-    builder: Callable[[Any], Awaitable[bool]]
+    builder: Callable[[PreparedPRRemediation], Awaitable[ComputeResult]]
     gate_compute: Any
     origin_url: str
     identity_repo: Path
@@ -468,7 +484,7 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
       ``publishing`` and is observed again next cycle.
     A running owner never sent anything and readmits, without charge.
     A builder with unverified cleanup waits for release of its exact session,
-    or of the checkout alone, before it can readmit and rebuild.
+    or of the checkout alone, before it can settle or readmit.
     """
     phases = {"running", "publishing", BUILDER_CLEANUP_UNVERIFIED}
     recovered = []
@@ -532,8 +548,8 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
 
 
 async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> bool:
-    """Release the original session or checkout before allowing a fresh checkout to build."""
-    from .checkout import ExactPRCheckout
+    """Release the exact session or checkout before settling or allowing a fresh build."""
+    from .checkout import ExactPRCheckout, PREvidenceProjection
     from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
     from .publication_checkout import reclaim_for_publication
 
@@ -561,17 +577,35 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
         if pending["handle"] is not None:
             compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
             compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
+            handle = LaunchHandle(**pending["handle"])
+            if handle.identifier == "admission":
+                handle = await compute.recover_admission(handle.launch_generation)
             # Release either proves quiescence now or checks the executor's durable
             # retirement witness if the earlier release succeeded without replying.
-            await compute.cleanup(LaunchHandle(**pending["handle"]))
+            if handle is not None:
+                await compute.cleanup(handle)
+        refusal = None
+        if "continuation_evidence" in pending:
+            evidence = pending["continuation_evidence"]
+            projection = PREvidenceProjection(checkout, **evidence) if evidence is not None else None
+            try:
+                _verify_builder_evidence(checkout, projection)
+            except PRPublishRefused as exc:
+                refusal = exc
+            else:
+                refusal = _continuation_refusal()
     except Exception as exc:
         log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
         return False
 
-    # Commit the retry before removing the checkout on which release depends.
-    # A crash between these steps leaves a quiescent checkout and a rebuild
-    # queued on a new generation/sequence, with no need to release it again.
-    _readmit(runtime, key, row)
+    # Record the outcome before removing the checkout on which release depends.
+    if refusal is not None and not pr_send_pending(row):
+        order = order_from_ledger(row["order"])
+        _settle(_Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug)), refusal)
+    else:
+        # When an earlier send still owns the publication fence, readmit with
+        # the refusal to resolve that send without starting another builder.
+        _readmit(runtime, key, row, refusal=refusal)
     if retired:
         return True
     try:
@@ -581,7 +615,9 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
     return True
 
 
-def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False) -> None:
+def _readmit(
+    runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False, refusal: PRPublishRefused | None = None,
+) -> None:
     """Return an owner to the shared FIFO; the next arm takes a new (fencing) generation.
 
     Only the repair's own failure spends the retry budget (``charge``); a
@@ -591,6 +627,8 @@ def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = F
     updates = {}
     if row["phase"] == BUILDER_CLEANUP_UNVERIFIED:
         result = {name: value for name, value in row["result"].items() if name != "builder_cleanup"}
+        if refusal is not None:
+            result["pending_refusal"] = {"code": refusal.code, "message": str(refusal), "retryable": refusal.retryable}
         updates["result"] = result or None
     update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
                     generation=row["launch_generation"], phase="queued", charge=charge, **updates)
@@ -972,7 +1010,7 @@ async def _build(
     gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
     base_tip: str | None = None,
 ) -> str:
-    """Run one ordinary builder generation and capture its candidate into the mirror.
+    """Build and capture one candidate; a clean early exit can continue on the same checkout.
 
     ``base_oid`` (a conflicting-base order) is fetched into the checkout, the
     builder is told to merge it unless ``start`` already contains it, and the
@@ -980,8 +1018,13 @@ async def _build(
     verified live base when it does not merge cleanly into ``start``: the
     builder resolves that merge first, and the candidate must contain it.
     """
+    from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
-    from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .compute import (
+        ComputeCleanupError, ComputeLaunchError, LaunchHandle, cleanup_pr_remediation_evidence,
+        continue_pr_remediation_leaf, prepare_pr_remediation_leaf,
+    )
+    from .lease_wait import BuilderDeadlineExceeded
     from .orchestrator import _PR_BODY_SECTION_FILE
 
     runtime = gen.runtime
@@ -990,6 +1033,8 @@ async def _build(
     checkout = None
     safe_to_retire = True  # No builder admitted yet.
     unavailable = False
+    cancelled = False
+    evidence_refused = False
     try:
         # The reviewed request is unchanged; only the starting head (with the
         # frozen CI edit limit rebound to it) and the controller's trusted
@@ -1023,19 +1068,68 @@ async def _build(
             # controller configuration; report only the exception class.
             log.warning("PR remediation preparation failed for %s (%s)", gen.key, type(exc).__name__)
             raise PRPublishRefused("builder_preparation_failed", "the builder could not be prepared") from exc
-        safe_to_retire = False
-        try:
-            complete = await runtime.builder(prepared)
-        except ComputeCleanupError as exc:
-            _retain_checkout(gen, checkout, asdict(exc.handle), exc)
-            raise _BuilderCleanupPending from exc
-        safe_to_retire = True  # A builder return includes successful cleanup.
+
+        complete = False
+        for turn in range(2):
+            if turn:
+                # The first session is released. Deliver a pending cancellation
+                # before admitting another session on the same allocation.
+                await asyncio.sleep(0)
+                prepared = continue_pr_remediation_leaf(prepared, result, timeout_s=remaining)
+            failed_continuation = prepared if prepared.continuation else None
+            safe_to_retire = False
+            try:
+                result = await runtime.builder(prepared)
+            except (
+                ComputeCleanupError, _BuilderCleanupCancelled, SessionAdmissionError,
+                SessionAdmissionCancelled, ComputeLaunchError, BuilderDeadlineExceeded,
+            ) as exc:
+                safe_to_retire = getattr(exc, "quiescent", False)
+                handle = getattr(exc, "handle", None)
+                if (handle is None and isinstance(exc, (SessionAdmissionError, SessionAdmissionCancelled))
+                        and exc.uncertain and exc.launch_generation is not None):
+                    handle = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
+                if handle is not None and not safe_to_retire:
+                    reason = exc if isinstance(exc, ComputeCleanupError) else type(exc).__name__
+                    # A cancellation (a restart, for example) isn't the repair's own
+                    # failure: after the release it is readmitted, not refused.
+                    _retain_checkout(gen, checkout, asdict(handle), reason, failed_continuation=(
+                        None if isinstance(exc, asyncio.CancelledError) else failed_continuation
+                    ))
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise _BuilderCleanupPending from exc
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if turn or safe_to_retire:
+                    _verify_builder_evidence(checkout, prepared.projection)
+                if not turn:
+                    raise
+                # The first builder ended early, so this repair ends as it would
+                # without a continuation. Without proof that no session runs,
+                # leave the checkout on disk.
+                log.warning("PR remediation continuation failed for %s (%s)", gen.key, type(exc).__name__)
+                raise _continuation_refusal() from exc
+            safe_to_retire = True
+            _verify_builder_evidence(checkout, prepared.projection)
+            raw = await runtime.backend.interpret(prepared.work_order, result)
+            outcome = result.session_outcome
+            if (raw.backend_status != "success" or raw.exit_code != 0
+                    or (outcome is not None and outcome.cancellation_state != "none")):
+                break
+            if raw.builder_complete:
+                complete = True
+                break
+            active_s = max(0, result.run_duration_s - result.lease_extension_s)
+            remaining = math.floor(prepared.spec.timeout_s - active_s)
+            if remaining < MIN_CONTINUATION_SECONDS:
+                break
+        if not complete:
+            raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         try:
             cleanup_pr_remediation_evidence(checkout, prepared.projection)
         except RuntimeError as exc:
             raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
-        if not complete:
-            raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         with _capture_publication(gen, checkout) as publication:
             section = _commit_builder_changes(
                 gen, checkout.path, publication, prepared.spec.backend_config.get("model"),
@@ -1065,20 +1159,31 @@ async def _build(
     except _ReclaimUnavailable:
         unavailable = True
         raise
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except PRPublishRefused as exc:
+        evidence_refused = exc.code == "evidence_tampered"
+        raise
     finally:
         if checkout is not None and safe_to_retire:
             try:
                 checkout.retire()
             except Exception as exc:
-                if unavailable:
+                if evidence_refused:
+                    log.warning("Could not retire released PR builder checkout %s (%s)",
+                                checkout.path, type(exc).__name__)
+                elif unavailable or cancelled:
                     # Removing the builder's directories can need the same
                     # executor. Its outage must not settle the repair.
                     _retain_checkout(gen, checkout, None, type(exc).__name__)
-                    raise _BuilderCleanupPending from exc
-                refusal = _CheckoutRetireFailed(gen.candidate_ref)
-                log.warning("PR remediation %s for %s: %s (%s)",
-                            refusal.code, gen.key, refusal, type(exc).__name__)
-                raise refusal from exc
+                    if not cancelled:
+                        raise _BuilderCleanupPending from exc
+                else:
+                    refusal = _CheckoutRetireFailed(gen.candidate_ref)
+                    log.warning("PR remediation %s for %s: %s (%s)",
+                                refusal.code, gen.key, refusal, type(exc).__name__)
+                    raise refusal from exc
     _resolve(gen.mirror, candidate)
     # A description can settle a review, but cannot fix CI for either a CI order
     # or a generation repairing this owner's own published head.
@@ -1106,12 +1211,30 @@ async def _build(
     return candidate
 
 
-def _retain_checkout(gen: _Generation, checkout: ExactPRCheckout, handle: dict | None, reason: object) -> None:
+def _verify_builder_evidence(checkout: ExactPRCheckout, projection: PREvidenceProjection | None) -> None:
+    from .compute import verify_pr_remediation_evidence
+
+    try:
+        verify_pr_remediation_evidence(checkout, projection)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
+
+
+def _retain_checkout(
+    gen: _Generation, checkout: ExactPRCheckout, handle: dict | None, reason: object, *,
+    failed_continuation: PreparedPRRemediation | None = None,
+) -> None:
     """Record the exact checkout, and its unreleased session if any, for ``_recover_builder_cleanup``."""
     pending = {
         "checkout": {**asdict(checkout), "path": str(checkout.path), "repo": str(checkout.repo)},
         "handle": handle,
     }
+    if failed_continuation is not None:
+        projection = failed_continuation.projection
+        pending["continuation_evidence"] = (
+            {"device": projection.device, "inode": projection.inode, "seal": projection.seal}
+            if projection is not None else None
+        )
     log.warning("%s for %s; retained checkout %s: %s",
                 BUILDER_CLEANUP_UNVERIFIED, gen.key, checkout.path, reason)
     gen.update(BUILDER_CLEANUP_UNVERIFIED, result={**(gen.row["result"] or {}), "builder_cleanup": pending})
@@ -2208,15 +2331,28 @@ def _readmit_parked(gen: _Generation, *, charge: bool = False, yield_to_review_a
     return "readmitted"
 
 
+async def _finish_builder_task(task: asyncio.Task) -> asyncio.CancelledError | None:
+    """Wait for the task without forwarding caller cancellation into admission or release."""
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    return cancelled
+
+
 def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, int, dict[str, Any]]:
     """Wire the real daemon builder, path-addressed gate executor and GitHub provider."""
     from ..forge import GitHubPRPublishProvider
     from ..server import controller_identity_now
     from .autonomy import make_claims, worklink_defaults
+    from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
     from .backends.opencode import OpenCodeBackend
     from .backends.registry import BackendRegistry, WorklinkConfig
     from .compute import ComputeCleanupError, LocalSubprocessComputeBackend, OpenCodeDaemonComputeBackend
     from .identities import get_identities
+    from .lease_wait import BuilderDeadlineExceeded
 
     token = os.environ.get("GITHUB_TOKEN", "")
     identity = controller_identity_now()
@@ -2226,19 +2362,70 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
     if not isinstance(backend, OpenCodeBackend):
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
 
-    async def builder(prepared: Any) -> bool:
-        compute = OpenCodeDaemonComputeBackend(report_home=home)
-        handle = await compute.launch(prepared.spec)
+    async def builder(prepared: PreparedPRRemediation) -> ComputeResult:
+        compute = OpenCodeDaemonComputeBackend(
+            report_home=home, pr_remediation_continuation=prepared.continuation,
+            prior_lease_credit_s=prepared.prior_lease_credit_s,
+        )
+        started = time.monotonic()
+        admission = asyncio.create_task(compute.launch(prepared.spec))
+        cancelled = await _finish_builder_task(admission)
         try:
-            result = await compute.wait(handle, prepared.spec.timeout_s)
-        finally:
-            try:
-                await compute.cleanup(handle)
-            except ComputeCleanupError:
+            handle = admission.result()
+        except (SessionAdmissionError, BuilderDeadlineExceeded) as exc:
+            if cancelled is None:
                 raise
-            except Exception as exc:
+            if isinstance(exc, SessionAdmissionError):
+                error = SessionAdmissionCancelled(exc.handle, uncertain=exc.uncertain, generation=exc.launch_generation)
+                error.quiescent = exc.quiescent
+                raise error from cancelled
+            if exc.handle is not None and not exc.quiescent:
+                raise _BuilderCleanupCancelled(exc.handle) from cancelled
+            raise cancelled
+        except Exception:
+            if cancelled is not None:
+                raise cancelled
+            raise
+        result = None
+        deadline = None
+        try:
+            if cancelled is not None:
+                raise cancelled
+            result = await compute.wait(handle, prepared.spec.timeout_s)
+            elapsed = result.run_duration_s or (time.monotonic() - started)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            raise
+        except BuilderDeadlineExceeded as exc:
+            deadline = exc
+            raise
+        except ComputeCleanupError as exc:
+            if not prepared.continuation or exc.builder_timeout is None:
+                raise
+            deadline = BuilderDeadlineExceeded(exc.builder_timeout)
+            raise deadline from exc
+        finally:
+            cleanup = asyncio.create_task(compute.cleanup(handle))
+            cancelled = await _finish_builder_task(cleanup) or cancelled
+            try:
+                cleanup.result()
+            except (Exception, asyncio.CancelledError) as exc:
+                if cancelled is not None or isinstance(exc, asyncio.CancelledError):
+                    raise _BuilderCleanupCancelled(handle) from exc
+                if (deadline is None and prepared.continuation and result is not None
+                        and result.timed_out and result.builder_timeout is not None):
+                    deadline = BuilderDeadlineExceeded(result.builder_timeout)
+                if deadline is not None:
+                    deadline.handle = handle
+                    raise deadline from exc
+                if isinstance(exc, ComputeCleanupError):
+                    raise
                 raise ComputeCleanupError(handle, type(exc).__name__) from exc
-        return bool((await backend.interpret(prepared.work_order, result)).builder_complete)
+            if cancelled is not None:
+                raise _BuilderCleanupCancelled(handle, quiescent=True) from cancelled
+            if deadline is not None:
+                deadline.quiescent = True
+        return replace(result, run_duration_s=elapsed)
 
     origin = _git(repo, "config", "--get", "remote.origin.url").stdout.strip()
     metadata = home / ".mimir" / "cultivate" / "pr-publication"
