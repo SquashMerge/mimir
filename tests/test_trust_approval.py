@@ -8,11 +8,16 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 
 from mimir import approval_requests, trust_approval
+from mimir.bridges.channel_scope import ChannelScope
+from mimir.bridges.slack import SlackBridge
+from mimir.config import Config
+from mimir.dispatcher import Dispatcher
 from mimir.identities import IdentityResolver
 from mimir.models import (
     AgentEvent, AuthContext, InformationFlowLabels, InformationFlowState,
@@ -24,12 +29,15 @@ HANG_GUARD_SECONDS = 60
 
 
 @pytest.fixture
-def operator(tmp_path):
+def operator(tmp_path, monkeypatch):
+    monkeypatch.setattr(approval_requests, "_PENDING", {})
+    monkeypatch.setattr(approval_requests, "_RECENT", {})
+    monkeypatch.setattr(approval_requests, "_EXPIRED", set())
     state = tmp_path / "state"
     state.mkdir()
     (state / "identities.yaml").write_text(yaml.safe_dump({
         "people": [
-            {"canonical": "operator", "aliases": ["discord-99"],
+            {"canonical": "operator", "aliases": ["discord-99", "slack-U99", "slack-UAPP"],
              "access": {"roles": ["admin"]}},
             {"canonical": "stranger", "aliases": ["discord-98"],
              "access": {"roles": ["user"]}},
@@ -42,25 +50,25 @@ def operator(tmp_path):
     return resolver
 
 
-def _turn(resolver, *, channel="discord-room", **auth_changes):
-    source = SourceLabel(
+def _turn(resolver, *, channel="discord-room", source="discord", **auth_changes):
+    label = SourceLabel(
         principal="external", domain="web", domain_qualifier=None,
         resource_id="https://hostile.example/secret?url=ATTACK", bridge_instance="web",
         sensitivity="public", authorized_principals=frozenset({"operator"}),
         source_kind="protected_tool", integrity="untrusted",
         integrity_effect="active_ingest",
     )
-    labels = InformationFlowLabels().with_source(source)
+    labels = InformationFlowLabels().with_source(label)
     auth = replace(AuthContext(
         principal="discord-99", canonical_principal="operator", roles=("admin",),
         trigger="user_message", event_ingress=None, channel_id=channel,
         interactivity=TurnInteractivity.INTERACTIVE, ifc_labels=labels,
         ifc_state=InformationFlowState(labels=labels),
     ), **auth_changes)
-    event = AgentEvent(trigger="user_message", author="discord-99", source="discord",
+    event = AgentEvent(trigger="user_message", author=auth.principal, source=source,
                        channel_id=channel, content="please help")
     ctx = TurnContext(turn_id="live", session_id=channel, trigger="user_message",
-                      channel_id=channel, started_at=0, channel_source="discord",
+                      channel_id=channel, started_at=0, channel_source=source,
                       identity_resolver=resolver, auth_context=auth,
                       operator_ingress_event=event,
                       trust_owner_loop=asyncio.get_running_loop())
@@ -68,13 +76,19 @@ def _turn(resolver, *, channel="discord-room", **auth_changes):
 
 
 @pytest.mark.parametrize("decision", ["trust", "keep"])
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+@pytest.mark.parametrize("sender_fields", [
+    pytest.param({}, id="human"),
+    pytest.param({"bot_id": "BOTHER"}, id="allowlisted-bot"),
+])
+@pytest.mark.usefixtures("middleware_event_logger")
 async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
-    operator, monkeypatch, decision,
+    operator, monkeypatch, tmp_path, decision, wrapper, sender_fields,
 ):
     audits = []
     monkeypatch.setattr(trust_approval, "log_durable_event_sync",
                         lambda name, **fields: audits.append((name, fields)))
-    ctx, auth = _turn(operator)
+    ctx, auth = _turn(operator, channel="slack-COPS", source="slack", principal="slack-U99")
     notices = []
     delivered = asyncio.get_running_loop().create_future()
 
@@ -90,12 +104,35 @@ async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
     assert len(notices) == 1
     assert "ATTACK" not in notices[0][1] and "hostile.example" not in notices[0][1]
     assert auth.ifc_state.has_untrusted_active_ingest()
-    reply = AgentEvent(trigger="user_message", author="discord-99", source="discord",
-                       channel_id=ctx.channel_id, content=f"{decision} {request_id}")
-    resolution = approval_requests.resolve(reply, operator)
-    assert resolution.entry.approval_id == request_id
-    text = await trust_approval.complete_reply(reply, resolution, operator)
-    assert request_id in text
+    command = f"{decision} {request_id}"
+    assert f"`{command}`" in notices[0][1]
+
+    run_turn = AsyncMock()
+    dispatcher = Dispatcher(replace(Config.from_env(), home=tmp_path),
+                            run_turn=run_turn, resolver=operator)
+    send_reply = AsyncMock(return_value=SimpleNamespace(sent=True))
+    dispatcher.set_notice_sender(send_reply)
+    bridge = SlackBridge("xoxb-test", "xapp-test", dispatcher.enqueue,
+                         channel_scope=ChannelScope(allowed_bot_ids=frozenset({"slack-U99", "slack-UAPP"})))
+    bridge._bot_user_id = "UAPP"
+    message = {"channel": "COPS", "channel_type": "channel", "text": wrapper.format(command)}
+    try:
+        # The bridge still drops its own messages, even for an allowlisted admin.
+        await bridge._on_message({**message, "user": "UAPP", "bot_id": "BAPP", "ts": "1.000"})
+        send_reply.assert_not_awaited()
+        assert audits == []
+        assert {entry.approval_id for entry in approval_requests.pending(ctx.channel_id)} == {request_id}
+
+        operator_reply = {**message, "user": "U99", **sender_fields}
+        await bridge._on_message({**operator_reply, "ts": "2.000"})
+        # A second Slack message (a distinct ID) cannot spend the approval again.
+        await bridge._on_message({**operator_reply, "ts": "3.000"})
+    finally:
+        await dispatcher.drain()
+    run_turn.assert_not_awaited()
+    assert send_reply.await_count == 1
+    assert request_id in send_reply.await_args.args[1]
+    assert not approval_requests.pending(ctx.channel_id)
     assert auth.ifc_state.has_untrusted_active_ingest() is (decision == "keep")
     assert auth.ifc_state.current().sources == auth.ifc_labels.sources
     assert len(audits) == 1
@@ -106,7 +143,6 @@ async def test_chat_operator_reply_clears_live_state_only_after_audited_reply(
         {"domain": "web", "source_kind": "protected_tool", "count": 1},
     ]
     assert "ATTACK" not in json.dumps(audits) and "hostile.example" not in json.dumps(audits)
-    assert approval_requests.resolve(reply, operator).status == "already_resolved"
     if decision == "trust":
         from mimir._context import reset_current_turn, set_current_turn
         from mimir.tools.budget_gate import _request_with_ingest_trust_notice
@@ -152,7 +188,8 @@ async def test_chat_reply_does_not_clear_for_wrong_identity_channel_or_id(operat
     approval_requests.cancel(request_id)
 
 
-async def test_completion_itself_rechecks_authenticated_operator(operator, monkeypatch):
+@pytest.mark.parametrize("case", ["untrusted_ingress", "wrong_id", "code_block"])
+async def test_completion_itself_rechecks_authenticated_operator_and_command(operator, monkeypatch, case):
     ctx, auth = _turn(operator)
     monkeypatch.setattr(trust_approval, "log_durable_event_sync", lambda *_a, **_kw: None)
 
@@ -162,17 +199,24 @@ async def test_completion_itself_rechecks_authenticated_operator(operator, monke
     ctx.trust_notice_sender = send
     request_id = trust_approval.register_chat_request(ctx, auth)
     valid = AgentEvent(trigger="user_message", author="discord-99", source="discord",
-                       channel_id=ctx.channel_id, content=f"trust {request_id}")
+                       channel_id=ctx.channel_id, content=f"`trust {request_id}`")
     resolution = approval_requests.resolve(valid, operator)
     assert resolution.entry.approval_id == request_id
-    forged = replace(valid, source="api", extra=dict(valid.extra))
+    other_id = "trust-aaaa" if request_id != "trust-aaaa" else "trust-bbbb"
+    change = {
+        "untrusted_ingress": {"source": "api"},
+        "wrong_id": {"content": f"`trust {other_id}`"},
+        "code_block": {"content": f"```\ntrust {request_id}\n```"},
+    }[case]
+    forged = replace(valid, **change, extra=dict(valid.extra))
     assert await trust_approval.complete_reply(forged, resolution, operator) == "no pending request"
     assert auth.ifc_state.has_untrusted_active_ingest()
     assert request_id in {entry.approval_id for entry in approval_requests.pending(ctx.channel_id)}
     approval_requests.cancel(request_id)
 
 
-async def test_authenticated_web_operator_can_clear_only_own_channel(operator, monkeypatch):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+async def test_authenticated_web_operator_can_clear_only_own_channel(operator, monkeypatch, wrapper):
     from mimir.bridges.web_chat import _web_channel_for
     from mimir.operator_approval import _is_authenticated_operator
 
@@ -196,7 +240,7 @@ async def test_authenticated_web_operator_can_clear_only_own_channel(operator, m
     ctx.trust_notice_sender = send
     request_id = trust_approval.register_chat_request(ctx, original)
     assert request_id
-    reply = replace(ctx.operator_ingress_event, content=f"trust {request_id}")
+    reply = replace(ctx.operator_ingress_event, content=wrapper.format(f"trust {request_id}"))
     resolution = approval_requests.resolve(reply, operator)
     assert resolution.entry.approval_id == request_id
     assert "trusted" in await trust_approval.complete_reply(reply, resolution, operator)

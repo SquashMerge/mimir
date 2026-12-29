@@ -256,9 +256,10 @@ class Dispatcher:
 
         # A trust reply is a server action, not a model turn. Handle it while
         # the channel's turn is in flight even when mid-turn injection is off.
-        from .trust_approval import _TRUST_REPLY, complete_reply as complete_trust_reply
-        if _TRUST_REPLY.fullmatch((event.content or "").strip()) is not None:
+        from .approval_requests import match_trust_reply
+        if match_trust_reply(event.content) is not None:
             from .approval_requests import resolve as resolve_approval
+            from .trust_approval import complete_reply as complete_trust_reply
 
             resolution = resolve_approval(event, self._identity_resolver)
             if resolution.entry is not None and resolution.entry.kind == "trust":

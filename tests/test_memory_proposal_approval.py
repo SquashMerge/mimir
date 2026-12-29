@@ -15,6 +15,7 @@ import pytest
 from mimir import approval_requests, memory_proposals, mid_turn_injection
 from mimir.access_control import create_auth_context
 from mimir.agent import Agent
+from mimir.bridges.slack import SlackBridge
 from mimir.config import Config
 from mimir.dispatcher import Dispatcher
 from mimir.identities import IdentityResolver
@@ -34,7 +35,7 @@ def setup(tmp_path, monkeypatch):
     (tmp_path / "state").mkdir()
     (tmp_path / "state/identities.yaml").write_text("""people:
   - canonical: operator
-    aliases: [discord-99]
+    aliases: [discord-99, slack-U99]
     access: {roles: [admin]}
   - canonical: user
     aliases: [discord-98]
@@ -94,6 +95,24 @@ def setup(tmp_path, monkeypatch):
     # SagaStore is owned by the fixture; pytest closes its temporary database.
 
 
+@pytest.fixture
+def slack_message(setup, middleware_event_logger):
+    memory_proposals.configure_approvals(setup.home, "slack-COPS", setup.saga)
+    setup.dispatcher.set_run_turn(setup.agent.run_turn)
+    bridge = SlackBridge("xoxb-test", "xapp-test", setup.dispatcher.enqueue)
+
+    async def receive(text):
+        try:
+            await bridge._on_message({
+                "channel": "COPS", "channel_type": "channel", "user": "U99",
+                "ts": "1.000", "text": text,
+            })
+        finally:
+            await setup.dispatcher.drain()
+
+    return receive
+
+
 @pytest.mark.asyncio
 async def test_authenticated_preturn_stores_queued_bytes_once_without_model(setup, monkeypatch):
     env = setup
@@ -123,28 +142,76 @@ async def test_authenticated_preturn_stores_queued_bytes_once_without_model(setu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision,content,expected", [
-    ("approve:   edited text  ", "edited text", "approved"),
+@pytest.mark.parametrize("command,content,expected", [
+    ("approve {id}:   edited text  ", "edited text", "approved"),
+    ("approve {id}: First line\nKeep &lt; and &amp;", "First line\nKeep &lt; and &amp;", "approved"),
+    ("approve {id}: Rules\nKeep read-only: the config mount\nUse uv",
+     "Rules\nKeep read-only: the config mount\nUse uv", "approved"),
+    ("decline {id}", None, "declined"),
+    ("approve", "some fact", "approved"),
     ("decline", None, "declined"),
 ])
-async def test_edit_and_decline(setup, decision, content, expected):
+@pytest.mark.parametrize("wrapper", ["{}", " `{}` "])
+async def test_slack_memory_reply(setup, slack_message, command, content, expected, wrapper):
     env = setup
     proposal_id = env.queue()
-    text = f"approve {proposal_id}:   edited text  " if decision.startswith("approve") else f"decline {proposal_id}"
-    await env.agent.run_turn(env.event(text))
+    await slack_message(wrapper.format(command.format(id=proposal_id)))
     assert env.record()["status"] == expected
     if content:
         assert env.atoms()[0][1] == content
         provenance = json.loads(env.atoms()[0][3])
-        assert provenance["edited"] is True
+        assert provenance["edited"] is (":" in command)
         assert provenance["content_sha256"] == hashlib.sha256(content.encode()).hexdigest()
     else:
         assert env.atoms() == []
 
 
+@pytest.mark.parametrize("message", [
+    pytest.param("Please `{command}` now.", id="sentence"),
+    pytest.param("```\n{command}\n```", id="code-block"),
+    pytest.param("``{command}``", id="two-backtick-pairs"),
+    pytest.param("`{command}", id="opening-backtick-only"),
+    pytest.param("{command}`", id="closing-backtick-only"),
+    pytest.param("&gt; `{command}`", id="slack-quote"),
+    pytest.param("`{command}`\n`{other}`", id="two-code-spans"),
+    pytest.param("`{command}\n{other}`", id="two-commands-in-code-span"),
+    pytest.param("{command}\n{other}", id="two-bare-commands"),
+    pytest.param("`{command}: edited` in a sentence", id="text-after-wrapped-edit"),
+    pytest.param("{command}: edited`", id="closing-backtick-only-after-edit"),
+    pytest.param("`{command}: edited`\n`{other}`", id="second-command-after-wrapped-edit"),
+    pytest.param("{command}: edited\n{other}", id="second-command-in-bare-edit"),
+    pytest.param("`{command}: edited\n{other}`", id="second-command-in-wrapped-edit"),
+    pytest.param("{command}: edited\ndecline\n{id}", id="split-command-in-bare-edit"),
+    pytest.param("`{command}: edited\ndecline\n{id}`", id="split-command-in-wrapped-edit"),
+    pytest.param("{command}: edited\nkeep trust-abcd", id="trust-command-in-edit"),
+    pytest.param("trust", id="plain-trust"),
+    pytest.param("keep", id="plain-keep"),
+])
+async def test_slack_nonapproval_keeps_original_content(setup, slack_message, monkeypatch, message):
+    proposal_id = setup.queue()
+    original_record = setup.record()
+    pending = approval_requests.pending("slack-COPS")
+    assert [entry.approval_id for entry in pending] == [proposal_id]
+    text = message.format(command=f"approve {proposal_id}", other=f"decline {proposal_id}", id=proposal_id)
+    seen = []
+
+    def ordinary_turn(event, *args, **kwargs):
+        seen.append(event.content)
+        raise RuntimeError("ordinary turn reached")
+
+    monkeypatch.setattr("mimir.agent._initialize_ifc_labels", ordinary_turn)
+    await slack_message(text)
+    assert seen == [text]
+    assert setup.notices == []
+    assert setup.record() == original_record
+    assert approval_requests.pending("slack-COPS") == pending
+    assert setup.atoms() == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["unknown", "expired", "decided", "tampered"])
-async def test_fail_closed_replies(setup, case):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+async def test_fail_closed_replies(setup, case, wrapper):
     env = setup
     proposal_id = env.queue()
     if case == "unknown":
@@ -158,8 +225,8 @@ async def test_fail_closed_replies(setup, case):
             record["content"] = "tampered"
         path.write_text(json.dumps(record) + "\n")
     else:
-        await env.agent.run_turn(env.event(f"decline {proposal_id}"))
-    result = await env.agent.run_turn(env.event(f"approve {proposal_id}"))
+        await env.agent.run_turn(env.event(wrapper.format(f"decline {proposal_id}")))
+    result = await env.agent.run_turn(env.event(wrapper.format(f"approve {proposal_id}")))
     assert {"unknown": "no pending", "expired": "expired", "decided": "already decided",
             "tampered": "hash mismatch"}[case] in result.output
     assert env.atoms() == []
@@ -377,7 +444,8 @@ async def test_corrupt_store_does_not_crash_boot_and_refuses_approval(setup, cap
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["approve", "decline"])
 @pytest.mark.parametrize("midturn", [False, True])
-async def test_ambiguous_bare_mp_reply_lists_requests_without_model(setup, monkeypatch, decision, midturn):
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`"])
+async def test_ambiguous_bare_mp_reply_lists_requests_without_model(setup, monkeypatch, decision, midturn, wrapper):
     env = setup
     first = env.queue("first")
     second = env.queue("second")
@@ -391,13 +459,13 @@ async def test_ambiguous_bare_mp_reply_lists_requests_without_model(setup, monke
         async def accepted(event):
             return True
         monkeypatch.setattr(env.dispatcher, "_authorize_bridge_event", accepted)
-        assert await env.dispatcher.enqueue(env.event(decision))
+        assert await env.dispatcher.enqueue(env.event(wrapper.format(decision)))
         assert mid_turn_injection._REGISTRY["discord-1"].queue == []
     else:
         def unexpected(*args, **kwargs):
             pytest.fail("ambiguous approval entered the model turn")
         monkeypatch.setattr("mimir.agent._initialize_ifc_labels", unexpected)
-        result = await env.agent.run_turn(env.event(decision))
+        result = await env.agent.run_turn(env.event(wrapper.format(decision)))
         assert result.kind == "memory_proposal_approval"
     assert env.notices == [f"Pending approvals:\n{first}: first\n{second}: second"]
     assert len(approval_requests.pending("discord-1")) == 2

@@ -72,7 +72,7 @@ async def complete_reply(home: Path, channel: str, event: Any, resolution: Any,
     entry = resolution.entry
     if (entry is None or entry.kind != "pair" or entry.channel_id != channel
             or event.channel_id != channel or not _is_authenticated_operator(event, resolver)
-            or _PAIR_REPLY.fullmatch((event.content or "").strip()) is None
+            or approval_requests.match_reply(event.content, _PAIR_REPLY) is None
             or action is None or action[1] != entry.approval_id):
         if entry is not None and entry.kind == "pair":
             approval_requests.restore_uncompleted(entry)
