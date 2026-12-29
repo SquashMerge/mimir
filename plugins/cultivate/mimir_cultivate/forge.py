@@ -4992,10 +4992,14 @@ def _remediation_reviews(
                 excerpts.append(PRRemediationReview(kind, raw["id"], text, truncated))
         # Keep blocking-review evidence even when there is no excerpt.
         change_request = kind == "pr_review" and raw.get("state") == "CHANGES_REQUESTED"
+        reviewed_head = raw.get("original_commit_id") if kind == "pr_review_comment" else None
+        if not isinstance(reviewed_head, str) or not _SHA.fullmatch(reviewed_head):
+            reviewed_head = raw.get("commit_id")
         feedback.append(PRRemediationFeedback(
             kind, raw["id"], _remediation_settlement_version(kind, raw),
             changes_requested_at=raw.get("commit_id") if change_request else None,
             has_text=has_text,
+            reviewed_head=reviewed_head.lower() if isinstance(reviewed_head, str) and _SHA.fullmatch(reviewed_head) else None,
         ))
     return tuple(excerpts), tuple(feedback)
 
@@ -7154,7 +7158,7 @@ class GitHubPRPublishProvider:
             "head_ref": f"refs/heads/{head.get('ref')}" if isinstance(head.get("ref"), str) else None,
             "base_ref": f"refs/heads/{base.get('ref')}" if isinstance(base.get("ref"), str) else None,
             "base_oid": base.get("sha"), "author": _pr_object(pr.get("user")).get("login"),
-            "maintainer_can_modify": pr.get("maintainer_can_modify") is True,
+            "maintainer_can_modify": pr.get("maintainer_can_modify"),
             "body": pr.get("body"),
         }
         if (pr.get("number") != number or not all(isinstance(values[key], str) for key in (
@@ -7195,7 +7199,8 @@ class GitHubPRPublishProvider:
 
     def push_target(self, order: Any, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
         from .worklink.safe_git import (
-            GitHubRepositoryAccess, GitHubRepositoryIdentity, VerifiedGitHubPushCredential, VerifiedPRPushTarget,
+            ExistingPRPushCode, ExistingPRPushRefusal, GitHubRepositoryAccess, GitHubRepositoryIdentity,
+            VerifiedGitHubPushCredential, VerifiedPRPushTarget,
         )
 
         principal = _pr_object(self._read("user")).get("id")
@@ -7217,14 +7222,19 @@ class GitHubPRPublishProvider:
         if head is None or base is None:
             return None
         fork = head[0].repository_id != base[0].repository_id
+        opt_in = live.get("maintainer_can_modify")
         # Push to the head repository, or a fork's maintainer edit with base push.
-        if not (head[1].can_push or fork and live.get("maintainer_can_modify") is True and base[1].can_push):
-            return None
+        if not head[1].can_push and fork and base[1].can_push and type(opt_in) is not bool:
+            return None  # A missing opt-in verdict is not a conclusive denial.
+        if not (head[1].can_push or fork and opt_in is True and base[1].can_push):
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the verified GitHub principal cannot push to the PR head",
+            )
         try:
             target = VerifiedPRPushTarget(
                 head_repo=head[0], base_repo=base[0], head_ref=order.head_ref, expected_oid=expected,
                 head_access=head[1], base_access=base[1] if head[0] != base[0] else None,
-                maintainer_edit_eligible=head[0] != base[0] and live.get("maintainer_can_modify") is True,
+                maintainer_edit_eligible=fork and opt_in is True,
             )
         except (TypeError, ValueError):
             return None

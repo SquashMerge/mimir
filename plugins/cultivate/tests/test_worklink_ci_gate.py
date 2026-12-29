@@ -3280,6 +3280,10 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     class Publication:
         push_url = "https://github.com/acme/widget.git"
 
+        @property
+        def initial_head(self):
+            return retained.initial_head
+
         def reclaim_checkout(self):
             return retained.reclaim_checkout()
 
