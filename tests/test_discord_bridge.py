@@ -12,11 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from tests.timing import HANG_GUARD_SECONDS
 
 # Skip the whole module if discord-py isn't installed in the test env.
 pytest.importorskip("discord")
 
+import mimir.bridges.discord as discord_bridge_module
 from mimir.bridges.base import MessageUpdate
 from mimir.bridges.discord import (
     DISCORD_MESSAGE_CHAR_LIMIT,
@@ -33,6 +33,9 @@ from mimir.config import Config
 from mimir.dispatcher import Dispatcher
 from mimir.identities import IdentityResolver
 from mimir.models import AgentEvent
+
+
+HANG_GUARD_SECONDS = 60
 
 
 @pytest.fixture(autouse=True)
@@ -1181,7 +1184,7 @@ class _FakeTyping:
         return None
 
 
-async def _wait_for(predicate, timeout: float = 1.0, interval: float = 0.01):
+async def _wait_for(predicate, timeout: float = HANG_GUARD_SECONDS, interval: float = 0.01):
     """Loop until ``predicate()`` is truthy or ``timeout`` elapses. Used
     to poll the typing-hold task's state without sleep-then-assert
     races (the task spawns asynchronously)."""
@@ -1307,22 +1310,32 @@ async def test_send_without_prior_typing_task_is_safe(bridge_with_fake_client):
 
 
 @pytest.mark.asyncio
-async def test_typing_hold_capped_at_timeout(bridge_with_fake_client):
+async def test_typing_hold_capped_at_timeout(bridge_with_fake_client, monkeypatch):
     """When neither send() nor cancel_typing() arrives, the hold task
     exits naturally at the hard cap — defense against errored turns
     that would otherwise leak a typing task forever."""
     bridge, _, _ = bridge_with_fake_client
     channel = bridge._client._channels[1]  # type: ignore[attr-defined]
     channel.typing = lambda: _FakeTyping(channel)
-    # Shrink the cap so the test runs in a sane wall-clock window.
-    bridge._TYPING_HOLD_TIMEOUT_SECONDS = 0.05  # 50ms
+    bridge._TYPING_HOLD_TIMEOUT_SECONDS = 0.05
+    sleep_delays = []
+
+    async def record_sleep(delay):
+        sleep_delays.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        discord_bridge_module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": record_sleep}))
+    )
 
     await bridge.send_typing_indicator("discord-1")
     task = bridge._typing_tasks["discord-1"]
-    # Task should exit on its own once the inner asyncio.sleep wakes.
-    assert await _wait_for(lambda: task.done(), timeout=1.0)
-    # And aexit has run.
-    assert getattr(channel, "typing_aexit_calls", 0) >= 1
+    try:
+        assert await _wait_for(lambda: task.done())
+        assert sleep_delays == [bridge._TYPING_HOLD_TIMEOUT_SECONDS]
+        assert getattr(channel, "typing_aexit_calls", 0) >= 1
+    finally:
+        await bridge.cancel_typing("discord-1")
 
 
 @pytest.mark.asyncio
@@ -1643,12 +1656,7 @@ async def test_on_message_fires_typing_after_enqueue(bridge_with_fake_client):
         id=99, author=author, channel=channel, content="hello", mentions=[],
     )
     await bridge._on_message(msg)
-    # The typing-indicator task is scheduled but may not have run yet —
-    # let the event loop tick a few times so the asyncio.create_task
-    # gets dispatched and the context manager runs to completion.
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert getattr(channel_obj, "typing_aenter_calls", 0) >= 1
+    assert await _wait_for(lambda: getattr(channel_obj, "typing_aenter_calls", 0) >= 1)
     assert len(enqueued) == 1
     await bridge.cancel_typing("discord-1")
 

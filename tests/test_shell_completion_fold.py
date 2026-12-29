@@ -16,6 +16,9 @@ from mimir.models import (
 )
 
 
+HANG_GUARD_SECONDS = 60
+
+
 def _job_source(labels, job_id):
     return next((
         source for source in labels.sources
@@ -85,6 +88,19 @@ def harness(monkeypatch):
         return job
 
     return owner, make_job, queued, logged, notices
+
+
+@pytest.fixture
+def completion_window(monkeypatch):
+    window = 0.02
+
+    async def sleep(delay):
+        # A 60s hang guard also allows the default 30s batch window to elapse.
+        assert delay == window
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(agent_module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep})))
+    return window
 
 
 @pytest.mark.asyncio
@@ -198,25 +214,16 @@ async def test_last_boundary_leftover(harness, read):
 
 
 @pytest.mark.asyncio
-async def test_five_completions_coalesce_into_one_turn(harness):
+async def test_five_completions_coalesce_into_one_turn(harness, completion_window):
     owner, job, queued, _, _ = harness
-    owner._shell_completion_batch_seconds = 0.02
-    done = asyncio.Event()
-    original = owner._dispatcher.enqueue
-
-    async def observe(event):
-        await original(event)
-        done.set()
-        return True
-
-    owner._dispatcher.enqueue = observe
+    owner._shell_completion_batch_seconds = completion_window
     mti.register_inflight("scheduler:briefing", turn_id="turn-1")
     for i in range(5):
         await Agent._on_shell_job_complete(owner, job(f"job-{i}"))
     leftovers, _, _ = mti.deactivate("scheduler:briefing")
     for event in leftovers:
         await Agent._queue_shell_followup(owner, event)
-    await asyncio.wait_for(done.wait(), 2)
+    await asyncio.wait_for(asyncio.gather(*owner._bg_tasks), HANG_GUARD_SECONDS)
     assert len(queued) == 1
     assert len(queued[0].extra["completion_job_ids"]) == 5
     assert all(f"job-{i}" in queued[0].content for i in range(5))
@@ -239,15 +246,15 @@ async def test_completions_of_different_priority_do_not_share_a_turn(harness):
 
 
 @pytest.mark.asyncio
-async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, monkeypatch):
+async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, monkeypatch, completion_window):
     owner, job, queued, logged, _ = harness
-    owner._shell_completion_batch_seconds = 0.02
+    owner._shell_completion_batch_seconds = completion_window
     mti.register_inflight("scheduler:briefing", turn_id="turn-1")
     await Agent._on_shell_job_complete(owner, job("job-a"))
     [leftover], _, _ = mti.deactivate("scheduler:briefing")
     await Agent._queue_shell_followup(owner, leftover)
     [task] = owner._bg_tasks  # held strongly until it finishes
-    await asyncio.wait_for(task, 2)
+    await asyncio.wait_for(task, HANG_GUARD_SECONDS)
     assert owner._bg_tasks == set()
     assert len(queued) == 1
 
@@ -266,7 +273,7 @@ async def test_windowed_flush_task_is_retained_and_failures_are_logged(harness, 
     calls.clear()
     await Agent._queue_shell_followup(owner, leftover)
     [task] = owner._bg_tasks
-    assert await asyncio.wait_for(task, 2) is False
+    assert await asyncio.wait_for(task, HANG_GUARD_SECONDS) is False
     assert ("shell_job_complete_enqueue_failed", {
         "job_id": "job-b", "error": "registry gone",
     }) in logged

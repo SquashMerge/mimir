@@ -7,6 +7,7 @@ import importlib
 import inspect
 import io
 import json
+import tokenize
 from enum import Enum
 from importlib.metadata import version
 from pathlib import Path
@@ -26,6 +27,8 @@ except ImportError as exc:
     )
 from mimir.acp.stdio import _DrainProtocol, _ReservedFrameTransport
 
+
+HANG_GUARD_SECONDS = 60
 
 EXPECTED_SCHEMA_IMPORTS = {
     "AcpMcpServer",
@@ -98,6 +101,50 @@ def test_no_mimir_module_imports_private_acp_task() -> None:
             if any(name == "acp.task" or name.startswith("acp.task.") for name in modules):
                 offenders.append(f"{path.relative_to(package)}:{node.lineno}")
     assert not offenders, f"private ACP task imports: {offenders}"
+
+
+@pytest.mark.parametrize("name", ["sdk_contract", "sessions", "shutdown", "proxy"])
+def test_acp_waits_avoid_short_hang_guards(name: str) -> None:
+    path = Path(__file__).with_name(f"test_acp_{name}.py")
+    source = path.read_text(encoding="utf-8")
+    annotated_lines = {
+        token.start[0]
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT
+        and token.string.startswith("# short-timeout: ")
+        and token.string[len("# short-timeout: "):].strip()
+    }
+    # Check direct calls and literal values; aliases and expressions are not resolved.
+    signatures = {"timeout": (0, "delay"), "wait_for": (1, "timeout"), "wait": (None, "timeout")}
+    offenders = []
+    for node in ast.walk(ast.parse(source, filename=str(path))):
+        match node:
+            case ast.Call(func=ast.Attribute(value=ast.Name(id="asyncio"), attr=method)) if method in signatures:
+                label = f"asyncio.{method}"
+                position, keyword = signatures[method]
+            case ast.Call(func=ast.Attribute(attr="result")):
+                label = ".result"
+                position, keyword = 0, "timeout"
+            case ast.Assign(targets=targets, value=limit) if any(
+                isinstance(target, ast.Name) and target.id == "HANG_GUARD_SECONDS" for target in targets
+            ):
+                label = "HANG_GUARD_SECONDS"
+            case ast.AnnAssign(target=ast.Name(id="HANG_GUARD_SECONDS"), value=limit):
+                label = "HANG_GUARD_SECONDS"
+            case _:
+                continue
+        if isinstance(node, ast.Call):
+            if position is not None and len(node.args) > position:
+                limit = node.args[position]
+            else:
+                limit = next((kw.value for kw in node.keywords if kw.arg == keyword), None)
+        if isinstance(limit, ast.Constant) and type(limit.value) in (int, float) and 0 <= limit.value <= 5:
+            if label == "HANG_GUARD_SECONDS" or limit.end_lineno not in annotated_lines:
+                offenders.append(f"{path.name}:{limit.lineno}: {label} uses {limit.value}s")
+    assert not offenders, (
+        "Use a loose HANG_GUARD_SECONDS, or mark a timing assertion on the timeout argument "
+        "with '# short-timeout: <reason>':\n" + "\n".join(offenders)
+    )
 
 
 def test_installed_acp_public_symbols_used_by_sdk() -> None:
@@ -642,7 +689,7 @@ async def test_permission_completion_preserves_telemetry_only_marker_in_both_pat
     snapshot = sdk.PermissionSnapshot("t", "Run", "execute", {"command": "true"})
     task = asyncio.create_task(peer.request_tool_permission("s", snapshot))
     try:
-        emitted = await asyncio.wait_for(transport.outgoing.get(), 1)
+        emitted = await asyncio.wait_for(transport.outgoing.get(), HANG_GUARD_SECONDS)
         outcome = {"outcome": "cancelled"} if decision == "cancelled" else {
             "outcome": "selected", "optionId": decision,
             "_meta": {"mimir.permission_source": "session_grant"},
@@ -651,7 +698,7 @@ async def test_permission_completion_preserves_telemetry_only_marker_in_both_pat
             "jsonrpc": "2.0", "id": emitted["id"],
             "result": {"outcome": outcome, **extra},
         })
-        completion = await asyncio.wait_for(task, 1)
+        completion = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         assert completion.session_grant is session_grant
         assert completion.decision == ("reject_once" if has_error else decision)
         assert completion.executable is (
@@ -813,11 +860,11 @@ async def test_actual_runner_preserves_agent_router_and_generic_outer_ids() -> N
     runner = asyncio.create_task(
         sdk.run_stdio_agent(agent, request_reader=reader, response_writer=writer)
     )
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
         while len(output.getvalue().splitlines()) < 3:
             await asyncio.sleep(0)
     reader.feed_eof()
-    await runner
+    await asyncio.wait_for(runner, HANG_GUARD_SECONDS)
     responses = [json.loads(line) for line in output.getvalue().splitlines()]
     assert responses == [
         {"jsonrpc": "2.0", "id": "auth-id", "result": {}},
@@ -962,21 +1009,21 @@ async def test_live_connection_bounds_active_inbound_runners() -> None:
             request_ids.append(index)
         await transport.incoming.put(message)
 
-    await asyncio.wait_for(boundary.wait(), 1)
+    await asyncio.wait_for(boundary.wait(), HANG_GUARD_SECONDS)
     while not transport.incoming.empty():
         await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert started == peak == limit
 
     release.set()
-    await asyncio.wait_for(handled.wait(), 1)
-    await asyncio.wait_for(queue.join(), 1)
+    await asyncio.wait_for(handled.wait(), HANG_GUARD_SECONDS)
+    await asyncio.wait_for(queue.join(), HANG_GUARD_SECONDS)
     responses = [await transport.outgoing.get() for _ in request_ids]
     assert sorted(response["id"] for response in responses) == request_ids
 
     await transport.incoming.put(None)
     assert connection._recv_task is not None
-    await asyncio.wait_for(connection._recv_task, 1)
+    await asyncio.wait_for(connection._recv_task, HANG_GUARD_SECONDS)
     await connection.close()
 
 
@@ -1009,7 +1056,7 @@ async def test_dispatcher_stop_is_bounded_when_queue_drain_stalls(
     # runner (#2313 CI). Elapsed well under the production default still
     # proves stop() honours the patched bound instead of waiting on the drain.
     started = asyncio.get_running_loop().time()
-    await asyncio.wait_for(dispatcher.stop(), 60)
+    await asyncio.wait_for(dispatcher.stop(), HANG_GUARD_SECONDS)
     assert asyncio.get_running_loop().time() - started < 5
 
     assert stalled.cancelled()
@@ -1053,15 +1100,20 @@ async def test_dispatcher_stop_drains_buffered_requests_before_shutdown() -> Non
             )
         )
 
-    while started != [1]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1]:
+            await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    stop_started = loop.time()
     closing = asyncio.create_task(connection.close())
     await asyncio.sleep(0)
     assert not closing.done()
 
     gate.set()
-    await asyncio.wait_for(closing, 1)
-    responses = [await transport.outgoing.get() for _ in range(3)]
+    await asyncio.wait_for(closing, HANG_GUARD_SECONDS)
+    # Consuming the end marker must finish well before the 30s dispatcher fallback.
+    assert loop.time() - stop_started < 5, "buffered drain waited for the dispatcher fallback"
+    responses = [transport.outgoing.get_nowait() for _ in range(3)]
     assert sorted(response["id"] for response in responses) == [0, 1, 2]
     assert queue._queue.empty()
 
@@ -1105,7 +1157,7 @@ async def test_dispatcher_stop_timeout_cancels_active_runners(
 
     # Timeout enforcement is the contract, not a loose hang guard. This
     # beats both the 30s default and a 1000x (10s) short-budget regression.
-    await asyncio.wait_for(dispatcher.stop(), 2.0)
+    await asyncio.wait_for(dispatcher.stop(), 2.0)  # short-timeout: Must beat the regressed 10s deadline.
 
     assert cancelled.is_set()
     assert not dispatcher._runner_tasks
@@ -1187,8 +1239,9 @@ async def test_authentication_waiters_do_not_consume_runner_slots() -> None:
     authentication = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": {},
     }))
-    while started != ["authenticate"]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != ["authenticate"]:
+            await asyncio.sleep(0)
     waiter = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {},
     }))
@@ -1197,8 +1250,8 @@ async def test_authentication_waiters_do_not_consume_runner_slots() -> None:
     assert started == ["authenticate"]
     assert dispatcher._runner_slots.locked()
     gate.set()
-    await asyncio.wait_for(authentication, 1)
-    await asyncio.wait_for(waiter, 1)
+    await asyncio.wait_for(authentication, HANG_GUARD_SECONDS)
+    await asyncio.wait_for(waiter, HANG_GUARD_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -1228,8 +1281,9 @@ async def test_second_authentication_waits_for_first_without_runner_slot() -> No
     first = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": {},
     }))
-    while started != [1]:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1]:
+            await asyncio.sleep(0)
     second = asyncio.create_task(dispatcher._dispatch_request({
         "jsonrpc": "2.0", "id": 2, "method": "authenticate", "params": {},
     }))
@@ -1238,10 +1292,11 @@ async def test_second_authentication_waits_for_first_without_runner_slot() -> No
     assert started == [1]
     assert dispatcher._runner_slots.locked()
     first_gate.set()
-    await asyncio.wait_for(first, 1)
-    await asyncio.wait_for(second, 1)
-    while started != [1, 2]:
-        await asyncio.sleep(0)
+    await asyncio.wait_for(first, HANG_GUARD_SECONDS)
+    await asyncio.wait_for(second, HANG_GUARD_SECONDS)
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        while started != [1, 2]:
+            await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -1322,7 +1377,7 @@ async def test_notification_waits_behind_authentication_fence() -> None:
     assert not notified.is_set()
 
     release.set()
-    await asyncio.wait_for(asyncio.gather(*tuple(dispatcher._runner_tasks)), 1)
+    await asyncio.wait_for(asyncio.gather(*tuple(dispatcher._runner_tasks)), HANG_GUARD_SECONDS)
     assert notified.is_set()
 
 
@@ -1718,12 +1773,14 @@ async def test_runner_retires_failed_transport_before_cancelling_handlers(
 
     if main_loop_error is None:
         await asyncio.wait_for(
-            sdk.run_stdio_agent(agent, request_reader=reader, response_writer=writer), 1
+            sdk.run_stdio_agent(agent, request_reader=reader, response_writer=writer),
+            HANG_GUARD_SECONDS,
         )
     else:
         with pytest.raises(RuntimeError, match="receive failed") as exc_info:
             await asyncio.wait_for(
-                sdk.run_stdio_agent(agent, request_reader=reader, response_writer=writer), 1
+                sdk.run_stdio_agent(agent, request_reader=reader, response_writer=writer),
+                HANG_GUARD_SECONDS,
             )
         assert exc_info.value is main_loop_error
 
@@ -1855,10 +1912,9 @@ async def test_request_handle_start_failure_does_not_wait_for_unregistered_id() 
     peer = sdk.AcpPeer(connection, ContractAgent(), state)
     await connection.close()
 
-    with pytest.raises(Exception):
-        await asyncio.wait_for(
-            peer.start_request("session/request_permission", {}), timeout=0.1
-        )
+    async with asyncio.timeout(HANG_GUARD_SECONDS):
+        with pytest.raises(Exception):
+            await peer.start_request("session/request_permission", {})
 
 
 @pytest.mark.asyncio
@@ -2178,7 +2234,7 @@ async def test_input_queue_capacity_release_admits_waiting_publisher() -> None:
     assert waiting.done() is False
     await queue._queue.get()
     queue.task_done()
-    await asyncio.wait_for(waiting, 1)
+    await asyncio.wait_for(waiting, HANG_GUARD_SECONDS)
     assert queue._queue.qsize() == sdk.INPUT_QUEUE_MAX_ITEMS
 
     while not queue._queue.empty():
@@ -2218,7 +2274,7 @@ async def test_input_queue_close_rejects_blocked_publisher_without_tail_item() -
     closing = asyncio.create_task(queue.close())
     # The reserved physical slot lets close commit without waiting for a
     # consumer, even while a publisher is blocked at the item boundary.
-    await asyncio.wait_for(closing, 1)
+    await asyncio.wait_for(closing, HANG_GUARD_SECONDS)
     assert queue._queue.qsize() == sdk.INPUT_QUEUE_MAX_ITEMS + 1
 
     for _ in range(sdk.INPUT_QUEUE_MAX_ITEMS):
@@ -2233,4 +2289,4 @@ async def test_input_queue_close_rejects_blocked_publisher_without_tail_item() -
 
     assert queue._queue.empty()
     assert queue.pending_bytes == 0
-    await asyncio.wait_for(queue.join(), 1)
+    await asyncio.wait_for(queue.join(), HANG_GUARD_SECONDS)
