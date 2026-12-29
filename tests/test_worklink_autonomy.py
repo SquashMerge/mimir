@@ -3658,7 +3658,7 @@ async def test_worklink_run_gates_completion_turns_as_their_starter(
         await queue.put(event)
         return True
 
-    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=lambda _: [])
+    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=AsyncMock(return_value=0))
     agent._shell_completion_batch_seconds = 0
     agent._shell_jobs = ShellJobRegistry(tmp_path / "shell-jobs")
     monkeypatch.setattr(shell_async, "_REGISTRY", agent._shell_jobs)

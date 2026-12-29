@@ -2427,7 +2427,8 @@ async def test_startup_principal_boundary_preserves_fifo(tmp_path, author):
               for a in ("alice", author, "alice")]
     for event in events:
         queue.put_nowait(event)
-    assert disp.drain_startup_user_messages("c1") == events[:1]
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert _mti._drain("c1") == events[:1]
     assert [queue.get_nowait(), queue.get_nowait()] == events[1:]
     queue.task_done()
     queue.task_done()
@@ -2510,6 +2511,27 @@ async def test_enqueue_skips_injection_with_queued_predecessor(tmp_path: Path):
     # NOT injected (queue had a predecessor) → enqueued behind it.
     assert _mti._drain("c1") == []
     assert disp._queues["c1"].qsize() == 2
+
+
+@pytest.mark.asyncio
+async def test_enqueue_does_not_overtake_a_message_queued_during_the_pairing_sync(tmp_path: Path, monkeypatch):
+    from mimir.dispatcher import _ChannelQueue
+
+    disp = Dispatcher(_inj_config(tmp_path, ("c",)), None)
+    disp._in_flight.add("c1")
+    _arm_authenticated_injection(disp, tmp_path)
+    queue = disp._queues["c1"] = _ChannelQueue(maxsize=disp._config.max_channel_queue)
+    disp._high_water_logged["c1"] = False
+    earlier = AgentEvent(trigger="user_message", channel_id="c1", content="earlier", author="alice")
+
+    async def queue_a_predecessor(_channel_id):
+        queue.put_nowait(earlier)
+
+    monkeypatch.setattr(disp, "_sync_pairing_approvals", queue_a_predecessor)
+    await disp.enqueue(AgentEvent(trigger="user_message", channel_id="c1", content="later", author="alice"))
+
+    assert _mti._drain("c1") == []
+    assert [queue.get_nowait().content for _ in range(queue.qsize())] == ["earlier", "later"]
 
 
 @pytest.mark.asyncio
@@ -2685,9 +2707,8 @@ async def test_drain_startup_user_messages_drains_contiguous_user_prefix(tmp_pat
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-1", author="alice"))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-2", author="alice"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["follow-1", "follow-2"]
+    assert await disp.drain_startup_user_messages("c1") == 2
+    assert [e.content for e in _mti._drain("c1")] == ["follow-1", "follow-2"]
     assert q.qsize() == 0
     await asyncio.wait_for(q.join(), timeout=HANG_GUARD_SECONDS)
 
@@ -2704,9 +2725,8 @@ async def test_drain_startup_user_messages_stops_at_non_user_boundary(tmp_path: 
     await q.put(AgentEvent(trigger="react_received", channel_id="c1", content="react"))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-2"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["follow-1"]
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert [e.content for e in _mti._drain("c1")] == ["follow-1"]
     assert [q.get_nowait().content, q.get_nowait().content] == ["react", "follow-2"]
     q.task_done()
     q.task_done()
@@ -2748,9 +2768,8 @@ async def test_drain_startup_treats_force_new_turn_as_boundary(tmp_path: Path):
     ))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="behind", author="alice"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["foldable"]          # stops at force_new_turn
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert [e.content for e in _mti._drain("c1")] == ["foldable"]  # stops at force_new_turn
     assert [q.get_nowait().content, q.get_nowait().content] == ["deferred", "behind"]
     q.task_done()
     q.task_done()

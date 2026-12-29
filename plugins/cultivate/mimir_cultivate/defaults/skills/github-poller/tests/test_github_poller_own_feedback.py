@@ -3945,7 +3945,9 @@ async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch
         plugin_manager=SimpleNamespace(policy=api.policy, plugins=(), turn_preflight=None),
     )
     enqueue = AsyncMock(return_value=True)
-    agent._dispatcher = SimpleNamespace(enqueue=enqueue, drain_startup_user_messages=lambda _: [])
+    agent._dispatcher = SimpleNamespace(
+        enqueue=enqueue, drain_startup_user_messages=AsyncMock(return_value=0),
+    )
     wake = Mock()
     agent._scheduler = SimpleNamespace(trigger_poller=wake)
     agent._shell_completion_batch_seconds = 0
@@ -8406,7 +8408,8 @@ def queued_turn(fork_review, tmp_path, monkeypatch):
         agent._config = replace(agent._config, access_control_enforced=True, plugin_manager=SimpleNamespace(
             policy=api.policy, plugins=(), turn_preflight=None))
         agent._dispatcher = SimpleNamespace(
-            enqueue=AsyncMock(return_value=True), drain_startup_user_messages=lambda _: [])
+            enqueue=AsyncMock(return_value=True), drain_startup_user_messages=AsyncMock(return_value=0),
+        )
         dispatcher = Dispatcher(agent._config, agent.run_turn)
         with policy_scope(api.policy):
             assert await dispatcher.enqueue(event, relevance_check=api.queued_offers.pop(event.source_id))

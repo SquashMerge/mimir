@@ -1428,11 +1428,19 @@ def test_message_buffer_consumer_inventory_is_closed() -> None:
             self.generic_visit(node)
             self.stack.pop()
 
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            # Producers can be handed off as callbacks as well as called directly.
+            if self.stack and isinstance(node.ctx, ast.Load) and node.attr in producer_methods:
+                reference = dotted(node)
+                if reference is not None:
+                    observed.add((self.relative, ".".join(self.stack), reference))
+            self.generic_visit(node)
+
         def visit_Call(self, node: ast.Call) -> None:
             call = dotted(node.func)
             if call is not None and self.stack:
                 terminal = call.rsplit(".", 1)[-1]
-                if terminal in read_methods | producer_methods or call in {
+                if terminal in read_methods or call in {
                     "self._append_in_memory",
                     "self._buffer.make_message",
                     "self._buffer.append",
@@ -1469,6 +1477,7 @@ def test_message_buffer_consumer_inventory_is_closed() -> None:
         ("mimir/history.py", "MessageBuffer.append", "self._append_in_memory"),
         ("mimir/history.py", "MessageBuffer.cross_author_context", "self.cross_author_messages"),
         ("mimir/history.py", "MessageBuffer.replay", "self._append_in_memory"),
+        ("mimir/runtime.py", "create_agent_runtime", "agent.on_message_injected"),
         ("mimir/runtime.py", "_clear_runtime_globals", "set_global_buffer"),
         ("mimir/runtime.py", "_install_runtime_globals", "set_global_buffer"),
         ("mimir/runtime.py", "create_agent_runtime", "message_buffer.replay"),
