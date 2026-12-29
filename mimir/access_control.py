@@ -5664,11 +5664,14 @@ def _service_home_git_read(
     subcommand = argv[index]
     if subcommand not in _HOME_GIT_PATCH_COMMANDS | {"status", "grep", "blame"}:
         return argv, "", None
+    # The root-bound profiles already harden status and reject its patch mode.
+    # Only the scheduler_read_only profile admits --verbose.
+    if subcommand == "status" and destination != "scheduler_read_only":
+        return argv, "", None
     home_value = os.environ.get("MIMIR_HOME", "").strip()
     if not home_value:
         return argv, "", None
-    # The maintenance profile already refuses a user-supplied `--` in these
-    # commands. Keep its fallback within the existing profile's admitted forms.
+    # Keep the fallback within each profile's existing admitted forms.
     if destination == "scheduler_read_only":
         if subcommand in {"diff", "status"}:
             example = "git diff --no-ext-diff --no-textconv HEAD~1..HEAD -- ':(top)state/notes.md'"
