@@ -666,12 +666,16 @@ def publishing_leaf_open(state: dict, issue: int, attempt: int) -> tuple[dict, s
     return None
 
 
-def set_leaf_open_stage(home: Path, issue: int, attempt: int, stage: str) -> None:
+def set_leaf_open_stage(
+    home: Path, issue: int, attempt: int, stage: str, *, body_digest: str | None = None,
+) -> None:
     with pr_ledger_transaction(home) as state:
         intent = state["pending_leaves"][f"{issue}/{attempt}"]
         if (intent.get("open_stage"), stage) not in {("prepared", "sending"), ("sending", "not_started")}:
             raise PRControlError("invalid leaf publication stage")
         intent["open_stage"] = stage
+        if body_digest is not None:
+            intent["body_digest"] = body_digest
 
 
 def discard_unstarted_leaf_open(home: Path, issue: int, attempt: int) -> None:
@@ -760,7 +764,48 @@ def bind_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -> 
         state["prs"][key] = _record("leaf", owner, "publishing",
                                      head_repo=pending["head_repo"], head_ref=pending["head_ref"])
         state["leaf_bindings"][owner] = {"key": key, "checkpoint": None, "open": pending}
+        if "body_digest" in pending:
+            state["leaf_bindings"][owner]["body_digest"] = pending["body_digest"]
         del state["pending_leaves"][owner]
+
+
+def leaf_pr_body_baseline(home: Path, repository: str, number: int) -> tuple[str, str | None] | None:
+    """Find the original Worklink leaf and its last published description, if recorded."""
+    key = _pr_key(repository, number)
+    matches = [(owner, binding.get("body_digest"))
+               for owner, binding in read_pr_ledger(home)["leaf_bindings"].items() if binding["key"] == key]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def record_leaf_pr_body(
+    home: Path, repository: str, number: int, baseline: tuple[str, str | None], digest: str,
+) -> None:
+    with pr_ledger_transaction(home) as state:
+        owner, previous = baseline
+        binding = state["leaf_bindings"][owner]
+        if (binding["key"], binding.get("body_digest")) != (_pr_key(repository, number), previous):
+            raise PRControlError("leaf PR body baseline changed")
+        binding["body_digest"] = digest
+        binding.pop("body_digest_pending", None)
+
+
+def leaf_pr_body_pending(home: Path, owner: str) -> str | None:
+    """The description digest of an edit whose outcome was never confirmed."""
+    return read_pr_ledger(home)["leaf_bindings"][owner].get("body_digest_pending")
+
+
+def begin_leaf_pr_body(
+    home: Path, repository: str, number: int, baseline: tuple[str, str | None], digest: str,
+) -> None:
+    """Record an edit before sending it so Worklink can recognize it after a crash."""
+    with pr_ledger_transaction(home) as state:
+        owner, previous = baseline
+        binding = state["leaf_bindings"][owner]
+        if (binding["key"], binding.get("body_digest")) != (_pr_key(repository, number), previous):
+            raise PRControlError("leaf PR body baseline changed")
+        binding["body_digest_pending"] = digest
 
 
 def mark_leaf_ci(
@@ -1190,7 +1235,13 @@ def _consume_published_owner(state: dict[str, Any], row: dict[str, Any]) -> bool
     published = (row["ci"] or {}).get("head")
     confirmed = isinstance(published, str) and _COMMIT_OID.fullmatch(published) is not None
     if row["members"] and not confirmed:
-        raise PRControlError("cannot finish a review batch without its published commit")
+        # A best-effort description-only repair can settle without a commit
+        # or review receipts when GitHub refused the edit or it was skipped.
+        cas = row["cas"] or {}
+        result = row["result"] or {}
+        if (cas.get("kind") != "body" or cas.get("stage") != "acknowledged"
+                or result.get("body_update") not in {"failed", "skipped"}):
+            raise PRControlError("cannot finish a review batch without its published commit")
     for delivery_id in (row["owner_id"], *row["members"]):
         delivery = state["deliveries"][delivery_id]
         delivery["status"] = "consumed"

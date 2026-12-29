@@ -81,7 +81,8 @@ if TYPE_CHECKING:
 MAX_GENERATIONS = 3
 _RETRYABLE_BATCH_REFUSALS = {
     "builder_preparation_failed", "builder_incomplete", "checkout_retire_failed", "commit_failed",
-    "no_change", "evidence_tampered", "evidence_committed", "unverified_merge", "gate_failed", "unverifiable_lineage",
+    "no_change", "evidence_tampered", "evidence_committed", "pr_body_committed", "unverified_merge", "gate_failed",
+    "unverifiable_lineage",
 }
 _MEMBER_BINDING_REFUSALS = {"pr_head_rewritten", "base_rewritten", "foreign_principal"}
 MAX_HEAD_RACES = 2
@@ -157,6 +158,8 @@ class PRPublishProvider(Protocol):
     def handoff_attested(self, order: Any, sha: str) -> bool | None: ...
     def comments(self, repo: str, number: int) -> list[str] | None: ...
     def post_comment(self, repo: str, number: int, body: str) -> bool: ...
+    def pr_body_is_unedited(self, repo: str, number: int, body: str) -> bool: ...
+    def edit_pr_body(self, repo: str, number: int, body: str) -> bool: ...
     def base_tip(self, repo: str, base_ref: str) -> str | None: ...
     # The authoritative tip of the PR's head branch (Git refs), never the PR's possibly lagging head.
     def head_tip(self, repo: str, head_ref: str) -> str | None: ...
@@ -638,6 +641,7 @@ class _Generation:
     omitted_excerpts: set[tuple[str, int]] | None = None
     covered_excerpts: set[tuple[str, int]] = field(default_factory=set)
     covered_feedback: set[tuple[str, int, str]] = field(default_factory=set)
+    pr_body_section: str | None = None
 
     @property
     def repo(self) -> str:
@@ -978,6 +982,7 @@ async def _build(
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
     from .compute import ComputeCleanupError, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
+    from .orchestrator import _PR_BODY_SECTION_FILE
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
@@ -1032,10 +1037,22 @@ async def _build(
         if not complete:
             raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         with _capture_publication(gen, checkout) as publication:
-            _commit_builder_changes(gen, checkout.path, publication, prepared.spec.backend_config.get("model"))
+            section = _commit_builder_changes(
+                gen, checkout.path, publication, prepared.spec.backend_config.get("model"),
+            )
+            if section is not None and gen.order.base_update is None:
+                gen.pr_body_section = section
             candidate = publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True).stdout.strip()
             if not _OID.fullmatch(candidate):
                 raise PRPublishDeferred("the builder candidate is not an exact commit")
+            summary_history = publication.run(
+                "log", "--full-history", "-m", "--format=%H", f"{start}..{candidate}", "--",
+                _PR_BODY_SECTION_FILE,
+            )
+            if summary_history.returncode != 0:
+                raise PRPublishDeferred("the candidate's PR summary history could not be verified")
+            if summary_history.stdout:
+                raise PRPublishRefused("pr_body_committed", "the candidate commits the reserved PR summary file")
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
             with _mirror_lock(gen.mirror) as fd:
@@ -1063,7 +1080,11 @@ async def _build(
                             refusal.code, gen.key, refusal, type(exc).__name__)
                 raise refusal from exc
     _resolve(gen.mirror, candidate)
-    if candidate == start:
+    # A description can settle a review, but cannot fix CI for either a CI order
+    # or a generation repairing this owner's own published head.
+    description_only = (gen.pr_body_section is not None and gen.order.ci_limit is None
+                        and not (gen.row["result"] or {}).get("published"))
+    if candidate == start and not description_only:
         raise PRPublishRefused("no_change", "the builder made no change")
     if _mirror_git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
@@ -1098,7 +1119,7 @@ def _retain_checkout(gen: _Generation, checkout: ExactPRCheckout, handle: dict |
 
 def _commit_builder_changes(
     gen: _Generation, path: Path, publication: ControllerGitPublication, model: object,
-) -> None:
+) -> str | None:
     """Commit the changes the builder left uncommitted, as the ordinary leaf path does.
 
     The builder is asked for a patch, not for a commit. Only commits reach the
@@ -1111,7 +1132,8 @@ def _commit_builder_changes(
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
     from .orchestrator import (
         _COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, WorklinkError, _commit_checkout_changes,
-        _ensure_clean_checkout, _gate_checkout_snapshot, _publication_attribution,
+        _ensure_clean_checkout, _gate_checkout_snapshot, _log_event, _publication_attribution,
+        _read_pr_body_section,
     )
     from .safe_git import SafeGitError
 
@@ -1123,14 +1145,20 @@ def _commit_builder_changes(
     try:
         if failed:
             raise WorklinkError("checkout reclaim failed")
+        section = None
+        try:
+            section = _read_pr_body_section(path)
+        except OSError as exc:
+            with contextlib.suppress(Exception):
+                _log_event("worklink_pr_body_update", repo=gen.repo, pr_number=gen.number,
+                           operation="repair_summary", outcome="failed", reason=type(exc).__name__)
         dirty = _gate_checkout_snapshot(path, runner=subprocess.run, publication=publication, protected=()).dirty
         # Never commit a change to the reserved evidence: deleting it here would
         # hide evidence the builder committed from the check on the candidate.
-        excluded = {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE} | {
-            name for name in dirty if name.split("/", 1)[0] == PR_REMEDIATION_EVIDENCE_DIR
-        }
+        reserved = {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE, PR_REMEDIATION_EVIDENCE_DIR}
+        excluded = {name for name in dirty if name.split("/", 1)[0] in reserved}
         if not dirty - excluded:
-            return
+            return section
         config = WorklinkConfig.load(gen.runtime.home / "worklink.yaml")
         _commit_checkout_changes(
             path, None, runner=subprocess.run, publication=publication, paths=dirty, excluded=excluded,
@@ -1140,6 +1168,7 @@ def _commit_builder_changes(
             reclaimed=True,  # A second executor call here would have its own outage to handle.
         )
         _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
+        return section
     except (WorklinkError, SafeGitError) as exc:
         log.warning("PR remediation commit failed for %s: %s", gen.key, redact_text(str(exc))[:500])
         raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from exc
@@ -1328,6 +1357,8 @@ def _publish(
             if gen.covered_feedback:
                 # Keep the same open-review labels if a recorded refusal is recovered.
                 fields["covered_feedback"] = sorted(gen.covered_feedback)
+            if gen.pr_body_section:
+                fields["pr_body_section"] = gen.pr_body_section
             cas = _record_send(gen, fields)
             _last_check(gen, cas, lambda: _final_base_check(gen, base))
             try:
@@ -1411,6 +1442,29 @@ def _publication_report(order: Any, cas: dict[str, Any]) -> str:
     )
 
 
+def _update_pr_summary(gen: _Generation, section: str | None, *, expected_head: str | None = None) -> str:
+    if not section:
+        return "unchanged"
+    from .orchestrator import _replace_leaf_pr_summary, _try_update_leaf_pr_body
+
+    provider = gen.runtime.provider
+
+    def read(history: bool) -> tuple[str, bool]:
+        live = _live(gen)
+        if expected_head is not None and live["head_oid"] != expected_head:
+            raise PRPublishRefused("pr_head_moved", "the PR head moved before the summary-only update")
+        body = live.get("body")
+        if not isinstance(body, str):
+            raise PRPublishDeferred("the live PR body could not be observed")
+        return body, history and provider.pr_body_is_unedited(gen.repo, gen.number, body)
+
+    return _try_update_leaf_pr_body(
+        gen.runtime.home, gen.repo, gen.number, operation="repair_summary", read=read,
+        transform=lambda body, issue_id: _replace_leaf_pr_summary(body, section, issue_id),
+        edit=lambda body: provider.edit_pr_body(gen.repo, gen.number, body),
+    )
+
+
 def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
     """Finish a provider-confirmed CAS from its protected record: one report, the result, then CI.
 
@@ -1434,10 +1488,28 @@ def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
         })
         _park(gen.runtime, gen.key, gen.row, published)
         return
+    if cas.get("kind") == "body":
+        outcome = _update_pr_summary(gen, cas.get("pr_body_section"), expected_head=cas["expected"])
+        described = outcome in {"updated", "unchanged"}
+        if outcome == "updated":
+            description = "It answered the review in the PR description."
+        elif outcome == "unchanged":
+            description = "The PR description already contained the review response."
+        else:
+            description = f"The PR description was not updated either ({outcome})."
+        _comment(gen, f"description-{gen.generation}", (
+            f"Worklink changed no code for this remediation of `{cas['expected']}`. {description}"
+        ))
+        # The description can be the entire review fix. Its failure does not
+        # readmit the owner; only a confirmed update earns a review receipt.
+        gen.update("terminal", result={"body_update": outcome},
+                   ci={"head": cas["expected"]} if described else None)
+        return
     if not isinstance(cas.get("gate"), dict) or not isinstance(cas.get("candidate"), str):
         raise PRPublishDeferred("the publication record has no gate evidence")
     published = cas["candidate"]
     comment = _comment(gen, published, _publication_report(gen.order, cas))
+    _update_pr_summary(gen, cas.get("pr_body_section"))
     result = {"published": published, "gate": cas["gate"]}
     if "checkout_retirement" in cas:
         result["checkout_retirement"] = cas["checkout_retirement"]
@@ -1880,6 +1952,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
             expected = trusted_head
             gen.omitted_excerpts = {tuple(item) for item in resume.get("omitted_excerpts", ())}
+            gen.pr_body_section = resume.get("pr_body_section")
             gen.covered_feedback = {tuple(item) for item in resume.get("covered_feedback", ())}
         else:
             if not repair:
@@ -1906,6 +1979,14 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
                 if not _is_ancestor(gen.mirror, tip, candidate):
                     candidate = await _merge_moved(gen, candidate, tip, base=True)
                 base = tip
+            if candidate == expected and gen.pr_body_section:
+                # Metadata alone does not create a commit or need another CI
+                # run. Checkpoint the completed builder before the best-effort write.
+                cas = _record_stage(gen, {
+                    "kind": "body", "expected": expected, "pr_body_section": gen.pr_body_section,
+                    "omitted_excerpts": sorted(gen.omitted_excerpts or ()),
+                }, "acknowledged")
+                return _finish(gen, cas)
             # Fresh proof of the exact candidate, then the frozen edit limit,
             # both against the head the CAS is conditional on.
             gate = await _gate(gen, candidate, expected)
@@ -1957,7 +2038,7 @@ def _finish(gen: _Generation, cas: dict[str, Any]) -> str:
         _finalize_publication(gen, cas)
     except PRPublishDeferred:
         return "publishing"  # Orphan recovery finishes the report from the protected record.
-    return "parked_ci"
+    return "completed" if cas.get("kind") == "body" else "parked_ci"
 
 
 def _review_labels(gen: _Generation, delivery_ids: Iterable[str]) -> str:

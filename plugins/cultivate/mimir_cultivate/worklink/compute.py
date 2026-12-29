@@ -810,6 +810,11 @@ _PR_TEST_REPAIR_GUIDANCE = (
     "Otherwise keep fixing within budget; to stop, report complete=false with that class and evidence, "
     "or the last result and next step, in pending_work.\n"
 )
+PR_REPAIR_SUMMARY_GUIDANCE = (
+    "Only if the PR description is wrong or a review asks for a change, write a short replacement "
+    "for its Build summary in `.worklink-pr-body.md` (what was wrong, what changed, how it was tested). "
+    "Worklink replaces the earlier summary and preserves its evidence. Leave the file uncommitted.\n"
+)
 
 
 def _pr_remediation_prompt(
@@ -857,6 +862,7 @@ def _pr_remediation_prompt(
         "Stay within the requested fix and any CI edit limit. Leave the finished changes in this checkout, "
         "committed or not; do not stage the evidence directory, publish, push or open a PR. "
         "The controller commits whatever is left and handles publication.\n"
+        f"{PR_REPAIR_SUMMARY_GUIDANCE if order.base_update is None else ''}"
         f"{merge}{limit}"
         f"{testing}"
         "Use only the following configured steps from the checkout root. Run steps in order and wait for each job. "
