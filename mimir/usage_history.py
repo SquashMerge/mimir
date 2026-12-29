@@ -47,6 +47,7 @@ already-loaded events; tests pass synthetic dicts.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -76,6 +77,20 @@ _PROVIDER_BY_EVENT_TYPE: dict[str, str] = {
     "oauth_usage_ok": "anthropic",
     "codex_plus_usage_ok": "codex_plus",
 }
+
+_QUOTA_EVENT_FIELD = re.compile(
+    r'"type"\s*:\s*"(?:' + "|".join(map(re.escape, _PROVIDER_BY_EVENT_TYPE)) + r')"'
+)
+_JSON_ASCII_ESCAPE = re.compile(r"\\u00([0-7][0-9a-fA-F])")
+
+
+def may_be_quota_event(line: str) -> bool:
+    """Prefilter JSONL before decoding; normalization still checks the actual type."""
+    # The logger writes ASCII type names literally. Also accept equivalent
+    # JSON escapes in logs from other writers, in either the key or the value.
+    if r"\u00" in line:
+        line = _JSON_ASCII_ESCAPE.sub(lambda match: chr(int(match[1], 16)), line)
+    return _QUOTA_EVENT_FIELD.search(line) is not None
 
 
 def active_provider_for_spec(
@@ -269,7 +284,8 @@ def normalize_subscription_events(
     for ev in events:
         if not isinstance(ev, dict):
             continue
-        provider = _PROVIDER_BY_EVENT_TYPE.get(ev.get("type", ""))
+        event_type = ev.get("type")
+        provider = _PROVIDER_BY_EVENT_TYPE.get(event_type) if isinstance(event_type, str) else None
         if provider is None:
             continue
         ts = ev.get("timestamp")
