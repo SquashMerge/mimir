@@ -20,13 +20,14 @@ import json
 import logging
 import threading
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
 from ._jsonl_tail import _tail_lines, count_lines_chunked
 from .access_control import ChannelResourceAdapter
+from .models import Integrity
 from .pollers import POLLER_CHANNEL_PREFIX
 from .prompt_safety import prefix_prompt_body, sanitize_prompt_field
 from .redaction import redact_payload
@@ -360,6 +361,41 @@ class MessageBuffer:
         )
 
     # ---- read paths --------------------------------------------------------
+
+    def platform_messages_by_id(self, channel_id: str, bridge_name: str) -> dict[str, Message]:
+        """Index buffered platform records for one exact channel and bridge.
+
+        The persisted bridge name is ``source``. The public Slack stamp
+        describes visibility, so it is not a lookup key. Omit IDs with
+        conflicting content or authorship. For matching deliveries, return
+        the first retained record's fields with the lowest stored integrity.
+        """
+        # Both deques retain an append-ordered suffix for this channel. The
+        # longer suffix includes the shared records once and starts with the
+        # oldest retained delivery, even if one deque has evicted it.
+        global_records = [msg for msg in self._all if msg.channel_id == channel_id]
+        channel_records = self._by_channel.get(channel_id, ())
+        records = max(global_records, channel_records, key=len)
+        by_id: dict[str, Message] = {}
+        conflicting_ids: set[str] = set()
+        for msg in records:
+            msg_id = msg.msg_id
+            if msg.source != bridge_name or not msg_id or msg_id in conflicting_ids:
+                continue
+            previous = by_id.get(msg_id)
+            if previous is None:
+                by_id[msg_id] = msg
+            elif previous.content != msg.content or previous.author != msg.author:
+                conflicting_ids.add(msg_id)
+                del by_id[msg_id]
+            elif previous.integrity != msg.integrity:
+                # Only agreement on trusted preserves trust. Keep a missing
+                # legacy label missing rather than modifying either delivery.
+                integrity = (
+                    None if None in (previous.integrity, msg.integrity) else Integrity.UNTRUSTED
+                )
+                by_id[msg_id] = replace(previous, integrity=integrity)
+        return by_id
 
     def channel_count(self, channel_id: str) -> int:
         ch = self._by_channel.get(channel_id)
