@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -17258,30 +17259,7 @@ def test_service_shell_home_git_refuses_unattributed_objects(
     assert "left out" not in narrowed.content
 
 
-def test_service_shell_home_git_combined_diff_refuses_unverified_paths(
-    shell_reader_home: Path, service_shell_home_git,
-) -> None:
-    home = shell_reader_home
-    (home / "state/visible note.md").write_text("merge resolution\n", encoding="utf-8")
-    git = service_shell_home_git
-    git("add", "-A")
-    tree = git("write-tree").strip()
-    merge = git("commit-tree", tree, "-p", "HEAD", "-p", "HEAD~1", "-m", "merge").strip()
-    assert "::" in git("show", "--format=", "--raw", merge)
-    service = _shell_read_service("custom", home)
-    result = _call_service_shell_read_gate(
-        service, f"git show --no-ext-diff --no-textconv {merge}", home / "state",
-    )
-    assert result.status == "error"
-    assert "Git could not verify the paths" in result.content
-    assert "HEAD:state/notes.md" in result.content
-
-
-@pytest.mark.usefixtures("selected_repository_policy")
-def test_service_shell_home_git_withholds_grep_and_blame(
-    shell_reader_home: Path, service_shell_home_git,
-) -> None:
-    home = shell_reader_home
+def _call_github_home_git(home: Path, command: str, *, execute: bool = True):
     service = build_trigger_service_principal(
         canonical="poller:github-activity", trigger="poller", profile="github",
         tier=CapabilityTier.CODE_EXECUTION,
@@ -17292,12 +17270,342 @@ def test_service_shell_home_git_withholds_grep_and_blame(
         path=home, lease_root=home.parent, scope_id=review.action_scope.scope_id,
         owner=review.action_scope.principal, is_active=True,
     ))
+    return _call_service_shell_read_gate(
+        service, command, home / "state", execute=execute, review_state=review,
+    )
+
+
+def _merge_home_git(git, *parents: str, message: str = "merge") -> str:
+    git("add", "-A")
+    tree = git("write-tree").strip()
+    return git("commit-tree", tree, *(arg for parent in parents for arg in ("-p", parent)), "-m", message).strip()
+
+
+def _custom_home_git(home: Path, command: str, *, execute: bool = True):
+    subcommand, _, rest = command.partition(" ")
+    return _call_service_shell_read_gate(
+        _shell_read_service("custom", home),
+        f"git {subcommand} --no-ext-diff --no-textconv {rest}", home / "state", execute=execute,
+    )
+
+
+def _heartbeat_home_git(home: Path, command: str):
+    return _call_service_shell_read_gate(
+        _shell_read_service("heartbeat", home), f"git -C {home} {command}", home / "state", execute=True,
+    )
+
+
+def test_service_shell_home_git_withholds_a_secret_a_merge_removed(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    body = home / "state/visible note.md"
+    parents = []
+    for text in ("first ghp_" + "aBcDeFgHiJ" * 3 + "123456\n", "second\n"):
+        body.write_text(text, encoding="utf-8")
+        parents.append(_merge_home_git(git, "HEAD", message="side"))
+    body.write_text("resolved\n", encoding="utf-8")
+    merge = _merge_home_git(git, *parents)
+    result = _custom_home_git(home, f"show {merge}")
+    assert "Git left out 1 path" in result.content
+    assert "ghp_" not in result.content
+
+
+def test_service_shell_home_git_filters_a_resolved_merge(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    (home / "state/visible note.md").write_text("visible resolution\n", encoding="utf-8")
+    (home / "memory/channels/other/ongoing.md").write_text("withheld resolution\n", encoding="utf-8")
+    merge = _merge_home_git(git, "HEAD", "HEAD~1")
+    assert "::" in git("show", "--format=", "--raw", merge)
+    result = _custom_home_git(home, f"show {merge}")
+    assert result.status == "success", result.content
+    assert "++visible resolution" in result.content
+    assert "Git left out 1 path" in result.content
+    assert "withheld" not in result.content
+    assert "ongoing.md" not in result.content
+
+
+def test_service_shell_home_git_refuses_a_merge_rename_without_its_source(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    source = home / "memory/channels/other/long.md"
+    source.write_text("".join(f"withheld line {n}\n" for n in range(20)), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "long")
+    source.rename(home / "state/long.md")
+    with (home / "state/long.md").open("a", encoding="utf-8") as stream:
+        stream.write("resolution\n")
+    other = git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other").strip()
+    merge = _merge_home_git(git, "HEAD", other)
+    assert re.search(r"^::.* RR\t", git("show", "--format=", "--raw", "-M", merge), re.M)
+    result = _custom_home_git(home, f"show {merge}", execute=False)
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+
+
+def test_service_shell_home_git_merge_stat_keeps_the_header_and_withholds_names(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    base = git("rev-parse", "HEAD").strip()
+    (home / "memory/channels/other/side.md").write_text("side\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "side")
+    hidden_only = _merge_home_git(git, base, "HEAD", message="merge hidden only")
+    (home / "state/side.md").write_text("side\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "visible side")
+    mixed = _merge_home_git(git, base, "HEAD", message="merge mixed")
+    for merge, subject in ((hidden_only, "merge hidden only"), (mixed, "merge mixed")):
+        result = _custom_home_git(home, f"show --stat {merge}")
+        assert result.status == "success", result.content
+        assert subject in result.content
+        assert "Git left out 1 path" in result.content
+        assert "memory/" not in result.content
+        assert ("state/side.md" in result.content) is (merge == mixed)
+
+
+@pytest.mark.parametrize("selector", [
+    "HEAD@{0:state/x}:memory/channels/other/ongoing.md",
+    "HEAD^{/.|:state/x}:memory/channels/other/ongoing.md",
+])
+def test_service_shell_home_git_checks_the_path_git_opens(
+    selector: str, shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    assert "withheld" in service_shell_home_git("show", selector)
+    result = _custom_home_git(shell_reader_home, f"show '{selector}'", execute=False)
+    assert result.status == "error"
+    assert "withheld" not in result.content
+
+
+@pytest.mark.parametrize("selector", [
+    "HEAD:./visible note.md", ":./visible note.md", ":0:./visible note.md",
+    ":state/visible note.md", ":0:state/visible note.md",
+])
+def test_service_shell_home_git_keeps_relative_and_index_selectors(
+    selector: str, shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    result = _custom_home_git(shell_reader_home, f"show '{selector}'")
+    assert result.status == "success", result.content
+    assert "needle visible after" in result.content
+
+
+def test_service_shell_home_git_keeps_the_selected_commits(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    (home / "memory/channels/other/ongoing.md").write_text("withheld only\n", encoding="utf-8")
+    git("commit", "-qam", "hidden files only")
+    for command in ("log -p --max-count=1", "show HEAD"):
+        result = _custom_home_git(home, command)
+        assert result.status == "success", result.content
+        assert "hidden files only" in result.content
+        assert "Git left out 1 path" in result.content
+        assert "withheld" not in result.content
+    counted = _custom_home_git(home, "log --stat --max-count=2")
+    assert re.findall("^    (.*)", counted.content, re.M) == ["hidden files only", "second"]
+    nothing = _custom_home_git(home, "log -p --max-count=0")
+    assert nothing.status == "success", nothing.content
+    assert "commit " not in nothing.content
+
+
+def test_service_shell_home_git_log_all_includes_a_detached_head(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    git = service_shell_home_git
+    git("checkout", "-q", "--detach")
+    git("commit", "-q", "--allow-empty", "-m", "detached commit")
+    git("branch", "elsewhere", "HEAD~1")
+    result = _heartbeat_home_git(shell_reader_home, "log --stat --all")
+    assert result.status == "success", result.content
+    assert "detached commit" in result.content
+
+
+def test_service_shell_home_git_show_keeps_a_tag_message(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    service_shell_home_git("tag", "-am", "annotated message", "v1")
+    result = _custom_home_git(shell_reader_home, "show v1")
+    assert result.status == "success", result.content
+    assert "annotated message" in result.content
+    assert "+needle visible after" in result.content
+    assert "withheld" not in result.content
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("command", [
+    "show HEAD", "show", "show 'HEAD:state/visible note.md'", "diff HEAD~1..HEAD", "log -p --max-count=1",
+    "log -p --all --max-count=1", "grep needle HEAD", "blame HEAD -- 'state/visible note.md'",
+])
+def test_service_shell_home_git_shows_the_objects_it_checked(
+    command: str, shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ref that moves after the content check must not change the output."""
+    home, git = shell_reader_home, service_shell_home_git
+    run = access_control._HomeGitRead.run
+    moved = False
+
+    def move_head(read, *arguments, **kwargs):
+        nonlocal moved
+        result = run(read, *arguments, **kwargs)
+        if arguments[0] == "cat-file" and not moved:
+            moved = True
+            (home / "state/visible note.md").write_text("needle visible moved\n", encoding="utf-8")
+            git("commit", "-qam", "moved")
+        return result
+
+    monkeypatch.setattr(access_control._HomeGitRead, "run", move_head)
+    if command.startswith("log"):
+        result = _heartbeat_home_git(home, command)
+    else:
+        result = _call_github_home_git(home, f"git {command}")
+    assert moved
+    assert result.status == "success", result.content
+    assert "needle visible after" in result.content
+    assert "moved" not in result.content
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+@pytest.mark.parametrize("command", [
+    "show 'HEAD:state/visible note.md'", "grep needle", "diff", "blame HEAD -- 'state/visible note.md'",
+])
+def test_service_shell_home_git_bounds_the_bytes_it_checks(
+    command: str, shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = shell_reader_home
+    (home / "state/visible note.md").write_text("needle visible " + "x" * 5000 + "\n", encoding="utf-8")
+    if command != "diff":
+        service_shell_home_git("commit", "-qam", "large")
+    assert _call_github_home_git(home, f"git {command}").status == "success"
+    monkeypatch.setattr(access_control, "_HOME_GIT_BYTE_LIMIT", 4000)
+    calls = []
+    run = access_control._HomeGitRead.run
+
+    def record(self, *args, **kwargs):
+        calls.append(args)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(access_control._HomeGitRead, "run", record)
+    result = _call_github_home_git(home, f"git {command}", execute=False)
+    assert calls
+    if command.startswith("show"):  # Too large is known before the content is read.
+        assert ("cat-file", "--batch") not in calls
+    assert result.status == "error"
+    assert "Git could not verify the paths" in result.content
+
+
+def test_service_shell_home_git_bounds_probe_output_and_commits(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = shell_reader_home
+    for number in range(3):
+        service_shell_home_git("commit", "-q", "--allow-empty", "-m", f"empty {number}")
+    assert _custom_home_git(home, "log --stat --max-count=3").status == "success"
+    with monkeypatch.context() as patch:
+        patch.setattr(access_control, "_HOME_GIT_PATH_LIMIT", 2)
+        assert _custom_home_git(home, "log --stat --max-count=3", execute=False).status == "error"
+    monkeypatch.setattr(access_control, "_HOME_GIT_BYTE_LIMIT", 100)
+    assert _custom_home_git(home, "log --stat --max-count=3", execute=False).status == "error"
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+def test_service_shell_home_git_checks_blame_and_index_content(
+    shell_reader_home: Path, service_shell_home_git, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, git = shell_reader_home, service_shell_home_git
+    secret = _call_github_home_git(home, "git blame HEAD~1 -- state/body.md", execute=False)
+    assert secret.status == "error"
+    assert "Git left out 1 path" in secret.content
+
+    accented = home / "state/caf\u00e9.md"
+    accented.write_text("needle accented\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "accented")
+    blame = _call_github_home_git(home, "git blame HEAD -- 'state/caf\u00e9.md'")
+    assert blame.status == "success", blame.content
+    assert "needle accented" in blame.content
+
+    git("config", "color.ui", "always")
+    colored = _call_github_home_git(home, "git grep needle HEAD")
+    assert colored.status == "success", colored.content
+    assert "accented" in colored.content
+
+    body = home / "state/body.md"
+    body.write_text("staged ghp_" + "aBcDeFgHiJ" * 3 + "123456\n", encoding="utf-8")
+    git("add", "-A")
+    body.write_text("staged but clean\n", encoding="utf-8")
+    cached = _call_github_home_git(home, "git grep --cached staged")
+    assert "Git left out 1 path" in cached.content
+    assert "ghp_" not in cached.content
+
+    monkeypatch.setattr(access_control, "_HOME_GIT_PATH_LIMIT", 1)
+    monkeypatch.setattr(
+        access_control._HomeGitRead, "object_id", lambda *_args: pytest.fail("looked up a file past the limit"),
+    )
+    limited = _call_github_home_git(home, "git grep needle --cached", execute=False)
+    assert "Git could not verify the paths" in limited.content
+
+
+def test_service_shell_home_git_checks_live_files_of_a_linked_worktree(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
+    worktree = home / "scratch/proposals/upgrade/upgrade_defaults"
+    service_shell_home_git("worktree", "add", "-q", "--detach", str(worktree))
+    (worktree / "state/body.md").write_text("ghp_" + "aBcDeFgHiJ" * 3 + "123456\n", encoding="utf-8")
+    (worktree / "state/visible note.md").write_text("visible proposal\n", encoding="utf-8")
+    result = _call_service_shell_read_gate(
+        _shell_read_service("upgrade", home), f"git -C {worktree} diff", home / "state", execute=True,
+    )
+    assert result.status == "success", result.content
+    assert "+visible proposal" in result.content
+    assert "Git left out 1 path" in result.content
+    assert "ghp_" not in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["shell_exec", "bash_async"])
+async def test_service_shell_preparation_leaves_the_event_loop(
+    tool: str, shell_reader_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import ToolMessage
+
+    from mimir.tools import budget_gate
+
+    threads = []
+
+    def prepare(*_args, **_kwargs):
+        threads.append(threading.current_thread())
+        return ToolMessage(content="prepared", tool_call_id="call", status="error")
+
+    monkeypatch.setattr(budget_gate, "_prepare_tool_call_execution", prepare)
+    auth = _trusted_operator_write_auth(admin=True)
+    ctx = _turn("turn-shell-loop", "saga-shell-loop", auth)
+    token = set_current_turn(ctx)
+    try:
+        request = _tool_request(auth, args={"command": "git status", "cwd": str(shell_reader_home)})
+        request.tool_call["name"] = tool
+        result = await budget_gate.BudgetGateMiddleware().awrap_tool_call(request, AsyncMock())
+    finally:
+        reset_current_turn(token)
+    assert result.content == "prepared"
+    assert threads and threads[0] is not threading.current_thread()
+
+
+@pytest.mark.usefixtures("selected_repository_policy")
+def test_service_shell_home_git_withholds_grep_and_blame(
+    shell_reader_home: Path, service_shell_home_git,
+) -> None:
+    home = shell_reader_home
 
     def invoke(command: str, *, execute: bool = True):
-        return _call_service_shell_read_gate(
-            service, command, home / "state", execute=execute, review_state=review,
-        )
-
+        return _call_github_home_git(home, command, execute=execute)
     for command in ("git grep -n after", "git grep --cached -n after", "git grep -n after HEAD"):
         result = invoke(command)
         assert result.status == "success", (command, result.content)

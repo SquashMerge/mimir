@@ -5297,16 +5297,37 @@ def _git_exact_pathspec(path: str) -> str:
     return f":(top,glob){prefix}[{wildcard[0]}]{suffix}"
 
 
+def _git_record_blob(mode: bytes, oid: bytes) -> bytes | None:
+    if _GIT_OBJECT_ID.fullmatch(oid) is None:
+        raise _UnverifiedHomeGitRead
+    if mode in {b"000000", b"160000"}:
+        return None
+    return oid if oid.strip(b"0") else b""
+
+
 def _git_patch_path_records(output: bytes) -> list[_GitPathRecord]:
     """Parse Git's --raw -z records, including both names of a rename."""
     fields = iter(_git_nul_records(output))
     records: list[_GitPathRecord] = []
     for field in fields:
+        combined = re.fullmatch(rb"(:{2,})([0-7]{6}(?: [0-7]{6})+) ([0-9a-f]+(?: [0-9a-f]+)+) ([ADMT]+)", field)
+        if combined is not None:
+            # A merge that differs from every parent: one name, and the content
+            # of each parent and of the result. Renames (R, C) name no source
+            # here, so they stay unverified.
+            modes, oids = combined[2].split(b" "), combined[3].split(b" ")
+            name = next(fields, None)
+            if name is None:
+                raise _UnverifiedHomeGitRead
+            records.append(tuple(
+                (_git_read_path(name), _git_record_blob(mode, oid)) for mode, oid in zip(modes, oids, strict=True)
+            ))
+            continue
         header = re.fullmatch(
             rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]+) ([0-9a-f]+) ([ACDMRT][0-9]*)",
             field,
         )
-        if header is None:  # e.g. a combined merge or unmerged index record
+        if header is None:  # e.g. an unmerged index record
             raise _UnverifiedHomeGitRead
         old_mode, new_mode, old_oid, new_oid, status = header.groups()
         old_name = next(fields, None)
@@ -5315,12 +5336,7 @@ def _git_patch_path_records(output: bytes) -> list[_GitPathRecord]:
             raise _UnverifiedHomeGitRead
         entries: list[tuple[str, bytes | None]] = []
         for name, mode, oid in ((old_name, old_mode, old_oid), (new_name, new_mode, new_oid)):
-            if _GIT_OBJECT_ID.fullmatch(oid) is None:
-                raise _UnverifiedHomeGitRead
-            blob = None
-            if mode not in {b"000000", b"160000"}:
-                blob = oid if oid.strip(b"0") else b""
-            entries.append((_git_read_path(name), blob))
+            entries.append((_git_read_path(name), _git_record_blob(mode, oid)))
         records.append(tuple(entries))
     return records
 
@@ -5521,54 +5537,76 @@ def _home_git_patch_read(
         if len(revisions) != 1 or pathspecs:
             raise _UnverifiedHomeGitRead
         selector = revisions[0]
-        name = selector.split(":", 1)[1]
-        if selector.startswith(":") and re.match(r"^[0-3]:", name):
-            name = name[2:]
+        # Git skips a colon inside braces. Resolve both halves separately, so
+        # that the checked name is the name Git opens.
+        revision, name = selector.split(":", 1)
+        source = f"{git.commit(revision)}:" if revision else ":0:"
+        if not revision and re.match(r"^[0-3]:", name):
+            source, name = f":{name[:2]}", name[2:]
         if name.startswith("./"):
             name = (git.cwd.relative_to(git.worktree) / name[2:]).as_posix()
         name = _git_read_path(name)
         if not git.path_allowed(name, live=False):
             return None, 1
-        oid = git.object_id(selector)
+        oid = git.object_id(f"{source}{name}")
         _, withheld = git.classify([((name, oid),)])
         return (None, 1) if withheld else (["show", *display, *selection, oid.decode(), "--"], 0)
 
     pinned = _git_commit_operands(git, revisions)
-    if "--all" in selection:
-        if subcommand != "log":
-            raise _UnverifiedHomeGitRead
-        refs = git.run("rev-parse", "--all").decode("ascii").splitlines()
-        if not refs or len(refs) > _HOME_GIT_PATH_LIMIT:
-            raise _UnverifiedHomeGitRead
-        pinned.extend(git.commit(ref) for ref in refs)
-        selection = [arg for arg in selection if arg != "--all"]
-    if not pinned and subcommand != "diff":
-        pinned = [git.commit("HEAD")]
-    elif not pinned and {"--cached", "--staged"}.intersection(selection):
+    if not pinned and {"--cached", "--staged"}.intersection(selection):
         head = git.run("rev-parse", "--verify", "--quiet", "HEAD", empty_exit=True)
         if head:
             pinned = [git.commit(os.fsdecode(head.removesuffix(b"\n")))]
     # Check revision lists with Git after resolution. In particular, no diff
     # operand can be a standalone blob whose bytes ignore a pathspec.
     base = [subcommand, "--no-relative", "--submodule=short", "--no-ext-diff", "--no-textconv"]
+    if subcommand != "diff":
+        if subcommand == "show" and not any(".." in rev or rev.startswith("^") for rev in pinned):
+            # Keep an annotated tag, so that its message is shown as well.
+            commits = [git.object_id(rev).decode("ascii") for rev in revisions] or [git.commit("HEAD")]
+        else:
+            # Fix the commits first. Filtering their paths then can't bring in
+            # others, and neither can a ref or the clock that moves meanwhile.
+            commits = git.run(
+                "log", *selection, "--format=%H", "--no-patch", "--no-color", *pinned, "--", *pathspecs,
+            ).decode("ascii").splitlines()
+            if len(commits) > _HOME_GIT_PATH_LIMIT:
+                raise _UnverifiedHomeGitRead
+        # Without commits, Git would show HEAD.
+        selection, pinned = ([], commits) if commits else (["--max-count=0"], [])
+        if subcommand == "log":
+            base.append("--no-walk=unsorted")
+        if subcommand == "log" or not pathspecs:
+            # Show a selected commit even if all of its files are withheld, and
+            # keep comparing a merge with its real parents.
+            base.extend(["--full-history", "--sparse"])
     if subcommand == "show" and "--no-patch" in display and _git_log_metadata_only(display):
         return [*base, *display, *selection, *pinned, "--", *pathspecs], 0
-    probe = [
-        *base, *selection, *pinned, "--raw", "--no-abbrev", "--no-color", "-z",
-        *(["--format="] if subcommand != "diff" else []),
-    ]
-    allowed, withheld = git.classify(_git_patch_path_records(git.run(*probe, "--", *pathspecs)))
+    raw = ["--raw", "--no-abbrev", "--no-color", "-z", *(["--format="] if subcommand != "diff" else [])]
+
+    def classify(specs: list[str]) -> tuple[set[str], set[str]]:
+        operands = pinned
+        if subcommand == "show":  # A tag would print its message here.
+            operands = [git.commit(rev) for rev in pinned]
+        records = _git_patch_path_records(git.run(*base, *selection, *raw, *operands, "--", *specs))
+        if subcommand == "show" and {"--check", "--stat"}.intersection(display):
+            # For a merge these compare with the first parent, unlike --raw.
+            records += _git_patch_path_records(git.run(
+                *base, *selection, *raw, "--diff-merges=first-parent", *operands, "--", *specs,
+            ))
+        return git.classify(records)
+
+    allowed, withheld = classify(pathspecs)
     revisions_only = subcommand != "diff" or len(pinned) == 2 or any(".." in rev for rev in pinned)
-    # Attribute pathspecs and relative dates can select different paths at
-    # execution time, even with immutable revisions. Rebind those too.
-    time_filter = any(arg.startswith(("--since=", "--until=")) for arg in selection)
-    if not withheld and revisions_only and not pathspecs and not time_filter:
-        return [*base, *display, *selection, *pinned, "--", *pathspecs], 0
+    # Attribute pathspecs can select different paths at execution time, even
+    # with immutable revisions. Rebind those too.
+    if not withheld and revisions_only and not pathspecs:
+        return [*base, *display, *selection, *pinned, "--"], 0
 
     filtered = _home_git_filtered_pathspecs(allowed)
-    # Replacing a log pathspec can change history simplification and which
-    # commits survive a count limit. Check the exact filtered selection too.
-    selected, denied = git.classify(_git_patch_path_records(git.run(*probe, "--", *filtered)))
+    # Rename detection can pair files differently once some are left out.
+    # Check the exact filtered selection too.
+    selected, denied = classify(filtered)
     if denied or not selected <= allowed:
         raise _UnverifiedHomeGitRead
     return [*base, *display, *selection, *pinned, "--", *filtered], len(withheld)
@@ -5586,7 +5624,7 @@ def _home_git_grep_read(
     base = ["grep", "--no-textconv", "--no-recurse-submodules"]
     probe_flags = [flag for flag in flags if flag not in {"-q", "--quiet", "-l", "--files-with-matches"}]
     matched = git.run(
-        *base, *probe_flags, "-l", "-z", "--full-name", "-e", pattern, *pinned, "--",
+        *base, *probe_flags, "--no-color", "-l", "-z", "--full-name", "-e", pattern, *pinned, "--",
         *pathspecs, empty_exit=True,
     )
     fields = _git_nul_records(matched)
@@ -5635,7 +5673,10 @@ def _home_git_blame_read(
     # Blame can attribute a line to a previous name, including in porcelain
     # output. Inspect those origin names before allowing the result.
     probe_flags = [flag for flag in flags if flag not in {"-p", "--porcelain", "--line-porcelain"}]
-    output = git.run("blame", "--no-textconv", *probe_flags, "--line-porcelain", *pinned, "--", raw_path)
+    output = git.run(
+        "-c", "core.quotePath=false", "blame", "--no-textconv", *probe_flags,
+        "--line-porcelain", *pinned, "--", raw_path,
+    )
     origins: set[str] = set()
     for line in output.split(b"\n"):
         if line.startswith(b"filename "):
@@ -5752,7 +5793,7 @@ def _service_home_git_read(
     except (_UnverifiedHomeGitRead, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None, (
             f"Git could not verify the paths this `{subcommand}` would print. "
-            f"Narrow the read, for example `{example}`."
+            f"Narrow the read and put paths after `--`, for example `{example}`."
         ), rule
 
     paths = "path" if count == 1 else "paths"

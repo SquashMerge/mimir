@@ -5272,7 +5272,10 @@ class BudgetGateMiddleware(AgentMiddleware):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
         async def policy_check(check: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-            if _may_check_pr_trust(request, self._policy):
+            # Git reads in the home inspect history before they run. Keep that
+            # off the event loop, like a live review check.
+            if (_may_check_pr_trust(request, self._policy)
+                    or _tool_name_from_request(request) in {"shell_exec", "bash_async"}):
                 return await run_pr_trust_check(check, *args, **kwargs)
             return check(*args, **kwargs)
 
