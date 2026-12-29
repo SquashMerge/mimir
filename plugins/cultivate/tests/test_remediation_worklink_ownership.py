@@ -1397,7 +1397,9 @@ async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit
     async def run_builder(prepared):
         # Exercise the real daemon admission preflight, including admitting the
         # exact checkout after it contains uncommitted edits.
-        daemon = compute.OpenCodeDaemonComputeBackend(report_home=case.home)
+        daemon = compute.OpenCodeDaemonComputeBackend(
+            report_home=case.home, pr_remediation_continuation=prepared.continuation,
+        )
         await daemon._launch(prepared.spec)
         return await case.builder(prepared)
 
@@ -1418,6 +1420,7 @@ async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit
     case.builder.hook = build
     assert await case.drain() == "parked_ci"
     first, second = case.builds
+    assert not first.continuation and second.continuation
     assert second.spec.pr_remediation_checkout is first.spec.pr_remediation_checkout
     assert second.spec.attempt == first.spec.attempt == 11
     assert first.spec.timeout_s == 60 and second.spec.timeout_s == 19
@@ -1544,7 +1547,8 @@ async def test_pr_remediation_continuation_refuses_changed_evidence(publish_case
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_continuation_admission_rechecks_evidence(publish_case, monkeypatch):
+@pytest.mark.parametrize("continuation", [False, True], ids=["first", "continuation"])
+async def test_pr_remediation_admission_rechecks_checkout(publish_case, monkeypatch, continuation):
     from mimir_cultivate.worklink import compute
     from mimir_cultivate.worklink.backends.base import SessionAdmissionError
     from mimir_cultivate.worklink.checkout import PR_REMEDIATION_EVIDENCE_DIR
@@ -1553,21 +1557,27 @@ async def test_pr_remediation_continuation_admission_rechecks_evidence(publish_c
     case.builder.hook = lambda *_: False
 
     async def admit(*args, **kwargs):
-        pytest.fail("daemon admission must not be called with changed evidence")
+        pytest.fail("daemon admission must not be called with a changed checkout")
 
     async def build(prepared):
-        if not prepared.spec.pr_remediation_continuation:
+        if continuation and not prepared.continuation:
             return await case.builder(prepared)
-        # The allocation changed after the controller prepared the continuation.
-        (prepared.spec.local_checkout / PR_REMEDIATION_EVIDENCE_DIR).mkdir()
-        daemon = compute.OpenCodeDaemonComputeBackend(report_home=case.home)
+        # The allocation changed after the controller prepared the builder.
+        work = prepared.spec.local_checkout
+        if continuation:
+            (work / PR_REMEDIATION_EVIDENCE_DIR).mkdir()
+            daemon = compute.OpenCodeDaemonComputeBackend(report_home=case.home, pr_remediation_continuation=True)
+        else:
+            (work / "app.py").write_text("value = 3\n")
+            daemon = compute.OpenCodeDaemonComputeBackend(report_home=case.home)
         return await daemon._launch(prepared.spec)
 
     monkeypatch.setattr(compute, "admit_session", admit)
     case.runtime.builder = build
-    with pytest.raises(SessionAdmissionError, match="PR evidence projection changed") as raised:
+    reason = "PR evidence projection changed" if continuation else "exact PR checkout files or Git metadata changed"
+    with pytest.raises(SessionAdmissionError, match=reason) as raised:
         await case.drain()
-    assert raised.value.quiescent and len(case.builds) == 1
+    assert raised.value.quiescent and len(case.builds) == int(continuation)
     assert not case.pushes and not case.gate.commands
 
 
@@ -2918,7 +2928,7 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
         inventory.write_text(inventory.read_text().replace("  base_branch: main\n", "  base_branch: main\n  worklink_gate: ci\n"))
 
     def build(work, prepared):
-        if prepared.spec.pr_remediation_continuation:
+        if prepared.continuation:
             return False  # The incomplete builder's first turn already committed its edits.
         if problem == "no_change":
             return True

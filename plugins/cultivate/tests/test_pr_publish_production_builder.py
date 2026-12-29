@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from dataclasses import replace
 
 import pytest
 
@@ -60,8 +61,8 @@ def production_builder(tmp_path, monkeypatch, prepared):
         builds = []
 
         class RecordingDaemonCompute(compute.OpenCodeDaemonComputeBackend):
-            def __init__(self, *, report_home=None):
-                super().__init__(report_home=report_home)
+            def __init__(self, *, report_home=None, pr_remediation_continuation=False):
+                super().__init__(report_home=report_home, pr_remediation_continuation=pr_remediation_continuation)
                 self.handle = LaunchHandle("opencode_daemon", "ses_builder", opencode_session_id="ses_builder",
                                            launch_generation="daemon-generation")
                 self.calls = []
@@ -108,12 +109,13 @@ async def test_production_builder_returns_observed_result_with_fresh_compute(pro
     builder, builds = production_builder(complete, incomplete)
 
     assert await builder(prepared) == complete
-    result = await builder(prepared)
+    result = await builder(replace(prepared, continuation=True))
     assert result.session_outcome == incomplete.session_outcome
     assert result.stdout == "" and result.run_duration_s > 0
 
     first, second = builds
     assert first is not second
+    assert not first._pr_remediation_continuation and second._pr_remediation_continuation
     for build in (first, second):
         assert build.calls == [
             ("launch", prepared.spec),

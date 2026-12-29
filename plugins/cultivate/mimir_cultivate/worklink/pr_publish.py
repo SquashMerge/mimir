@@ -2173,7 +2173,9 @@ def production_runtime(home: Path, repo: Path) -> tuple[PRPublishRuntime, Any, i
         raise RuntimeError("PR remediation requires the ordinary OpenCode leaf backend")
 
     async def builder(prepared: PreparedPRRemediation) -> ComputeResult:
-        compute = OpenCodeDaemonComputeBackend(report_home=home)
+        compute = OpenCodeDaemonComputeBackend(
+            report_home=home, pr_remediation_continuation=prepared.continuation,
+        )
         started = time.monotonic()
         handle = await compute.launch(prepared.spec)
         try:

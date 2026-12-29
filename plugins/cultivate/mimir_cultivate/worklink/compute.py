@@ -577,7 +577,6 @@ class WorkSpec:
     builder_lease_credit: bool = False
     pr_remediation_checkout: ExactPRCheckout | None = field(default=None, repr=False)
     pr_remediation_projection: PREvidenceProjection | None = field(default=None, repr=False)
-    pr_remediation_continuation: bool = False
 
 
 @dataclass(frozen=True)
@@ -588,6 +587,7 @@ class PreparedPRRemediation:
     projection: PREvidenceProjection | None = field(default=None, repr=False)
     omitted_excerpts: tuple[tuple[str, int], ...] = ()
     prior_lease_credit_s: float = 0.0
+    continuation: bool = False
 
 
 def prepare_pr_remediation_leaf(
@@ -931,8 +931,8 @@ def continue_pr_remediation_leaf(
     assert request is not None
     order = replace(prepared.work_order, prompt=prepared.work_order.prompt + suffix, timeout_s=timeout_s)
     return replace(
-        prepared, work_order=order, prior_lease_credit_s=result.lease_extension_s,
-        spec=replace(spec, prompt=order.prompt, timeout_s=timeout_s, pr_remediation_continuation=True,
+        prepared, work_order=order, prior_lease_credit_s=result.lease_extension_s, continuation=True,
+        spec=replace(spec, prompt=order.prompt, timeout_s=timeout_s,
                      session_request=replace(request, text=request.text + suffix)),
     )
 
@@ -1171,11 +1171,13 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
     name = "opencode_daemon"
 
     def __init__(self, checkout: CheckoutCapability | None = None, *, client: WorkerClient | None = None,
-                 stdout_limit: int | None = None, report_home: Path | None = None) -> None:
+                 stdout_limit: int | None = None, report_home: Path | None = None,
+                 pr_remediation_continuation: bool = False) -> None:
         if stdout_limit is not None and (type(stdout_limit) is not int or not 0 < stdout_limit <= 64 * 1024 * 1024):
             raise ValueError("invalid session stdout limit")
         self._stdout_limit = stdout_limit
         self._report_home = report_home
+        self._pr_remediation_continuation = pr_remediation_continuation
         self._bind_on_launch = client is None and checkout is None
         if client is None:
             from .worker_client import WorkerClient
@@ -1235,7 +1237,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
                     != (checkout.path, checkout.issue_id, checkout.attempt, checkout.local_base, checkout.branch)):
                 raise refused("PR remediation spec does not match its exact leaf checkout")
             try:
-                if spec.pr_remediation_continuation:
+                if self._pr_remediation_continuation:
                     await asyncio.to_thread(verify_pr_remediation_evidence, checkout, spec.pr_remediation_projection)
                 else:
                     await asyncio.to_thread(checkout.verify, projection=spec.pr_remediation_projection)
