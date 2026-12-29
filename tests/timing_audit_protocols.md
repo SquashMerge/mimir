@@ -106,7 +106,7 @@ ordering defects from product expiry tests and from harness guards.
 | File/family | Finding and remaining work |
 | --- | --- |
 | Proxy response/readfile and cancellation | Four functions converted above. Remaining helper initialization `sleep(0)` calls are scheduling assumptions, not explicit response observations |
-| Proxy owned-process polling | `owned_process_reaped` has a 5s local ceiling; hosted Python lifecycle retains inner 5s marker/process polls and a 2s disconnect bound within prior 120s conversions. Preserve prior converted sites, but residual stages need separate work |
+| Proxy owned-process polling | `owned_process_reaped` has a 60s hang guard; the active shell and Python fixtures have 600s lifetimes and execution budgets so natural expiry cannot count as reaping. Hosted Python readiness polls use 60s; the 5s cancellation and 2s disconnect bounds still assert prompt interruption |
 | Proxy supervision, grace, permission | Failure waits use 1s; failed reader delays 10ms to land in grace; local cleanup waits 5s; scope permission expiry uses 10ms product timeout plus 1s harness wait. Still pending producer/controlled-expiry conversions |
 | Transport abort and live backpressure | Converted above; no competing 10/20/30ms timers remain in these cases |
 | Transport drain/close boundaries | Existing pre-released positive gates and unreleased negatives do not race a timer release. Existing controlled close/force-close wait seams already record entry/cancellation. Peer-EOF and force-close outer 120s changes from prior commit preserved |

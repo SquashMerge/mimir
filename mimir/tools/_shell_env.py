@@ -337,6 +337,11 @@ def direct_exec_env(argv: list[str] | None = None) -> dict[str, str]:
 
         log_event_sync("service_shell_env_passthrough", pass_env=passed)
     executable = Path(argv[0]).name if argv else ""
+    if executable == "jq" and (binding is None or not binding.operator_declared):
+        # jq loads $HOME/.jq (including directory-module layouts) independently
+        # of the inline filter. A non-directory HOME also leaves no startup path
+        # between authorization and execution for a service to create.
+        env["HOME"] = os.devnull
     if executable in {"gh", "git"}:
         # The hook is installed only for an authenticated, selected first-party
         # owner; importing this core module cannot load a disabled provider.

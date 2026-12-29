@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -33,6 +34,7 @@ from mimir_cultivate.worklink import checkout as worker_checkout
 from mimir_cultivate.worklink import format_worker, jobs, pr_ownership, worker_client, worker_exec
 from tests.lease_attestation_helper import assert_lease_attested
 from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
+from tests.timing import HANG_GUARD_SECONDS
 
 
 @pytest.fixture
@@ -2352,6 +2354,44 @@ async def test_repo_exec_admission_holds_shared_and_local_leases_until_retired(m
     nested = {}
     async with jobs.repository_job_admission(nested):
         assert calls == [] and nested["MIMIR_HEAVY_LOCK_HELD"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_admission_keeps_loop_responsive_during_scheduler_startup(monkeypatch):
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    retired = Mock()
+
+    class SlowSlot:
+        def __init__(self, _key, _tier):
+            loop.call_soon_threadsafe(started.set)
+            assert threading.get_ident() != loop_thread, "scheduler startup blocked the event loop"
+            assert release.wait(HANG_GUARD_SECONDS)
+
+        async def acquire(self):
+            pass
+
+        def close(self):
+            retired()
+
+    monkeypatch.setattr(jobs, "LocalJobSlot", SlowSlot)
+    environment = {}
+
+    async def admit():
+        async with jobs.repository_job_admission(environment):
+            assert environment["MIMIR_HEAVY_LOCK_HELD"] == "1"
+
+    task = asyncio.create_task(admit())
+    try:
+        await asyncio.wait_for(started.wait(), HANG_GUARD_SECONDS)
+        assert not task.done()
+        assert "MIMIR_HEAVY_LOCK_HELD" not in environment
+    finally:
+        release.set()
+        await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+    retired.assert_called_once_with()
 
 
 @pytest.mark.parametrize("receipt", [b"", b"queued\nrefused\n"])
