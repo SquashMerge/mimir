@@ -478,10 +478,15 @@ The `pr_mergeability` key maps `{repo: {pr_number: {head_sha, reason, last_attem
 
 The `pr_ci_failures` key maps each live red PR to its immutable head, stable
 failure-set delivery key, and last emit time. Framework acknowledgements live in
-`<home>/state/pollers/github-activity/.delivery-receipts/`; a receipt is created
-only after enqueue or external-signal logging succeeds. A missing receipt makes
-the same claim retry-eligible after five minutes, while atomic files under
-`.delivery-claims/` suppress concurrent poll overlap.
+`<home>/state/pollers/github-activity/.delivery-receipts/`. A successful enqueue
+or external-signal log can earn a receipt. For an owned CI failure notice, the
+framework also writes the delivery and triage-hint receipts without starting a
+turn when a complete, unchanged CI listing shows a passing rerun superseded a
+listed failure on the same open PR head and base ref. That also settles copies
+from earlier tips of the same base ref. Pending, cancelled, or unreadable CI
+silently defers the notice without a turn or either receipt. A missing receipt
+makes the same claim retry-eligible after five minutes, while atomic files
+under `.delivery-claims/` suppress concurrent poll overlap.
 The per-PR `:review_ci` entry dedupes CI-only completion by head, reviewer, and
 failure snapshot, and preserves its one infrastructure-rerun budget.
 The per-PR `:attention` entry records `head_sha`, `rerun_attempted`, `rerun_ok`,

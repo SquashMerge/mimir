@@ -285,6 +285,7 @@ _GITHUB_PR_EVENT_TYPES = frozenset(
     if event_type not in {"issue_opened", "issue_comment"}
 )
 _DELIVERY_RECEIPTS_DIR = ".delivery-receipts"
+_PR_TRIAGE_HINT_KEY = re.compile(r"github-pr-triage-hint:[0-9a-f]{64}")
 
 
 def _prune_delivery_receipts(poller: PollerConfig, home: Path | None = None) -> None:
@@ -612,6 +613,7 @@ class _GithubFireAttestation:
     base_ref_cache: dict[tuple[str, str], tuple[int, Any]] = dataclasses.field(
         default_factory=dict,
     )
+    ci_notice_cache: dict[tuple[GithubPRHead, str], Any] = dataclasses.field(default_factory=dict)
 
 
 _github_fire_attestation: contextvars.ContextVar[_GithubFireAttestation | None] = (
@@ -4611,6 +4613,10 @@ async def run_poller(
                 trusted = False
                 if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
                     previous_base = item_extras.get("base_sha")
+                    observe_ci = pr_review_backend is not None and event_type == "pr_ci_failure"
+                    # Check a same-head CI hint even if its base moved. Only a
+                    # protected retry may use the refreshed base to make an offer.
+                    attestation_item = dict(item_extras) if observe_ci and retry_source is None else item_extras
                     # These contain repository facts computed by the poller, not
                     # third-party prose. Trust still requires a matching live,
                     # agent-owned (or, for mergeability, factory-published) PR;
@@ -4620,10 +4626,10 @@ async def run_poller(
                         attest_in_fire,
                         _github_framework_trigger_is_trusted,
                         repo,
-                        item_extras,
+                        attestation_item,
                         env.get("GITHUB_TOKEN", ""),
                         env.get("MIMIR_GITHUB_SELF_LOGIN", ""),
-                        retry_source is not None,
+                        retry_source is not None or observe_ci,
                     )
                     retrying_new_base = item_extras.get("base_sha") != previous_base
                     if trusted is None:
@@ -4687,6 +4693,14 @@ async def run_poller(
                             )
                         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                             await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                    if isinstance(verified, pr_review_backend.RemediationCINotice):
+                        if verified is pr_review_backend.RemediationCINotice.RESOLVED:
+                            keys = [item_extras.get("delivery_key")]
+                            hint_key = item_extras.get("triage_hint_key")
+                            if isinstance(hint_key, str) and _PR_TRIAGE_HINT_KEY.fullmatch(hint_key):
+                                keys.append(hint_key)
+                            await acknowledge_producer(keys)
+                        continue
                     if verified is not None:
                         # Keep transport receipts, but do not forward subprocess
                         # prose, context, or presentation fields for this route.
@@ -4783,7 +4797,7 @@ async def run_poller(
                 producer_keys.append(item.get("producer_delivery_key", extras.get("delivery_key")))
                 hint_key = extras.get("triage_hint_key")
                 if ((protected_delivery or complete_discovery) and isinstance(hint_key, str)
-                        and re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", hint_key)):
+                        and _PR_TRIAGE_HINT_KEY.fullmatch(hint_key)):
                     producer_keys.append(hint_key)
 
         if duplicate_delivery:
