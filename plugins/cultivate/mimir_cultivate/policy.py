@@ -1167,7 +1167,7 @@ def _matches_pr_remediation_checkout(
 
 
 def pr_remediation_repo_target(repository: str) -> bool | None:
-    """Match the configured Worklink checkout to the server-resolved repository."""
+    """Match the configured Worklink checkout, deferring on an uncertain binding."""
     from yaml import YAMLError
 
     from mimir.access_control import _canonical_repo_binding_resolution
@@ -1186,7 +1186,14 @@ def pr_remediation_repo_target(repository: str) -> bool | None:
         checkout = Path(target).resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    return _matches_pr_remediation_checkout(checkout, repository, resolution.binding)
+    if _matches_pr_remediation_checkout(checkout, repository, resolution.binding):
+        return True
+    try:
+        current = _canonical_repo_binding_resolution(repository)
+    except YAMLError as exc:
+        raise ValueError("invalid repository inventory YAML") from exc
+    # A mismatch across an inventory edit is not a definitive refusal.
+    return False if current.binding == resolution.binding else None
 
 
 def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path) -> RepoReviewState | None:

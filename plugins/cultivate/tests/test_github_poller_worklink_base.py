@@ -172,6 +172,28 @@ async def test_pr_remediation_worklink_base_does_not_extend_an_old_scope(split_w
         assert policy.pr_remediation_dispatch_state(auth, candidate, api.home) is None
 
 
+def test_pr_remediation_defers_when_inventory_changes_between_reads(split_worklink_checkouts, monkeypatch):
+    api = split_worklink_checkouts
+    monkeypatch.setenv("WORKLINK_REPO", str(api.worklink_base))
+    resolve = access_control._canonical_repo_binding_resolution
+    edited = False
+
+    def edit_after_first_resolution(repo):
+        nonlocal edited
+        result = resolve(repo)
+        if not edited:
+            api.inventory["repositories"][0]["origin"] = f"git@github.com:{REPO}.git"
+            api.inventory_path.write_text(json.dumps(api.inventory), encoding="utf-8")
+            edited = True
+        return result
+
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", edit_after_first_resolution)
+    with policy_scope(api.policy):
+        assert policy.pr_remediation_repo_target(REPO) is None
+        assert edited
+        assert policy.pr_remediation_repo_target(REPO) is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["invalid_yaml", "unreadable"])
 async def test_pr_remediation_worklink_base_defers_unavailable_inventory(split_worklink_checkouts, monkeypatch, failure):
