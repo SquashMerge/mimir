@@ -97,6 +97,12 @@ class _ChannelQueue(asyncio.Queue):
         finally:
             self._put_front = False
 
+    def peek_nowait(self) -> AgentEvent:
+        """Read the FIFO head without freeing its slot."""
+        if self.empty():
+            raise asyncio.QueueEmpty
+        return self._queue[0]
+
 
 class Dispatcher:
     def __init__(
@@ -191,6 +197,44 @@ class Dispatcher:
             await log_event(
                 "approval_notice_undelivered", channel_id=channel_id, reason=reason,
             )
+
+    async def _sync_pairing_approvals(self, channel_id: str) -> None:
+        operator_channel = getattr(self._config, "operator_alert_channel", "")
+        if operator_channel and channel_id == operator_channel:
+            from .pairing_approval import sync_pending
+
+            await asyncio.to_thread(
+                sync_pending, self._config.home, operator_channel, self._identity_resolver,
+            )
+
+    async def _finish_injected_reply(self, event: AgentEvent, status: str) -> None:
+        """Complete and acknowledge an approval accepted by authenticated injection."""
+        if status == "consumed":
+            resolution = event.extra.pop("_consumed_approval_resolution")
+            entry = resolution.entry
+            if entry is not None and entry.kind == "trust":
+                from .trust_approval import complete_reply
+
+                notice = await complete_reply(event, resolution, self._identity_resolver)
+            elif entry is not None and entry.kind == "pair":
+                from .pairing_approval import complete_reply
+
+                notice = await complete_reply(
+                    self._config.home, getattr(self._config, "operator_alert_channel", ""),
+                    event, resolution, self._identity_resolver,
+                )
+            elif entry is None or entry.kind == "mp":
+                from .memory_proposals import complete_reply
+
+                notice = await complete_reply(
+                    self._config.home, event, resolution, self._identity_resolver,
+                )
+            else:
+                notice = resolution.message or f"{resolution.status} {entry.approval_id}"
+        else:
+            notice = event.extra.pop("operator_approval_reply", None)
+        if notice:
+            await self._send_approval_notice(event.channel_id, notice)
 
     def set_on_event(self, on_event: "EventObserver | None") -> None:
         """Late-bind a best-effort per-event observer (DM-channel capture).
@@ -295,39 +339,19 @@ class Dispatcher:
         ):
             existing = self._queues.get(channel_id)
             if existing is None or existing.qsize() == 0:
-                operator_channel = getattr(self._config, "operator_alert_channel", "")
-                if operator_channel and channel_id == operator_channel:
-                    from .pairing_approval import sync_pending as sync_pairings
-                    await asyncio.to_thread(
-                        sync_pairings, self._config.home, operator_channel, self._identity_resolver,
-                    )
+                await self._sync_pairing_approvals(channel_id)
+            # Pairing sync can yield while a predecessor enters the FIFO.
+            existing = self._queues.get(channel_id)
+            if existing is None or existing.qsize() == 0:
                 from .mid_turn_injection import inject_authenticated_message
+
                 injection_status = inject_authenticated_message(
                     channel_id, event, self._identity_resolver,
                 )
-                if injection_status == "consumed":
-                    resolution = event.extra.pop("_memory_proposal_resolution")
-                    if resolution.entry is not None and resolution.entry.kind == "trust":
-                        from .trust_approval import complete_reply
-                        notice = await complete_reply(event, resolution, self._identity_resolver)
-                    elif resolution.entry is not None and resolution.entry.kind == "pair":
-                        from .pairing_approval import complete_reply
-                        notice = await complete_reply(
-                            self._config.home, getattr(self._config, "operator_alert_channel", ""),
-                            event, resolution, self._identity_resolver,
-                        )
-                    else:
-                        from .memory_proposals import complete_reply
-                        notice = await complete_reply(
-                            self._config.home, event, resolution, self._identity_resolver,
-                        )
-                    if notice:
-                        await self._send_approval_notice(channel_id, notice)
-                    return True
-                if injection_status == "injected":
-                    notice = event.extra.pop("operator_approval_reply", None)
-                    if notice:
-                        await self._send_approval_notice(channel_id, notice)
+                if injection_status in {"consumed", "injected"}:
+                    await self._finish_injected_reply(event, injection_status)
+                    if injection_status == "consumed":
+                        return True
                     await log_event("mid_turn_injected", channel_id=channel_id)
                     # PR 4: record the message in chat history NOW (true arrival
                     # time), so it threads ahead of the running turn's later
@@ -589,75 +613,42 @@ class Dispatcher:
     def _is_dm_channel(channel_id: str) -> bool:
         return channel_id.startswith("dm-")
 
-    def drain_startup_user_messages(self, channel_id: str | None) -> list[AgentEvent]:
-        """Remove startup-queued same-channel user messages for the turn that
-        just became injectable (chainlink #383).
-
-        This is the complementary half of mid-turn injection's normal
-        ``queue-empty`` ordering guard. If a user sends messages back-to-back
-        before the first turn has reached ``_in_flight``/``register_inflight``,
-        those follow-ups are already sitting behind the current event in the
-        per-channel FIFO when ``run_turn`` starts. They are still older than
-        the turn's first model boundary, so fold them into the starting turn
-        instead of processing them as separate follow-up turns.
-
-        Only drain the contiguous same-principal user_message prefix. A non-user
-        or mismatched/unknown-principal predecessor is a hard ordering boundary:
-        anything behind it must not overtake it,
-        even if it is a user_message. For every queue.get() consumed here we
-        call task_done() immediately; the event is no longer a queued turn, and
-        the turn record's ``injected_inputs`` is the durable accounting surface.
-        """
+    async def drain_startup_user_messages(
+        self, channel_id: str | None, *, on_inject: InjectCallback | None = None,
+    ) -> int:
+        """Handle the same-principal startup prefix; count messages queued for the model."""
         if not channel_id or not self._injection_enabled(channel_id):
-            return []
+            return 0
         queue = self._queues.get(channel_id)
-        if queue is None or queue.qsize() == 0:
-            return []
+        if not isinstance(queue, _ChannelQueue) or queue.empty():
+            return 0
+        from .mid_turn_injection import inject_authenticated_message
 
-        drained: list[AgentEvent] = []
-        from .mid_turn_injection import can_inject_authenticated_message
-
-        while queue.qsize() > 0:
+        await self._sync_pairing_approvals(channel_id)
+        injected = 0
+        # The channel worker is the sole consumer. Keep the head in the FIFO
+        # through completion/notice delivery so later arrivals cannot overtake
+        # it, and bound the drain to the messages already waiting.
+        for _ in range(queue.qsize()):
+            event = queue.peek_nowait()
+            if event.extra.get("force_new_turn"):
+                break
+            status = inject_authenticated_message(channel_id, event, self._identity_resolver)
+            if status not in {"consumed", "injected"}:
+                # Leave a non-user or mismatched principal at the head as
+                # an ordering boundary for the whole remaining queue.
+                break
             try:
-                next_event = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            # A non-user event is a hard boundary; so is a ``force_new_turn``
-            # event (chainlink #384 — a deferred message must get its own turn,
-            # never be folded, even into a starting turn).
-            if (
-                next_event.trigger != "user_message"
-                or next_event.extra.get("force_new_turn")
-                or not can_inject_authenticated_message(
-                    channel_id, next_event, self._identity_resolver,
-                )
-            ):
-                # We consumed one queue item speculatively. Mark that get() done
-                # before re-inserting it as queued work; putleft/put_nowait will
-                # create the replacement unfinished-task accounting entry.
+                await self._finish_injected_reply(event, status)
+                if status == "injected":
+                    injected += 1
+                    if on_inject is not None:
+                        await on_inject(event)
+            finally:
+                queue.get_nowait()
                 queue.task_done()
-                if isinstance(queue, _ChannelQueue):
-                    queue.putleft_nowait(next_event)
-                else:
-                    # Plain-queue fallback for tests: preserve the event and stop
-                    # rather than dropping it if a test pre-seeded asyncio.Queue.
-                    # Production workers cache their queue reference, so swapping
-                    # ``self._queues[channel_id]`` would strand a live worker;
-                    # production creates only _ChannelQueue via enqueue().
-                    restored = _ChannelQueue(maxsize=self._config.max_channel_queue)
-                    restored.putleft_nowait(next_event)
-                    while True:
-                        try:
-                            tail_event = queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                        queue.task_done()
-                        restored.put_nowait(tail_event)
-                    self._queues[channel_id] = restored
-                break
-            queue.task_done()
-            drained.append(next_event)
-        return drained
+                self._delivery_relevance.pop(id(event), None)
+        return injected
 
     def requeue_front(self, events: list[AgentEvent]) -> int:
         """Re-route accepted-but-unfolded mid-turn injections to the FRONT of

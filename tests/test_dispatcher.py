@@ -2427,7 +2427,8 @@ async def test_startup_principal_boundary_preserves_fifo(tmp_path, author):
               for a in ("alice", author, "alice")]
     for event in events:
         queue.put_nowait(event)
-    assert disp.drain_startup_user_messages("c1") == events[:1]
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert _mti._drain("c1") == events[:1]
     assert [queue.get_nowait(), queue.get_nowait()] == events[1:]
     queue.task_done()
     queue.task_done()
@@ -2685,9 +2686,8 @@ async def test_drain_startup_user_messages_drains_contiguous_user_prefix(tmp_pat
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-1", author="alice"))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-2", author="alice"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["follow-1", "follow-2"]
+    assert await disp.drain_startup_user_messages("c1") == 2
+    assert [e.content for e in _mti._drain("c1")] == ["follow-1", "follow-2"]
     assert q.qsize() == 0
     await asyncio.wait_for(q.join(), timeout=HANG_GUARD_SECONDS)
 
@@ -2704,9 +2704,8 @@ async def test_drain_startup_user_messages_stops_at_non_user_boundary(tmp_path: 
     await q.put(AgentEvent(trigger="react_received", channel_id="c1", content="react"))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="follow-2"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["follow-1"]
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert [e.content for e in _mti._drain("c1")] == ["follow-1"]
     assert [q.get_nowait().content, q.get_nowait().content] == ["react", "follow-2"]
     q.task_done()
     q.task_done()
@@ -2748,9 +2747,8 @@ async def test_drain_startup_treats_force_new_turn_as_boundary(tmp_path: Path):
     ))
     await q.put(AgentEvent(trigger="user_message", channel_id="c1", content="behind", author="alice"))
 
-    drained = disp.drain_startup_user_messages("c1")
-
-    assert [e.content for e in drained] == ["foldable"]          # stops at force_new_turn
+    assert await disp.drain_startup_user_messages("c1") == 1
+    assert [e.content for e in _mti._drain("c1")] == ["foldable"]  # stops at force_new_turn
     assert [q.get_nowait().content, q.get_nowait().content] == ["deferred", "behind"]
     q.task_done()
     q.task_done()

@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Callable, Mapping
+from copy import copy
 from typing import Any
 from uuid import uuid4
 
@@ -2600,8 +2601,9 @@ class Agent:
                     pass
                 raise
 
-        bare_reply = is_bare_reply(event.content)
-        named_reply = is_non_turn_bound_reply(event)
+        unchecked_reply = not getattr(event, "_approval_reply_checked", False)
+        bare_reply = unchecked_reply and is_bare_reply(event.content)
+        named_reply = unchecked_reply and is_non_turn_bound_reply(event)
         # When no request is known, providers with preflight hooks still guard
         # turns that look like replies. Empty providers have no hook to invoke:
         # let the authenticated approval resolver consult durable/recent state
@@ -3728,21 +3730,15 @@ class Agent:
         # user-facing reply. Enqueue-time injection is likewise limited by
         # only routing user messages for user_message turns in the dispatcher.
         if self._dispatcher is not None and event.trigger == "user_message":
-            startup_events = self._dispatcher.drain_startup_user_messages(event.channel_id)
-            if startup_events:
-                accepted = mid_turn_injection.inject_startup_messages(
-                    event.channel_id, startup_events,
+            injected = await self._dispatcher.drain_startup_user_messages(
+                event.channel_id, on_inject=self.on_message_injected,
+            )
+            if injected:
+                await log_event(
+                    "mid_turn_startup_injected",
+                    channel_id=event.channel_id,
+                    count=injected,
                 )
-                if accepted:
-                    await log_event(
-                        "mid_turn_startup_injected",
-                        channel_id=event.channel_id,
-                        count=accepted,
-                    )
-                    for startup_event in startup_events[:accepted]:
-                        await self.on_message_injected(startup_event)
-                if accepted < len(startup_events) and self._dispatcher is not None:
-                    self._dispatcher.requeue_front(startup_events[accepted:])
 
         # Pre-message memory inject. Builds the "Possibly relevant
         # memories" block + collects atom_ids for the post-turn
@@ -4097,15 +4093,17 @@ class Agent:
             # of post-turn events. _buffer_recorded is preserved from the original
             # inject-time record, so chat history isn't duplicated.
             if deferred_records and self._dispatcher is not None:
-                deferred_events = [
-                    replace(ev, extra={
+                deferred_events = []
+                for ev, reason in deferred_records:
+                    # Keep the server-owned approval check on the event copy.
+                    deferred = copy(ev)
+                    deferred.extra = {
                         **ev.extra,
                         "force_new_turn": True,
                         "deferred_from_turn_id": turn_id,
                         "deferred_reason": reason,
-                    })
-                    for ev, reason in deferred_records
-                ]
+                    }
+                    deferred_events.append(deferred)
                 requeued = self._dispatcher.requeue_front(deferred_events)
                 requeue_results.append(("mid_turn_deferred", len(deferred_events), requeued))
             # Restore both batches before any telemetry await can fail or cancel.

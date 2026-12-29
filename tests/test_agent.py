@@ -4282,8 +4282,8 @@ class _RequeueCaptureDispatcher:
     def __init__(self) -> None:
         self.requeued: list[AgentEvent] = []
 
-    def drain_startup_user_messages(self, channel_id):  # noqa: ANN001
-        return []
+    async def drain_startup_user_messages(self, channel_id, *, on_inject=None):  # noqa: ANN001
+        return 0
 
     def requeue_front(self, events):  # noqa: ANN001
         self.requeued.extend(events)
@@ -7634,7 +7634,7 @@ async def test_run_turn_drains_startup_queued_followups(tmp_path: Path, author):
     """chainlink #383 facet 1: user messages already queued behind the current
     event at turn start are folded into the starting turn and do not remain in
     the dispatcher queue as separate follow-up turns."""
-    from mimir.dispatcher import Dispatcher
+    from mimir.dispatcher import Dispatcher, _ChannelQueue
 
     _mti._REGISTRY.clear()
     fake_agent = _BoundaryFakeAgent(response_messages=[AIMessage(content="done")])
@@ -7657,7 +7657,7 @@ async def test_run_turn_drains_startup_queued_followups(tmp_path: Path, author):
     agent._buffer.resolver = resolver
     disp._identity_resolver = resolver
 
-    q = disp._queues["ch-1"] = asyncio.Queue()
+    q = disp._queues["ch-1"] = _ChannelQueue()
     await q.put(
         AgentEvent(
             trigger="user_message",
@@ -7683,6 +7683,341 @@ async def test_run_turn_drains_startup_queued_followups(tmp_path: Path, author):
     await asyncio.wait_for(q.join(), timeout=HANG_GUARD_SECONDS)
 
 
+@pytest.fixture
+def startup_approval_queue(tmp_path, monkeypatch):
+    """Pause the real dispatcher worker before the agent registers its turn."""
+    from mimir import approval_requests, memory_proposals, operator_approval
+    from mimir.dispatcher import Dispatcher
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(approval_requests, "_PENDING", {})
+    monkeypatch.setattr(approval_requests, "_RECENT", {})
+    monkeypatch.setattr(approval_requests, "_EXPIRED", set())
+    monkeypatch.setattr(memory_proposals, "_APPROVAL_BACKENDS", {})
+    monkeypatch.setattr(operator_approval, "_PENDING", {})
+    monkeypatch.setattr(operator_approval, "_GRANTS", {})
+    model = _BoundaryFakeAgent(response_messages=[AIMessage(content="done")])
+    agent = _build_agent(tmp_path, fake_agent=model)
+    home = agent._config.home
+    resolver = _resolver(home, """people:
+  - canonical: operator
+    aliases: [discord-99]
+    access: {roles: [admin]}
+  - canonical: other
+    aliases: [discord-98]
+    access: {roles: [admin]}
+""")
+    agent._config = replace(
+        agent._config, operator_alert_channel="discord-ops",
+        midturn_injection_channels=("discord-",),
+    )
+    agent._identity_resolver = agent._buffer.resolver = resolver
+    started = asyncio.Event()
+    release = asyncio.Event()
+    notices = []
+    turns = []
+    records = []
+
+    async def run_turn(event):
+        turns.append(event)
+        if event.source_id == "starter":
+            started.set()
+            await release.wait()
+        records.append(await agent.run_turn(event))
+
+    async def send_notice(channel_id, text):
+        notices.append((channel_id, text))
+        return SimpleNamespace(sent=True)
+
+    dispatcher = Dispatcher(agent._config, run_turn, resolver=resolver)
+    dispatcher.set_on_inject(agent.on_message_injected)
+    dispatcher.set_notice_sender(send_notice)
+    agent._dispatcher = dispatcher
+
+    def event(text, source_id, *, channel_id="discord-ops", author="discord-99"):
+        return AgentEvent(
+            trigger="user_message", source="discord", channel_id=channel_id,
+            author=author, source_id=source_id, content=text,
+        )
+
+    async def dispatch(*followups):
+        channel_id = followups[0].channel_id
+        try:
+            assert await dispatcher.enqueue(event("start a turn", "starter", channel_id=channel_id))
+            await asyncio.wait_for(started.wait(), timeout=HANG_GUARD_SECONDS)
+            for followup in followups:
+                assert await dispatcher.enqueue(followup)
+            assert dispatcher._queues[channel_id].qsize() == len(followups)
+            release.set()
+            # Leave admission open until setup-failure leftovers can requeue.
+            await asyncio.wait_for(dispatcher._queues[channel_id].join(), timeout=HANG_GUARD_SECONDS)
+        finally:
+            release.set()
+            await dispatcher.drain(timeout=HANG_GUARD_SECONDS)
+
+    stored = []
+
+    async def store(content, **kwargs):
+        stored.append(content)
+        return {"stored": True, "atom_id": "stored-atom"}
+
+    memory_proposals.configure_approvals(home, "discord-ops", SimpleNamespace(store=store))
+
+    def propose():
+        return memory_proposals.queue_proposal(
+            home, content="A proposed fact", stream="semantic", rationale="reason",
+            proposed_by="poller:test", turn_id="poller-turn", origin_trigger="poller",
+            origin_ref="feed:item:1", sources=(SimpleNamespace(
+                source_kind="channel", integrity="untrusted", integrity_effect="active_ingest",
+                resource_id="feed:item:1",
+            ),),
+        )
+
+    return SimpleNamespace(
+        agent=agent, dispatcher=dispatcher, dispatch=dispatch, event=event, home=home,
+        model=model, notices=notices, propose=propose, records=records, stored=stored, turns=turns,
+        proposal_path=memory_proposals.proposal_path(home),
+    )
+
+
+@pytest.mark.parametrize(("command", "case", "status", "notice"), [
+    ("approve {id}", "valid", "approved", "Stored {id} as stored-atom"),
+    ("`approve {id}`", "valid", "approved", "Stored {id} as stored-atom"),
+    ("approve", "valid", "approved", "Stored {id} as stored-atom"),
+    ("decline {id}", "valid", "declined", "Declined {id}"),
+    ("approve {id}", "unknown", "pending", "no pending request {id}"),
+    ("approve {id}", "expired", "expired", "expired proposal {id}"),
+    ("approve {id}", "decided", "declined", "already decided {id}"),
+    ("approve {id}", "other-channel", "pending", "no pending request {id}"),
+])
+async def test_startup_queue_resolves_memory_reply(
+    startup_approval_queue, monkeypatch, command, case, status, notice,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from mimir import memory_proposals
+
+    queue = startup_approval_queue
+    proposal_id = queue.propose()
+    if case == "expired":
+        record = json.loads(queue.proposal_path.read_text())
+        record["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        queue.proposal_path.write_text(json.dumps(record) + "\n")
+    elif case == "decided":
+        await queue.agent.run_turn(queue.event(f"decline {proposal_id}", "earlier-decline"))
+        queue.notices.clear()
+
+    request_id = proposal_id
+    if case == "unknown":
+        request_id = "mp-aaaa" if proposal_id != "mp-aaaa" else "mp-bbbb"
+    channel = "discord-other" if case == "other-channel" else "discord-ops"
+    before = queue.event("before the approval", "before", channel_id=channel)
+    reply = queue.event(command.format(id=request_id), "approval", channel_id=channel)
+    after = queue.event("after the approval", "after", channel_id=channel)
+
+    completed = []
+    complete_reply = memory_proposals.complete_reply
+
+    async def observe_completion(home, event, resolution, resolver):
+        folded_next = _mti._REGISTRY[channel].queue
+        completed.append((event, list(folded_next)))
+        return await complete_reply(home, event, resolution, resolver)
+
+    monkeypatch.setattr(memory_proposals, "complete_reply", observe_completion)
+    await queue.dispatch(before, reply, after)
+
+    assert json.loads(queue.proposal_path.read_text())["status"] == status
+    assert queue.notices == [(channel, notice.format(id=request_id))]
+    assert queue.stored == (["A proposed fact"] if status == "approved" else [])
+    assert completed == [(reply, [before])]
+    assert [event.source_id for event in queue.turns] == ["starter"]
+    record, = queue.records
+    assert record.error is None
+    folded_before, folded_after = record.injected_inputs
+    assert before.content in folded_before["text"]
+    assert after.content in folded_after["text"]
+    assert all("msg_id: approval" not in str(call["state"]) for call in queue.model.invocations)
+    assert len(queue.model.invocations) == 1
+
+
+async def test_startup_queue_keeps_another_operators_reply_on_their_own_turn(startup_approval_queue):
+    queue = startup_approval_queue
+    proposal_id = queue.propose()
+    reply = queue.event(f"approve {proposal_id}", "approval", author="discord-98")
+    after = queue.event("later message", "after")
+
+    await queue.dispatch(reply, after)
+
+    assert [event.source_id for event in queue.turns] == ["starter", "approval", "after"]
+    assert all(not record.injected_inputs for record in queue.records)
+    assert queue.records[1].kind == "memory_proposal_approval"
+    assert queue.notices == [("discord-ops", f"Stored {proposal_id} as stored-atom")]
+    assert json.loads(queue.proposal_path.read_text())["status"] == "approved"
+
+
+async def test_startup_queue_resolves_update_reply(startup_approval_queue, monkeypatch):
+    from mimir.tools import registry as tool_registry
+    from mimir.update_on_start import flag_path
+
+    queue = startup_approval_queue
+    monkeypatch.setitem(tool_registry._STATE, "dispatcher", queue.dispatcher)
+    monkeypatch.setattr("mimir.update_on_start.cultivate_update_refusal", lambda: None)
+    prompt = await tool_registry.request_mimir_update.ainvoke({})
+    approval_id = prompt.split("Update approval requested: ")[1].split(".")[0]
+    assert not flag_path(queue.home).exists()
+
+    await queue.dispatch(queue.event(f"`approve {approval_id}`", "approval"))
+
+    assert queue.notices == [("discord-ops", f"granted {approval_id}")]
+    assert json.loads(flag_path(queue.home).read_text())["approval_id"] == approval_id
+    record, = queue.records
+    assert record.error is None
+    assert record.injected_inputs == []
+
+
+async def test_startup_queue_resolves_pairing_reply(startup_approval_queue):
+    from mimir.identities_populator import request_pairing_with_code
+
+    queue = startup_approval_queue
+    request_pairing_with_code(
+        queue.home, "discord-123", "discord", channel_id="dm-discord-123", is_dm=True,
+    )
+    resolver = queue.agent._identity_resolver
+    resolver.reload()
+    request_id = resolver.identity("discord-123").pairing.request_id
+
+    await queue.dispatch(queue.event(f"approve {request_id}", "approval"))
+
+    assert queue.notices == [("discord-ops", f"approved {request_id}: discord-123 (user)")]
+    assert resolver.identity("discord-123").pairing.status == "approved"
+    record, = queue.records
+    assert record.error is None
+    assert record.injected_inputs == []
+
+
+@pytest.mark.parametrize("replayed_as", ["starter", "followup", "deferred"])
+async def test_startup_queue_cannot_replay_reply_after_requeue(
+    startup_approval_queue, monkeypatch, replayed_as,
+):
+    from mimir import approval_requests
+
+    queue = startup_approval_queue
+    resolve = approval_requests.resolve
+    reply_checks = []
+    proposal_ids = []
+
+    def count_resolution(event, *args, **kwargs):
+        if event.source_id == "approval":
+            reply_checks.append(event)
+        return resolve(event, *args, **kwargs)
+
+    build_prompt = queue.agent._build_turn_prompt
+
+    async def fail_after_startup(ctx, event, **kwargs):
+        if event.source_id == "starter":
+            # The bare reply has already been checked with no pending request.
+            # A new request becomes available before the leftover is retried.
+            proposal_ids.append(queue.propose())
+            raise RuntimeError("setup failed after draining the startup queue")
+        return await build_prompt(ctx, event, **kwargs)
+
+    stream = queue.model.astream
+
+    async def defer_after_folding(*args, **kwargs):
+        async for chunk in stream(*args, **kwargs):
+            if not proposal_ids:
+                assert _mti.defer_message("discord-ops", "approval", "answer later") == "deferred"
+                proposal_ids.append(queue.propose())
+            yield chunk
+
+    monkeypatch.setattr(approval_requests, "resolve", count_resolution)
+    if replayed_as == "deferred":
+        monkeypatch.setattr(queue.model, "astream", defer_after_folding)
+    else:
+        monkeypatch.setattr(queue.agent, "_build_turn_prompt", fail_after_startup)
+    reply = queue.event("approve", "approval")
+    followups = [reply]
+    if replayed_as == "followup":
+        followups.insert(0, queue.event("I have another question", "before"))
+    await queue.dispatch(*followups)
+
+    assert [event.source_id for event in queue.turns] == [
+        "starter", "before" if replayed_as == "followup" else "approval",
+    ]
+    assert queue.notices == []
+    assert reply_checks == [reply]
+    assert json.loads(queue.proposal_path.read_text())["status"] == "pending"
+    assert [entry.approval_id for entry in approval_requests.pending("discord-ops")] == proposal_ids
+    if replayed_as == "deferred":
+        original, record = queue.records
+        folded, = original.injected_inputs
+        assert folded["deferred"]
+    else:
+        record, = queue.records
+    assert record.error is None
+    if replayed_as == "followup":
+        folded, = record.injected_inputs
+        assert reply.content in folded["text"]
+    else:
+        assert record.input.endswith(f"| {reply.content}")
+
+
+async def test_startup_queue_cannot_grant_a_request_from_the_previous_turn(
+    startup_approval_queue, monkeypatch,
+):
+    from mimir import operator_approval
+    from mimir._context import get_current_turn
+
+    queue = startup_approval_queue
+    requested = asyncio.Event()
+    release = asyncio.Event()
+    requests = []
+    stream = queue.model.astream
+
+    async def request_during_first_turn(*args, **kwargs):
+        if not requests:
+            ctx = get_current_turn()
+            state = ctx.auth_context.ifc_state
+            request, status = operator_approval.create_request(
+                channel_id=ctx.channel_id, tool_name="send_message", target="test recipient",
+                requesting_principal=ctx.auth_context.canonical_principal, turn_id=ctx.turn_id,
+                sink_category="cross_channel", request_carrier=ctx.ifc_labels, ifc_state=state,
+                request_source_arrival_ordinal=state.source_arrival_ordinal(),
+            )
+            assert status == "pending"
+            requests.append(request)
+            requested.set()
+            await release.wait()
+        async for chunk in stream(*args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(queue.model, "astream", request_during_first_turn)
+    dispatcher = queue.dispatcher
+    try:
+        assert await dispatcher.enqueue(queue.event("request approval", "request"))
+        await asyncio.wait_for(requested.wait(), timeout=HANG_GUARD_SECONDS)
+        request, = requests
+        next_turn = queue.event("start a separate turn", "next")
+        next_turn.extra["force_new_turn"] = True
+        reply = queue.event(f"approve {request.request_id}", "approval")
+        assert await dispatcher.enqueue(next_turn)
+        assert await dispatcher.enqueue(reply)
+        assert operator_approval.pending_request(request.channel_id) is request
+    finally:
+        release.set()
+        await dispatcher.drain(timeout=HANG_GUARD_SECONDS)
+
+    assert [event.source_id for event in queue.turns] == ["request", "next"]
+    first, second = queue.records
+    assert first.error is None and second.error is None
+    assert first.turn_id == request.turn_id != second.turn_id
+    assert queue.notices == [(request.channel_id, f"already resolved {request.request_id}")]
+    folded, = second.injected_inputs
+    assert reply.content in folded["text"]
+    assert operator_approval.pending_request(request.channel_id) is None
+    assert request.request_id not in operator_approval._GRANTS
+
+
 async def test_run_turn_does_not_drain_startup_followups_for_non_user_turn(
     tmp_path: Path,
 ):
@@ -7691,7 +8026,7 @@ async def test_run_turn_does_not_drain_startup_followups_for_non_user_turn(
     A saga_session_end/react/shell-job turn may be silent or non-conversational;
     absorbing a queued user message there would acknowledge it nowhere.
     """
-    from mimir.dispatcher import Dispatcher
+    from mimir.dispatcher import Dispatcher, _ChannelQueue
 
     _mti._REGISTRY.clear()
     fake_agent = _BoundaryFakeAgent(response_messages=[AIMessage(content="done")])
@@ -7703,7 +8038,7 @@ async def test_run_turn_does_not_drain_startup_followups_for_non_user_turn(
     agent = _build_agent(tmp_path, fake_agent=fake_agent, fake_saga=None)
     agent._dispatcher = disp
 
-    q = disp._queues["ch-1"] = asyncio.Queue()
+    q = disp._queues["ch-1"] = _ChannelQueue()
     await q.put(
         AgentEvent(
             trigger="user_message",
