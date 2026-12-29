@@ -1167,6 +1167,8 @@ async def _build(
                 raise PRPublishDeferred("the candidate's PR summary history could not be verified")
             if summary_history.stdout:
                 raise PRPublishRefused("pr_body_committed", "the candidate commits the reserved PR summary file")
+            _check_committed_secrets(gen, publication, candidate, dict.fromkeys(
+                oid for oid in (start, merge_oid, base_oid, base_tip) if oid))
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
             with _mirror_lock(gen.mirror) as fd:
@@ -1320,6 +1322,64 @@ def _commit_builder_changes(
         # Git output can contain worker-controlled paths and content.
         log.warning("PR remediation commit failed for %s (%s)", gen.key, type(exc).__name__)
         raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from None
+
+
+def _check_committed_secrets(
+    gen: _Generation, publication: ControllerGitPublication, candidate: str, parents: Iterable[str],
+) -> None:
+    """Refuse file content with a new secret-shaped value in any commit of the candidate.
+
+    A builder may commit its own changes, which never pass the staged scan. The
+    push publishes every commit, so a value that a later commit removes counts.
+    """
+    from mimir.secret_scan import secret_matches
+
+    from .orchestrator import CommitPolicyCode, CommitPolicyRefused
+
+    def matches(selector: str, *, missing_ok: bool = False) -> set[str]:
+        blob = publication.run("cat-file", "blob", selector, text=False)
+        if blob.returncode != 0:
+            if missing_ok:
+                return set()
+            raise PRPublishDeferred("the candidate's files could not be checked for secrets")
+        return secret_matches(blob.stdout.decode("utf-8", errors="surrogateescape"))
+
+    def in_a_parent(value: str) -> bool:
+        if "\n" in value:
+            return False  # git grep would treat each line as a pattern of its own.
+        for parent in parents:
+            # The value goes through stdin: a command line is visible to other processes.
+            found = publication.run("grep", "-qaF", "-f", "-", parent, "--", text=False,
+                                    input=value.encode("utf-8", errors="surrogateescape") + b"\n")
+            if found.returncode == 0:
+                return True
+            if found.returncode != 1:
+                raise PRPublishDeferred("the required parents could not be checked for existing values")
+        return False
+
+    parents = tuple(parents)
+    listed = publication.run("rev-list", "--objects", "--filter=object:type=blob", candidate, "--not", *parents,
+                             text=False)
+    if listed.returncode != 0:
+        raise PRPublishDeferred("the candidate's files could not be listed")
+    # Only LF ends a record, and Git cuts a name at its first LF. A name can
+    # contain CR or be cut to nothing, so neither may hide or split a blob.
+    for line in listed.stdout.split(b"\n"):
+        oid, _, name = line.partition(b" ")
+        if not oid or oid == candidate.encode():
+            continue
+        path = os.fsdecode(name)
+        if found := matches(oid.decode()):
+            # Values that a required parent already has in this file stay editable.
+            found -= set().union(*(matches(f"{parent}:{path}", missing_ok=True) for parent in parents))
+            if len(parents) > 1:
+                # A merge can put one side's existing value under the other side's new file name.
+                found = {value for value in found if not in_a_parent(value)}
+            if found:
+                exc = CommitPolicyRefused(CommitPolicyCode.SECRET, path, matches=found)
+                refusal = _CommitRefused(exc.code, exc.file)
+                log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
+                raise refusal
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
@@ -2240,7 +2300,9 @@ def _settle_commit_refusal(gen: _Generation, row: dict[str, Any], refusal: _Comm
         gen.update("queued", charge=charge, result=result)
     elif row["members"]:
         _batch_retry_comment(gen, str(refusal), fallback=True)
-        gen.update("queued", charge=charge, standalone_fallback=True, result={"refused": refusal.code})
+        # The refused changes are gone; the next builder still learns the reason.
+        gen.update("queued", charge=charge, standalone_fallback=True,
+                   result={"refused": refusal.code, "commit_file": file})
     else:
         _stopped_comment(gen, refusal, (gen.owner_id,), marker=f"refused-{refusal.code}",
                          published=result.get("published"))
@@ -2264,28 +2326,25 @@ def _settle(gen: _Generation, refusal: PRPublishRefused) -> None:
         and cas.get("stage") == "rejected"
     )
     retryable = refusal.code in _RETRYABLE_BATCH_REFUSALS or retryable_destination
-    # A generic commit failure still readmits a batch, but only a proven
-    # policy refusal can charge the budget at the commit step.
-    charge = retryable and refusal.code != "commit_failed"
     if gen.priors:
         # The exact group still owns the earlier send. Charge local failures now,
         # but postpone any change of ownership until the send is resolved.
-        if not row["members"] or not retryable or row["charged"] + int(charge) >= MAX_GENERATIONS:
+        if not row["members"] or not retryable or row["charged"] + 1 >= MAX_GENERATIONS:
             result["pending_refusal"] = {
                 "code": refusal.code, "message": str(refusal), "retryable": refusal.retryable,
             }
         else:
             _batch_retry_comment(gen, str(refusal), fallback=False)
-        gen.update("queued", charge=charge, result={**previous, **result})
+        gen.update("queued", charge=retryable, result={**previous, **result})
         return
     split = refusal.code in {"send_not_applied", "base_branch_changed"}
     if row["members"] and not pr_send_pending(row) and (split or retryable or refusal.code == "generations_exhausted"):
-        fallback = split or row["charged"] + int(charge) >= MAX_GENERATIONS
+        fallback = split or row["charged"] + 1 >= MAX_GENERATIONS
         _batch_retry_comment(gen, str(refusal), fallback=fallback)
         # Keep a retained checkout candidate and any confirmed publication.
         if not fallback and previous.get("published"):
             result = {**previous, **result}
-        gen.update("queued", charge=charge, standalone_fallback=fallback, result=result)
+        gen.update("queued", charge=retryable, standalone_fallback=fallback, result=result)
         return
     delivery_ids = [gen.owner_id, *row["members"]]
     published = previous.get("published")

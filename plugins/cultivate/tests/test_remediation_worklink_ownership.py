@@ -4406,7 +4406,7 @@ async def test_failed_review_batch_retries_every_member(review_case, monkeypatch
                 patch.setattr(pr_publish, "_gate", fail_gate)
             assert await case.drain() == f"refused:{failure}"
         assert not case.pushes
-    assert case.row()["phase"] == "queued" and case.row()["charged"] == (0 if failure == "commit_failed" else 1)
+    assert case.row()["phase"] == "queued" and case.row()["charged"] == 1
     assert _review_statuses(case, "delivery-1", "second") == ["queued", "queued"]
     assert not any("repair_receipt" in delivery for delivery in ownership.read_pr_ledger(case.home)["deliveries"].values())
 
@@ -7997,7 +7997,216 @@ async def test_commit_refusal_at_batch_limit_preserves_an_unresolved_send(review
         assert "will repair the reviews individually: the secret check refused changes in `app.py`" in (
             case.provider.posted[-1]
         )
+        await case.drain()
+        assert "the secret check refused changes in `app.py`" in case.builds[2].spec.session_request.text
+    assert sends == [earlier["candidate"]] and len(case.builds) == (2 if earlier_lands else 3)
+
+
+@pytest.mark.asyncio
+async def test_commit_refusal_after_an_unresolved_send_is_charged_once(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 1)
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    earlier = case.row()["cas"]
+    _advance_base(case, "app.py", "value = 7\n")
+    case.runtime.clock = lambda: earlier["sent_at"] + pr_publish.SEND_SETTLE_SECONDS + 1
+
+    def refuse_merge(work, _prepared):
+        (work / "app.py").write_text(f"value = {'ghp_' + 'UnpublishedConflictFixture' * 2!r}\n")
+        return True
+
+    case.builder.hook = refuse_merge
+    assert await case.drain() == "refused:commit_secret"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 1)
+    case.runtime.clock = lambda: earlier["deadline"] + 1
+    assert await case.drain() == "refused:commit_secret"
+    assert (case.row()["phase"], case.row()["charged"]) == ("terminal", 1)
     assert sends == [earlier["candidate"]] and len(case.builds) == 2
+
+
+@pytest.mark.asyncio
+async def test_commit_refusal_after_a_publication_names_the_published_head(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 2)
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+
+    def refuse(work, _prepared):
+        (work / "app.py").write_text(f"value = {'ghp_' + 'UnpublishedRepairFixture' * 2!r}\n")
+        return True
+
+    case.builder.hook = refuse
+    assert await case.drain() == "refused:commit_secret"
+    assert case.row()["phase"] == "terminal" and case.provider.head() == published
+    assert f"stopped this PR remediation after publishing `{published}`" in case.provider.posted[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True])
+async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_case, removed):
+    case = publish_case
+    token = "ghp_" + "CommittedByTheBuilder" * 2
+
+    def build(work, _prepared):
+        (work / "app.py").write_text(f"value = {token!r}\n" if len(case.builds) == 1 else "value = 3\n")
+        _sh(work, "commit", "-qam", "repair")
+        if removed and len(case.builds) == 1:
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "clean up")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:commit_secret"
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", 1)
+    assert not case.pushes and case.provider.head() == case.reviewed
+    [comment] = case.provider.posted
+    assert "the secret check refused changes in `app.py`" in comment and token not in comment
+    assert await case.drain() == "parked_ci"
+    assert "the secret check refused changes in `app.py`" in case.builds[1].spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_can_commit_an_edit_beside_an_existing_fixture(publish_case):
+    case = publish_case
+    token = "ghp_" + "ExistingFixtureInTheBase" * 2
+    _advance_base(case, "app.py", f"value = {token!r}\n")
+
+    def build(work, prepared):
+        base = _sh(case.origin, "rev-parse", "main")
+        _sh(work, "merge", "-q", "--no-commit", "-X", "theirs", base)
+        (work / "app.py").write_text(f"value = {token!r}\nother = 3\n")
+        _sh(work, "add", "-A")
+        _sh(work, "commit", "-qm", "merge the base")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "parked_ci"
+    assert token in _sh(case.origin, "show", f"{case.provider.head()}:app.py")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["\nlogin.py", "\rlogin.py", "a\rb c.txt"], ids=["lf_first", "cr_first", "cr_middle"])
+@pytest.mark.parametrize("secret", [False, True], ids=["harmless", "secret"])
+async def test_a_line_break_in_a_committed_name_cannot_hide_or_block_it(publish_case, name, secret):
+    case = publish_case
+
+    def build(work, _prepared):
+        (work / name).write_text("ghp_" + "CommittedByTheBuilder" * 2 if secret else "harmless\n")
+        _sh(work, "add", "-A")
+        _sh(work, "commit", "-qm", "repair")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == ("refused:commit_secret" if secret else "parked_ci")
+    assert bool(case.pushes) is not secret
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "new_value", "new_multiline_value"])
+async def test_a_merge_can_keep_a_fixture_under_the_name_from_the_base(review_case, change):
+    case, source = review_case, review_case.source
+    lines = "".join(f"line {number}\n" for number in range(40)) + '"client_secret":\n'
+    base = _advance_base(case, "login.txt", lines)
+    _sh(source, "fetch", "-q", str(case.origin), _HEAD_REF)
+    _sh(source, "checkout", "-q", "FETCH_HEAD")
+    _sh(source, "merge", "-q", "-m", "merge the base", base)
+    existing = "token = ghp_" + "ExistingFixtureInThePR" * 2 + "\n"
+    (source / "login.txt").write_text(lines + existing)
+    _sh(source, "commit", "-qam", "add a fixture in the PR")
+    _sh(source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+    case.provider.updater = "mimir-bot"
+    _sh(source, "checkout", "-q", base)
+    _sh(source, "mv", "login.txt", "renamed.txt")
+    renamed = lines.replace("line 0", "first line")
+    (source / "renamed.txt").write_text(renamed)
+    (source / "app.py").write_text("value = 7\n")  # Conflicts with the PR, so the builder merges.
+    _sh(source, "commit", "-qam", "rename the file")
+    _sh(source, "push", "-q", str(case.origin), "HEAD:refs/heads/main")
+    added = {
+        "none": "", "new_value": "token = ghp_" + "NewValueInTheMerge" * 2 + "\n",
+        "new_multiline_value": '"client_secret":\n"' + "NewValueInTheMerge" * 2 + '"\n',
+    }[change]
+
+    def build(work, _prepared):
+        subprocess.run(["git", "-C", str(work), "merge", "--no-ff", _sh(case.origin, "rev-parse", "main")],
+                       capture_output=True)
+        assert (work / "renamed.txt").read_text() == renamed + existing
+        (work / "renamed.txt").write_text(renamed + existing + added)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "commit", "-qam", "merge the base")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == ("refused:commit_secret" if added else "parked_ci")
+    assert bool(case.pushes) is not bool(added)
+
+
+@pytest.mark.asyncio
+async def test_a_commit_cannot_copy_an_existing_fixture_to_another_file(publish_case):
+    # Without a merge, a builder's commit follows the same per-file rule as the staged scan.
+    case = publish_case
+    token = "ghp_" + "ExistingFixtureInTheBase" * 2
+    _advance_base(case, "fixture.txt", token + "\n")
+
+    def build(work, _prepared):
+        (work / "copy.txt").write_text(f"copy = {token}\n")
+        _sh(work, "add", "-A")
+        _sh(work, "commit", "-qm", "copy")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:commit_secret" and not case.pushes
+
+
+@pytest.mark.asyncio
+async def test_each_review_learns_the_commit_refusal_after_a_split(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+    monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 1)
+
+    def build(work, _prepared):
+        (work / "app.py").write_text(f"value = {'ghp_' + 'CombinedReviewFixtureOnly' * 2!r}\n")
+        return True
+
+    case.builder.hook = build
+    for _ in range(3):
+        assert await case.drain() == "refused:commit_secret"
+    assert await case.drain() is None and len(case.builds) == 3
+    for single in case.builds[1:]:
+        assert "the secret check refused changes in `app.py`" in single.spec.session_request.text
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_commit_failure_ends_a_combined_repair(review_case):
+    case = review_case
+    assert _admit_review_order(case, case.make_order("second", _second_review(case))) == "attached"
+
+    def build(work, _prepared):
+        # Git refuses to add a repository without a commit, in every attempt.
+        (work / "app.py").write_text("value = 3\n")
+        (work / "sample").mkdir()
+        _sh(work / "sample", "init", "-q")
+        (work / "sample" / "x.txt").write_text("x\n")
+        return True
+
+    case.builder.hook = build
+    for charged, members in ((1, ["second"]), (2, ["second"]), (0, [])):
+        assert await case.drain() == "refused:commit_failed"
+        row = case.row()
+        assert (row["phase"], row["charged"], row["members"]) == ("queued", charged, members)
+    assert "will repair the reviews individually" in case.provider.posted[-1]
+    assert await case.drain() == "refused:commit_failed" and await case.drain() == "refused:commit_failed"
+    assert await case.drain() is None and case.row()["phase"] == "terminal" and len(case.builds) == 5
+    assert not case.pushes
 
 
 @pytest.mark.asyncio
