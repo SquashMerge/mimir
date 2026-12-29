@@ -3681,11 +3681,34 @@ def remediation_discovery_failures(
         if any(not isinstance(run, dict) or run.get("head_sha") != head or not _has_remediation_status(run)
                for run in runs):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        # No failed check or run means there is nothing to discover.
-        if not failures and not any(run["conclusion"] in _REMEDIATION_FAILURES for run in runs):
+        # A running or successful rerun can still have a failed earlier attempt.
+        if not failures and all(
+            type(run.get("run_attempt")) is int and run["run_attempt"] == 1
+            and run["conclusion"] not in _REMEDIATION_FAILURES for run in runs
+        ):
             return [], ()
-        generation, jobless = _observe_remediation_ci(repository, head, read, report_jobless=True)
-        return (None if generation is None else generation.listed_failures), jobless
+        # Share run and attempt reads, including failures, but always refresh listings.
+        run_prefix = f"repos/{repository}/actions/runs/"
+        answers: dict[str, Any] = {}
+
+        def read_once(path: str) -> Any:
+            if not path.startswith(run_prefix):
+                return read(path)
+            if path not in answers:
+                try:
+                    answers[path] = read(path)
+                except ForgeError as exc:
+                    answers[path] = exc
+            answer = answers[path]
+            if isinstance(answer, ForgeError):
+                raise answer
+            return answer
+
+        jobless = _jobless_ci_failures(repository, head, read_once)
+        try:
+            return observe_remediation_ci(repository, head, read_once).listed_failures, jobless
+        except PRRemediationDeferred:
+            return None, jobless
     generation = observe_remediation_ci(repository, head, read)
     observed = {row["id"]: row for row in generation.rows}
     notices = []
@@ -3698,6 +3721,82 @@ def remediation_discovery_failures(
     return notices, ()
 
 
+_REMEDIATION_RUN_FIELDS = ("id", "workflow_id", "run_number", "run_attempt", "check_suite_id",
+                           "head_sha", "head_branch", "event", "status", "conclusion")
+
+
+def _read_remediation_actions(repository: str, path: str, read: Callable[[str], Any]) -> dict:
+    try:
+        return _pr_object(read(f"repos/{repository}/actions/{path}"))
+    except ForgeError as exc:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
+
+
+def _list_remediation_runs(repository: str, head: str, read: Callable[[str], Any]) -> dict[int, dict]:
+    data = _read_remediation_actions(repository, f"runs?head_sha={head}&per_page=100", read)
+    runs, count = data.get("workflow_runs"), data.get("total_count")
+    if (not isinstance(runs, list) or type(count) is not int or count != len(runs) or count > 100
+            or any(not isinstance(run, dict) or run.get("head_sha") != head
+                   or any(not _positive_id(run.get(key)) for key in _REMEDIATION_RUN_FIELDS[:5])
+                   or any(not isinstance(run.get(key), str) or not run[key] for key in ("head_branch", "event"))
+                   or str(_pr_object(run.get("repository")).get("full_name")).casefold() != repository.casefold()
+                   or not _has_remediation_status(run) for run in runs)
+            or len({run["id"] for run in runs}) != count
+            or len({(run["workflow_id"], run["run_number"]) for run in runs}) != count
+            or sum(run["run_attempt"] for run in runs) > 100):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return {run["id"]: {key: run[key] for key in _REMEDIATION_RUN_FIELDS} for run in runs}
+
+
+def _read_remediation_run(repository: str, run: dict, read: Callable[[str], Any]) -> dict:
+    details = _read_remediation_actions(repository, f"runs/{run['id']}", read)
+    if (any(key not in details or type(details[key]) is not type(value) or details[key] != value
+            for key, value in run.items())
+            or str(_pr_object(details.get("repository")).get("full_name")).casefold() != repository.casefold()):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return details
+
+
+def _read_remediation_attempt(
+    repository: str, run: dict, attempt: int, read: Callable[[str], Any],
+) -> tuple[dict, list]:
+    """Read one completed run attempt and its own job collection."""
+    path = f"runs/{run['id']}/attempts/{attempt}"
+    record = _read_remediation_actions(repository, path, read)
+    if (any(type(record.get(key)) is not type(run[key]) or record[key] != run[key]
+            for key in ("id", "workflow_id", "run_number", "head_sha", "head_branch", "event"))
+            or type(record.get("run_attempt")) is not int or record["run_attempt"] != attempt
+            or record.get("status") != "completed" or not _has_remediation_status(record)
+            or str(_pr_object(record.get("repository")).get("full_name")).casefold() != repository.casefold()
+            or attempt == run["run_attempt"] and any(
+                record.get(key) != run[key] for key in ("check_suite_id", "status", "conclusion"))):
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    data = _read_remediation_actions(repository, f"{path}/jobs?per_page=100", read)
+    batch, total = data.get("jobs"), data.get("total_count")
+    # An attempt may run no job, for example a startup failure.
+    if not isinstance(batch, list) or type(total) is not int or total != len(batch) or not 0 <= total <= 100:
+        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+    return record, batch
+
+
+def _jobless_ci_failures(repository: str, head: str, read: Callable[[str], Any]) -> tuple[dict, ...]:
+    """Report only what each failed attempt and its empty job list prove."""
+    failures = []
+    for run in _list_remediation_runs(repository, head, read).values():
+        try:
+            details = _read_remediation_run(repository, run, read)
+        except PRRemediationDeferred:
+            continue
+        for attempt in range(1, run["run_attempt"] + 1):
+            try:
+                record, batch = _read_remediation_attempt(repository, run, attempt, read)
+            except PRRemediationDeferred:
+                continue
+            if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
+                failures.append(dict(record, name=record.get("name") or details.get("name")))
+    return tuple(failures)
+
+
 def observe_remediation_ci(
     repository: str, head: str, read: Callable[[str], Any],
 ) -> _RemediationCIGeneration:
@@ -3708,80 +3807,14 @@ def observe_remediation_ci(
     own attempt. Rows outside the inventory need a positive app identity and
     keep only their review-status role.
     """
-    generation, _ = _observe_remediation_ci(repository, head, read)
-    return _remediation_proof(generation, _CI_PROOF_UNAVAILABLE)
-
-
-def _observe_remediation_ci(
-    repository: str, head: str, read: Callable[[str], Any], *, report_jobless: bool = False,
-) -> tuple[_RemediationCIGeneration | None, tuple[dict, ...]]:
-    """Discovery can report verified jobless failures even without a full CI generation."""
-    prefix = f"repos/{repository}"
-    run_fields = ("id", "workflow_id", "run_number", "run_attempt", "check_suite_id",
-                  "head_sha", "head_branch", "event", "status", "conclusion")
-
-    def get(path: str) -> dict:
-        try:
-            return _pr_object(read(f"{prefix}/actions/{path}"))
-        except ForgeError as exc:
-            raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE) from exc
-
     def list_runs() -> dict[int, dict]:
-        data = get(f"runs?head_sha={head}&per_page=100")
-        runs, count = data.get("workflow_runs"), data.get("total_count")
-        if (not isinstance(runs, list) or type(count) is not int or count != len(runs) or count > 100
-                or any(not isinstance(run, dict) or run.get("head_sha") != head
-                       or any(not _positive_id(run.get(key)) for key in run_fields[:5])
-                       or any(not isinstance(run.get(key), str) or not run[key] for key in ("head_branch", "event"))
-                       or str(_pr_object(run.get("repository")).get("full_name")).casefold() != repository.casefold()
-                       or not _has_remediation_status(run)
-                       or (not report_jobless and run["status"] != "completed") for run in runs)
-                or len({run["id"] for run in runs}) != count
-                or len({(run["workflow_id"], run["run_number"]) for run in runs}) != count
-                or sum(run["run_attempt"] for run in runs) > 100):
+        runs = _list_remediation_runs(repository, head, read)
+        if any(run["status"] != "completed" for run in runs.values()):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        return {run["id"]: {key: run[key] for key in run_fields} for run in runs}
-
-    def read_attempts(run: dict) -> Iterator[tuple[dict, list]]:
-        run_id = run["id"]
-        details = get(f"runs/{run_id}")
-        if (any(type(details.get(key)) is not type(value) or details[key] != value for key, value in run.items())
-                or str(_pr_object(details.get("repository")).get("full_name")).casefold() != repository.casefold()):
-            raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        for attempt in range(1, run["run_attempt"] + 1):
-            record = get(f"runs/{run_id}/attempts/{attempt}")
-            if (any(type(record.get(key)) is not type(run[key]) or record[key] != run[key]
-                    for key in ("id", "workflow_id", "run_number", "head_sha", "head_branch", "event"))
-                    or record.get("run_attempt") != attempt or type(record["run_attempt"]) is not int
-                    or record.get("status") != "completed" or not _has_remediation_status(record)
-                    or str(_pr_object(record.get("repository")).get("full_name")).casefold() != repository.casefold()
-                    or attempt == run["run_attempt"] and any(
-                        record[key] != run[key] for key in ("check_suite_id", "status", "conclusion"))):
-                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            data = get(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-            batch, total = data.get("jobs"), data.get("total_count")
-            # An attempt may run no job, for example a startup failure.
-            if not isinstance(batch, list) or type(total) is not int or total != len(batch) or not 0 <= total <= 100:
-                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            yield dict(record, name=record.get("name") or details.get("name")), batch
+        return runs
 
     rows = _read_remediation_checks(repository, head, read)
     listed = list_runs()
-    jobless_failures = []
-    if any(run["status"] != "completed" for run in listed.values()):
-        # An unfinished workflow precludes a CI verdict. A completed failure's
-        # own attempt and job list can still prove an operator signal.
-        for run in listed.values():
-            if run["conclusion"] not in _REMEDIATION_FAILURES:
-                continue
-            try:
-                for record, batch in read_attempts(run):
-                    if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
-                        jobless_failures.append(record)
-            except PRRemediationDeferred:
-                continue
-        return None, tuple(jobless_failures)
-
     newest = {(run["workflow_id"], run["event"], run["head_branch"]): run
               for run in sorted(listed.values(), key=lambda run: run["run_number"])}
     current = {run["id"]: run for run in newest.values()}
@@ -3791,13 +3824,12 @@ def _observe_remediation_ci(
     # status, conclusion and check suite.
     inventory, attempts, by_check = {}, {}, {}
     for run_id, run in listed.items():
-        for record, batch in read_attempts(run):
-            attempt = record["run_attempt"]
+        _read_remediation_run(repository, run, read)
+        for attempt in range(1, run["run_attempt"] + 1):
+            record, batch = _read_remediation_attempt(repository, run, attempt, read)
             attempts[run_id, attempt] = record
             if len(inventory) + len(batch) > len(rows):
                 raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            if not batch and record["conclusion"] in _REMEDIATION_FAILURES:
-                jobless_failures.append(record)
             for job in batch:
                 job = _pr_object(job)
                 job_id, check_id = job.get("id"), _job_check_run(repository, job)
@@ -3821,7 +3853,7 @@ def _observe_remediation_ci(
         run, attempt = listed.get(run_id), job_row["run_attempt"]
         if row["status"] != "completed" or run is None:
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        job = get(f"jobs/{job_id}")
+        job = _read_remediation_actions(repository, f"jobs/{job_id}", read)
         # Both the inventory entry and the job read must name this row's
         # locator, its run and the attempt whose suite the row belongs to.
         if (attempts.get((run_id, attempt), {}).get("check_suite_id") != suite or any(
@@ -3846,37 +3878,26 @@ def _observe_remediation_ci(
         seen_slots.add(key)
         by_run.setdefault(job.run_id, {})[job.name] = job
     effective = []
-    jobless_attempts = {(run["id"], run["run_attempt"]) for run in jobless_failures}
-    job_inventory_deferred = False
     for run_id, slots in by_run.items():
         run = listed[run_id]
         latest = newest[run["workflow_id"], run["event"], run["head_branch"]]
         if run_id != latest["id"]:
             successor = latest["id"]
-            if report_jobless and successor not in by_run and (successor, latest["run_attempt"]) in jobless_attempts:
-                # A jobless failure is reportable but cannot vouch for a
-                # current job or provide successor evidence for an old one.
-                job_inventory_deferred = True
-                continue
             if (successor not in by_run or run_apps[run_id] != run_apps[successor]
                     or not slots.keys() <= by_run[successor].keys()):
                 raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
             continue
         conclusions = {job.conclusion for job in slots.values()}
-        if run["conclusion"] not in _FAILED_JOB_CONCLUSIONS and conclusions & _FAILED_JOB_CONCLUSIONS:
+        if (not conclusions
+                or run["conclusion"] not in _FAILED_JOB_CONCLUSIONS and conclusions & _FAILED_JOB_CONCLUSIONS
+                or run["conclusion"] in _REMEDIATION_FAILURES and not conclusions & _REMEDIATION_FAILURES):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-        if run["conclusion"] in _REMEDIATION_FAILURES and not conclusions & _REMEDIATION_FAILURES:
-            if not (report_jobless and (run_id, run["run_attempt"]) in jobless_attempts):
-                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-            job_inventory_deferred = True
         effective.extend(slots.values())
     if list_runs() != listed:
         raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-    if job_inventory_deferred:
-        return None, tuple(jobless_failures)
     return _RemediationCIGeneration(
         rows, jobs, listed, current, tuple(effective), tuple(external), _current_external_checks(external),
-    ), tuple(jobless_failures)
+    )
 
 
 def _read_remediation_ci(path: str, token: str) -> Any:

@@ -370,8 +370,9 @@ For each repo in `GITHUB_REPOS`:
   records its marker only when that closing observation is complete and
   unchanged. A failed Actions run on the bot's own PR that started no jobs
   emits one `pr_ci_run_failure` operator signal per attempt, with the workflow
-  name. The poller verifies that attempt and its empty job list even if another
-  workflow is still running. The signal supplies no repair candidate. If the
+  name. The poller verifies each attempt and its empty job list by itself, so
+  another run or attempt that is unfinished, unreadable or contradictory hides
+  nothing. The signal supplies no repair candidate. If the
   framework logs the signal and then fails to write its receipt, a later poll
   can log the signal again.
 - **Cancelled CI without a known replacement** — on trusted-author open PRs,

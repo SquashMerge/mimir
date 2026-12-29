@@ -6743,7 +6743,7 @@ def _assert_notice_receipts(hint, *, acknowledged):
 @pytest.mark.parametrize("other", [
     "success", "skipped", "neutral", "pending", "cancelled", "unreadable", "skipped_successor", "no_successor",
     "pending_external", "cancelled_external", "stale_external", "unidentified_external", "failed_external",
-    "newer_failure", "newer_failure_with_cancelled_workflow",
+    "newer_failure", "newer_failure_with_cancelled_workflow", "cancelled_run_with_passing_job", "ambiguous_external",
 ])
 async def test_pr_remediation_ci_protected_retry_settles_with_one_inventory(pending_ci_notice, monkeypatch, other):
     from mimir import event_logger
@@ -6771,6 +6771,7 @@ async def test_pr_remediation_ci_protected_retry_settles_with_one_inventory(pend
     api.checks.append(_ci_job(
         api, 11, 29, 21, workflow=6, name="optional job",
         conclusion=other_conclusion if other_conclusion in {"skipped", "neutral", "cancelled"} else "success",
+        run_conclusion="cancelled" if other == "cancelled_run_with_passing_job" else None,
     ))
     if other == "pending":
         api.workflows[-1].update(status="queued", conclusion=None)
@@ -6781,6 +6782,11 @@ async def test_pr_remediation_ci_protected_retry_settles_with_one_inventory(pend
     if other in {"cancelled_external", "stale_external", "failed_external"}:
         conclusion = "failure" if other == "failed_external" else other.split("_")[0]
         api.checks.append(_external_check_row(api, conclusion=conclusion))
+    if other == "ambiguous_external":
+        # Same app, name and time: neither row is provably the newer one.
+        api.checks.extend([
+            _external_check_row(api, conclusion="failure"), _external_check_row(api, 78, conclusion="success"),
+        ])
     if other == "unidentified_external":
         api.checks.append(_external_check_row(api, app=None, conclusion="failure"))
     settled = other in {"success", "skipped", "neutral", "failed_external", "newer_failure"}
@@ -7279,6 +7285,147 @@ async def test_pr_remediation_ci_reports_jobless_failure_once(review_only_change
     assert not read_pr_ledger(api.home)["deliveries"]
 
 
+@pytest.mark.parametrize("other", [
+    "failed_job_in_passing_run", "unreadable_run", "unreadable_failed_run", "superseded_run_with_extra_job",
+    "unreadable_earlier_attempt", "cancelled_earlier_attempt", "failed_attempt_with_running_rerun",
+])
+def test_pr_remediation_ci_jobless_failure_does_not_depend_on_other_runs(review_only_changes, monkeypatch, capsys, other):
+    from mimir_cultivate import forge
+
+    api = review_only_changes
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    api.checks = [_ci_job(
+        api, conclusion="failure" if other != "unreadable_run" else "success",
+        run_conclusion="success" if other == "failed_job_in_passing_run" else None,
+    )]
+    attempt = 1
+    if other in {"unreadable_run", "unreadable_failed_run"}:
+        api.records[f"repos/{REPO}/actions/runs/28/attempts/1/jobs?per_page=100"]["total_count"] = 2
+    if other == "superseded_run_with_extra_job":
+        api.checks.append(_ci_job(api, 12, 30, 22, name="renamed job", conclusion="success"))
+    if other in {"unreadable_earlier_attempt", "cancelled_earlier_attempt"}:
+        _jobless_ci_run(api, conclusion="cancelled" if other.startswith("cancelled") else "startup_failure")
+        if other == "unreadable_earlier_attempt":
+            api.records[f"repos/{REPO}/actions/runs/29/attempts/1/jobs?per_page=100"]["total_count"] = 1
+        attempt = 2
+    workflow = _jobless_ci_run(api, attempt=attempt)
+    if other == "failed_attempt_with_running_rerun":
+        running = dict(api.workflows[-1], run_attempt=2, status="in_progress", conclusion=None)
+        api.workflows[-1] = running
+        api.records[f"repos/{REPO}/actions/runs/29"] = running.copy()
+        api.records[f"repos/{REPO}/actions/runs/29/attempts/2"] = running.copy()
+    if other != "cancelled_earlier_attempt":
+        with pytest.raises(forge.PRRemediationDeferred):
+            forge.observe_remediation_ci(REPO, api.head, lambda path: api.http(path, "offline-provider-token")[1])
+
+    cursor = None
+    for poll in range(3):
+        events, cursor, since = _produce_ci_events(api, monkeypatch, capsys, cursor)
+        signals = [row for row in events if row.get("signal") == "pr_ci_run_failure"]
+        assert [(row["workflow_name"], row["run_attempt"]) for row in signals] == ([(workflow, attempt)] if poll == 0 else [])
+        if other != "cancelled_earlier_attempt":
+            # The CI verdict is still open: no repair notice, and the window is held.
+            assert events == signals and cursor["_last_checked"] == since
+        api.now += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rerun", ["running", "passed"])
+async def test_pr_remediation_ci_jobless_failed_attempt_without_failed_checks(
+    review_only_changes, monkeypatch, capsys, rerun,
+):
+    api = review_only_changes
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    workflow = _jobless_ci_run(api)
+    if rerun == "running":
+        running = dict(api.workflows[-1], run_attempt=2, status="in_progress", conclusion=None)
+        api.workflows[-1] = running
+        api.records[f"repos/{REPO}/actions/runs/29"] = running.copy()
+        api.records[f"repos/{REPO}/actions/runs/29/attempts/2"] = running.copy()
+    else:
+        api.checks = [_ci_job(api, 12, 29, 22, workflow=6, attempt=2, conclusion="success")]
+
+    [signal], cursor, _ = _produce_ci_events(api, monkeypatch, capsys)
+    assert signal["signal"] == "pr_ci_run_failure"
+    assert signal["workflow_name"] == workflow and signal["run_attempt"] == 1
+    await api.fire(signal, expected=0)
+    assert poller._delivery_receipt_exists(signal["delivery_key"])
+    api.now += 301
+    events, _, _ = _produce_ci_events(api, monkeypatch, capsys, cursor)
+    assert not events
+
+
+def test_pr_remediation_ci_discovery_skips_passing_first_attempt(review_only_changes):
+    from mimir_cultivate import forge
+
+    api = review_only_changes
+    api.checks = [_ci_job(api, conclusion="success")]
+    checks = {"check_runs": api.checks, "total_count": 1}
+
+    def read(path):
+        pytest.fail(f"unexpected discovery read: {path}")
+
+    assert forge.remediation_discovery_failures(REPO, api.head, checks, api.workflows, read, owned=True) == ([], ())
+
+
+def test_pr_remediation_ci_discovery_reads_each_attempt_once(review_only_changes, monkeypatch, capsys):
+    api = review_only_changes
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    api.checks = [_ci_job(api), _ci_job(api, 10, 28, 20, attempt=2)]
+    api.calls.clear()
+    [hint], _, _ = _produce_ci_hints(api, monkeypatch, capsys)
+    assert hint["event_type"] == "pr_ci_failure"
+    paths = ("runs/28", "runs/28/attempts/1", "runs/28/attempts/1/jobs?per_page=100",
+             "runs/28/attempts/2", "runs/28/attempts/2/jobs?per_page=100")
+    for path in paths:
+        assert api.calls.count(f"repos/{REPO}/actions/{path}") == 1
+
+
+@pytest.mark.parametrize("suffix", ["", "/jobs?per_page=100"])
+def test_pr_remediation_ci_discovery_does_not_repeat_failed_attempt_reads(review_only_changes, suffix):
+    from mimir_cultivate import forge
+
+    api = review_only_changes
+    api.checks = [_ci_job(api)]
+    _jobless_ci_run(api)
+    unreadable = f"repos/{REPO}/actions/runs/28/attempts/1{suffix}"
+    calls = []
+
+    def read(path):
+        calls.append(path)
+        if path == unreadable:
+            raise forge.ForgeError("provider read failed")
+        return api.http(path, "offline-provider-token")[1]
+
+    checks = {"check_runs": api.checks, "total_count": 1}
+    failures, jobless = forge.remediation_discovery_failures(REPO, api.head, checks, api.workflows, read, owned=True)
+    assert failures is None and [(run["id"], run["run_attempt"]) for run in jobless] == [(29, 1)]
+    assert calls.count(unreadable) == 1
+
+
+def test_pr_remediation_ci_discovery_sees_a_run_that_starts_during_the_read(review_only_changes):
+    from mimir_cultivate import forge
+
+    api = review_only_changes
+    api.checks = [_ci_job(api)]
+
+    def discover(*, starts):
+        def read(path):
+            if starts and path.endswith("/actions/jobs/19"):
+                api.workflows.append(dict(
+                    api.workflows[0], id=30, run_number=30, workflow_id=7, status="queued", conclusion=None,
+                ))
+            # A provider answer never changes afterwards; the fixture's live list would.
+            return json.loads(json.dumps(api.http(path, "offline-provider-token")[1]))
+
+        checks = {"check_runs": api.checks, "total_count": len(api.checks)}
+        return forge.remediation_discovery_failures(REPO, api.head, checks, list(api.workflows), read, owned=True)
+
+    failures, jobless = discover(starts=False)
+    assert [row["id"] for row in failures] == [9] and jobless == ()
+    assert discover(starts=True) == (None, ())
+
+
 def test_pr_remediation_ci_jobless_delivery_claim_blocks_next_poll(review_only_changes, monkeypatch, capsys):
     api = review_only_changes
     api.records[f"repos/{REPO}/pulls/372/reviews"] = []
@@ -7303,6 +7450,17 @@ def test_pr_remediation_ci_jobless_signal_cleans_and_limits_workflow_name(review
     name = signal["workflow_name"]
     assert len(name.encode()) <= 1024
     assert "\x1b" not in name and name.endswith(workflow)
+
+
+def test_pr_remediation_ci_jobless_signal_uses_the_run_name_if_the_attempt_has_none(review_only_changes, monkeypatch, capsys):
+    api = review_only_changes
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    workflow = _jobless_ci_run(api)
+    del api.records[f"repos/{REPO}/actions/runs/29/attempts/1"]["name"]
+    api.records[f"repos/{REPO}/actions/runs/29"]["name"] = workflow
+
+    [signal], _, _ = _produce_ci_events(api, monkeypatch, capsys)
+    assert signal["workflow_name"] == workflow
 
 
 def test_pr_remediation_ci_jobless_first_poll_after_upgrade_skips_old_attempt(review_only_changes, monkeypatch, capsys):
