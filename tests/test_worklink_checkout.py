@@ -429,6 +429,72 @@ def test_pr_remediation_retirement_does_not_delete_source_ref(tmp_path, exact_pr
     assert _git(repo, "rev-parse", f"refs/heads/{branch}") == head
 
 
+@pytest.mark.parametrize("keep_creating", [False, True], ids=["one_late_file", "retry_limit"])
+def test_pr_checkout_retirement_retries_nonempty_directory(tmp_path, monkeypatch, keep_creating):
+    parent = tmp_path / "parent"
+    pinned = tmp_path / "pinned"
+    work = parent / "checkout"
+    (work / "objects").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.touch()
+    (work / "link").symlink_to(outside, target_is_directory=True)
+
+    rmdir = os.rmdir
+    attempts = 0
+
+    def rmdir_with_late_entry(name, *, dir_fd=None):
+        nonlocal attempts
+        if name == "objects" and dir_fd is not None:
+            attempts += 1
+            if keep_creating or attempts == 1:
+                (pinned / work.name / "objects" / "late.lock").touch()
+        rmdir(name, dir_fd=dir_fd)
+
+    fd = os.open(parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+    try:
+        parent.rename(pinned)
+        work.mkdir(parents=True)
+        with monkeypatch.context() as retirement:
+            retirement.setattr(os, "rmdir", rmdir_with_late_entry)
+            if keep_creating:
+                with pytest.raises(OSError) as failure:
+                    checkout_module._pr_rmtree(fd, work.name)
+                assert failure.value.errno == errno.ENOTEMPTY
+                assert attempts == 3
+            else:
+                checkout_module._pr_rmtree(fd, work.name)
+                assert attempts == 2
+        assert (pinned / work.name).exists() == keep_creating
+        assert work.is_dir()
+        assert marker.is_file()
+    finally:
+        os.close(fd)
+
+
+def test_pr_checkout_retirement_refuses_missing_root(tmp_path):
+    fd = os.open(tmp_path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileNotFoundError):
+            checkout_module._pr_rmtree(fd, "missing")
+    finally:
+        os.close(fd)
+
+
+def test_pr_checkout_retirement_requires_symlink_safe_rmtree(tmp_path, monkeypatch):
+    work = tmp_path / "checkout"
+    work.mkdir()
+    fd = os.open(tmp_path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False)
+        with pytest.raises(RuntimeError, match="no-follow directory removal"):
+            checkout_module._pr_rmtree(fd, work.name)
+        assert work.is_dir()
+    finally:
+        os.close(fd)
+
+
 def test_pr_gate_retire_does_not_request_remediation_fallback(tmp_path, exact_pr_root, monkeypatch):
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
