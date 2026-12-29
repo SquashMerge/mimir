@@ -233,7 +233,7 @@ async def test_unclean_replay_actor_attestation_fails_closed(
 async def test_recovery_does_not_trust_empty_or_unattested_github_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, items: list[dict],
 ) -> None:
-    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: None)
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: (404, None))
     event = _make_event("sid-batch", channel_id="poller:github-activity", items=items)
     # _make_event uses its default item for an empty list; explicitly restore it.
     event.extra["items"] = items
@@ -298,10 +298,13 @@ async def test_recovery_mixed_batch_requires_every_item_to_attest(
 async def test_recovery_attestation_exception_fails_closed_and_clears_actor_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raising_helper: str,
 ) -> None:
-    framework = raising_helper == "_github_framework_trigger_is_trusted"
     item = {
         "repo": "acme/widget",
-        "event_type": "pr_mergeability_rebase" if framework else "issue_opened",
+        "event_type": (
+            "pr_mergeability_rebase"
+            if raising_helper == "_github_framework_trigger_is_trusted"
+            else "issue_opened"
+        ),
         "url": "https://github.com/acme/widget/issues/12",
         "actor": "stashed-actor", "author_is_trusted": True,
     }
@@ -324,18 +327,135 @@ async def test_recovery_attestation_exception_fails_closed_and_clears_actor_clai
         trust_source="github", github_token="server-token",
     )
     assert calls == [raising_helper]
-    if framework:
-        assert enqueue.calls == []
-        saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-exception"]
-        assert saved["pending_enqueue"] is True
-        assert saved["attempts"] == 0
-        return
-    [replayed] = enqueue.calls
-    assert replayed.ifc_labels.sources[0].integrity == "untrusted"
-    if not framework:
-        [replayed_item] = replayed.extra["items"]
-        assert replayed_item["actor"] is None
-        assert replayed_item["author_is_trusted"] is False
+    assert enqueue.calls == []
+    saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-exception"]
+    assert saved["pending_enqueue"] is True
+    assert saved["attempts"] == 0
+    if raising_helper != "_github_framework_trigger_is_trusted":
+        [item] = saved["event"]["extra"]["items"]
+        assert item["actor"] is None and item["author_is_trusted"] is False
+
+
+@pytest.mark.parametrize("transient", [False, True])
+async def test_github_feedback_hint_cannot_be_enqueued_by_generic_recovery(tmp_path: Path, transient: bool):
+    event = _make_event("sid-feedback", channel_id="poller:github-activity", items=[{
+        "repo": "acme/widget", "event_type": "pr_review",
+        "url": "https://github.com/acme/widget/pull/1#pullrequestreview-12",
+    }])
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, event, pending_enqueue=True, pending_github_feedback=True,
+    )
+    if transient:
+        # Even if a feedback hint acquires fields from an old retry entry,
+        # it cannot go through the generic replay path.
+        state = poller_recovery._load_state(tmp_path)
+        state["inflight"][event.source_id]["transient_due_at"] = _ts(10)
+        poller_recovery._save_state(tmp_path, state)
+    enqueue = _FakeEnqueue()
+    await poller_recovery.reconcile_failed_turns(
+        poller_name="github-activity", channel_id=event.channel_id,
+        persist_dir=tmp_path, events_path=tmp_path / "events.jsonl", enqueue=enqueue,
+    )
+    assert enqueue.calls == []
+    state = poller_recovery._load_state(tmp_path)
+    assert (event.source_id in state["inflight"]) is not transient
+
+
+async def test_finish_feedback_retry_only_removes_a_locator(tmp_path: Path):
+    event = _make_event("retry")
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, event, pending_enqueue=True, pending_github_feedback=True,
+    )
+    # A real delivery can now own the same source. A late finish must leave it.
+    await poller_recovery.stash_enqueued_event(tmp_path, event)
+    delivered = poller_recovery._load_state(tmp_path)
+    poller_recovery.finish_pending_github_feedback(tmp_path, event.source_id)
+    assert poller_recovery._load_state(tmp_path) == delivered
+
+
+@pytest.mark.parametrize("wait_path", ["restart", "provider", "quota"])
+async def test_github_waiting_replays_rotate_past_unanswered_entry(tmp_path, monkeypatch, wait_path):
+    mocks = {
+        f"repos/acme/widget/issues/{number}": None if number == 1 else (200, {"user": {"login": "member"}})
+        for number in (1, 2, 3)
+    }
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda endpoint, token: mocks[endpoint])
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", lambda *args: True)
+    events = tmp_path / "events.jsonl"
+    original_enqueue, restart = _ts(60), _ts(30)
+    for number in (1, 2, 3):
+        await poller_recovery.stash_enqueued_event(
+            tmp_path, _make_event(f"sid-{number}", items=[{
+                "repo": "acme/widget", "number": number, "event_type": "pr_opened",
+                "url": f"https://github.com/acme/widget/pull/{number}",
+            }]), enqueued_at=original_enqueue, pending_enqueue=number == 3,
+        )
+    if wait_path == "restart":
+        _write_unclean_restart(events, ts=restart)
+    else:
+        state = poller_recovery._load_state(tmp_path)
+        for source_id in ("sid-1", "sid-2"):
+            state["inflight"][source_id].update(
+                transient_due_at=restart, last_outcome_at=restart, quota_waiting=wait_path == "quota",
+            )
+        poller_recovery._save_state(tmp_path, state)
+
+    enqueue = _FakeEnqueue()
+    summary = await poller_recovery.reconcile_failed_turns(
+        poller_name="gmail", channel_id="poller:gmail", persist_dir=tmp_path,
+        events_path=events, enqueue=enqueue, trust_source="github",
+    )
+    assert summary["deferred"] == 1
+    assert not summary["queue_full"]
+    assert [event.source_id for event in enqueue.calls] == ["sid-2", "sid-3"]
+    entries = poller_recovery._load_state(tmp_path)["inflight"]
+    assert list(entries) == ["sid-2", "sid-3", "sid-1"]
+    assert entries["sid-1"]["unanswered_since"]
+    assert entries["sid-1"]["attempts"] == 0
+
+
+@pytest.mark.parametrize("blocked_by", ["outcomes_unread", "outcomes_read_error", "queue_full"])
+async def test_github_waiting_replay_only_stops_on_queue_refusal(tmp_path, monkeypatch, blocked_by):
+    events = tmp_path / "events.jsonl"
+    original_enqueue, failed_at, restart = _ts(90), _ts(60), _ts(30)
+    for source_id in ("failed", "restart-replay", "pending"):
+        await poller_recovery.stash_enqueued_event(
+            tmp_path, _make_event(source_id, items=[{
+                "repo": "acme/widget", "event_type": "pr_opened",
+                "url": f"https://github.com/acme/widget/pull/{1 if source_id == 'failed' else 2}",
+            }]), enqueued_at=original_enqueue, pending_enqueue=source_id == "pending",
+        )
+    if blocked_by == "outcomes_read_error":
+        # The tail reader reports an I/O error, which must not be treated
+        # as an empty, successfully read outcome log.
+        events.mkdir()
+        monkeypatch.setattr(
+            poller_recovery, "_read_last_unclean_restart", lambda *args: pytest.fail("unsafe restart scan"),
+        )
+    else:
+        _write_outcome(events, type_="turn_failed", channel_id="poller:gmail", source_id="failed", ts=failed_at)
+        _write_unclean_restart(events, ts=restart)
+
+    def read(endpoint, token):
+        if blocked_by == "outcomes_unread" and endpoint.endswith("/1"):
+            return None
+        return 200, {"user": {"login": "member"}}
+
+    monkeypatch.setattr(pollers, "_github_api_attestation", read)
+    monkeypatch.setattr(pollers, "_github_author_is_trusted", lambda *args: True)
+    offers = []
+
+    async def enqueue(event):
+        offers.append(event.source_id)
+        return event.source_id != "failed"
+
+    summary = await poller_recovery.reconcile_failed_turns(
+        poller_name="gmail", channel_id="poller:gmail", persist_dir=tmp_path,
+        events_path=events, enqueue=enqueue, trust_source="github",
+    )
+    assert summary["deferred"] == (0 if blocked_by == "outcomes_read_error" else 1)
+    assert summary["queue_full"] is (blocked_by == "queue_full")
+    assert offers == (["failed"] if blocked_by == "queue_full" else ["pending"])
 
 
 # ── stash ────────────────────────────────────────────────────────────
@@ -1527,7 +1647,7 @@ async def test_restart_scan_uses_oldest_eligible_enqueue_and_moves_after_replay(
         return real_read(path, since)
 
     # Isolate restart record counts from the independent outcome scanner.
-    monkeypatch.setattr(poller_recovery, "_read_outcomes_since", lambda *args: [])
+    monkeypatch.setattr(poller_recovery, "_read_outcomes_since", lambda *args, **kwargs: [])
     monkeypatch.setattr(poller_recovery, "tail_jsonl_records", tail)
     monkeypatch.setattr(poller_recovery, "_read_last_unclean_restart", read)
     common = dict(
@@ -1931,10 +2051,10 @@ async def test_reconcile_empty_watermark_uses_bounded_off_loop_scan(
     cutoffs: list[str] = []
     real_read = poller_recovery._read_outcomes_since
 
-    def read_spy(events_path, channel_id, since_iso):
+    def read_spy(events_path, channel_id, since_iso, **kwargs):
         scan_threads.append(threading.get_ident())
         cutoffs.append(since_iso)
-        return real_read(events_path, channel_id, since_iso)
+        return real_read(events_path, channel_id, since_iso, **kwargs)
 
     monkeypatch.setattr(poller_recovery, "_read_outcomes_since", read_spy)
     monkeypatch.setattr(poller_recovery, "_read_last_unclean_restart", lambda path, since: "")
