@@ -13,6 +13,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 import hashlib
 import json
 import math
@@ -663,6 +664,46 @@ def _ci_checks_evidence(result: CIResult) -> tuple[tuple[str, str], ...]:
 
 class WorklinkError(RuntimeError):
     """Base error for operator-facing Worklink failures."""
+
+
+class CommitPolicyCode(StrEnum):
+    SECRET = "commit_secret"
+    NEW_FILES = "commit_new_file_limit"
+
+    def describe(self, file: str | None) -> str:
+        path = f"`{file}`" if file is not None else "(file name withheld)"
+        if self is CommitPolicyCode.SECRET:
+            return f"the secret check refused changes in {path}"
+        return f"the new-file limit was exceeded (example excess file: {path})"
+
+
+class CommitPolicyRefused(WorklinkError):
+    """A fixable policy refusal, with only a display-safe path for PR repairs."""
+
+    def __init__(self, code: CommitPolicyCode, path: str, *, matches: Iterable[str] = ()) -> None:
+        self.code = code
+        self.file = _commit_refusal_file(path, matches)
+        super().__init__(code.describe(self.file))
+
+
+def _commit_refusal_file(path: str, matches: Iterable[str]) -> str | None:
+    # A worker controls the name as well as the contents. Check the full name
+    # before shortening or escaping it, so those operations cannot expose a
+    # truncated or reformatted credential. Also withhold recognizable fragments
+    # of the specific staged matches, even if the name alone would not match.
+    if secret_matches(path) or redact_text(path) != path:
+        return None
+    fragment_length = 8
+    path_fragments = {path[i:i + fragment_length] for i in range(len(path) - fragment_length + 1)}
+    if any(value[i:i + fragment_length] in path_fragments
+           for value in matches for i in range(len(value) - fragment_length + 1)):
+        return None
+    # ASCII JSON quotes control characters and unusual Git path bytes. Escape
+    # characters that could break code spans or be interpreted by GitHub.
+    escaped = json.dumps(path, ensure_ascii=True)[1:-1].translate(str.maketrans({
+        "`": r"\u0060", "<": r"\u003c", ">": r"\u003e", "@": r"\u0040", "&": r"\u0026",
+    }))
+    return escaped if len(escaped) <= 240 else f"{escaped[:118]}...{escaped[-119:]}"
 
 
 class FactoryPRHeadMismatch(WorklinkError):
@@ -9111,6 +9152,7 @@ def _assert_staged_diff_has_no_secret(
     *,
     runner: Runner,
     publication: ControllerGitPublication | None = None,
+    pr_repair: bool = False,
 ) -> None:
     """Refuse if a staged blob adds a secret-shaped token or cannot be scanned.
 
@@ -9206,8 +9248,10 @@ def _assert_staged_diff_has_no_secret(
                     )
                 base_matches = set()
 
-        if staged_matches - base_matches:
+        if new_matches := staged_matches - base_matches:
             # Do not echo the offending line — it holds the secret.
+            if pr_repair:
+                raise CommitPolicyRefused(CommitPolicyCode.SECRET, path, matches=new_matches)
             raise WorklinkError(
                 f"staged Worklink path {path!r} contains a secret-shaped token; refusing "
                 "to commit/push — remove the credential from the changes"
@@ -9362,11 +9406,13 @@ def _commit_checkout_changes(
     selected -= set(excluded)
     selected = {name for name in selected if _top_level(name) not in {_COMMIT_SUBJECT_FILE, _PR_BODY_SECTION_FILE}}
     added = snapshot.untracked & selected
-    counts: dict[str, int] = {}
-    for path in added:
-        top = _top_level(path)
-        counts[top] = counts.get(top, 0) + 1
     if len(added) > max_new_untracked_files:
+        if issue is None:
+            raise CommitPolicyRefused(CommitPolicyCode.NEW_FILES, sorted(added)[max_new_untracked_files])
+        counts: dict[str, int] = {}
+        for path in added:
+            top = _top_level(path)
+            counts[top] = counts.get(top, 0) + 1
         detail = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
         raise WorklinkError(
             f"bulk new untracked files ({len(added)}, limit {max_new_untracked_files}); "
@@ -9385,7 +9431,7 @@ def _commit_checkout_changes(
         raise WorklinkError("no staged Worklink changes to commit")
     # Fail closed before commit/push/PR if the backend staged a secret (or if
     # the scan cannot run).
-    _assert_staged_diff_has_no_secret(checkout, runner=runner, publication=publication)
+    _assert_staged_diff_has_no_secret(checkout, runner=runner, publication=publication, pr_repair=issue is None)
     message = _public_text(subject).strip() + "\n\n" + "".join(
         f"{_public_text(trailer)}\n" for trailer in attribution[0]
     )

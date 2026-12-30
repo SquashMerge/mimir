@@ -1315,7 +1315,8 @@ def _queue_delivery(
                   else delivery.get("last_launch_generation", 0))
     row.update(_record("pr", delivery_id, "queued", order=deepcopy(delivery["order"]),
                         attachments=attachments, ready_sequence=_next_sequence(state),
-                        launch_generation=generation, head_repo=head_repo, head_ref=head_ref))
+                        launch_generation=generation, head_repo=head_repo, head_ref=head_ref,
+                        result=delivery.pop("commit_refusal", None)))
 
 
 def admit_or_attach(
@@ -1463,6 +1464,9 @@ def update_pr_owner(
                 state["deliveries"][delivery_id]["standalone"] = True
             for delivery_id in row["members"]:
                 state["deliveries"][delivery_id]["status"] = "attached"
+                if "commit_file" in (updates.get("result") or {}):
+                    # Each review's own repair starts with the reason, too.
+                    state["deliveries"][delivery_id]["commit_refusal"] = deepcopy(updates["result"])
             _queue_delivery(state, row, owner_id, [*row["members"], *row["attachments"]])
             row["result"] = updates.get("result")
         elif phase == "queued":
