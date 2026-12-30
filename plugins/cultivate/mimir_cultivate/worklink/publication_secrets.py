@@ -7,7 +7,7 @@ import json
 import os
 import re
 import subprocess
-from typing import Iterable, Protocol
+from typing import Iterable, Literal, Protocol
 
 from mimir.redaction import redact_text
 from mimir.secret_scan import secret_matches
@@ -28,9 +28,12 @@ class SecretScanIncomplete(RuntimeError):
 
 
 class CommittedSecretRefused(RuntimeError):
-    def __init__(self, message: str, file: str | None = None) -> None:
+    def __init__(
+        self, message: str, file: str | None = None, *, kind: Literal["content", "message", "name"] = "content",
+    ) -> None:
         super().__init__(message)
         self.file = file
+        self.kind = kind
 
 
 def secret_in_git_paths(text: str) -> bool:
@@ -142,11 +145,14 @@ def check_committed_secrets(git: GitBytes, candidate: str, parents: Iterable[str
     remaining = blobs.copy()
     for oid in commits:
         commit = _read(git, "commit message", "cat-file", "commit", oid.decode())
-        headers, separator, message = commit.partition(b"\n\n")
+        headers, separator, _ = commit.partition(b"\n\n")
         if not separator:
             raise SecretScanIncomplete("could not complete the secret check (invalid commit)")
-        if secret_matches(_text(message)):
-            raise CommittedSecretRefused("the secret check refused a commit message")
+        # The whole object is published, also author names and merged tag messages.
+        if secret_matches(_text(commit)):
+            raise CommittedSecretRefused(
+                "the secret check refused a commit message or other commit metadata", kind="message",
+            )
 
         # A first-parent comparison finds everything that did not already
         # exist at this path in that parent. All unpublished parents are
@@ -165,7 +171,9 @@ def check_committed_secrets(git: GitBytes, candidate: str, parents: Iterable[str
             _, _, _, blob, status = header.split()
             path = os.fsdecode(raw_path)
             if status == b"A" and secret_matches(path) and not any(_parent_entry(git, p, path) for p in parents):
-                raise CommittedSecretRefused("the secret check refused a new or renamed file name (file name withheld)")
+                raise CommittedSecretRefused(
+                    "the secret check refused a new or renamed file name (file name withheld)", kind="name",
+                )
             if blob in blobs:
                 remaining.discard(blob)
                 matches = secret_matches(_text(_read(git, "file content", "cat-file", "blob", blob.decode())))

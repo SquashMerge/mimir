@@ -16156,6 +16156,72 @@ def test_issue_publication_pushes_the_scanned_commit_even_when_a_ref_shadows_its
     assert git(f"--git-dir={remote}", "rev-parse", "refs/heads/main") == candidate
 
 
+def _secret_check_repo(tmp_path: Path):
+    from mimir_cultivate.worklink.publication_secrets import check_committed_secrets
+
+    def git(*args: str, input: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            capture_output=True, input=input, timeout=30,
+        )
+
+    def run(*args: str) -> str:
+        result = git(*args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.decode().strip()
+
+    run("init", "-q", "-b", "main")
+    run("commit", "-q", "--allow-empty", "-m", "base")
+    return run, lambda candidate, *parents: check_committed_secrets(git, candidate, parents)
+
+
+def test_secret_check_reads_the_message_of_a_merged_tag(tmp_path: Path) -> None:
+    from mimir_cultivate.worklink.publication_secrets import CommittedSecretRefused
+
+    run, check = _secret_check_repo(tmp_path)
+    base = run("rev-parse", "HEAD")
+    token = "ghp_" + "MergedTagFixture" * 3
+    run("switch", "-qc", "side")
+    run("commit", "-q", "--allow-empty", "-m", "side")
+    # Git copies the message only from a signed tag; it doesn't verify the signature here.
+    signature = "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----"
+    run("tag", "-a", "release", "-m", f"{token}\n{signature}")
+    run("switch", "-q", "main")
+    run("merge", "-q", "--no-ff", "-m", "merge the tag", "release")
+    assert token in run("cat-file", "commit", "HEAD")
+    with pytest.raises(CommittedSecretRefused) as caught:
+        check(run("rev-parse", "HEAD"), base)
+    assert caught.value.kind == "message" and token not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["same", "other"])
+def test_secret_check_accepts_only_a_file_name_the_base_already_has(tmp_path: Path, name: str) -> None:
+    from mimir_cultivate.worklink.publication_secrets import CommittedSecretRefused
+
+    run, check = _secret_check_repo(tmp_path)
+    start = run("rev-parse", "HEAD")
+    names = {key: "ghp_" + key.title() * 10 + ".txt" for key in ("same", "other")}
+    (tmp_path / names["same"]).write_text("content\n")
+    run("add", "-A")
+    run("commit", "-qm", "the base adds the name")
+    base = run("rev-parse", "HEAD")
+    run("switch", "-qc", "issue", start)
+    run("commit", "-q", "--allow-empty", "-m", "leaf")
+    published = run("rev-parse", "HEAD")
+    run("merge", "-q", "--no-ff", "--no-commit", base)
+    if name == "other":
+        run("mv", names["same"], names["other"])
+    run("commit", "-qm", "merge the base")
+    candidate = run("rev-parse", "HEAD")
+    if name == "same":
+        check(candidate, published, base)
+        return
+    with pytest.raises(CommittedSecretRefused) as caught:
+        check(candidate, published, base)
+    assert caught.value.kind == "name"
+
+
 @pytest.mark.parametrize(("fault", "reason"), [
     ("shallow", "incomplete Git history"),
     ("invalid_message", "invalid commit"),

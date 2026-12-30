@@ -838,7 +838,7 @@ _PR_PUBLICATION_CHECK_GUIDANCE = (
 def _pr_commit_retry_guidance(code: CommitPolicyCode, file: str | None) -> str:
     from .orchestrator import CommitPolicyCode
 
-    if code is CommitPolicyCode.SECRET:
+    if code is not CommitPolicyCode.NEW_FILES:
         action = ("Do not add values that look like real tokens, even in tests. For synthetic test data, "
                   "use a plain word or construct a dummy value at runtime.")
     else:

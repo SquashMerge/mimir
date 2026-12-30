@@ -8758,14 +8758,15 @@ async def test_commit_refusal_after_a_publication_names_the_published_head(revie
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "reason"), [
-    ("content", "changes in `app.py`"),
-    ("removed", "changes in `app.py`"),
-    ("message", "a commit message"),
-    ("name", "a new or renamed file name (file name withheld)"),
-    ("rename", "a new or renamed file name (file name withheld)"),
+@pytest.mark.parametrize(("kind", "code", "reason"), [
+    ("content", "commit_secret", "changes in `app.py`"),
+    ("removed", "commit_secret", "changes in `app.py`"),
+    ("message", "commit_secret_message", "a commit message or other commit metadata"),
+    ("author", "commit_secret_message", "a commit message or other commit metadata"),
+    ("name", "commit_secret_name", "a new or renamed file name (file name withheld)"),
+    ("rename", "commit_secret_name", "a new or renamed file name (file name withheld)"),
 ])
-async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_case, caplog, kind, reason):
+async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_case, caplog, kind, code, reason):
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
@@ -8786,14 +8787,15 @@ async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_cas
             )
             _sh(work, "add", "app.py")
         message = f"{private_message} {token}" if rejected and kind == "message" else ""
-        _sh(work, "commit", "-qm", "repair", "-m", message)
+        author = ("--author", f"{token} <builder@example.com>") if rejected and kind == "author" else ()
+        _sh(work, "commit", "-qm", "repair", "-m", message, *author)
         if rejected and kind == "removed":
             (work / "app.py").write_text("value = 3\n")
             _sh(work, "commit", "-qam", "clean up")
         return True
 
     case.builder.hook = build
-    assert await case.drain() == "refused:commit_secret"
+    assert await case.drain() == f"refused:{code}"
     assert (case.row()["phase"], case.row()["charged"]) == ("queued", 1)
     assert not case.pushes and case.provider.head() == case.reviewed
     assert not _mirror_refs(pr_publish.mirror_path(case.home, _SLUG), "candidate")
@@ -8801,7 +8803,8 @@ async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_cas
     assert f"the secret check refused {reason}" in comment
     assert await case.drain() == "parked_ci"
     prompt = case.builds[1].spec.session_request.text
-    assert "the secret check refused" in prompt
+    assert f"the secret check refused {reason}" in prompt
+    assert "construct a dummy value at runtime" in prompt
     for text in (comment, caplog.text, prompt, json.dumps(case.row())):
         assert token not in text and private_message not in text
 

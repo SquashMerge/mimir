@@ -142,8 +142,8 @@ class PRPublishRefused(RuntimeError):
 
 
 class _CommitRefused(PRPublishRefused):
-    def __init__(self, code: CommitPolicyCode, file: str | None, *, detail: str | None = None) -> None:
-        super().__init__(code.value, detail or code.describe(file), retryable=True)
+    def __init__(self, code: CommitPolicyCode, file: str | None) -> None:
+        super().__init__(code.value, code.describe(file), retryable=True)
         self.feedback = (code, file)
 
 
@@ -1359,7 +1359,12 @@ def _check_publication_secrets(gen: _Generation, git: GitBytes, candidate: str, 
     try:
         check_committed_secrets(git, candidate, parents)
     except CommittedSecretRefused as exc:
-        refusal = _CommitRefused(CommitPolicyCode.SECRET, exc.file, detail=str(exc))
+        code = {
+            "content": CommitPolicyCode.SECRET,
+            "message": CommitPolicyCode.SECRET_MESSAGE,
+            "name": CommitPolicyCode.SECRET_NAME,
+        }[exc.kind]
+        refusal = _CommitRefused(code, exc.file)
         log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
         raise refusal from None
     except SecretScanIncomplete as exc:

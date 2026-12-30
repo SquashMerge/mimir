@@ -672,12 +672,18 @@ class WorklinkError(RuntimeError):
 
 class CommitPolicyCode(StrEnum):
     SECRET = "commit_secret"
+    SECRET_MESSAGE = "commit_secret_message"
+    SECRET_NAME = "commit_secret_name"
     NEW_FILES = "commit_new_file_limit"
 
     def describe(self, file: str | None) -> str:
         path = f"`{file}`" if file is not None else "(file name withheld)"
         if self is CommitPolicyCode.SECRET:
             return f"the secret check refused changes in {path}"
+        if self is CommitPolicyCode.SECRET_MESSAGE:
+            return "the secret check refused a commit message or other commit metadata"
+        if self is CommitPolicyCode.SECRET_NAME:
+            return "the secret check refused a new or renamed file name (file name withheld)"
         return f"the new-file limit was exceeded (example excess file: {path})"
 
 
@@ -9323,7 +9329,7 @@ def _gate_checkout_snapshot(
         dirty.add(path)
         if record[:2] == "??":
             untracked.add(path)
-        if record[0] == "D":
+        if record[:2] == "D ":  # DU and DD are conflicts that git add still has to resolve.
             staged_deletions.add(path)
         if "R" in record[:2] or "C" in record[:2]:
             position += 1
@@ -9449,7 +9455,7 @@ def _commit_checkout_changes(
     if to_stage:
         add = run_git("add", "-A", "--", *sorted(to_stage))
         if add.returncode != 0:
-            raise WorklinkError("git add failed")
+            raise WorklinkError(f"git add failed (exit {add.returncode})")
     staged = run_git("diff", "--cached", "--quiet")
     if staged.returncode == 0:
         raise WorklinkError("no staged Worklink changes to commit")
@@ -9463,7 +9469,7 @@ def _commit_checkout_changes(
     )
     commit = run_git("commit", "-m", message)
     if commit.returncode != 0:
-        raise WorklinkError("git commit failed")
+        raise WorklinkError(f"git commit failed (exit {commit.returncode})")
 
 
 def _create_backend_checkout(

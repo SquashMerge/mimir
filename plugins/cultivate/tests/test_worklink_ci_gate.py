@@ -1192,7 +1192,7 @@ async def _run_leaf_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, staged_metadata: bool = False, other_leftover: bool = False,
     committed_summary_at: int | None = None, summary_directory: bool = False,
-    build=None, seed=None, scan_failure=None, recapture: bool = False,
+    build=None, seed=None, scan_failure=None, recapture: bool = False, gate_mode: str = "ci",
 ):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
@@ -1333,7 +1333,7 @@ async def _run_leaf_publication(
             diff_stat=stat, commands=[CommandResult("git diff --name-only", 0, names)],
             tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
             builder_complete=True,
-            gate_mode="ci", diff_observed=True,
+            gate_mode=gate_mode, diff_observed=True,
         ))
 
     async def wait_for_ci(*args, **kwargs):
@@ -1381,7 +1381,7 @@ async def _run_leaf_publication(
             lease=lease, spec=Spec(backend_config={"test_env": {}}), started=started,
             test_cmd=None, root_dirty_before=(), runner=runner,
             terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
-            gate_mode="ci", publication=publication,
+            gate_mode=gate_mode, publication=publication,
         )
     finally:
         if publication is not None:
@@ -1397,7 +1397,8 @@ async def _run_leaf_publication(
 @pytest.mark.parametrize(("kind", "reason"), [
     ("content", "changes in `credentials.txt`"),
     ("removed", "changes in `credentials.txt`"),
-    ("message", "a commit message"),
+    ("message", "a commit message or other commit metadata"),
+    ("author", "a commit message or other commit metadata"),
     ("name", "a new or renamed file name (file name withheld)"),
     ("rename", "a new or renamed file name (file name withheld)"),
 ])
@@ -1422,7 +1423,7 @@ async def test_leaf_publication_of_a_secret_committed_by_the_builder(
         if kind in {"content", "removed"}:
             (checkout / "credentials.txt").write_text(token + "\n")
             git("add", "credentials.txt")
-        elif kind == "message":
+        elif kind in {"message", "author"}:
             (checkout / "builder.txt").write_text("content\n")
             git("add", "builder.txt")
         elif kind == "rename":
@@ -1430,7 +1431,8 @@ async def test_leaf_publication_of_a_secret_committed_by_the_builder(
         else:
             (checkout / unsafe_name).write_text("content\n")
             git("add", "--", unsafe_name)
-        git("commit", "-qm", "Builder commit", "-m", f"{private_message} {token}" if kind == "message" else "")
+        author = ("--author", f"{token} <builder@example.com>") if kind == "author" else ()
+        git("commit", "-qm", "Builder commit", "-m", f"{private_message} {token}" if kind == "message" else "", *author)
         if kind == "removed":
             git("rm", "credentials.txt")
             git("commit", "-qm", "Remove credentials")
@@ -1476,7 +1478,8 @@ async def test_leaf_publication_can_edit_an_existing_committed_fixture(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_restarted_leaf_publication_scans_commits_before_private_git_recapture(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gate_mode", ["ci", "local"])
+async def test_restarted_leaf_publication_scans_commits_before_private_git_recapture(tmp_path, monkeypatch, gate_mode):
     token = "ghp_" + "RetainedIssueFixture" * 2
 
     def build(checkout, git, _version):
@@ -1484,9 +1487,25 @@ async def test_restarted_leaf_publication_scans_commits_before_private_git_recap
         git("add", "credentials.txt")
         git("commit", "-qm", "Commit before restart")
 
-    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, recapture=True)
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, recapture=True, gate_mode=gate_mode)
     assert "the secret check refused changes in `credentials.txt`" in run.result.reason
     assert not run.pushed and not run.opened
+    # Nothing was published, so no recovery needs the private Git data.
+    assert not list((tmp_path / "metadata").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_leaf_publication_keeps_a_file_recreated_after_a_staged_deletion(tmp_path, monkeypatch):
+    def seed(checkout):
+        (checkout / "existing.txt").write_text("base content\n")
+
+    def build(checkout, git, version):
+        git("rm", "-q", "existing.txt")
+        (checkout / "existing.txt").write_text(f"version {version}\n")
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, seed=seed)
+    assert run.result.review_ready, run.result.reason
+    assert run.git(f"--git-dir={run.remote}", "show", f"{run.branch}:existing.txt") == "version 3"
 
 
 @pytest.mark.asyncio
@@ -3528,6 +3547,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         git(remote, "config", key, value)
     (remote / "fix.py").write_text('value = "original"\n')
     (remote / "fixture.txt").write_text(f"{token}\noriginal\n")
+    for name in ("removed.txt", "restored.txt"):
+        (remote / name).write_text("original\n")
     git(remote, "add", ".")
     git(remote, "commit", "-qm", "Initial base")
     initial = git(remote, "rev-parse", "HEAD").stdout.strip()
@@ -3590,6 +3611,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         if live[0] == initial:
             (remote / "fix.py").write_text('value = "base"\n')
             git(remote, "mv", "fixture.txt", "renamed.txt")
+            for name in ("removed.txt", "restored.txt"):  # The leaf deletes both.
+                (remote / name).write_text("base\n")
             git(remote, "commit", "-qam", "Conflicting sibling")
             live[0] = git(remote, "rev-parse", "HEAD").stdout.strip()
             forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
@@ -3651,11 +3674,17 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             assert "Do not rebase" in order.prompt
             assert current("rev-parse", "MERGE_HEAD") == live[0]
             assert "<<<<<<<" in (checkout / "fix.py").read_text()
+            assert {"DU removed.txt", "DU restored.txt"} <= set(current("status", "--porcelain").splitlines())
             return Spec(backend_config={"test_env": {}})
 
         async def interpret(self, order, result):
             value = "base+leaf" if prompts else "leaf"
             (checkout / "fix.py").write_text(f'value = "{value}"\n')
+            (checkout / "removed.txt").unlink()
+            if prompts:
+                (checkout / "restored.txt").write_text("resolved\n")
+            else:
+                (checkout / "restored.txt").unlink()
             if prompts:
                 (checkout / "renamed.txt").write_text(f"{token}\nresolved\n")
                 result = subprocess.run([sys.executable, "-c",
@@ -3734,6 +3763,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             assert current("rev-list", "--parents", "-n", "1", "HEAD").split()[1:] == [pushed[0], live[0]]
             assert current("show", "HEAD:fix.py") == 'value = "base+leaf"'
             assert git(remote, "show", f"{pushed[-1]}:renamed.txt").stdout == f"{token}\nresolved\n"
+            assert git(remote, "show", f"{pushed[-1]}:restored.txt").stdout == "resolved\n"
+            assert not git(remote, "ls-tree", pushed[-1], "removed.txt").stdout
         else:
             assert "budget exhausted" in result.reason
     finally:
