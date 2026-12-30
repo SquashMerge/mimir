@@ -4499,6 +4499,35 @@ def test_review_brief_uses_the_original_inline_comment_commit(review_case, origi
     assert row["order"]["feedback"][-1]["reviewed_head"] == case.reviewed
 
 
+@pytest.mark.parametrize(("body", "has_text"), [
+    pytest.param({}, None, id="missing"),
+    pytest.param({"body": None}, False, id="explicitly-empty"),
+    pytest.param({"body": " \x00 \t"}, True, id="blank-after-cleaning"),
+])
+def test_repair_review_capture_keeps_body_evidence_without_a_blank_excerpt(review_case, body, has_text):
+    case = review_case
+    review = case.first_review.copy()
+    del review["body"]
+    review.update(body)
+    order = case.make_order("body-evidence", review)
+    assert not order.reviews
+    [feedback] = order.feedback
+    assert feedback.has_text is has_text
+    assert feedback.changes_requested_at == case.reviewed
+
+
+@pytest.mark.parametrize(("invalid", "error"), [
+    pytest.param({"version": "g" * 64}, "expected a SHA-256 evidence digest", id="version"),
+    pytest.param({"has_text": 0}, "invalid feedback body flag", id="body-flag"),
+])
+def test_repair_feedback_rejects_invalid_version_or_body_flag(invalid, error):
+    from mimir_cultivate.worklink.compute import PRRemediationFeedback
+
+    fields = {"version": "a" * 64, "has_text": False, **invalid}
+    with pytest.raises(ValueError, match=error):
+        PRRemediationFeedback("pr_review", 101, **fields)
+
+
 @pytest.mark.asyncio
 async def test_queued_reviews_share_one_builder_and_publication(review_case):
     case = review_case
@@ -5914,6 +5943,7 @@ async def test_parked_ci_observes_later_prs_after_one_defers(publish_case, monke
         return {"state": "open", "head_oid": second.head_oid}
 
     case.provider.ci = "green"
+    monkeypatch.setattr(case.provider, "head_tip", lambda _, ref: _sh(case.origin, "rev-parse", ref))
     with monkeypatch.context() as unavailable:
         unavailable.setattr(case.provider, "live_pr", live_pr)
         assert pr_publish.observe_parked_ci(case.runtime) == {first_key: "deferred", second_key: "green"}
@@ -5923,6 +5953,63 @@ async def test_parked_ci_observes_later_prs_after_one_defers(publish_case, monke
     assert rows[first_key] == first and first["phase"] == "parked_ci"
     assert rows[second_key]["phase"] == "terminal" and rows[second_key]["ci"]["outcome"] == "green"
     assert pr_publish.observe_parked_ci(case.runtime) == {first_key: "green"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reset_at", "tip_available", "expired", "outcome"), [
+    pytest.param("ci", True, False, "readmitted", id="reset-visible"),
+    pytest.param("ci", False, False, "deferred", id="tip-unavailable"),
+    pytest.param("ci", False, True, "readmitted", id="tip-unavailable-at-deadline"),
+    pytest.param("tip", True, False, "deferred", id="reminder-after-tip-read"),
+])
+async def test_green_ci_does_not_consume_repair_reset_during_observation(
+    review_case, monkeypatch, reset_at, tip_available, expired, outcome,
+):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    key = f"{_SLUG}#31"
+    parked = case.row()
+    published = parked["ci"]["head"]
+    live = case.provider.live_pr(_SLUG, 31)
+    case.provider.ci = "green"
+    if expired:
+        case.runtime.clock = lambda: parked["ci"]["deadline"]
+    read_checks = case.provider.ci_generation
+    read_tip = case.provider.head_tip
+
+    def reset_and_admit_reminder():
+        _sh(case.origin, "update-ref", _HEAD_REF, case.reviewed)
+        reminder = case.make_order("reset-reminder", case.first_review, head=case.reviewed)
+        assert _admit_review_order(case, reminder) == "attached"
+
+    def observe_checks(repo, head):
+        assert head == published == case.provider.head()
+        verdict = read_checks(repo, head)
+        if reset_at == "ci":
+            reset_and_admit_reminder()
+        return verdict
+
+    def head_tip(repo, ref):
+        with ownership.protected_pr_lock(case.home, blocking=False):
+            pass
+        tip = read_tip(repo, ref) if tip_available else None
+        if reset_at == "tip":
+            reset_and_admit_reminder()
+        return tip
+
+    monkeypatch.setattr(case.provider, "ci_generation", observe_checks)
+    monkeypatch.setattr(case.provider, "head_tip", head_tip)
+    monkeypatch.setattr(case.provider, "live_pr", lambda *_: live)  # The PR read still shows the parked commit.
+    assert pr_publish.observe_parked_ci(case.runtime) == {key: outcome}
+    state = ownership.read_pr_ledger(case.home)
+    row = state["prs"][key]
+    assert row["phase"] == ("queued" if outcome == "readmitted" else "parked_ci")
+    assert row["charged"] == 0 and row["ci"] == parked["ci"]
+    assert _review_statuses(case, "delivery-1", "reset-reminder") == ["queued", "attached"]
+    assert "repair_receipt" not in state["deliveries"]["delivery-1"]
+    assert len(case.builds) == len(case.pushes) == 1
 
 
 @pytest.mark.asyncio
@@ -6124,10 +6211,36 @@ async def test_stopped_review_report_omits_previously_repaired_feedback(review_c
 
 
 @pytest.mark.asyncio
+async def test_receipt_committed_after_history_read_consumes_repeat_at_exact_head(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    repeat = case.make_order("repeat", case.first_review, head=published)
+    history = forge._pr_remediation_receipt_proofs
+
+    def settle_after_history(home, order, token):
+        proofs = history(home, order, token)
+        assert not proofs and case.row()["phase"] == "parked_ci"
+        case.provider.ci = "green"
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "green"}
+        return proofs
+
+    monkeypatch.setattr(forge, "_pr_remediation_receipt_proofs", settle_after_history)
+    assert _admit_review_order(case, repeat) == "consumed"
+    assert _review_statuses(case, "delivery-1", repeat.order_id) == ["consumed", "consumed"]
+    assert not case.comparisons
+    assert await case.drain() is None
+    assert len(case.builds) == len(case.pushes) == 1
+
+
+@pytest.mark.asyncio
 async def test_build_time_receipt_proof_consumes_a_queued_review_without_a_builder(review_case):
     case = review_case
-    published = await _publish_and_settle_review(case)
-    order = case.make_order("repeat", case.first_review, head=published)
+    await _publish_and_settle_review(case)
+    head = _collaborator_push(case)
+    order = case.make_order("repeat", case.first_review, head=head)
     assert ownership.admit_or_attach(
         case.home, _SLUG, 31, head_repo=_SLUG, head_ref=_HEAD_REF,
         delivery_id=order.order_id, order=asdict(order), expires=int(time.time()) + 3600,
@@ -6282,6 +6395,11 @@ async def test_parked_ci_queues_combined_reminder_when_receipt_history_times_out
     def unreadable_history(mirror, older, newer):
         if (older, newer) == (first_publication, second_publication):
             comparisons.append((older, newer))
+            try:
+                with ownership.protected_pr_lock(case.home, blocking=False):
+                    pass
+            except BlockingIOError:
+                pytest.fail("receipt history was read under the ledger lock")
             if unavailable == "timeout":
                 raise subprocess.TimeoutExpired(["git", "merge-base", "--is-ancestor", older, newer], 1)
         return ancestor(mirror, older, newer)
@@ -6534,7 +6652,7 @@ async def test_receipt_added_during_history_read_cannot_reuse_proof(review_case,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_proof", ["unavailable_history", "legacy_receipt"])
+@pytest.mark.parametrize("missing_proof", ["unavailable_history", "no_receipt"])
 async def test_unproven_receipt_leaves_feedback_eligible(review_case, monkeypatch, missing_proof):
     from mimir_cultivate.worklink import pr_publish
 
@@ -6558,9 +6676,7 @@ async def test_unproven_receipt_leaves_feedback_eligible(review_case, monkeypatc
         monkeypatch.setattr(pr_publish, "_is_ancestor", unreadable_history)
     else:
         with ownership.pr_ledger_transaction(case.home) as state:
-            receipt = state["deliveries"]["delivery-1"]["repair_receipt"]
-            del receipt["published_head"]
-            receipt["input_head"] = case.reviewed
+            del state["deliveries"]["delivery-1"]["repair_receipt"]
 
     reminder = case.make_order("repeat", case.first_review, head=head)
     assert _admit_review_order(case, reminder) == "queued"
@@ -6573,6 +6689,7 @@ async def test_unproven_receipt_leaves_feedback_eligible(review_case, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("malformed", [
     {"omitted_excerpts": []},
+    pytest.param({"input_head": "a" * 40, "omitted_excerpts": []}, id="input-head"),
     {"published_head": "not-a-full-sha", "omitted_excerpts": []},
     {"published_head": "a" * 40, "omitted_excerpts": "pr_review"},
     {"published_head": "a" * 40, "omitted_excerpts": [["pr_review", []]]},
@@ -6792,6 +6909,21 @@ async def test_bodyless_review_repeat_is_covered_but_new_bodyless_review_is_not(
     case.builder.hook = _repair_notes
     assert await case.drain() == "parked_ci"
     assert case.row()["owner_id"] == fresh.order_id and len(case.builds) == 2
+
+
+@pytest.mark.asyncio
+async def test_repair_receipt_does_not_cover_stored_review_with_unknown_body(review_case):
+    case = review_case
+    review = {**case.first_review, "body": None}
+    order = case.make_order("delivery-1", review)
+    case.seed_first_order(replace(order, feedback=(replace(order.feedback[0], has_text=None),)))
+    published = await _publish_and_settle_review(case)
+    delivery = ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]
+    assert delivery["repair_receipt"]["published_head"] == published
+
+    repeat = case.make_order("body-now-known", review, head=published)
+    assert repeat.feedback[0].version == order.feedback[0].version and repeat.feedback[0].has_text is False
+    assert _admit_review_order(case, repeat) == "queued"
 
 
 @pytest.mark.asyncio
