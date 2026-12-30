@@ -7478,7 +7478,11 @@ async def test_queued_repo_test_publishes_lease_attested_provenance(tmp_path, mo
     if not tainted:
         assert_lease_attested(turn, scope, lease)
     monkeypatch.setattr(repo, "_state", lambda *_: state)
-    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", SimpleNamespace(publish_receipt=lambda *_: None))
+
+    async def publish_receipt(_job_id, publication):
+        publication.set_result(True)
+
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", SimpleNamespace(publish_receipt=publish_receipt))
     queued = {"status": "queued", "job_id": "rt_0", "head_sha": scope.observed_head_sha}
 
     async def queue(registry, runtime, target, selectors, suite, *, publication_complete):

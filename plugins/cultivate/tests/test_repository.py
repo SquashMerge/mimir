@@ -25,7 +25,7 @@ from langchain_core.messages import ToolMessage
 
 from mimir_cultivate import repository
 from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
-from mimir._context import reset_current_turn, set_current_turn
+from mimir._context import get_current_turn, reset_current_turn, set_current_turn
 from mimir_cultivate.policy import RepoPRAction, RepoPRScopeRegistry, RepoReviewState, _REVIEW_ACTIONS
 from mimir.plugins.manager import load_plugins
 from mimir.tools.budget_gate import BudgetGateMiddleware
@@ -6902,7 +6902,7 @@ async def test_repo_test_pending_blocks_lease_lifecycle_without_mutation(
         scope=scope, lease_identity=(str(lease.path), lease.recovery_id),
         queue_grants=object(),
     )
-    queued = registry.enqueue(
+    queued = await registry.enqueue(
         repository=scope.canonical_repo, pull_request=scope.pr_number,
         head_sha=scope.observed_head_sha, suite="unit", selectors=(),
         channel_id=auth.channel_id, starting_turn_id="queue-turn", auth=auth,
@@ -6998,7 +6998,7 @@ async def test_repo_test_pending_dedup_requires_same_turn_and_request(tmp_path, 
     auth = replace(_untainted_ifc_auth(), repo_review_state=state, scoped_pr_grants=grants)
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=False))
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
-    queued = registry.enqueue(
+    queued = await registry.enqueue(
         repository=scope.canonical_repo, pull_request=scope.pr_number,
         head_sha="b" * 40 if case == "other_head" else queued_head,
         suite="other" if case == "other_suite" else "python", selectors=(),
@@ -7040,7 +7040,7 @@ async def test_repo_test_reservation_released_on_checkout_reclamation(tmp_path, 
     scope, lease = state.action_scope, state.checkout_lease
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=False))
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
-    queued = registry.enqueue(
+    queued = await registry.enqueue(
         repository=scope.canonical_repo, pull_request=scope.pr_number,
         head_sha=scope.observed_head_sha, suite="unit", selectors=(),
         channel_id="jobs", starting_turn_id="queue-turn", auth=_untainted_ifc_auth(),
@@ -7481,6 +7481,205 @@ async def test_repo_test_freezes_snapshot_before_queue_returns(tmp_path, monkeyp
         assert len(calls) == 2
         if mutation == "reclaim":
             assert job.grant_binding is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("head_changes_during_status", [False, True])
+async def test_repo_test_queue_and_conflict_git_run_off_event_loop(tmp_path, monkeypatch, head_changes_during_status):
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path, event_type="pr_mergeability_conflicting")
+    home = tmp_path / "home"
+    _configure_worklink_test(home, "/usr/bin/true")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", _repo_test_lock_file(tmp_path))
+    wrapper = _copy_lease_helpers(tmp_path / "pytest-guard")
+    monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(wrapper.parent))
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(forge, "_client", lambda _: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *_: scope.observed_head_sha)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="conflict-git-thread"))
+    turn = _ifc_turn(runtime.context)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    status_checked = asyncio.Event()
+    finish_status = threading.Event()
+    status = ("status", "--porcelain", "--untracked-files=all")
+    calls = []
+    phase = "before_copy"
+    command = repository.RepoGitTools._command
+    executor = repository.RepoProjectTests
+
+    def observe(git, args, **kwargs):
+        calls.append((phase, args, threading.get_ident(), get_current_turn()))
+        result = command(git, args, **kwargs)
+        if head_changes_during_status and phase == "after_launch" and args == status:
+            loop.call_soon_threadsafe(status_checked.set)
+            assert finish_status.wait(HANG_GUARD_SECONDS)
+        return result
+
+    def checkout(source, **kwargs):
+        nonlocal phase
+        result = _test_checkout_factory(source, **kwargs)
+        phase = "after_copy"
+        return result
+
+    async def runner(*args, **kwargs):
+        nonlocal phase
+        phase = "after_launch"
+        return CollectedExecutionResult(
+            0, b"1 passed\n", _lease_start(kwargs["identifier"], repository.time.monotonic()),
+            False, False, 0, 0,
+        )
+
+    monkeypatch.setattr(repository.RepoGitTools, "_command", observe)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: executor(
+        state, runner=runner, checkout_factory=checkout,
+    ))
+    token = set_current_turn(turn)
+    try:
+        queued = await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+        job = registry.jobs[queued["job_id"]]
+        if head_changes_during_status:
+            try:
+                await asyncio.wait_for(status_checked.wait(), HANG_GUARD_SECONDS)
+                object.__setattr__(state, "git_expected_head", "b" * 40)
+            finally:
+                finish_status.set()
+        await job.task
+    finally:
+        reset_current_turn(token)
+    assert job.record["result"]["full_suite_evidence"] is not head_changes_during_status
+    assert all(thread != loop_thread and ctx is turn for _, _, thread, ctx in calls)
+    phases = {(stage, args) for stage, args, _, _ in calls}
+    head = ("rev-parse", "--verify", "HEAD")
+    assert {
+        ("before_copy", ("rev-parse", "--absolute-git-dir")),
+        ("before_copy", head), ("before_copy", status),
+        ("after_copy", head), ("after_launch", head), ("after_launch", status),
+    } <= phases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["enqueue", "publication"])
+@pytest.mark.parametrize("ending", ["completed", "turn_cancel", "operator_cancel"])
+async def test_repo_test_receipt_fsync_off_event_loop_before_job_starts(tmp_path, monkeypatch, stage, ending):
+    import shutil
+    from unittest.mock import AsyncMock
+    from mimir import access_control, repo_test_jobs
+    from mimir.contained_snapshot import create_git_snapshot
+    from mimir_cultivate import forge
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    scope, lease = state.action_scope, state.checkout_lease
+    before = (lease.path / repository._METADATA).read_bytes()
+    binding = access_control.RepoTestGrantBinding(
+        scope, frozenset(), (str(lease.path), lease.recovery_id),
+        state.git_expected_head, scope.observed_head_sha, None, None,
+    )
+    monkeypatch.setattr(access_control, "bind_repo_test_grant", lambda *_args, **_kwargs: binding)
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(forge, "_client", lambda _: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *_: scope.observed_head_sha)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="receipt-fsync"))
+    snapshots = []
+    executor = repository.RepoProjectTests
+    entered_fsync = asyncio.Event()
+    allow_fsync = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    registry_dir = registry.directory.stat()
+    fsync = os.fsync
+    syncing = 0
+    synced = []
+
+    def hold_fsync(fd):
+        nonlocal syncing
+        if not os.path.samestat(os.fstat(fd), registry_dir):
+            return fsync(fd)
+        syncing += 1
+        assert threading.get_ident() != loop_thread
+        if syncing == (1 if stage == "enqueue" else 2):
+            loop.call_soon_threadsafe(entered_fsync.set)
+            assert allow_fsync.wait(HANG_GUARD_SECONDS)
+        fsync(fd)
+        synced.append(syncing)
+
+    def checkout(source, **kwargs):
+        path = tmp_path / "snapshot"
+        create_git_snapshot(source, path, scan_tracked_credentials=False)
+        snapshots.append(path)
+        return SimpleNamespace(path=path, capability=SimpleNamespace(path=path), close=lambda: shutil.rmtree(path))
+
+    async def execute(prepared, **kwargs):
+        [job] = registry.jobs.values()
+        receipt = json.loads((registry.directory / f"{job.job_id}.json").read_text())
+        assert synced == [1, 2]
+        assert receipt["status"] == "queued" and receipt["publication_pending"] is False
+        return repository.ProjectTestResult(True, "tests_passed", 0)
+
+    run = AsyncMock(side_effect=execute)
+    monkeypatch.setattr(os, "fsync", hold_fsync)
+    monkeypatch.setattr(executor, "execute_prepared", run)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: executor(state, checkout_factory=checkout))
+    call = asyncio.create_task(repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime))
+    stop = None
+    try:
+        await asyncio.wait_for(entered_fsync.wait(), HANG_GUARD_SECONDS)
+        [job] = registry.jobs.values()
+        assert registry.pending_for_scope(state.repo, state.pr_number) is job
+        assert not call.done()
+        run.assert_not_awaited()
+        with pytest.raises(repository.ToolPolicyRefusal, match="has not published its queue receipt"):
+            await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+        if ending == "turn_cancel":
+            call.cancel()
+            await asyncio.sleep(0)
+            assert not call.done()
+        elif ending == "operator_cancel":
+            stop = asyncio.create_task(registry.cancel(job.job_id))
+            await asyncio.sleep(0)
+            assert not stop.done() and not call.done()
+    finally:
+        allow_fsync.set()
+        await asyncio.gather(call, return_exceptions=True)
+        if stop is not None:
+            await stop
+
+    if ending != "completed":
+        if ending == "turn_cancel":
+            assert call.cancelled()
+        else:
+            with pytest.raises(repository.ToolPolicyRefusal, match="cancelled before its queue receipt"):
+                call.result()
+        assert registry.pending_for_scope(state.repo, state.pr_number) is None
+        run.assert_not_awaited()
+        registry.on_complete.assert_not_awaited()
+        if stage == "enqueue":
+            assert not registry.jobs and not list(registry.directory.iterdir())
+            assert (lease.path / repository._METADATA).read_bytes() == before
+        else:
+            assert job.task.done() and job.record["status"] == "cancelled"
+            receipt = json.loads((registry.directory / f"{job.job_id}.json").read_text())
+            assert receipt["publication_pending"] is True
+    else:
+        assert call.result()["job_id"] == job.job_id
+        await job.task
+        assert job.record["status"] == "completed", job.record["result"]
+        run.assert_awaited_once()
+    assert len(snapshots) == 1 and not snapshots[0].exists()
+    fd = os.open(lease.lease_root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.asyncio
@@ -8483,7 +8682,7 @@ async def test_repo_test_conflict_deadline_retry(tmp_path, monkeypatch, case):
     ("failure_exit", "_execute_prepared",
      "result.exit_code in {None, 124, 137, 143, -signal.SIGKILL, -signal.SIGTERM}", "True"),
     ("oom_during_core", "_execute_prepared", "and not total_oom_killed", ""),
-    ("dirty_first", "_queue_repo_test_locked", "or not _conflict_test_snapshot_matches(prepared, state)", ""),
+    ("dirty_first", "_queue_repo_test_locked", "or not await _conflict_test_snapshot_matches(prepared, state)", ""),
     ("stale_first", "_queue_repo_test_locked",
      "if not _repo_test_head_matches(state, head, live_head, snapshot_head, observed_head):", "if False:"),
     ("focused_retry", "_queue_repo_test_locked", "and not selected and prepared.is_default",

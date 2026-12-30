@@ -197,6 +197,26 @@ def _invalid_constant(_value: str) -> None:
     raise PRControlError("invalid number in PR control state")
 
 
+def _flock_pr_control(fd: int, *, blocking: bool) -> None:
+    from mimir.access_control import pr_trust_worker_loop, raise_if_pr_check_cancelled
+
+    if not blocking or pr_trust_worker_loop() is None:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        return
+
+    # An async PR caller waits for its worker to settle before releasing its
+    # checkout. Let cancellation end a contended wait even if the owner stays.
+    while True:
+        raise_if_pr_check_cancelled()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.05)
+        else:
+            raise_if_pr_check_cancelled()
+            return
+
+
 # The authority lock this context already holds, so a reader reached from
 # inside it (ordinary claim admission runs the tracker claim under the lock)
 # reads the committed state instead of waiting on its own flock.
@@ -266,7 +286,7 @@ def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True)
                     lock = os.open(_LOCK, flags, dir_fd=fd)
         stack.callback(os.close, lock)
         _checked_file(lock)
-        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        _flock_pr_control(lock, blocking=blocking)
         files = ProtectedPRFiles(directory, fd, lock)
         files._verify()
         token = _HELD_PR_CONTROL.set(files)

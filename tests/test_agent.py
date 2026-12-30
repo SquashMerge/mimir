@@ -2474,7 +2474,7 @@ async def test_repo_test_completion_turn_end_releases_only_its_reservation(tmp_p
                        interactivity=TurnInteractivity.NON_INTERACTIVE)
     binding, other_binding = object(), object()
     async def queue(head, owner):
-        queued = registry.enqueue(
+        queued = await registry.enqueue(
             repository="o/r", pull_request=9, head_sha=head, suite="python", selectors=(),
             channel_id=auth.channel_id, starting_turn_id="queue-turn", auth=auth,
             labels=InformationFlowLabels(), run=AsyncMock(return_value={"ok": True}),
@@ -2525,7 +2525,7 @@ async def test_repo_test_folded_completion_releases_only_when_consumed(tmp_path,
     class CompletionGraph(_FakeAgent):
         async def astream(self, state, *, config, context=None, stream_mode="values"):
             ctx = get_current_turn()
-            queued = registry.enqueue(
+            queued = await registry.enqueue(
                 repository="o/r", pull_request=9, head_sha="a" * 40, suite="python", selectors=(),
                 channel_id=ctx.channel_id, starting_turn_id=ctx.turn_id, auth=ctx.auth_context,
                 labels=InformationFlowLabels(), run=AsyncMock(return_value={"ok": True}),

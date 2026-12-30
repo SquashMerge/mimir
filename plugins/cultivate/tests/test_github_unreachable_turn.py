@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import time
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -1279,7 +1279,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
     from mimir import access_control, repo_test_jobs
     from mimir_cultivate.policy import RepoPRScopeRegistry
     from tests.test_repo_tools import _lineage_turn, _repo_scope_and_state
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     review_auth, _, _ = checked_out_review
     writable = tmp_path / "writable"
@@ -1291,7 +1291,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
     monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: REPO)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
-    monkeypatch.setattr(registry, "publish_receipt", Mock())
+    monkeypatch.setattr(registry, "publish_receipt", AsyncMock(side_effect=lambda _, receipt: receipt.set_result(True)))
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     queued = {"status": "queued", "job_id": "rt_1"}
     monkeypatch.setattr(repository, "_queue_repo_test", AsyncMock(return_value=queued))
@@ -1310,7 +1310,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
 
     assert result == queued
     assert threads and caller not in threads
-    registry.publish_receipt.assert_called_once()
+    registry.publish_receipt.assert_awaited_once()
 
 
 @pytest.mark.parametrize("author_trusted", [False, True], ids=["refused", "trusted"])
@@ -1390,12 +1390,12 @@ async def test_live_review_trust_withdrawn_before_checkout_hold(turn, checked_ou
     assert lease.revoked and auth.repo_review_state.checkout_lease is None
 
 
-@pytest.mark.parametrize("phase", ["authorization", "hold"])
+@pytest.mark.parametrize("phase", ["authorization", "hold", "prelaunch"])
 async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_review, monkeypatch, phase):
     auth, lease, launched = checked_out_review
     if phase == "authorization":
         turn.unavailable.add("outside-author")
-    else:
+    elif phase == "hold":
         hold = repository.assert_live_pr_checkout_lease
 
         def unavailable_at_hold(lease):
@@ -1403,6 +1403,16 @@ async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_r
             hold(lease)
 
         monkeypatch.setattr(repository, "assert_live_pr_checkout_lease", unavailable_at_hold)
+    else:
+        admission = repository._pr_checkout_job_admission
+
+        @asynccontextmanager
+        async def unavailable_at_launch(*args, **kwargs):
+            async with admission(*args, **kwargs):
+                turn.unavailable.add("outside-author")
+                yield
+
+        monkeypatch.setattr(repository, "_pr_checkout_job_admission", unavailable_at_launch)
 
     token = pollers._github_author_trust_cause.set("membership_timeout")
     try:
@@ -1413,7 +1423,7 @@ async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_r
         assert auth.ifc_state.pr_checkout_author_trust_cause[lease.scope_id] == cause
     finally:
         pollers._github_author_trust_cause.reset(token)
-    assert bool(executed) is (phase == "hold")
+    assert bool(executed) is (phase != "authorization")
     assert not launched
     assert lease.revoked and auth.repo_review_state.checkout_lease is None
 

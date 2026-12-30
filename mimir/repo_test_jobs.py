@@ -181,6 +181,8 @@ class RepoTestJob:
     grant_binding: Any = None
     cleanup: Callable[[], Awaitable[None]] | None = None
     publication: asyncio.Future[bool] | None = None
+    receipt_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    stop_requested: bool = False
     # Review delivery state only; neither field can reserve a checkout.
     completion_pending: bool = False
     deferred_reviews: bool = False
@@ -293,15 +295,62 @@ class RepoTestJobRegistry:
 
     def save(self, job: RepoTestJob, **updates: Any) -> None:
         job.record.update(updates)
-        path = self.directory / f"{job.job_id}.json"
+        self._write_record(job.record)
+
+    def _write_record(self, record: dict[str, Any]) -> None:
+        path = self.directory / f"{record['job_id']}.json"
         temporary = path.with_suffix(".tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as stream:
-            json.dump(job.record, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(record, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    async def _write_receipt(self, record: dict[str, Any]) -> None:
+        def write() -> None:
+            self._write_record(record)
+            self._sync_receipt_directory()
+
+        await self._receipt_io(write)
+
+    def _remove_receipt(self, job_id: str) -> None:
+        (self.directory / f"{job_id}.json").unlink(missing_ok=True)
+        self._sync_receipt_directory()
+
+    def _sync_receipt_directory(self) -> None:
+        # The rename (or its rollback) needs to survive a restart too.
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    async def _receipt_io(operation: Callable[..., None], *args: Any) -> None:
+        write = asyncio.create_task(asyncio.to_thread(operation, *args))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Rollback and terminal writes must not race a cancelled writer.
+            await RepoTestJobRegistry._settle_receipt_task(write)
+            raise
+
+    @staticmethod
+    async def _settle_receipt_task(task: asyncio.Task) -> bool:
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError:
+                cancelled = True
+        if not task.cancelled():
+            task.exception()
+        return cancelled
 
     def has_pending_checkout(self, lease: Any) -> bool:
         """Protect only an in-process binding until its checkout handoff.
@@ -322,7 +371,7 @@ class RepoTestJobRegistry:
                 return True
         return False
 
-    def enqueue(
+    async def enqueue(
         self, *, repository: str, pull_request: int, head_sha: str, suite: str,
         selectors: tuple[str, ...], channel_id: str, starting_turn_id: str | None,
         auth: AuthContext, labels: InformationFlowLabels,
@@ -332,10 +381,12 @@ class RepoTestJobRegistry:
         cleanup: Callable[[], Awaitable[None]] | None = None,
         autonomous_priority: str | None = None,
         publication_complete: asyncio.Future[bool] | None = None,
+        queue_position: int | None = None,
+        tier: str | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         key = [repository.casefold(), pull_request, head_sha, suite, list(selectors)]
-        # No await between lookup, publication and task creation: atomic on the
-        # owning event loop, even for simultaneous tool calls.
+        # Reserve the key on the loop before yielding to the receipt writer.
         for job in self.jobs.values():
             if job.record["key"] == key and job.record["status"] == "queued":
                 return self.queued(job)
@@ -348,29 +399,71 @@ class RepoTestJobRegistry:
             "autonomous_priority": autonomous_priority,
             "publication_pending": publication_complete is not None,
         }, auth, labels, grant_binding=grant_binding, cleanup=cleanup, publication=publication_complete)
-        self.save(job)
+        if tier is not None:
+            job.record.update(queue_position=queue_position, tier=tier)
         self.jobs[job.job_id] = job
-        job.task = asyncio.create_task(self._run(job, run), name=job.job_id)
+        async with job.receipt_lock:
+            try:
+                await self._write_receipt(job.record.copy())
+                if job.stop_requested:
+                    from .tools.refusals import ToolPolicyRefusal
+
+                    raise ToolPolicyRefusal("repository test cancelled before its queue receipt was published")
+                if before_start is not None:
+                    before_start()
+            except BaseException as error:
+                try:
+                    await self._receipt_io(self._remove_receipt, job.job_id)
+                except OSError as rollback_error:
+                    raise error from rollback_error
+                finally:
+                    self._retire_unpublished(job)
+                    self.jobs.pop(job.job_id)
+                raise
+            job.task = asyncio.create_task(self._run(job, run), name=job.job_id)
         return self.queued(job)
 
     @staticmethod
     def queued(job: RepoTestJob) -> dict[str, Any]:
-        return {name: job.record[name] for name in ("status", "job_id", "suite", "head_sha")}
-
-    def publish_receipt(self, job_id: str, publication: asyncio.Future[bool]) -> None:
-        """Release a new job only once its originating call can return its receipt."""
-        job = self.jobs[job_id]
-        if publication.cancelled():
+        if job.task is None and job.receipt_lock.locked():
             from .tools.refusals import ToolPolicyRefusal
 
-            raise ToolPolicyRefusal("repository test cancelled before its queue receipt was published")
-        if job.publication is publication:
-            try:
-                self.save(job, publication_pending=False)
-            except OSError:
-                job.record["publication_pending"] = True
-                raise
-        publication.set_result(True)
+            raise ToolPolicyRefusal("a matching background test has not published its queue receipt")
+        return {name: job.record[name] for name in ("status", "job_id", "suite", "head_sha")}
+
+    async def publish_receipt(self, job_id: str, publication: asyncio.Future[bool]) -> None:
+        """Release a new job only once its originating call can return its receipt."""
+        job = self.jobs[job_id]
+        from .tools.refusals import ToolPolicyRefusal
+
+        async with job.receipt_lock:
+            if publication.cancelled() or job.stop_requested:
+                raise ToolPolicyRefusal("repository test cancelled before its queue receipt was published")
+            if job.publication is publication:
+                try:
+                    await self._write_receipt({**job.record, "publication_pending": False})
+                    if publication.cancelled() or job.stop_requested:
+                        raise ToolPolicyRefusal("repository test cancelled before its queue receipt was published")
+                except (asyncio.CancelledError, ToolPolicyRefusal, OSError) as error:
+                    # A write that has already renamed the receipt must not
+                    # leave a cancelled/unpublished job eligible for delivery.
+                    try:
+                        await self._write_receipt(job.record.copy())
+                    except OSError as rollback_error:
+                        raise error from rollback_error
+                    raise
+                job.record["publication_pending"] = False
+            publication.set_result(True)
+
+    async def abandon_receipt(self, job_id: str | None, publication: asyncio.Future[bool]) -> None:
+        if not publication.done():
+            publication.set_result(False)
+        job = self.jobs.get(job_id)
+        if job is not None and job.task is not None and job.publication is publication:
+            # Let the unpublished worker retire the snapshot and binding before
+            # the cancelled tool invocation returns, even on repeated cancels.
+            if await self._settle_receipt_task(job.task):
+                raise asyncio.CancelledError
 
     def pending_for_scope(
         self, repository: str, pull_request: int, *, include_completions: bool = False,
@@ -539,7 +632,11 @@ class RepoTestJobRegistry:
     async def cancel(self, job_id: str) -> None:
         """Trusted operator API, not a model-callable cross-channel tool."""
         job = self.jobs[job_id]
-        if job.task is not None and not job.task.done():
+        job.stop_requested = True
+        async with job.receipt_lock:
+            if job.task is None:
+                return
+        if not job.task.done():
             job.task.cancel()
             try:
                 await job.task
@@ -559,7 +656,12 @@ class RepoTestJobRegistry:
     async def close(self) -> None:
         """Runtime shutdown interrupts workers, not the originating turn cancel."""
         for job in tuple(self.jobs.values()):
-            if job.task is not None and not job.task.done():
+            job.stop_requested = True
+        for job in tuple(self.jobs.values()):
+            async with job.receipt_lock:
+                if job.task is None:
+                    continue
+            if not job.task.done():
                 self.save(job, interrupting=True)
                 job.task.cancel()
                 await asyncio.gather(job.task, return_exceptions=True)
