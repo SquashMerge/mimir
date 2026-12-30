@@ -8203,6 +8203,7 @@ def _run_factory_preflight_case(
         }
     )
     commands: list[list[str]] = []
+    post_merge_prepared = False
     defaults = {
         "user.name": cp([], stdout="Factory Author\n"),
         "user.email": cp([], stdout="factory@example.com\n"),
@@ -8216,7 +8217,8 @@ def _run_factory_preflight_case(
                 return cp(args, stdout=epic)
             if args[:4] == ["git", "-C", str(repo), "config"]:
                 return cp(args, stdout="git@github.com:owner/repo.git\n")
-            if prepare_post_merge is not None and args[:3] == ["git", "-C", str(repo)]:
+            # Keep preflight stubbed: the real repository is created by supervise.
+            if post_merge_prepared and args[:3] == ["git", "-C", str(repo)]:
                 return _real_git_runner(args)
             if args[:5] == ["git", "-C", str(checkout), "config", "--get"]:
                 result = configured_results[args[-1]]
@@ -8311,6 +8313,7 @@ def _run_factory_preflight_case(
     monkeypatch.setattr(OpenCodeDaemonComputeBackend, "launch", launch)
     if outcome is not None:
         async def supervise(*args: object, **kwargs: object) -> object:
+            nonlocal post_merge_prepared
             current = kwargs["factory_record"]
             current = replace(current, children_reaped=True)
             kwargs["factory_record"] = current
@@ -8324,6 +8327,7 @@ def _run_factory_preflight_case(
                 sandbox.mkdir(parents=True, exist_ok=True)
                 if prepare_post_merge is not None:
                     prepare_post_merge(repo, sandbox)
+                    post_merge_prepared = True
                 status = parse_factory_status({
                     "run_id": current.run_id,
                     "issue_key": str(current.issue_id),
