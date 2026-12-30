@@ -23,7 +23,7 @@ from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkD
 from mimir_cultivate.worklink.checkout import CheckoutLease
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult
-from mimir_cultivate.worklink.evidence import EvidenceValidation, TestResult, WorklinkEvidence, validate_evidence
+from mimir_cultivate.worklink.evidence import CommandResult, EvidenceValidation, TestResult, WorklinkEvidence, validate_evidence
 from mimir_cultivate.worklink.execution_policy import ExecutionPolicy, OPENCODE_LEAF
 from mimir_cultivate.worklink.run_state import load_run_state
 
@@ -699,6 +699,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     repair_prompts: list[str] = []
     slot_admissions: list[bool] = []
     recovering = False
+    checkout_head = A
 
     if scenario in {"repair_slot", "green_full"}:
         (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
@@ -841,12 +842,25 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             evidence = replace(evidence, tests=TestResult("true", exit_code=0))
         return validate_evidence(evidence)
 
+    def commit(*args, **kwargs):
+        nonlocal checkout_head
+        if pushed:
+            checkout_head = B
+
+    def push(*args, candidate, **kwargs):
+        assert candidate == checkout_head
+        pushed.append(candidate)
+        forge.head = candidate
+
+    def with_head(validation, *args, **kwargs):
+        return replace(validation, evidence=replace(validation.evidence, head_sha=checkout_head))
+
     monkeypatch.setattr(orchestrator, "observe_evidence", observe_evidence)
     monkeypatch.setattr(orchestrator, "_with_outside_checkout_detection", lambda value, **kw: value)
-    monkeypatch.setattr(orchestrator, "_commit_checkout_changes", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_commit_checkout_changes", commit)
     monkeypatch.setattr(orchestrator, "_ensure_clean_checkout", lambda *a, **kw: None)
-    monkeypatch.setattr(orchestrator, "_git_push", lambda *a, **kw: pushed.append(forge.head))
-    monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: replace(value, evidence=replace(value.evidence, head_sha=B if len(pushed) > 1 else A)))
+    monkeypatch.setattr(orchestrator, "_git_push", push)
+    monkeypatch.setattr(orchestrator, "_with_head_sha", with_head)
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: opened.append(kw.get("draft", False)) or PR)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
     terminal_writes = []
@@ -864,11 +878,6 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
     if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
-        def push(*a, **kw):
-            pushed.append(forge.head)
-            if len(pushed) > 1:
-                forge.head = B
-        monkeypatch.setattr(orchestrator, "_git_push", push)
     if scenario == "stopped":
         monkeypatch.setattr(orchestrator, "operator_stop_requested", lambda *a: len(pushed) > 0)
     config = WorklinkConfig(defaults=WorklinkDefaults(max_concurrent=1, max_ci_repair_rounds=1, ci_wait_timeout_s=1))
@@ -1044,10 +1053,6 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
                 reclaim_checkout=lambda: reclaims.append(True) or [],
                 run=lambda *args, **kw: forge(["git", "-C", str(tmp_path), *args])))
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
-        def recovered_push(*args, **kw):
-            pushed.append(forge.head)
-            forge.head = B
-        monkeypatch.setattr(orchestrator, "_git_push", recovered_push)
         # Exercise the reaper entrypoint, not an operator retry.
         monkeypatch.setattr(orchestrator, "WorklinkRunner", lambda **kw: worker)
         await ci_recovery.resume_for_home(tmp_path)
@@ -1187,9 +1192,12 @@ async def _run_leaf_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, staged_metadata: bool = False, other_leftover: bool = False,
     committed_summary_at: int | None = None, summary_directory: bool = False,
+    build=None, seed=None, scan_failure=None, recapture: bool = False, gate_mode: str = "ci",
 ):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    remote = tmp_path / "remote.git"
+    branch = "issue/2050-a1"
 
     def git(*args):
         return subprocess.run(
@@ -1197,13 +1205,17 @@ async def _run_leaf_publication(
             capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
 
-    git("init", "-q")
+    git("init", "-q", "-b", branch)
+    git("init", "-q", "--bare", str(remote))
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.com")
     git("config", "commit.gpgsign", "false")
     git("config", "remote.origin.url", "https://github.com/acme/widget.git")
+    git("config", "remote.origin.pushurl", str(remote))
     (checkout / "fix.py").write_text("version = 0\n")
-    git("add", "fix.py")
+    if seed:
+        seed(checkout)
+    git("add", "-A")
     git("commit", "-qm", "Base")
     base = git("rev-parse", "HEAD")
     forge = Forge({})
@@ -1216,18 +1228,27 @@ async def _run_leaf_publication(
 
     def runner(args, **kwargs):
         if args[0] == "git":
-            # Only the forge is fake: staging, commit and cleanliness use Git.
+            if scan_failure and args[3] == "--no-replace-objects":
+                command = args[4:]
+                while command[0] == "-c":
+                    command = command[2:]
+                if scan_failure(command):
+                    # Some failures have no diagnostics; they must still refuse.
+                    error = b"" if command[0] == "rev-list" else b"Untrusted Git scan diagnostic"
+                    return subprocess.CompletedProcess(args, 128, b"", error)
+            result = subprocess.run(
+                args, capture_output=True, text=kwargs.get("text", True), timeout=30, input=kwargs.get("input"),
+            )
+            # Only the forge is fake. Pushes go to the test-owned bare repository.
             if args[3] == "push":
-                forge.head = git("rev-parse", "HEAD")
+                result.check_returncode()
+                forge.head = git(f"--git-dir={remote}", "rev-parse", f"refs/heads/{branch}")
                 pushed.append(forge.head)
                 forge.heads[forge.head] = [{
                     **check("success" if len(pushed) >= pushes_to_green else "failure"), "head_sha": forge.head,
                 }]
                 forge.current[forge.head] = 0
-                return subprocess.CompletedProcess(args, 0, "", "")
-            result = subprocess.run(
-                args, capture_output=True, text=kwargs.get("text", True), timeout=30,
-            )
+                return result
             if args[3] == "commit" and result.returncode == 0:
                 committed_paths.append(git("show", "--format=", "--name-only", "HEAD").splitlines())
                 if other_leftover and len(committed_paths) == 2:
@@ -1280,6 +1301,8 @@ async def _run_leaf_publication(
                 git("commit", "-qm", "Remove the summary")
             if staged_metadata:
                 git("add", ".worklink-commit-subject", ".worklink-pr-body.md")
+            if build is not None and not recapture:
+                build(checkout, git, version)
             return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
@@ -1296,18 +1319,21 @@ async def _run_leaf_publication(
     claim = ClaimRecord(2050, 1, "agent", started)
     forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
-    lease = CheckoutLease(2050, 1, checkout, checkout, "issue/2050-a1", base)
+    lease = CheckoutLease(2050, 1, checkout, checkout, branch, base)
 
     async def observe(**kwargs):
-        paths = ["fix.py"]
+        names = git("diff", "--name-only", base)
+        stat = git("diff", "--stat", base)
+        paths = names.splitlines()
         if summary_directory:
             paths.append(".worklink-pr-body.md/draft.md")
         return validate_evidence(WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch=lease.branch, checkout=str(checkout),
             started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=paths,
-            diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
+            diff_stat=stat, commands=[CommandResult("git diff --name-only", 0, names)],
+            tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
             builder_complete=True,
-            gate_mode="ci", diff_observed=True,
+            gate_mode=gate_mode, diff_observed=True,
         ))
 
     async def wait_for_ci(*args, **kwargs):
@@ -1324,20 +1350,187 @@ async def _run_leaf_publication(
     monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
     config = WorklinkConfig(defaults=WorklinkDefaults(max_ci_repair_rounds=2))
-    result = await orchestrator.WorklinkRunner(home=tmp_path, repo=checkout)._finalize(
-        issue=orchestrator.IssueContext(2050, "Fallback title", "body", set()),
-        claims=claims, claim_record=claim, attempt=1, config=config,
-        backend=Backend(), compute=Compute(), compute_result=ComputeResult(0, "", ""),
-        order=WorkOrder(issue_id=2050, checkout=checkout, prompt="fix", rules=None, timeout_s=5),
-        lease=lease, spec=Spec(backend_config={"test_env": {}}), started=started,
-        test_cmd=None, root_dirty_before=(), runner=runner,
-        terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
-        gate_mode="ci",
-    )
+    publication = None
+    if recapture:
+        # A restarted controller captures the checkout after the worker has
+        # already committed. Only the retained lease still names the true base.
+        build(checkout, git, 1)
+        git("config", "--unset", "remote.origin.pushurl")
+        fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            publication = orchestrator.ControllerGitPublication.capture(fd, checkout, branch, tmp_path / "metadata")
+        finally:
+            os.close(fd)
+        git("config", "remote.origin.pushurl", str(remote))
+        assert publication.initial_head != base
+        private_git = publication.run
+
+        def run_private(*args, **kwargs):
+            if args[0] == "push":
+                return runner(["git", "-C", str(checkout), "push", "origin", args[-1]], **kwargs)
+            return private_git(*args, **kwargs)
+
+        monkeypatch.setattr(publication, "run", run_private)
+
+    try:
+        result = await orchestrator.WorklinkRunner(home=tmp_path, repo=checkout)._finalize(
+            issue=orchestrator.IssueContext(2050, "Fallback title", "body", set()),
+            claims=claims, claim_record=claim, attempt=1, config=config,
+            backend=Backend(), compute=Compute(), compute_result=ComputeResult(0, "", ""),
+            order=WorkOrder(issue_id=2050, checkout=checkout, prompt="fix", rules=None, timeout_s=5),
+            lease=lease, spec=Spec(backend_config={"test_env": {}}), started=started,
+            test_cmd=None, root_dirty_before=(), runner=runner,
+            terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
+            gate_mode=gate_mode, publication=publication,
+        )
+    finally:
+        if publication is not None:
+            publication.close()
     return SimpleNamespace(
         result=result, git=git, base=base, pushed=pushed, opened=opened, interpretations=interpretations,
-        committed_paths=committed_paths, forge=forge, checkout=checkout,
+        committed_paths=committed_paths, forge=forge, checkout=checkout, remote=remote, branch=branch,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [1, 2], ids=["new_build", "ci_repair"])
+@pytest.mark.parametrize(("kind", "reason"), [
+    ("content", "changes in `credentials.txt`"),
+    ("removed", "changes in `credentials.txt`"),
+    ("message", "a commit message or other commit metadata"),
+    ("author", "a commit message or other commit metadata"),
+    ("name", "a new or renamed file name (file name withheld)"),
+    ("rename", "a new or renamed file name (file name withheld)"),
+])
+async def test_leaf_publication_of_a_secret_committed_by_the_builder(
+    tmp_path, monkeypatch, phase, kind, reason,
+):
+    token = "ghp_" + "IssueBuilderFixture" * 2
+    # The quoted name makes Git escape the quotes in this shape before
+    # serializing a name-only diff; the original path must still be withheld.
+    filename_token = '"client_secret": "' + "IssueFileFixture" * 2 + '"'
+    unsafe_name = f"prefix\n{filename_token}.txt"
+    private_message = "Unpublished commit body"
+    events = []
+    monkeypatch.setattr(orchestrator, "_log_event", lambda *args, **kw: events.append((args, kw)))
+
+    def seed(checkout):
+        (checkout / "existing.txt").write_text("base content\n")
+
+    def build(checkout, git, version):
+        if version != phase:
+            return
+        if kind in {"content", "removed"}:
+            (checkout / "credentials.txt").write_text(token + "\n")
+            git("add", "credentials.txt")
+        elif kind in {"message", "author"}:
+            (checkout / "builder.txt").write_text("content\n")
+            git("add", "builder.txt")
+        elif kind == "rename":
+            git("mv", "existing.txt", unsafe_name)
+        else:
+            (checkout / unsafe_name).write_text("content\n")
+            git("add", "--", unsafe_name)
+        author = ("--author", f"{token} <builder@example.com>") if kind == "author" else ()
+        git("commit", "-qm", "Builder commit", "-m", f"{private_message} {token}" if kind == "message" else "", *author)
+        if kind == "removed":
+            git("rm", "credentials.txt")
+            git("commit", "-qm", "Remove credentials")
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, seed=seed)
+    assert run.result.status == "blocked"
+    assert f"the secret check refused {reason}" in run.result.reason
+    assert len(run.interpretations) == phase
+    assert len(run.opened) == len(run.pushed) == phase - 1
+    assert not (tmp_path / "state/worklink/publications/2050.json").exists()
+    if phase == 1:
+        assert orchestrator.leaf_open_recovery(tmp_path, 2050) is None
+    remote = run.git(f"--git-dir={run.remote}", "for-each-ref", "--format=%(objectname)", "refs/heads/")
+    assert remote == (run.pushed[0] if run.pushed else "")
+    evidence = run.result.evidence_path.read_text()
+    if kind in {"name", "rename"}:
+        assert "(file name withheld)" in json.loads(evidence)["files_changed"]
+        assert not json.loads(evidence)["diff_stat"]
+    for text in (run.result.reason, evidence, repr(events),
+                 "\n".join(run.forge.comments), run.forge.body):
+        assert token not in text
+        assert private_message not in text
+        assert "IssueFileFixture" not in text
+
+
+@pytest.mark.asyncio
+async def test_leaf_publication_can_edit_an_existing_committed_fixture(tmp_path, monkeypatch):
+    token = "ghp_" + "ExistingIssueFixture" * 2
+
+    def seed(checkout):
+        (checkout / "fixture.txt").write_text(token + "\nold\n")
+
+    def build(checkout, git, version):
+        (checkout / "fixture.txt").write_text(f"{token}\nversion {version}\n")
+        git("add", "fixture.txt")
+        git("commit", "-qm", "Edit beside existing fixture")
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, seed=seed)
+    assert run.result.review_ready, run.result.reason
+    assert run.git(f"--git-dir={run.remote}", "show", f"{run.branch}:fixture.txt").splitlines() == [
+        token, "version 3",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_mode", ["ci", "local"])
+async def test_restarted_leaf_publication_scans_commits_before_private_git_recapture(tmp_path, monkeypatch, gate_mode):
+    token = "ghp_" + "RetainedIssueFixture" * 2
+
+    def build(checkout, git, _version):
+        (checkout / "credentials.txt").write_text(token + "\n")
+        git("add", "credentials.txt")
+        git("commit", "-qm", "Commit before restart")
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, recapture=True, gate_mode=gate_mode)
+    assert "the secret check refused changes in `credentials.txt`" in run.result.reason
+    assert not run.pushed and not run.opened
+    # Nothing was published, so no recovery needs the private Git data.
+    assert not list((tmp_path / "metadata").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_leaf_publication_keeps_a_file_recreated_after_a_staged_deletion(tmp_path, monkeypatch):
+    def seed(checkout):
+        (checkout / "existing.txt").write_text("base content\n")
+
+    def build(checkout, git, version):
+        git("rm", "-q", "existing.txt")
+        (checkout / "existing.txt").write_text(f"version {version}\n")
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, build=build, seed=seed)
+    assert run.result.review_ready, run.result.reason
+    assert run.git(f"--git-dir={run.remote}", "show", f"{run.branch}:existing.txt") == "version 3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [1, 2], ids=["new_build", "ci_repair"])
+@pytest.mark.parametrize(
+    "operation", [("rev-list",), ("cat-file", "commit"), ("cat-file", "blob"), ("diff-tree",)],
+    ids=["rev-list", "commit", "blob", "paths"],
+)
+async def test_leaf_publication_fails_closed_when_secret_scan_cannot_read_history(
+    tmp_path, monkeypatch, phase, operation,
+):
+    scans = 0
+
+    def scan_failure(args):
+        nonlocal scans
+        if args == ["rev-parse", "--is-shallow-repository"]:
+            scans += 1
+        return scans == phase and tuple(args[:len(operation)]) == operation
+
+    run = await _run_leaf_publication(tmp_path, monkeypatch, scan_failure=scan_failure)
+    assert run.result.status == "blocked"
+    assert "could not complete the secret check" in run.result.reason
+    assert len(run.interpretations) == phase
+    assert len(run.opened) == len(run.pushed) == phase - 1
+    assert "Untrusted Git scan diagnostic" not in run.result.evidence_path.read_text()
 
 
 @pytest.mark.parametrize("staged_metadata", [False, True])
@@ -3341,6 +3534,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     from mimir_cultivate.worklink.safe_git import ControllerGitPublication
 
     remote, checkout = tmp_path / "remote", tmp_path / "checkout"
+    branch = "issue/2050-a1"
+    token = "ghp_" + "ExistingIssueMergeFixture" * 2
     remote.mkdir()
 
     def git(path, *args, check=True):
@@ -3351,6 +3546,9 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
         git(remote, "config", key, value)
     (remote / "fix.py").write_text('value = "original"\n')
+    (remote / "fixture.txt").write_text(f"{token}\noriginal\n")
+    for name in ("removed.txt", "restored.txt"):
+        (remote / name).write_text("original\n")
     git(remote, "add", ".")
     git(remote, "commit", "-qm", "Initial base")
     initial = git(remote, "rev-parse", "HEAD").stdout.strip()
@@ -3360,10 +3558,19 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
                        ("commit.gpgsign", "false"), ("remote.origin.url", "https://github.com/acme/widget.git")):
         git(checkout, "config", key, value)
     retained = None
+    pushed, prompts, focused, outcomes = [], [], [], []
+
+    def record_push(result):
+        result.check_returncode()
+        forge.head = git(remote, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+        pushed.append(forge.head)
+        if len(pushed) > 1:
+            forge.mergeable, forge.merge_state = "MERGEABLE", "CLEAN"
+
     if private:
         fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            retained = ControllerGitPublication.capture(fd, checkout, "issue/2050-a1", tmp_path / "metadata")
+            retained = ControllerGitPublication.capture(fd, checkout, branch, tmp_path / "metadata")
         finally:
             os.close(fd)
 
@@ -3381,10 +3588,13 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             return retained.recovery_state()
 
         def run(self, *args, **kwargs):
-            if args[0] == "fetch":
+            if args[0] in {"fetch", "push"}:
                 assert self.push_url in args
                 args = tuple(str(remote) if arg == self.push_url else arg for arg in args)
-            return retained.run(*args, **kwargs)
+            result = retained.run(*args, **kwargs)
+            if args[0] == "push":
+                record_push(result)
+            return result
 
     publication = Publication() if private else None
 
@@ -3395,21 +3605,29 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
 
     forge = Forge({})
     report_tracker_receipts(monkeypatch, forge)
-    pushed, prompts, focused, outcomes = [], [], [], []
     live = [initial]
 
     def advance_base():
         if live[0] == initial:
             (remote / "fix.py").write_text('value = "base"\n')
+            git(remote, "mv", "fixture.txt", "renamed.txt")
+            for name in ("removed.txt", "restored.txt"):  # The leaf deletes both.
+                (remote / name).write_text("base\n")
             git(remote, "commit", "-qam", "Conflicting sibling")
             live[0] = git(remote, "rev-parse", "HEAD").stdout.strip()
             forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
 
     def runner(args, **kwargs):
         if args[0] == "git":
+            if args[3] == "push":
+                result = git(checkout, *[str(remote) if arg == "origin" else arg for arg in args[3:]], check=False)
+                record_push(result)
+                return result
             args = [str(remote) if arg == "https://github.com/acme/widget.git" and "fetch" in args else arg
                     for arg in args]
-            return subprocess.run(args, capture_output=True, text=kwargs.get("text", True), timeout=30)
+            return subprocess.run(
+                args, capture_output=True, text=kwargs.get("text", True), timeout=30, input=kwargs.get("input"),
+            )
         if args[:2] == ["gh", "api"] and "/git/ref/heads/" in args[-1]:
             return subprocess.CompletedProcess(args, 0, json.dumps({
                 "ref": "refs/heads/main", "object": {"type": "commit", "sha": live[0]},
@@ -3456,12 +3674,19 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             assert "Do not rebase" in order.prompt
             assert current("rev-parse", "MERGE_HEAD") == live[0]
             assert "<<<<<<<" in (checkout / "fix.py").read_text()
+            assert {"DU removed.txt", "DU restored.txt"} <= set(current("status", "--porcelain").splitlines())
             return Spec(backend_config={"test_env": {}})
 
         async def interpret(self, order, result):
             value = "base+leaf" if prompts else "leaf"
             (checkout / "fix.py").write_text(f'value = "{value}"\n')
+            (checkout / "removed.txt").unlink()
             if prompts:
+                (checkout / "restored.txt").write_text("resolved\n")
+            else:
+                (checkout / "restored.txt").unlink()
+            if prompts:
+                (checkout / "renamed.txt").write_text(f"{token}\nresolved\n")
                 result = subprocess.run([sys.executable, "-c",
                     "import runpy; assert runpy.run_path('fix.py')['value'] == 'base+leaf'"],
                     cwd=checkout, capture_output=True, timeout=30)
@@ -3506,15 +3731,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             gate_mode="ci", diff_observed=True,
         ))
 
-    def push(*args, **kwargs):
-        forge.head = current("rev-parse", "HEAD")
-        pushed.append(forge.head)
-        if len(pushed) > 1:
-            forge.mergeable, forge.merge_state = "MERGEABLE", "CLEAN"
-
     monkeypatch.setattr(orchestrator, "observe_evidence", observe)
     monkeypatch.setattr(orchestrator, "wait_for_ci", wait)
-    monkeypatch.setattr(orchestrator, "_git_push", push)
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: PR)
     monkeypatch.setattr(orchestrator, "_with_outside_checkout_detection", lambda value, **kw: value)
     monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
@@ -3544,6 +3762,9 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         if budget:
             assert current("rev-list", "--parents", "-n", "1", "HEAD").split()[1:] == [pushed[0], live[0]]
             assert current("show", "HEAD:fix.py") == 'value = "base+leaf"'
+            assert git(remote, "show", f"{pushed[-1]}:renamed.txt").stdout == f"{token}\nresolved\n"
+            assert git(remote, "show", f"{pushed[-1]}:restored.txt").stdout == "resolved\n"
+            assert not git(remote, "ls-tree", pushed[-1], "removed.txt").stdout
         else:
             assert "budget exhausted" in result.reason
     finally:

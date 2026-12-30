@@ -73,6 +73,7 @@ from .pr_ownership import (
     pr_control_directory, pr_ledger_transaction, pr_send_pending, read_pr_ledger, review_can_recheck_bindings,
     review_inputs_mutable, try_arm_pr, update_pr_owner,
 )
+from .publication_secrets import CommittedSecretRefused, GitBytes, SecretScanIncomplete, check_committed_secrets
 from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE, SafeGitError, _git_credential_settings
 
 if TYPE_CHECKING:
@@ -282,10 +283,11 @@ _MIRROR_MAINTENANCE_COOLDOWN = 24 * 60 * 60
 def _git(
     repo: Path, *args: str, check: bool = True, timeout: float = 600, mirror_lock_fd: int | None = None,
     setup_lock_fd: int | None = None, env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
+    text: bool = True, input: bytes | None = None,
+) -> subprocess.CompletedProcess:
     result = subprocess.run(
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
-        capture_output=True, text=True, timeout=timeout,
+        capture_output=True, text=text, input=input, timeout=timeout,
         env={**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0"},
         # A helper (e.g. index-pack) can still be finishing after the Git
         # parent times out. It must retain the mirror lock until it exits.
@@ -1068,6 +1070,7 @@ async def _build(
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
+    parents = tuple(dict.fromkeys(oid for oid in (start, merge_oid, base_oid, base_tip) if oid))
     merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
     checkout = None
     safe_to_retire = True  # No builder admitted yet.
@@ -1173,6 +1176,7 @@ async def _build(
         with _capture_publication(gen, checkout) as publication:
             section = _commit_builder_changes(
                 gen, checkout.path, publication, prepared.spec.backend_config.get("model"),
+                merge_parents=parents if len(parents) > 1 else (),
             )
             if section is not None and gen.order.base_update is None:
                 gen.pr_body_section = section
@@ -1187,8 +1191,10 @@ async def _build(
                 raise PRPublishDeferred("the candidate's PR summary history could not be verified")
             if summary_history.stdout:
                 raise PRPublishRefused("pr_body_committed", "the candidate commits the reserved PR summary file")
-            _check_committed_secrets(gen, publication, candidate, dict.fromkeys(
-                oid for oid in (start, merge_oid, base_oid, base_tip) if oid))
+            _check_publication_secrets(
+                gen, lambda *args, input=None: publication.run(*args, text=False, input=input),
+                candidate, parents,
+            )
             target = f"refs/worklink/pr/{gen.number}/candidate-{gen.owner_digest}-{sequence}"
             # An empty expected value makes the push create-only, even for a fast-forward.
             with _mirror_lock(gen.mirror) as fd:
@@ -1235,7 +1241,7 @@ async def _build(
         raise PRPublishRefused("no_change", "the builder made no change")
     if _mirror_git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
-    for parent in filter(None, (start, merge_oid, base_oid, base_tip)):
+    for parent in parents:
         if not _is_ancestor(gen.mirror, parent, candidate):
             raise PRPublishRefused("unverified_merge", "the candidate does not contain its required parent")
     # Markers a merge leaves are new relative to the start head. Diffing from
@@ -1284,6 +1290,7 @@ def _retain_checkout(
 
 def _commit_builder_changes(
     gen: _Generation, path: Path, publication: ControllerGitPublication, model: object,
+    *, merge_parents: tuple[str, ...],
 ) -> str | None:
     """Commit the changes the builder left uncommitted, as the ordinary leaf path does.
 
@@ -1328,6 +1335,7 @@ def _commit_builder_changes(
             subject=f"Repair PR #{gen.number}",
             attribution=_publication_attribution(config.publication, gen.runtime.backend.name, model),
             reclaimed=True,  # A second executor call here would have its own outage to handle.
+            merge_parents=merge_parents,
         )
         _ensure_clean_checkout(path, runner=subprocess.run, publication=publication, excluded=excluded)
         return section
@@ -1335,6 +1343,8 @@ def _commit_builder_changes(
         refusal = _CommitRefused(exc.code, exc.file)
         log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
         raise refusal from None
+    except SecretScanIncomplete as exc:
+        raise PRPublishDeferred(str(exc)) from None
     except (OSError, subprocess.SubprocessError):
         raise PRPublishDeferred("controller git could not complete the commit step") from None
     except (WorklinkError, SafeGitError) as exc:
@@ -1343,62 +1353,22 @@ def _commit_builder_changes(
         raise PRPublishRefused("commit_failed", "the builder's changes could not be committed") from None
 
 
-def _check_committed_secrets(
-    gen: _Generation, publication: ControllerGitPublication, candidate: str, parents: Iterable[str],
-) -> None:
-    """Refuse file content with a new secret-shaped value in any commit of the candidate.
+def _check_publication_secrets(gen: _Generation, git: GitBytes, candidate: str, parents: tuple[str, ...]) -> None:
+    from .orchestrator import CommitPolicyCode
 
-    A builder may commit its own changes, which never pass the staged scan. The
-    push publishes every commit, so a value that a later commit removes counts.
-    """
-    from mimir.secret_scan import secret_matches
-
-    from .orchestrator import CommitPolicyCode, CommitPolicyRefused
-
-    def matches(selector: str, *, missing_ok: bool = False) -> set[str]:
-        blob = publication.run("cat-file", "blob", selector, text=False)
-        if blob.returncode != 0:
-            if missing_ok:
-                return set()
-            raise PRPublishDeferred("the candidate's files could not be checked for secrets")
-        return secret_matches(blob.stdout.decode("utf-8", errors="surrogateescape"))
-
-    def in_a_parent(value: str) -> bool:
-        if "\n" in value:
-            return False  # git grep would treat each line as a pattern of its own.
-        for parent in parents:
-            # The value goes through stdin: a command line is visible to other processes.
-            found = publication.run("grep", "-qaF", "-f", "-", parent, "--", text=False,
-                                    input=value.encode("utf-8", errors="surrogateescape") + b"\n")
-            if found.returncode == 0:
-                return True
-            if found.returncode != 1:
-                raise PRPublishDeferred("the required parents could not be checked for existing values")
-        return False
-
-    parents = tuple(parents)
-    listed = publication.run("rev-list", "--objects", "--filter=object:type=blob", candidate, "--not", *parents,
-                             text=False)
-    if listed.returncode != 0:
-        raise PRPublishDeferred("the candidate's files could not be listed")
-    # Only LF ends a record, and Git cuts a name at its first LF. A name can
-    # contain CR or be cut to nothing, so neither may hide or split a blob.
-    for line in listed.stdout.split(b"\n"):
-        oid, _, name = line.partition(b" ")
-        if not oid or oid == candidate.encode():
-            continue
-        path = os.fsdecode(name)
-        if found := matches(oid.decode()):
-            # Values that a required parent already has in this file stay editable.
-            found -= set().union(*(matches(f"{parent}:{path}", missing_ok=True) for parent in parents))
-            if len(parents) > 1:
-                # A merge can put one side's existing value under the other side's new file name.
-                found = {value for value in found if not in_a_parent(value)}
-            if found:
-                exc = CommitPolicyRefused(CommitPolicyCode.SECRET, path, matches=found)
-                refusal = _CommitRefused(exc.code, exc.file)
-                log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
-                raise refusal
+    try:
+        check_committed_secrets(git, candidate, parents)
+    except CommittedSecretRefused as exc:
+        code = {
+            "content": CommitPolicyCode.SECRET,
+            "message": CommitPolicyCode.SECRET_MESSAGE,
+            "name": CommitPolicyCode.SECRET_NAME,
+        }[exc.kind]
+        refusal = _CommitRefused(code, exc.file)
+        log.warning("PR remediation commit refused for %s: %s", gen.key, refusal)
+        raise refusal from None
+    except SecretScanIncomplete as exc:
+        raise PRPublishDeferred(str(exc)) from None
 
 
 def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
@@ -1424,6 +1394,10 @@ def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
         if merged.returncode:
             return None
         head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        _check_publication_secrets(
+            gen, lambda *args, input=None: _git(work, *args, check=False, text=False, input=input),
+            head, (start, other),
+        )
         target = f"refs/worklink/pr/{gen.number}/merged-{gen.owner_digest}-{gen.generation}-{gen.merges}"
         with _mirror_lock(gen.mirror) as fd:
             _git(work, "push", "--quiet", "--no-verify", _MIRROR_RECEIVE_PACK, f"--force-with-lease={target}:",

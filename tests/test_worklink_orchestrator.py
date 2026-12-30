@@ -673,6 +673,25 @@ def cp(
     return subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)
 
 
+_FAKE_CHECKOUT_BASE = "b" * 40
+_FAKE_CHECKOUT_HEAD = "a" * 40
+_FAKE_CHECKOUT_BLOB = "d" * 40
+
+
+def _fake_clean_history(*args):
+    if args == ("rev-parse", "--is-shallow-repository"):
+        return b"false\n"
+    if "rev-list" in args:
+        oid = _FAKE_CHECKOUT_BLOB if "--objects" in args else args[args.index("rev-list") + 1]
+        return f"{oid}\n".encode()
+    if args[:2] == ("cat-file", "commit"):
+        return f"tree {'e' * 40}\nparent {_FAKE_CHECKOUT_BASE}\n\nWorklink test commit\n".encode()
+    if args[0] == "diff-tree":
+        return f":000000 100644 {'0' * 40} {_FAKE_CHECKOUT_BLOB} A\0changed.txt\0".encode()
+    assert args[:2] == ("cat-file", "blob"), args
+    return b"clean content\n"
+
+
 def _isolated_checkout_result(
     args: Sequence[str] | str, repo: Path, checkout: Path
 ) -> subprocess.CompletedProcess[str] | None:
@@ -686,7 +705,11 @@ def _isolated_checkout_result(
         (checkout / ".git" / "objects" / "info").mkdir(parents=True)
         return cp(args)
     if args[:5] == ["git", "-C", str(repo), "rev-parse", "--verify"]:
-        return cp(args, stdout="abc123\n")
+        return cp(args, stdout=f"{_FAKE_CHECKOUT_BASE}\n")
+    if args == ["git", "-C", str(checkout), "rev-parse", "--verify", "HEAD^{commit}"]:
+        return cp(args, stdout=f"{_FAKE_CHECKOUT_HEAD}\n")
+    if args[:4] == ["git", "-C", str(checkout), "--no-replace-objects"]:
+        return cp(args, stdout=_fake_clean_history(*args[4:]))
     if args in (
         ["git", "-C", str(repo), "remote", "get-url", "--push", "origin"],
         ["git", "-C", str(checkout), "remote", "get-url", "--push", "origin"],
@@ -1883,7 +1906,7 @@ def test_selected_test_env_survives_state_evidence_and_recovery(
         save_run_state(tmp_path, WorklinkRunState(
             issue_id=441, attempt=1, backend="fake", compute_name="fake_compute",
             handle_substrate="fake_compute", handle_identifier="original-job",
-            branch="issue/441-a1", base_ref="main", local_base="main", repo=str(repo),
+            branch="issue/441-a1", base_ref="main", local_base=_FAKE_CHECKOUT_BASE, repo=str(repo),
             repo_url="git@github.com:jasoncarreira/mimir.git", test_command="echo ok",
             started_at=datetime.now(UTC).isoformat(), test_env=selected,
         ))
@@ -1891,7 +1914,7 @@ def test_selected_test_env_survives_state_evidence_and_recovery(
         monkeypatch.setattr(ChainlinkClaims, "_issue_has_label", lambda *_: True)
         monkeypatch.setattr(orchestrator, "_create_observation_worktree", lambda *a, **kw: CheckoutLease(
             issue_id=441, attempt=1, repo=repo, path=worktree, branch="issue/441-a1",
-            base_ref="main", local_base="main", isolated_checkout=True,
+            base_ref=kw["base"], local_base=kw["local_base"], isolated_checkout=True,
         ))
         monkeypatch.setattr(orchestrator, "_remove_observation_worktree", lambda *a, **kw: None)
         result = asyncio.run(controller.reattach(441))
@@ -2003,7 +2026,7 @@ def test_gate_heartbeat_prevents_reaping_and_stops_with_run(
         save_run_state(tmp_path, WorklinkRunState(
             issue_id=441, attempt=1, backend="fake", compute_name="fake_compute",
             handle_substrate="fake_compute", handle_identifier="original-job",
-            branch="issue/441-a1", base_ref="main", local_base="main", repo=str(repo),
+            branch="issue/441-a1", base_ref="main", local_base=_FAKE_CHECKOUT_BASE, repo=str(repo),
             repo_url="git@github.com:jasoncarreira/mimir.git", test_command="echo ok",
             started_at=now.isoformat(),
         ))
@@ -2011,7 +2034,7 @@ def test_gate_heartbeat_prevents_reaping_and_stops_with_run(
         monkeypatch.setattr(ChainlinkClaims, "_issue_has_label", lambda *_: True)
         monkeypatch.setattr(orchestrator, "_create_observation_worktree", lambda *a, **kw: CheckoutLease(
             issue_id=441, attempt=1, repo=repo, path=worktree, branch="issue/441-a1",
-            base_ref="main", local_base="main", isolated_checkout=True,
+            base_ref=kw["base"], local_base=kw["local_base"], isolated_checkout=True,
         ))
         monkeypatch.setattr(orchestrator, "_remove_observation_worktree", lambda *a, **kw: None)
 
@@ -2266,7 +2289,7 @@ def test_worklink_rereads_issue_comments_before_claiming(tmp_path: Path) -> None
     assert result.attempt == 2
     assert result.branch == "issue/441-a2"
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
-    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a2", "abc123"] in calls
+    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a2", _FAKE_CHECKOUT_BASE] in calls
 
 
 @pytest.mark.parametrize("live_tree", [False, True])
@@ -2359,7 +2382,8 @@ def test_worklink_runner_happy_path_fake_backend(tmp_path: Path) -> None:
     # #518: the attempt branch is pushed from the checkout that owns it (lease.path),
     # never from the parent repo — the isolated-checkout shape has the branch only
     # inside lease.path, so a parent-repo push fails "src refspec ... does not match".
-    assert ["git", "-C", str(worktree), "push", "-u", "origin", "issue/441-a1"] in calls
+    assert ["git", "-C", str(worktree), "push", "--no-follow-tags", "--recurse-submodules=no", "origin",
+            f"{_FAKE_CHECKOUT_HEAD}^{{commit}}:refs/heads/issue/441-a1"] in calls
     assert not any(
         isinstance(c, list) and c[:3] == ["git", "-C", str(repo)] and len(c) > 3 and c[3] == "push"
         for c in calls
@@ -2367,7 +2391,7 @@ def test_worklink_runner_happy_path_fake_backend(tmp_path: Path) -> None:
     # Default base: checkout cut from main, PR targets main explicitly.
     assert ["git", "-C", str(repo), "fetch", "origin", "main"] in calls
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
-    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", "abc123"] in calls
+    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     pr_calls = [c for c in calls if isinstance(c, list) and c[:3] == ["gh", "pr", "create"]]
     assert pr_calls and pr_calls[0][pr_calls[0].index("--base") + 1] == "main"
     logger.flush_sync()
@@ -5570,7 +5594,7 @@ def test_worklink_runner_cuts_worktree_and_pr_from_configured_base(tmp_path: Pat
     # Checkout is cut from the configured base, not main.
     assert ["git", "-C", str(repo), "fetch", "origin", "integration/worklink"] in calls
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
-    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", "abc123"] in calls
+    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     # And the PR targets that base (the feature-branch / stacking model).
     pr_calls = [c for c in calls if isinstance(c, list) and c[:3] == ["gh", "pr", "create"]]
     assert pr_calls
@@ -5698,7 +5722,7 @@ def test_worklink_run_base_override_beats_config(tmp_path: Path) -> None:
     assert result.status == "completed"
     assert ["git", "-C", str(repo), "fetch", "origin", "release/2.0"] in calls
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
-    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", "abc123"] in calls
+    assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     assert not any(
         isinstance(c, list) and c[:5] == ["git", "-C", str(repo), "worktree", "add"] and c[-1] == "develop"
         for c in calls
@@ -16101,6 +16125,184 @@ def _stage_file(repo: Path, name: str, content: bytes) -> None:
     subprocess.run(["git", "-C", str(repo), "add", "--", name], check=True)
 
 
+def test_issue_publication_pushes_the_scanned_commit_even_when_a_ref_shadows_its_oid(tmp_path: Path) -> None:
+    from mimir_cultivate.worklink.orchestrator import _git_push
+
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
+    _init_commit_repo(repo)
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("remote", "add", "origin", str(remote))
+    _commit_seed(repo, {"fix.txt": b"before\n"})
+    base = git("rev-parse", "HEAD")
+    _commit_seed(repo, {"fix.txt": b"after\n"})
+    candidate = git("rev-parse", "HEAD")
+    token = b"ghp_" + b"UnscannedHeadFixture" * 2
+    _commit_seed(repo, {"fix.txt": token + b"\n"})
+    unscanned = git("rev-parse", "HEAD")
+
+    def runner(args, **kwargs):
+        if args[3] == "push":
+            # The ref appears after the scan, so it cannot affect the history reads.
+            git("update-ref", f"refs/heads/{candidate}", unscanned)
+        return _real_git_runner(args, **kwargs)
+
+    _git_push(repo, "main", candidate=candidate, publication_base=base, runner=runner)
+    assert git(f"--git-dir={remote}", "rev-parse", "refs/heads/main") == candidate
+
+
+def _secret_check_repo(tmp_path: Path):
+    from mimir_cultivate.worklink.publication_secrets import check_committed_secrets
+
+    def git(*args: str, input: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            capture_output=True, input=input, timeout=30,
+        )
+
+    def run(*args: str) -> str:
+        result = git(*args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.decode().strip()
+
+    run("init", "-q", "-b", "main")
+    run("commit", "-q", "--allow-empty", "-m", "base")
+    return run, lambda candidate, *parents: check_committed_secrets(git, candidate, parents)
+
+
+def test_secret_check_reads_the_message_of_a_merged_tag(tmp_path: Path) -> None:
+    from mimir_cultivate.worklink.publication_secrets import CommittedSecretRefused
+
+    run, check = _secret_check_repo(tmp_path)
+    base = run("rev-parse", "HEAD")
+    token = "ghp_" + "MergedTagFixture" * 3
+    run("switch", "-qc", "side")
+    run("commit", "-q", "--allow-empty", "-m", "side")
+    # Git copies the message only from a signed tag; it doesn't verify the signature here.
+    signature = "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----"
+    run("tag", "-a", "release", "-m", f"{token}\n{signature}")
+    run("switch", "-q", "main")
+    run("merge", "-q", "--no-ff", "-m", "merge the tag", "release")
+    assert token in run("cat-file", "commit", "HEAD")
+    with pytest.raises(CommittedSecretRefused) as caught:
+        check(run("rev-parse", "HEAD"), base)
+    assert caught.value.kind == "message" and token not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["same", "other"])
+def test_secret_check_accepts_only_a_file_name_the_base_already_has(tmp_path: Path, name: str) -> None:
+    from mimir_cultivate.worklink.publication_secrets import CommittedSecretRefused
+
+    run, check = _secret_check_repo(tmp_path)
+    start = run("rev-parse", "HEAD")
+    names = {key: "ghp_" + key.title() * 10 + ".txt" for key in ("same", "other")}
+    (tmp_path / names["same"]).write_text("content\n")
+    run("add", "-A")
+    run("commit", "-qm", "the base adds the name")
+    base = run("rev-parse", "HEAD")
+    run("switch", "-qc", "issue", start)
+    run("commit", "-q", "--allow-empty", "-m", "leaf")
+    published = run("rev-parse", "HEAD")
+    run("merge", "-q", "--no-ff", "--no-commit", base)
+    if name == "other":
+        run("mv", names["same"], names["other"])
+    run("commit", "-qm", "merge the base")
+    candidate = run("rev-parse", "HEAD")
+    if name == "same":
+        check(candidate, published, base)
+        return
+    with pytest.raises(CommittedSecretRefused) as caught:
+        check(candidate, published, base)
+    assert caught.value.kind == "name"
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("shallow", "incomplete Git history"),
+    ("invalid_message", "invalid commit"),
+    ("non_byte_history", "commit history"),
+    ("git_unavailable", "commit history"),
+    ("truncated_paths", "invalid commit paths"),
+    ("missing_paths", "unverified file content"),
+])
+def test_committed_secret_check_refuses_incomplete_git_output(tmp_path: Path, fault: str, reason: str) -> None:
+    from mimir_cultivate.worklink.publication_secrets import SecretScanIncomplete, check_committed_secrets
+
+    repo = tmp_path / "repo"
+    _init_commit_repo(repo)
+    _commit_seed(repo, {"fix.txt": b"before\n"})
+    base = _real_git_runner(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+    _commit_seed(repo, {"fix.txt": b"after\n"})
+    candidate = _real_git_runner(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+
+    def git(*args, input=None):
+        assert input is None
+        if fault == "git_unavailable" and "rev-list" in args:
+            raise FileNotFoundError("Untrusted Git scan diagnostic")
+        result = _real_git_runner(["git", "-C", str(repo), *args], text=False)
+        if fault == "shallow" and args[1] == "rev-parse":
+            result.stdout = b"true\n"
+        if fault == "invalid_message" and args[1:3] == ("cat-file", "commit"):
+            result.stdout = b"incomplete object"
+        if fault == "non_byte_history" and "rev-list" in args:
+            result.stdout = result.stdout.decode()
+        if fault in {"truncated_paths", "missing_paths"} and args[1] == "diff-tree":
+            result.stdout = result.stdout[:-1] if fault == "truncated_paths" else b""
+        return result
+
+    with pytest.raises(SecretScanIncomplete, match=reason) as refused:
+        check_committed_secrets(git, candidate, (base,))
+    assert "Untrusted Git scan diagnostic" not in str(refused.value)
+
+
+@pytest.mark.parametrize(("candidate", "parents"), [("", (_FAKE_CHECKOUT_BASE,)), (_FAKE_CHECKOUT_HEAD, ())])
+def test_committed_secret_check_needs_exact_publication_commits(candidate, parents) -> None:
+    from mimir_cultivate.worklink.publication_secrets import SecretScanIncomplete, check_committed_secrets
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("scan attempted without an exact publication range")
+
+    with pytest.raises(SecretScanIncomplete, match="publication commits"):
+        check_committed_secrets(unexpected_git, candidate, parents)
+
+
+@pytest.mark.parametrize("local_metadata", ["replacement", "graft"])
+def test_committed_secret_check_does_not_trust_rewritten_local_history(
+    tmp_path: Path, local_metadata: str,
+) -> None:
+    from mimir_cultivate.worklink.publication_secrets import (
+        CommittedSecretRefused, SecretScanIncomplete, check_committed_secrets,
+    )
+
+    repo = tmp_path / "repo"
+    _init_commit_repo(repo)
+
+    def git(*args, input=None):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, input=input)
+
+    _commit_seed(repo, {"fix.txt": b"before\n"})
+    base = git("rev-parse", "HEAD").stdout.strip().decode()
+    _commit_seed(repo, {"fix.txt": b"ghp_" + b"HiddenHistoryFixture" * 2 + b"\n"})
+    _commit_seed(repo, {"fix.txt": b"after\n"})
+    candidate = git("rev-parse", "HEAD").stdout.strip().decode()
+
+    if local_metadata == "replacement":
+        clean = git("commit-tree", f"{candidate}^{{tree}}", "-p", base, "-m", "alternate").stdout.strip().decode()
+        git("replace", candidate, clean).check_returncode()
+        with pytest.raises(CommittedSecretRefused, match="changes in `fix.txt`"):
+            check_committed_secrets(git, candidate, (base,))
+    else:
+        git("config", "advice.graftFileDeprecated", "false").check_returncode()
+        (repo / ".git/info/grafts").write_text(f"{candidate} {base}\n")
+        with pytest.raises(SecretScanIncomplete, match="commit history"):
+            check_committed_secrets(git, candidate, (base,))
+
+
 def test_staged_secret_guard_allows_match_already_in_base(tmp_path: Path) -> None:
     from mimir_cultivate.worklink.orchestrator import _assert_staged_diff_has_no_secret
 
@@ -16360,12 +16562,16 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
     calls = []
 
     class Publication:
+        push_url = "https://github.com/example/repo.git"
+
         def reclaim_checkout(self):
             calls.append(("reclaim_checkout",))
             return []
 
         def run(self, *args, **kwargs):
             calls.append(args)
+            if args[0] == "--no-replace-objects":
+                return cp(args, stdout=_fake_clean_history(*args[1:]))
             if args == ("diff", "--cached", "--quiet"):
                 return cp(args, returncode=1)
             if args == (
@@ -16381,10 +16587,6 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
                     call[0] == "commit" for call in calls
                 ) else "")
             return cp(args)
-
-        def push(self):
-            calls.append(("push",))
-            return cp(["git", "push"])
 
     def forbidden_runner(args):
         raise AssertionError(f"controller Git fallback used: {args}")
@@ -16405,6 +16607,8 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
     orchestrator._git_push(
         tmp_path,
         "issue/1-a1",
+        candidate=_FAKE_CHECKOUT_HEAD,
+        publication_base=_FAKE_CHECKOUT_BASE,
         runner=forbidden_runner,
         publication=publication,
     )
@@ -16442,7 +16646,8 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
         "title\n\n"
         "Generated-By: Cultivate Worklink (unknown, unknown)\n"
     )) in calls
-    assert ("push",) in calls
+    assert ("push", "--no-follow-tags", "--recurse-submodules=no",
+            publication.push_url, f"{_FAKE_CHECKOUT_HEAD}^{{commit}}:refs/heads/issue/1-a1") in calls
 
 
 def test_authorized_publication_ignores_hostile_checkout_git_metadata(tmp_path: Path) -> None:
@@ -16526,6 +16731,8 @@ def test_authorized_publication_ignores_hostile_checkout_git_metadata(tmp_path: 
         orchestrator._git_push(
             checkout,
             "issue/1-a1",
+            candidate=publication.run("rev-parse", "HEAD", check=True).stdout.strip(),
+            publication_base=publication.initial_head,
             runner=lambda args: (_ for _ in ()).throw(AssertionError(args)),
             publication=publication,
         )
@@ -16760,6 +16967,8 @@ def test_authorized_runner_closes_real_attempt_capabilities(
     authorization = Authorization()
 
     class Publication:
+        push_url = "https://github.com/example/repo.git"
+
         def __init__(self):
             self.closed = 0
             self.calls = []
@@ -16781,6 +16990,12 @@ def test_authorized_runner_closes_real_attempt_capabilities(
         def run(self, *args, check=False, text=True):
             assert self.closed == 0
             self.calls.append(args)
+            if args[0] == "--no-replace-objects":
+                return cp(args, stdout=_fake_clean_history(*args[1:]))
+            if args[0] == "push":
+                if scenario == "push_exception":
+                    return cp(args, returncode=1, stderr="push failed")
+                return cp(args)
             if scenario == "publication_exception" and args[:2] == ("diff", "--name-only"):
                 raise RuntimeError("publication failed")
             if args == (
@@ -16810,13 +17025,6 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             ):
                 raise RuntimeError("branch cleanup failed")
             return cp(args)
-
-        def push(self):
-            assert self.closed == 0
-            self.calls.append(("push",))
-            if scenario == "push_exception":
-                return cp(["git", "push"], returncode=1, stderr="push failed")
-            return cp(["git", "push"])
 
         def close(self):
             self.closed += 1
@@ -16973,7 +17181,7 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             checkout,
             "issue/1410-a1",
             "main",
-            local_base="base-sha",
+            local_base=_FAKE_CHECKOUT_BASE,
             isolated_checkout=True,
             worker_authorized=False,
             authorization=None,
@@ -17125,7 +17333,7 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             ("123e4567-e89b-42d3-a456-426614174002", 201, 101),
             ("123e4567-e89b-42d3-a456-426614174003", 202, 102),
         ]
-        assert ("push",) in publication.calls
+        assert any(call[0] == "push" for call in publication.calls)
     if scenario == "branch_cleanup_exception":
         assert result.review_ready is True
         assert result.pr_url == "https://github.com/example/repo/pull/1"

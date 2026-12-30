@@ -39,6 +39,7 @@ from mimir_cultivate.worklink.run_state import (
     reattach_dispatch_argv,
     save_run_state,
 )
+from tests.test_worklink_orchestrator import _FAKE_CHECKOUT_BASE, _FAKE_CHECKOUT_HEAD, _isolated_checkout_result
 
 
 def cp(
@@ -177,9 +178,11 @@ class FakeBackend:
 
 
 def _remote_runner(repo: Path, calls: list, *, issue_id: int, labels: list[str]):
-    """Fake runner: chainlink JSON + all git/gh routed through here (no real git)."""
+    """Fake Chainlink, Git, and GitHub for a fresh or reattached attempt."""
 
-    checkout = repo.parent / ".worklink" / repo.name / f"{issue_id}-1"
+    checkout_root = repo.parent / ".worklink" / repo.name
+    checkout = checkout_root / f"{issue_id}-1"
+    observation = checkout_root / f"reattach-{issue_id}-1"
 
     def runner(
         args: Sequence[str] | str,
@@ -190,22 +193,10 @@ def _remote_runner(repo: Path, calls: list, *, issue_id: int, labels: list[str])
     ) -> subprocess.CompletedProcess:
         calls.append(args)
         if isinstance(args, str):
-            return cp(args)
-        if args[:4] == ["git", "clone", "--local", "--quiet"]:
-            checkout.mkdir(parents=True, exist_ok=True)
-            (checkout / ".git" / "objects" / "info").mkdir(parents=True)
-            return cp(args)
-        if args[:5] == ["git", "-C", str(repo), "rev-parse", "--verify"]:
-            return cp(args, stdout="abc123\n")
-        if args in (
-            ["git", "-C", str(repo), "remote", "get-url", "--push", "origin"],
-            ["git", "-C", str(checkout), "remote", "get-url", "--push", "origin"],
-        ):
-            return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
-        if args == ["git", "-C", str(checkout), "rev-parse", "--show-toplevel"]:
-            return cp(args, stdout=f"{checkout}\n")
-        if args == ["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"]:
-            return cp(args, stdout=f"{checkout / '.git'}\n")
+            return cp(args, stdout="ok\n")
+        active_checkout = observation if args[:3] == ["git", "-C", str(observation)] else checkout
+        if (result := _isolated_checkout_result(args, repo, active_checkout)) is not None:
+            return result
         if args[:1] == ["chainlink"]:
             if args[1:3] == ["issue", "show"]:
                 return cp(args, stdout=_issue_json(issue_id, labels))
@@ -233,7 +224,7 @@ def _remote_runner(repo: Path, calls: list, *, issue_id: int, labels: list[str])
             if len(args) >= 4 and args[3] == "add":
                 return cp(args)
             if len(args) >= 4 and args[3] == "commit":
-                return cp(args, stdout=f"[issue/{issue_id}-a1 abc123] worklink\n")
+                return cp(args, stdout=f"[issue/{issue_id}-a1 {_FAKE_CHECKOUT_HEAD[:7]}] worklink\n")
             if len(args) >= 4 and args[3] == "push":
                 return cp(args)
             return cp(args)  # fetch, rev-parse, worktree add/remove, status
@@ -470,7 +461,7 @@ def _save_inflight_state(home: Path, repo: Path, *, issue_id: int, job: str) -> 
             handle_identifier=job,
             branch=f"issue/{issue_id}-a1",
             base_ref="main",
-            local_base="origin/main",
+            local_base=_FAKE_CHECKOUT_BASE,
             repo=str(repo),
             repo_url="git@github.com:jasoncarreira/mimir.git",
             test_command="echo ok",
@@ -1794,51 +1785,9 @@ def test_run_persists_state_for_local_compute_then_clears(
             (order.checkout / "changed.txt").write_text("hi\n", encoding="utf-8")
             return RawResult(0, order.transcript_root / "fake.json", "success", None)
 
-    def local_runner(args, *, cwd=None, text=True, timeout=1800):
-        calls.append(args)
-        if isinstance(args, str):
-            return cp(args, stdout="ok\n")
-        if args[:4] == ["git", "clone", "--local", "--quiet"]:
-            worktree.mkdir(parents=True, exist_ok=True)
-            (worktree / ".git" / "objects" / "info").mkdir(parents=True)
-            return cp(args)
-        if args[:5] == ["git", "-C", str(repo), "rev-parse", "--verify"]:
-            return cp(args, stdout="abc123\n")
-        if args in (
-            ["git", "-C", str(repo), "remote", "get-url", "--push", "origin"],
-            ["git", "-C", str(worktree), "remote", "get-url", "--push", "origin"],
-        ):
-            return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
-        if args == ["git", "-C", str(worktree), "rev-parse", "--show-toplevel"]:
-            return cp(args, stdout=f"{worktree}\n")
-        if args == ["git", "-C", str(worktree), "rev-parse", "--absolute-git-dir"]:
-            return cp(args, stdout=f"{worktree / '.git'}\n")
-        if args[:1] == ["chainlink"]:
-            if args[1:3] == ["issue", "show"]:
-                return cp(args, stdout=_issue_json(issue_id, ["worklink:in-progress"]))
-            return cp(args)
-        if args[:1] == ["git"]:
-            if "config" in args:
-                return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
-            if args[2] == str(worktree) and "status" in args and "-z" in args:
-                return cp(args, stdout="?? changed.txt\0" if not any(
-                    isinstance(call, list) and "commit" in call for call in calls
-                ) else "")
-            if "diff" in args and "--cached" in args and "-z" in args:
-                return cp(args, stdout=b"changed.txt\0")
-            if "diff" in args and "--name-only" in args:
-                return cp(args, stdout="changed.txt\n")
-            if "diff" in args and "--stat" in args:
-                return cp(args, stdout=" changed.txt | 1 +\n")
-            if "diff" in args and "--cached" in args and "--quiet" in args:
-                return cp(args, returncode=1)
-            if "cat-file" in args and "blob" in args:
-                return cp(args, stdout=b"clean content\n")
-            return cp(args)
-        if args[:3] == ["gh", "pr", "create"]:
-            # The leaf PR is bound to the repository the attempt pushed to (#2379).
-            return cp(args, stdout="https://github.com/jasoncarreira/mimir/pull/1\n")
-        return cp(args)
+    runner = _chainlink_tracker(
+        monkeypatch, _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"]),
+    )
 
     compute = FakeLocalCompute(on_wait=on_wait)
     registry = BackendRegistry(
@@ -1849,7 +1798,7 @@ def test_run_persists_state_for_local_compute_then_clears(
 
     result = asyncio.run(
         WorklinkRunner(
-            home=tmp_path, repo=repo, runner=_chainlink_tracker(monkeypatch, local_runner), registry=registry,
+            home=tmp_path, repo=repo, runner=runner, registry=registry,
         ).run(issue_id, backend_name="fake")
     )
 

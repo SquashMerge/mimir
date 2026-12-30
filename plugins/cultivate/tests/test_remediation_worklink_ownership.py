@@ -8758,27 +8758,82 @@ async def test_commit_refusal_after_a_publication_names_the_published_head(revie
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("removed", [False, True])
-async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_case, removed):
+@pytest.mark.parametrize(("kind", "code", "reason"), [
+    ("content", "commit_secret", "changes in `app.py`"),
+    ("removed", "commit_secret", "changes in `app.py`"),
+    ("message", "commit_secret_message", "a commit message or other commit metadata"),
+    ("author", "commit_secret_message", "a commit message or other commit metadata"),
+    ("name", "commit_secret_name", "a new or renamed file name (file name withheld)"),
+    ("rename", "commit_secret_name", "a new or renamed file name (file name withheld)"),
+])
+async def test_pr_remediation_refuses_a_secret_the_builder_committed(publish_case, caplog, kind, code, reason):
+    from mimir_cultivate.worklink import pr_publish
+
     case = publish_case
     token = "ghp_" + "CommittedByTheBuilder" * 2
+    name = f"proposed\n{token}.py"
+    private_message = "Unpublished commit body"
 
     def build(work, _prepared):
-        (work / "app.py").write_text(f"value = {token!r}\n" if len(case.builds) == 1 else "value = 3\n")
-        _sh(work, "commit", "-qam", "repair")
-        if removed and len(case.builds) == 1:
+        rejected = len(case.builds) == 1
+        if rejected and kind == "rename":
+            _sh(work, "mv", "app.py", name)
+        elif rejected and kind == "name":
+            (work / name).write_text("content\n")
+            _sh(work, "add", "--", name)
+        else:
+            (work / "app.py").write_text(
+                f"value = {token!r}\n" if rejected and kind in {"content", "removed"} else "value = 3\n"
+            )
+            _sh(work, "add", "app.py")
+        message = f"{private_message} {token}" if rejected and kind == "message" else ""
+        author = ("--author", f"{token} <builder@example.com>") if rejected and kind == "author" else ()
+        _sh(work, "commit", "-qm", "repair", "-m", message, *author)
+        if rejected and kind == "removed":
             (work / "app.py").write_text("value = 3\n")
             _sh(work, "commit", "-qam", "clean up")
         return True
 
     case.builder.hook = build
-    assert await case.drain() == "refused:commit_secret"
+    assert await case.drain() == f"refused:{code}"
     assert (case.row()["phase"], case.row()["charged"]) == ("queued", 1)
     assert not case.pushes and case.provider.head() == case.reviewed
+    assert not _mirror_refs(pr_publish.mirror_path(case.home, _SLUG), "candidate")
     [comment] = case.provider.posted
-    assert "the secret check refused changes in `app.py`" in comment and token not in comment
+    assert f"the secret check refused {reason}" in comment
     assert await case.drain() == "parked_ci"
-    assert "the secret check refused changes in `app.py`" in case.builds[1].spec.session_request.text
+    prompt = case.builds[1].spec.session_request.text
+    assert f"the secret check refused {reason}" in prompt
+    assert "construct a dummy value at runtime" in prompt
+    for text in (comment, caplog.text, prompt, json.dumps(case.row())):
+        assert token not in text and private_message not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", [("rev-list",), ("cat-file", "commit"), ("cat-file", "blob"), ("diff-tree",)],
+    ids=["rev-list", "commit", "blob", "paths"],
+)
+async def test_pr_remediation_does_not_publish_when_secret_scan_cannot_read_history(
+    publish_case, monkeypatch, caplog, operation,
+):
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    run = safe_git.ControllerGitPublication.run
+
+    def fail_scan(publication, *args, **kwargs):
+        if args[0] == "--no-replace-objects" and operation[0] in args:
+            index = args.index(operation[0])
+            if args[index:index + len(operation)] == operation:
+                return subprocess.CompletedProcess(args, 128, b"", b"Untrusted Git scan diagnostic")
+        return run(publication, *args, **kwargs)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "run", fail_scan)
+    case = publish_case
+    assert await case.drain() == "deferred"
+    assert not case.pushes and case.provider.head() == case.reviewed
+    assert not _mirror_refs(pr_publish.mirror_path(case.home, _SLUG), "candidate")
+    assert "Untrusted Git scan diagnostic" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -8818,7 +8873,7 @@ async def test_a_line_break_in_a_committed_name_cannot_hide_or_block_it(publish_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["none", "new_value", "new_multiline_value"])
+@pytest.mark.parametrize("change", ["none", "existing_multiline", "new_value", "new_multiline_value"])
 async def test_a_merge_can_keep_a_fixture_under_the_name_from_the_base(review_case, change):
     case, source = review_case, review_case.source
     lines = "".join(f"line {number}\n" for number in range(40)) + '"client_secret":\n'
@@ -8826,7 +8881,10 @@ async def test_a_merge_can_keep_a_fixture_under_the_name_from_the_base(review_ca
     _sh(source, "fetch", "-q", str(case.origin), _HEAD_REF)
     _sh(source, "checkout", "-q", "FETCH_HEAD")
     _sh(source, "merge", "-q", "-m", "merge the base", base)
-    existing = "token = ghp_" + "ExistingFixtureInThePR" * 2 + "\n"
+    existing = (
+        '"' + "ExistingFixtureInThePR" * 2 + '"\n' if change == "existing_multiline"
+        else "token = ghp_" + "ExistingFixtureInThePR" * 2 + "\n"
+    )
     (source / "login.txt").write_text(lines + existing)
     _sh(source, "commit", "-qam", "add a fixture in the PR")
     _sh(source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
@@ -8840,6 +8898,7 @@ async def test_a_merge_can_keep_a_fixture_under_the_name_from_the_base(review_ca
     _sh(source, "push", "-q", str(case.origin), "HEAD:refs/heads/main")
     added = {
         "none": "", "new_value": "token = ghp_" + "NewValueInTheMerge" * 2 + "\n",
+        "existing_multiline": "",
         "new_multiline_value": '"client_secret":\n"' + "NewValueInTheMerge" * 2 + '"\n',
     }[change]
 
@@ -8855,6 +8914,36 @@ async def test_a_merge_can_keep_a_fixture_under_the_name_from_the_base(review_ca
     case.builder.hook = build
     assert await case.drain() == ("refused:commit_secret" if added else "parked_ci")
     assert bool(case.pushes) is not bool(added)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_checks_new_content_in_a_controller_merge(review_case, caplog):
+    from mimir_cultivate.worklink import pr_publish
+
+    case, source = review_case, review_case.source
+    name = "metadata.txt"
+    token = "SplitAcrossRequiredParents" * 2
+    common = '"setting":' + "\n" * 10 + '"short"\n'
+    base = _advance_base(case, name, common)
+    _sh(source, "fetch", "-q", str(case.origin), _HEAD_REF)
+    _sh(source, "checkout", "-q", "FETCH_HEAD")
+    _sh(source, "merge", "-q", "-m", "merge the base", base)
+    (source / name).write_text(common.replace("setting", "client_secret"))
+    _sh(source, "commit", "-qam", "rename the setting")
+    _sh(source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+    case.provider.updater = "mimir-bot"
+    reviewed = case.provider.head()
+    _sh(source, "checkout", "-q", base)
+    (source / name).write_text(common.replace("short", token))
+    _sh(source, "commit", "-qam", "edit the setting")
+    _sh(source, "push", "-q", str(case.origin), "HEAD:refs/heads/main")
+
+    assert await case.drain() == "refused:commit_secret"
+    assert not case.builds and not case.pushes and case.provider.head() == reviewed
+    assert not _mirror_refs(pr_publish.mirror_path(case.home, _SLUG), "merged")
+    [comment] = case.provider.posted
+    assert "the secret check refused changes in `metadata.txt`" in comment
+    assert token not in comment and token not in caplog.text
 
 
 @pytest.mark.asyncio

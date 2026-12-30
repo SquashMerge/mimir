@@ -1415,7 +1415,10 @@ spending the budget.
 If the commit step finds a new secret-shaped value in staged changes or too
 many new untracked files, the controller stops before committing the changes.
 Commits that the builder made itself are checked for such values before the
-candidate is kept, including values that a later commit removes.
+candidate is kept, including values that a later commit removes. The check
+covers file contents, new or renamed file names, commit messages and the other
+commit metadata. Ordinary issue builds go through the same check before every
+push; there a refusal blocks the publication.
 The PR comment and the next builder brief name the check and show a bounded,
 escaped file name where safe. They contain no matched value or matching
 pattern. The brief tells the builder to use plain dummy values or construct
