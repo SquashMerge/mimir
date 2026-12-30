@@ -509,6 +509,59 @@ def test_heartbeat_glob_counts_stat_calls(tmp_path, monkeypatch):
     assert per_file["stat"] <= 310 and per_file["lstat"] <= 280, per_file
 
 
+def test_narrow_heartbeat_glob_skips_policy_for_nonmatching_files(tmp_path, monkeypatch):
+    from collections import Counter
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve()
+    folder = home / "state" / "notes"
+    nested = folder / "nested" / "notes"
+    nested.mkdir(parents=True)
+    main_note = folder / "main.txt"
+    nested_note = nested / "child.txt"
+    main_note.touch()
+    nested_note.touch()
+    alias = folder / "alias.bin"
+    alias.symlink_to(main_note)
+    for index in range(500):
+        (folder / f"unused-{index:03d}.bin").touch()
+    (nested / "unused.bin").touch()
+
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True, glob_timeout_seconds=8)
+    checked = Counter()
+    original = backend._is_excluded
+    scandir = os.scandir
+
+    def check_policy(path, **kwargs):
+        checked[path] += 1
+        return original(path, **kwargs)
+
+    def check_before_entering(path):
+        if path in (nested.parent, nested):
+            assert checked[path] == 1
+        return scandir(path)
+
+    monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: 100 + checked.total()))
+    monkeypatch.setattr(backend, "_is_excluded", check_policy)
+    monkeypatch.setattr(os, "scandir", check_before_entering)
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    token = set_current_turn(SimpleNamespace(turn_id="narrow-heartbeat-glob", auth_context=auth))
+    try:
+        result = backend.glob("notes/*.txt", path="/state/notes")
+    finally:
+        reset_current_turn(token)
+
+    assert result.error is None
+    assert not result.truncated
+    assert [entry["path"] for entry in result.matches] == ["/state/notes/main.txt", "/state/notes/nested/notes/child.txt"]
+    assert checked == {alias: 1, main_note: 2, nested.parent: 1, nested: 1, nested_note: 2}
+
+
 @pytest.mark.parametrize("during_check", [False, True], ids=["between-files", "during-check"])
 def test_glob_checks_a_retargeted_link_again(tmp_path, monkeypatch, during_check):
     from types import SimpleNamespace

@@ -308,6 +308,10 @@ class _TraversalDeadlineExceeded(Exception):
     pass
 
 
+class _GlobWalkDeadlineExceeded(_TraversalDeadlineExceeded):
+    """Glob reached a budget checkpoint; already verified matches can be returned."""
+
+
 class _TraversalWorkersBusy(_TraversalDeadlineExceeded):
     pass
 
@@ -1475,12 +1479,30 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         except (OSError, RuntimeError) as exc:
             return ReadResult(error=f"Error reading file '{file_path}': {exc}")
 
+    @staticmethod
+    def _visit_walk_entries(
+        entries: Iterable[os.DirEntry[str]],
+        deadline: _TraversalBudget | float | None,
+        on_visit: Callable[[], None] | None,
+        visited: list[bool],
+        deadline_error: type[_TraversalDeadlineExceeded],
+    ) -> Iterator[os.DirEntry[str]]:
+        for entry in entries:
+            if visited[0] and deadline is not None and _traversal_time_remaining(deadline) == 0:
+                raise deadline_error
+            if on_visit is not None:
+                on_visit()
+            # Enforce the deadline from the second entry even without an observer.
+            visited[0] = True
+            yield entry
+
     def _walk_files(
         self,
         root: Path,
         *,
         tool: str,
         deadline: _TraversalBudget | float | None = None,
+        file_pattern: str | None = None,
         on_visit: Callable[[], None] | None = None,
         descend: Callable[[Path], bool] | None = None,
         on_withheld: Callable[[str], None] | None = None,
@@ -1513,32 +1535,47 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if visited is None:
             visited = [False]
 
+        glob_walk = tool == "glob"
         strict_deadline = tool == "grep" and deadline is not None
+        deadline_error = _GlobWalkDeadlineExceeded if glob_walk else _TraversalDeadlineExceeded
         if (strict_deadline or visited[0]) and deadline is not None and _traversal_time_remaining(deadline) == 0:
-            raise _TraversalDeadlineExceeded
+            raise deadline_error
         directories: list[Path] = []
         files: list[Path] = []
         try:
             with os.scandir(root) as entries:
                 candidates = (
                     _iter_before_traversal_deadline(entries, deadline)
-                    if tool == "grep" and deadline is not None else entries
+                    if strict_deadline else entries
                 )
-                for entry in candidates:
-                    if visited[0] and deadline is not None and _traversal_time_remaining(deadline) == 0:
-                        raise _TraversalDeadlineExceeded
-                    if on_visit is not None:
-                        on_visit()
-                    # Set unconditionally, not only when ``on_visit`` is supplied:
-                    # a deadline with no observer must still be enforced from the
-                    # second entry on, or the walk would never stop.
-                    visited[0] = True
+                ordered: Iterable[os.DirEntry[str]] = self._visit_walk_entries(
+                    candidates, deadline, on_visit, visited, deadline_error,
+                )
+                if glob_walk:
+                    # Collect names cheaply to keep the deterministic prefix,
+                    # then check and yield each file before checking the next.
+                    ordered = sorted(ordered, key=lambda entry: entry.name)
+                for entry in ordered:
+                    if glob_walk and deadline is not None and _traversal_time_remaining(deadline) == 0:
+                        raise _GlobWalkDeadlineExceeded
                     candidate = Path(entry.path)
+                    notify_withheld = on_withheld
+                    name_matches = file_pattern is None or candidate.match(file_pattern)
+                    if not name_matches:
+                        # Only a folder is still of interest. Links and entries
+                        # of unknown type are checked before they are told apart.
+                        try:
+                            if entry.is_symlink():
+                                notify_withheld = None
+                            elif not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            pass
                     if self._is_excluded(
-                        candidate, tool=tool, on_withheld=on_withheld,
+                        candidate, tool=tool, on_withheld=notify_withheld,
                     ):
                         continue
-                    if tool == "grep" and deadline is not None:
+                    if strict_deadline:
                         _check_traversal_deadline(deadline)
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
@@ -1548,7 +1585,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         if strict_deadline:
                             _check_traversal_deadline(deadline)
                         continue
-                    (directories if is_dir else files).append(candidate)
+                    if is_dir:
+                        directories.append(candidate)
+                    elif glob_walk:
+                        if name_matches:
+                            yield candidate
+                    else:
+                        files.append(candidate)
         except OSError as exc:
             if tool != "grep":
                 raise
@@ -1560,8 +1603,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
         # Match the deterministic ordering of the os.walk fast path: files in
         # the current directory first, then each child directory recursively.
-        # Sorting before yielding also makes either truncation bound retain the
-        # same prefix across filesystems and after unrelated directory churn.
+        # The glob branch already visits entries in sorted order.
         yield from sorted(files, key=lambda path: path.name)
         for directory in sorted(directories, key=lambda path: path.name):
             if descend is None or descend(directory):
@@ -1569,6 +1611,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     directory,
                     tool=tool,
                     deadline=deadline,
+                    file_pattern=file_pattern,
                     on_visit=on_visit,
                     descend=descend,
                     on_withheld=on_withheld,
@@ -2357,9 +2400,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         scanned = 0
         visited_entries = 0
         truncated: str | None = None
-        match_timed_out = False
-        walk_timed_out = False
+        timed_out = False
+        walk_aborted = False
         withheld: dict[str, int] = {}
+        file_pattern = None
 
         def record_withheld(reason: str) -> None:
             withheld[reason] = withheld.get(reason, 0) + 1
@@ -2372,6 +2416,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             # check may finish. The tool's own limit still covers the call.
             deadline = float("inf")
         else:
+            # Leave invalid empty patterns to the existing match/error path.
+            if Path(pattern).parts:
+                file_pattern = pattern
+
             def record_visit() -> None:
                 nonlocal visited_entries
                 visited_entries += 1
@@ -2380,6 +2428,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 search_path,
                 tool="glob",
                 deadline=deadline,
+                file_pattern=file_pattern,
                 on_visit=record_visit,
                 descend=self._glob_descender(search_path, pattern),
                 on_withheld=record_withheld,
@@ -2387,7 +2436,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         try:
             for candidate in candidates:
                 if _traversal_time_remaining(deadline) == 0:
-                    match_timed_out = True
+                    timed_out = True
                     break
                 scanned += 1
                 if scanned > self._max_scan_files:
@@ -2401,13 +2450,16 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if info is not None:
                     results.append(info)
                 if _traversal_time_remaining(deadline) == 0:
-                    match_timed_out = True
+                    timed_out = True
                     break
                 if len(results) >= self._max_glob_matches:
                     truncated = f"matched more than {self._max_glob_matches} files"
                     break
+        except _GlobWalkDeadlineExceeded:
+            timed_out = True
         except _TraversalDeadlineExceeded:
-            walk_timed_out = True
+            timed_out = True
+            walk_aborted = True
         except (OSError, RuntimeError, ValueError) as e:
             display_path = path if path is not None else "<default>"
             msg = f"Glob of '{display_path}' aborted partway: {e}"
@@ -2418,7 +2470,6 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         results.sort(key=lambda x: x.get("path", ""))
         elapsed = time.monotonic() - started
         _publish_withheld_notice(withheld)
-        timed_out = walk_timed_out or match_timed_out
         if timed_out:
             truncated = f"ran longer than {timeout_seconds:g}s"
         if truncated:
@@ -2442,9 +2493,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 f"glob timed out after {timeout_seconds:g}s; results are incomplete; "
                 "narrow the path or pattern"
             )
-            # Keep a walk timeout content-free. A match-loop timeout may
-            # return the entries it verified.
-            if walk_timed_out or not results:
+            # Keep traversal aborts content-free. Normal budget checkpoints
+            # can return the matches verified before the search stopped.
+            if walk_aborted or not results:
                 if not continues_routed_search:
                     _publish_content_free_error(notice)
                     return GlobResult(error=notice, matches=[], truncated=True)
