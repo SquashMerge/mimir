@@ -72,7 +72,7 @@ from .pr_ownership import (
     _review_versions, isolate_review_inputs, prove_repair_receipts, pr_control_directory, pr_ledger_transaction,
     pr_send_pending, read_pr_ledger, review_can_recheck_bindings, review_inputs_mutable, try_arm_pr, update_pr_owner,
 )
-from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE
+from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE, SafeGitError, _git_credential_settings
 
 if TYPE_CHECKING:
     from .checkout import ExactPRCheckout, PREvidenceProjection
@@ -280,12 +280,12 @@ _MIRROR_MAINTENANCE_COOLDOWN = 24 * 60 * 60
 
 def _git(
     repo: Path, *args: str, check: bool = True, timeout: float = 600, mirror_lock_fd: int | None = None,
-    setup_lock_fd: int | None = None,
+    setup_lock_fd: int | None = None, env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True, text=True, timeout=timeout,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        env={**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0"},
         # A helper (e.g. index-pack) can still be finishing after the Git
         # parent times out. It must retain the mirror lock until it exits.
         pass_fds=tuple(fd for fd in (mirror_lock_fd, setup_lock_fd) if fd is not None),
@@ -444,19 +444,43 @@ def ensure_mirror(runtime: PRPublishRuntime, order: Any) -> Path:
     return path
 
 
-def fetch_pr_head(mirror: Path, number: int, expected: str) -> None:
+def _fetch_mirror(mirror: Path, identity_repo: Path, refspec: str) -> None:
+    """Use the current trusted checkout's helpers for this controller fetch only."""
+    try:
+        settings = _git_credential_settings(identity_repo, local_only=True)
+        env = os.environ.copy()
+        if settings:
+            # Keep existing command-scope overrides later in the config order,
+            # as they would be when Git reads these helpers from the checkout.
+            count = int(env.get("GIT_CONFIG_COUNT") or "0")
+            overrides = tuple(
+                (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)
+            )
+            env["GIT_CONFIG_COUNT"] = str(len(settings) + len(overrides))
+            for index, (key, value) in enumerate((*settings, *overrides)):
+                env[f"GIT_CONFIG_KEY_{index}"] = key
+                env[f"GIT_CONFIG_VALUE_{index}"] = value
+            # Git can trace a shell helper's command or its HTTP authentication.
+            env.update(GIT_TRACE="0", GIT_TRACE_CURL="0", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
+        with _mirror_lock(mirror) as fd:
+            _git(mirror, "fetch", "--quiet", "--no-tags", "origin", refspec, env=env, mirror_lock_fd=fd)
+    except (SafeGitError, OSError, subprocess.SubprocessError, KeyError, ValueError):
+        raise PRPublishDeferred("controller git fetch failed") from None
+
+
+def fetch_pr_head(mirror: Path, identity_repo: Path, number: int, expected: str) -> None:
     """Fetch the PR's provider ref and require the exact observed head."""
     ref = f"refs/worklink/pr/{number}/head"
-    _mirror_git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:{ref}")
+    _fetch_mirror(mirror, identity_repo, f"+refs/pull/{number}/head:{ref}")
     if _mirror_git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
         raise PRPublishDeferred("the fetched PR head does not match the observed head")
     _resolve(mirror, expected)
 
 
-def fetch_base(mirror: Path, number: int, base_ref: str, expected: str) -> None:
+def fetch_base(mirror: Path, identity_repo: Path, number: int, base_ref: str, expected: str) -> None:
     """Fetch the PR's base branch and require the order's exact verified tip."""
     ref = f"refs/worklink/pr/{number}/base"
-    _mirror_git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+{base_ref}:{ref}")
+    _fetch_mirror(mirror, identity_repo, f"+{base_ref}:{ref}")
     if _mirror_git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
         raise PRPublishDeferred("the fetched base does not match the verified base")
     _resolve(mirror, expected)
@@ -760,7 +784,7 @@ def _live(gen: _Generation) -> dict[str, Any]:
 def _trusted_move(gen: _Generation, old: str, new: str, *, fetched: bool = False) -> None:
     """Accept a moved head only with ancestry and an authenticated trusted updater."""
     if not fetched:
-        fetch_pr_head(gen.mirror, gen.number, new)
+        fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, new)
     if not _is_ancestor(gen.mirror, old, new):
         raise PRPublishRefused("pr_head_rewritten", "the PR head was rewritten; refusing to merge it")
     # The provider returns every actor on the authenticated activity chain
@@ -806,13 +830,13 @@ def _have_head(gen: _Generation, head: str, *, lagged: bool) -> None:
     if lagged:
         _resolve(gen.mirror, head)
     else:
-        fetch_pr_head(gen.mirror, gen.number, head)
+        fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, head)
 
 
 def _contains(gen: _Generation, head: str, oid: str) -> bool | None:
     """Whether ``head`` contains ``oid``; None when the ancestry cannot be proven yet."""
     try:
-        fetch_pr_head(gen.mirror, gen.number, head)
+        fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, head)
         result = _git(gen.mirror, "merge-base", "--is-ancestor", oid, head, check=False)
         if result.returncode == 128:
             # The exact fetched head brings its history. A missing candidate
@@ -911,7 +935,7 @@ def _fetched_base_tip(gen: _Generation) -> str:
     tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
     if not isinstance(tip, str) or not _OID.fullmatch(tip):
         raise PRPublishDeferred("the live base tip could not be observed")
-    fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
+    fetch_base(gen.mirror, gen.runtime.identity_repo, gen.number, gen.order.base_ref, tip)
     return tip
 
 
@@ -1278,7 +1302,6 @@ def _commit_builder_changes(
         _ensure_clean_checkout, _gate_checkout_snapshot, _log_event, _publication_attribution,
         _read_pr_body_section,
     )
-    from .safe_git import SafeGitError
 
     try:
         failed = publication.reclaim_checkout()
@@ -2167,7 +2190,7 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         else:
             if not repair:
                 _require_base(gen)  # Spend no builder on an order whose base already moved.
-                fetch_base(gen.mirror, gen.number, order.base_ref, base)
+                fetch_base(gen.mirror, runtime.identity_repo, gen.number, order.base_ref, base)
             else:
                 if base is None:
                     base = _verified_base_tip(gen, order.base_oid)

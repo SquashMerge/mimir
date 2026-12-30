@@ -869,7 +869,9 @@ def _git_config_values(repo: Path, key: str, *, pass_fds: tuple[int, ...]) -> li
     return result.stdout.splitlines()
 
 
-def _git_credential_settings(repo: Path, *, pass_fds: tuple[int, ...] = ()) -> tuple[tuple[str, str], ...]:
+def _git_credential_settings(
+    repo: Path, *, pass_fds: tuple[int, ...] = (), local_only: bool = False,
+) -> tuple[tuple[str, str], ...]:
     """Capture the trusted repository's credential helper settings verbatim.
 
     ``gh auth setup-git`` — and every other per-host credential setup — writes the
@@ -878,7 +880,7 @@ def _git_credential_settings(repo: Path, *, pass_fds: tuple[int, ...] = ()) -> t
     a normally configured host, and the publication pushed with no credentials at all.
 
     Keys are copied with their scoping intact rather than resolved here, so Git applies
-    its own URL matching against the push URL when the push runs. That keeps a helper
+    its own URL matching when the network command runs. That keeps a helper
     scoped to one host from being offered to another, and preserves a multi-helper
     chain and its reset entries in configured order — neither of which survives
     ``--get-urlmatch``, which collapses a chain to its last value.
@@ -886,26 +888,31 @@ def _git_credential_settings(repo: Path, *, pass_fds: tuple[int, ...] = ()) -> t
     The pattern is POSIX: ``git config`` does not honour ``\\s``, so a class written
     as ``[^\\s]`` silently excludes every key containing a literal ``s`` — which is
     every ``https://`` scoped key this exists to read.
+
+    A caller that already inherits system and global config can use ``local_only``
+    to supply just the settings that would otherwise be missing.
     """
+    scope = ("--local", "--includes") if local_only else ()
     result = subprocess.run(
-        [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "config", "--get-regexp", r"^credential\.(.+\.)?helper$"],
+        [*GIT_WITHOUT_AUTO_MAINTENANCE, "-C", str(repo), "config", *scope, "--null", "--get-regexp",
+         r"^credential\.(.+\.)?helper$"],
         capture_output=True,
         check=False,
         env=_capture_environment(),
         pass_fds=pass_fds,
-        text=True,
     )
     if result.returncode == 1:
         return ()
     if result.returncode != 0:
         raise SafeGitError("could not capture trusted Git setting credential.helper")
     settings: list[tuple[str, str]] = []
-    for line in result.stdout.splitlines():
-        if not line:
+    # With --null, Git separates each key and value with a newline and
+    # terminates the record with NUL, preserving multiline shell helpers.
+    for entry in os.fsdecode(result.stdout).split("\0"):
+        if not entry:
             continue
-        key, _, value = line.partition(" ")
-        if key:
-            settings.append((key, value))
+        key, _, value = entry.partition("\n")
+        settings.append((key, value))
     return tuple(settings)
 
 
