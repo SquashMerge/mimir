@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
+from itertools import takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -331,7 +332,7 @@ class _GlobReadPolicy:
         self.turn = get_current_turn()
         self.auth_context = getattr(self.turn, "auth_context", None)
         self.filter_enabled = _needs_read_filter(self.auth_context)
-        self.resolved_roots: dict[Path, _RootStamp] = {}
+        self.resolved_roots: dict[Path, tuple[_RootStamp, tuple[tuple[int, int], ...]]] = {}
         self._service_root_stamp: _ServiceRootStamp | None = None
         self._service_roots: tuple[Path, ...] = ()
 
@@ -385,7 +386,14 @@ class _GlobReadPolicy:
         return self._service_roots
 
     def resolve_root(self, root: Path) -> Path:
-        stamp = _root_identity(root.stat(follow_symlinks=False))
+        # A folder above the root can be moved and linked back, which leaves the
+        # root itself unchanged. Compare the route too; home is fixed for the call.
+        parents = takewhile(lambda parent: parent != self.home, root.parents)
+        route = (parent.stat(follow_symlinks=False) for parent in parents)
+        stamp = (
+            _root_identity(root.stat(follow_symlinks=False)),
+            tuple((info.st_dev, info.st_ino) for info in route),
+        )
         if self.resolved_roots.get(root) == stamp:
             return root
         resolved = root.resolve(strict=True)

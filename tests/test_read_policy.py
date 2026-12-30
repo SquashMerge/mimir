@@ -961,6 +961,40 @@ def test_glob_judges_a_link_updated_during_its_check_once_more(tmp_path, monkeyp
     assert [entry["path"] for entry in result.matches] == (["/latest.txt"] if moves == 1 else [])
 
 
+@pytest.mark.parametrize("inside_home", [False, True])
+def test_glob_notices_a_moved_parent_of_a_service_root(tmp_path, monkeypatch, inside_home):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.read_policy import _service_read_routes, glob_read_policy_scope
+
+    base = tmp_path.resolve()
+    home = base / "home"
+    home.mkdir()
+    root = (home if inside_home else base) / "ext" / "a" / "p"
+    root.mkdir(parents=True)
+    moved = base / "q" / "r" / "s"
+    moved.mkdir(parents=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    auth = replace(auth, service_authority=replace(
+        auth.service_authority, filesystem_read_roots=(str(root),),
+    ))
+    token = set_current_turn(SimpleNamespace(turn_id="glob-moved-parent", auth_context=auth))
+    try:
+        with glob_read_policy_scope():
+            roots, resolve_root = _service_read_routes(auth)
+            assert root in roots
+            assert resolve_root(root) == root
+            root.parent.rename(moved / "a")
+            root.parent.symlink_to(moved / "a", target_is_directory=True)
+            assert resolve_root(root) == moved / "a" / "p"
+    finally:
+        reset_current_turn(token)
+
+
 def test_glob_omits_links_to_directories(tmp_path, monkeypatch):
     from mimir.readonly_backend import _RootAwareFilesystemBackend
 
