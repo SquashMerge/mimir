@@ -198,7 +198,7 @@ def _prune_pr_checkout_recovery(lease_root: Path) -> tuple[int, int]:
     if not lease_root.is_absolute():
         return 0, 0
     try:
-        retention = timedelta(days=int(os.environ.get("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", "14")))
+        retention = timedelta(days=int(os.environ.get("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", "").strip() or "14"))
     except (ValueError, OverflowError):
         return 0, 0
     if retention <= timedelta(0):

@@ -5189,7 +5189,7 @@ async def test_worklink_reaper_job_logs_completed_sweep_when_nothing_reaped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("retention", "removed"), [(None, 2), ("16", 1), ("0", 0), ("invalid", 0)])
+@pytest.mark.parametrize(("retention", "removed"), [(None, 2), ("", 2), ("16", 1), ("0", 0), ("invalid", 0)])
 async def test_worklink_reaper_prunes_pr_storage_off_loop_and_logs_one_summary(
     tmp_path, monkeypatch, retention, removed,
 ):
@@ -5241,6 +5241,13 @@ async def test_worklink_reaper_prunes_pr_storage_off_loop_and_logs_one_summary(
         return prune_bundles(*args, **kwargs)
 
     monkeypatch.setattr(autonomy, "prune_stale_pr_remediation_checkouts_for_home", prune_repairs)
+
+    async def resume(home):
+        # A resume can wait for CI for hours: storage is cleaned before it.
+        resumed.append(len(repair_sweeps))
+
+    resumed = []
+    monkeypatch.setattr(ci_recovery, "resume_for_home", resume)
     monkeypatch.setattr(repository, "prune_pr_checkout_recovery", off_loop_prune_bundles)
     sched = Scheduler(tmp_path / "scheduler.yaml", noop)
     assert jobs.add_reaper_job(sched, tmp_path, cron_expr="*/30 * * * *")
@@ -5255,6 +5262,7 @@ async def test_worklink_reaper_prunes_pr_storage_off_loop_and_logs_one_summary(
     assert summary["freed_bytes"] == 4096 + sum(bundle_bytes[:removed])
     assert len(list(directory.glob("*.bundle"))) == 2 - removed
     assert len(repair_sweeps) == 2
+    assert resumed == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -5277,6 +5285,14 @@ async def test_pr_checkout_lease_reaper_prunes_bundles_on_lease_only_installatio
     monkeypatch.delenv("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", raising=False)
     monkeypatch.setattr(repository, "reclaim_expired_pr_checkout_leases", lambda *_a, **_kw: [])
     monkeypatch.setattr(jobs, "_wake_reclaimed_pr_checkouts", noop)
+    loop_thread = threading.get_ident()
+    prune_bundles = repository.prune_pr_checkout_recovery
+
+    def off_loop_prune_bundles(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return prune_bundles(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "prune_pr_checkout_recovery", off_loop_prune_bundles)
     sched = Scheduler(tmp_path / "scheduler.yaml", noop)
     if worklink_installed:
         assert jobs.add_reaper_job(sched, tmp_path, cron_expr="*/30 * * * *")

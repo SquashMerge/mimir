@@ -68,8 +68,11 @@ PR checkout lease reaper performs bundle cleanup on its existing schedule.
 The Worklink reaper also removes abandoned `pr-remediation-…/<PR>-<attempt>`
 checkouts past `defaults.reaper_ttl_s` (default one day). It checks the
 durable repair ledger, including parked CI owners, and requires the executor
-to confirm the checkout has no unreleased OpenCode session. If ownership can't
-be read or the ledger is missing, the checkout stays.
+to confirm the checkout has no unreleased session of the running OpenCode
+daemon. A session record from an earlier daemon only counts until the session's
+deadline: that session can no longer continue. If ownership, the record or the
+running daemon's generation can't be read, or the ledger is missing, the
+checkout stays.
 
 When a sweep removes data, `worklink_pr_storage_pruned` reports
 `recovery_bundles`, `repair_checkouts`, and the estimated allocated `freed_bytes`.

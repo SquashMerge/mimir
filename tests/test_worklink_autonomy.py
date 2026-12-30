@@ -194,6 +194,32 @@ def test_repair_checkout_prune_preserves_live_controller_after_settlement(tmp_pa
     assert not settled.exists()
 
 
+def test_repair_checkout_prune_waits_for_controller_of_legacy_and_previous_order_checkouts(
+    tmp_path, repair_prune_checkouts,
+):
+    from mimir_cultivate.worklink import pr_ownership
+    from mimir_cultivate.worklink.pr_publish import owner_lock
+
+    rig = repair_prune_checkouts
+    repo = "owner/repo"
+    # PR 7 is settled, but its controller still runs. Its older checkout is
+    # found only through the ledger row, never through a delivery.
+    _set_repair_phase(tmp_path, 7, "terminal")
+    legacy = rig.make(7)
+    # PR 8 has a newer order: the earlier order's checkout is found only
+    # through its retained delivery.
+    _set_repair_phase(tmp_path, 8, "terminal")
+    assert pr_ownership.admit_or_attach(
+        tmp_path, repo, 8, head_repo=repo, head_ref="refs/heads/pr-8", delivery_id="newer",
+        order={"head_sha": "b" * 40}, expires=int(time.time()) + 300,
+    ) == "queued"
+    previous = rig.make(8, delivery="delivery-8")
+    with owner_lock(tmp_path, f"{repo}#7"), owner_lock(tmp_path, f"{repo}#8"):
+        assert rig.sweep() == (0, 0)
+        assert legacy.exists() and previous.exists() and not rig.attempted
+    assert rig.sweep()[0] == 2
+
+
 @pytest.mark.parametrize("defect", ["corrupt", "symlink", "locked", "missing_ledger", "missing_control"])
 def test_repair_checkout_prune_requires_readable_ledger(tmp_path, repair_prune_checkouts, defect):
     from mimir_cultivate.worklink import pr_ownership

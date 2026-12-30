@@ -1801,6 +1801,103 @@ def test_recovery_prune_does_not_scan_a_redirected_directory(recovery_prune_arti
     assert (outside / bundle.name).exists()
 
 
+def test_recovery_prune_keeps_a_manifest_while_its_archive_survives(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("lost-bundle")
+    archive = bundle.with_suffix(".checkout.tar.gz")
+    archive.write_bytes(b"only copy")
+    bundle.unlink()
+    assert rig.sweep() == (0, 0)
+    assert archive.exists() and bundle.with_suffix(".json").exists()
+
+
+def test_recovery_prune_does_not_count_space_still_held_by_a_hard_link(recovery_prune_artifacts, tmp_path):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("linked", recorded=False)
+    os.link(bundle, tmp_path / "copy")
+    # The link changes ctime only, so the bundle remains old enough.
+    assert rig.sweep() == (1, 0)
+    assert (tmp_path / "copy").read_bytes()
+
+
+def test_recovery_prune_measures_retention_from_the_record_of_a_reused_bundle(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("reused")
+    manifest = bundle.with_suffix(".json")
+    archive = bundle.with_suffix(".worktree.tar.gz")
+    archive.write_bytes(b"saved at reclaim")
+    record = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**record, "created_at": datetime.now(UTC).isoformat()}))
+    assert rig.sweep() == (0, 0)
+    assert bundle.exists() and archive.exists()
+    manifest.write_text(json.dumps({
+        **record, "created_at": (datetime.now(UTC) - timedelta(days=15)).isoformat(),
+    }))
+    assert rig.sweep()[0] == 1
+
+
+def test_recovery_prune_asks_once_per_pr_and_stops_when_github_does_not_answer(recovery_prune_artifacts):
+    from mimir_cultivate import forge
+
+    rig = recovery_prune_artifacts
+    for name in ("a", "b", "c"):
+        rig.make(name)
+    other = rig.make("d")
+    record = json.loads(other.with_suffix(".json").read_text())
+    record["lease"]["pr_number"] = 2
+    other.with_suffix(".json").write_text(json.dumps(record))
+    orphan = rig.make("orphan", recorded=False)
+    answer = rig.response.snapshot
+    rig.response.snapshot = forge._GitHubRequestError("rate limited", retryable=True)
+    assert rig.sweep()[0] == 1 and not orphan.exists()
+    assert rig.response.calls == [("owner/repo", 1)]
+    rig.response.calls.clear()
+    rig.response.snapshot = answer
+    assert rig.sweep()[0] == 3 and other.exists()
+    assert rig.response.calls == [("owner/repo", 1), ("owner/repo", 2)]
+
+
+def test_recovery_prune_removes_read_only_archive_directories(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    checkout = rig.make("read-only").with_suffix(".checkout")
+    cache = checkout / "module-cache"
+    cache.mkdir(parents=True)
+    (cache / "source").write_text("cached")
+    cache.chmod(0o555)
+    assert rig.sweep()[0] == 1
+    assert not checkout.exists()
+
+
+@pytest.mark.parametrize("root_is_link", [False, True])
+def test_recovery_prune_follows_a_linked_parent_but_not_a_linked_root(recovery_prune_artifacts, tmp_path, root_is_link):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("linked-root")
+    link = tmp_path / "link"
+    link.symlink_to(rig.root if root_is_link else tmp_path, target_is_directory=True)
+    root = link if root_is_link else link / rig.root.name
+    assert repository.prune_pr_checkout_recovery(root)[0] == (0 if root_is_link else 1)
+    assert bundle.exists() is root_is_link
+
+
+@pytest.mark.parametrize("defect", ["created_at", "canonical_repo", "pr_number"])
+def test_recovery_prune_continues_past_a_malformed_manifest_of_a_known_pr(recovery_prune_artifacts, defect):
+    rig = recovery_prune_artifacts
+    rig.make("a-valid")  # Its answer is cached before the malformed record is read.
+    malformed = rig.make("b-malformed")
+    manifest = malformed.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    if defect == "created_at":
+        record["created_at"] = 5
+    else:
+        record["lease"][defect] = ["owner/repo"] if defect == "canonical_repo" else True
+    manifest.write_text(json.dumps(record))
+    orphan = rig.make("c-orphan", recorded=False)
+    assert rig.sweep()[0] == 2
+    assert malformed.exists() and not orphan.exists()
+
+
 def test_recovery_prune_requires_safe_archive_walker(recovery_prune_artifacts, monkeypatch):
     import shutil
 

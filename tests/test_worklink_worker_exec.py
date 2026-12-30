@@ -336,7 +336,9 @@ def test_exact_pr_retire_refuses_unsafe_removal(attempt_deletion, monkeypatch, d
 
 
 @pytest.mark.parametrize("hold", [
-    "record", "record_symlink", "admission", "unreadable", "fresh", "lock_mode",
+    "record", "record_symlink", "same_daemon", "record_without_generation", "unknown_daemon", "previous_daemon",
+    "job_deadline", "record_without_deadline",
+    "admission", "unreadable", "fresh", "lock_mode",
     "lock_owner", "lock_hardlink", "lock_fifo", "lock_replaced", "partial", "nonfinite_cutoff", "integer_cutoff", None,
 ])
 def test_pr_checkout_prune_requires_session_absence_through_deletion(attempt_deletion, monkeypatch, hold):
@@ -379,6 +381,23 @@ def test_pr_checkout_prune_requires_session_absence_through_deletion(attempt_del
     lock = None
     if hold == "record":
         record.write_text("unreleased session state can be unreadable")
+    elif hold in {
+        "same_daemon", "record_without_generation", "unknown_daemon", "previous_daemon",
+        "job_deadline", "record_without_deadline",
+    }:
+        # The record outlives the daemon that ran the session on a persistent volume.
+        ran = {"same_daemon": "current", "record_without_generation": None}.get(hold, "previous")
+        deadline = {"job_deadline": 60, "record_without_deadline": None}.get(hold, -60)
+        states = {record: {
+            "version": 1, "launch_generation": ran,
+            "deadline_at_ms": deadline and int((time.time() + deadline) * 1000),
+        }}
+        if hold != "unknown_daemon":
+            states[daemon / "launch.json"] = {"version": 1, "launch_generation": "current"}
+        daemon.chmod(0o700)
+        for state_file, state in states.items():
+            state_file.write_text(json.dumps(state))
+            state_file.chmod(0o600)
     elif hold == "record_symlink":
         record.symlink_to(boundary.outside / "missing")
     elif hold == "admission":
@@ -440,7 +459,7 @@ def test_pr_checkout_prune_requires_session_absence_through_deletion(attempt_del
             assert not changed.exists() and path.exists()
             assert boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry) > 0
             assert not path.exists()
-        elif hold is None:
+        elif hold in {None, "previous_daemon"}:
             assert boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry) == expected_bytes
             assert not path.exists()
         else:

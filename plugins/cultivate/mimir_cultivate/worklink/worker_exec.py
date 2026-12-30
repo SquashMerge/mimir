@@ -1302,13 +1302,21 @@ def _handle_delete_attempt(
 
 @contextmanager
 def _hold_pr_checkout_without_session(path: Path, issue: int, attempt: int):
-    """Exclude admission and retain even an unreadable, unreleased session record."""
+    """Exclude admission, and refuse while a session of the current daemon is recorded.
+
+    A session can't continue after the daemon that ran it, but on a persistent
+    volume its record stays. A restart interrupts a repair without a release, so
+    only the daemon generation tells such a record from a live one. The session's
+    job service can outlive the daemon until the session deadline. A record or
+    generation that can't be read keeps the checkout.
+    """
     from .checkout import checkout_session_key
-    from .daemon_service import RuntimePaths, directory_fd
+    from .daemon_service import RuntimePaths, directory_fd, read_json
 
     identities = get_identities()
     key = checkout_session_key(path, issue, attempt)
-    with directory_fd(RuntimePaths().daemon / "sessions") as directory:
+    daemon = RuntimePaths().daemon
+    with directory_fd(daemon / "sessions") as directory:
         info = os.fstat(directory)
         if info.st_uid != identities.worklink_uid or stat.S_IMODE(info.st_mode) != 0o700:
             raise RuntimeError("invalid session controller directory")
@@ -1333,11 +1341,18 @@ def _hold_pr_checkout_without_session(path: Path, issue: int, attempt: int):
             if not os.path.samestat(info, os.stat(lock_name, dir_fd=directory, follow_symlinks=False)):
                 raise RuntimeError("session controller lock changed")
             try:
-                os.stat(f"{key}.json", dir_fd=directory, follow_symlinks=False)
+                record = read_json(daemon / "sessions" / f"{key}.json", uid=identities.worklink_uid, mode=0o600)
             except FileNotFoundError:
-                yield
+                pass
             else:
-                raise RuntimeError("PR checkout still has a session controller")
+                launch = read_json(daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
+                recorded, current = record["launch_generation"], launch["launch_generation"]
+                if not all(isinstance(value, str) and value for value in (recorded, current)) or recorded == current:
+                    raise RuntimeError("PR checkout still has a session controller")
+                deadline = record["deadline_at_ms"]
+                if type(deadline) is not int or deadline > time.time() * 1000:
+                    raise RuntimeError("PR checkout session may still have running jobs")
+            yield
         finally:
             os.close(lock)
 

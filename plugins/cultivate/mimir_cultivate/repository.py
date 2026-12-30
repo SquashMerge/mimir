@@ -2623,7 +2623,8 @@ def _remove_recovery_companion(directory: int, name: str) -> int:
             size = disk_usage_bytes(fd)
         finally:
             os.close(fd)
-        shutil.rmtree(name, dir_fd=directory)
+        # Archived read-only directories, such as a module cache, must go too.
+        rmtree_missing_ok(name, dir_fd=directory, make_writable=True)
         return size
     os.unlink(name, dir_fd=directory)  # Unlinks a symlink itself, never its target.
     return info.st_blocks * 512 if info.st_nlink == 1 else 0
@@ -2637,8 +2638,12 @@ def prune_pr_checkout_recovery(
 
     cutoff = (now or datetime.now(UTC)).timestamp() - older_than.total_seconds()
     deleted = freed_bytes = 0
-    root = lease_root.absolute()
+    closed: dict[tuple[Any, Any], bool] = {}
+    unanswered = False
     try:
+        if lease_root.is_symlink():
+            return 0, 0
+        root = lease_root.resolve(strict=True)  # As in reclaim and restore: a parent may be a symlink.
         with directory_fd(root) as root_fd, directory_fd(root / _RECOVERY_DIRECTORY) as directory:
             names = os.listdir(directory)
             stems = sorted({Path(name).stem for name in names if name.endswith((".bundle", ".json"))})
@@ -2658,8 +2663,27 @@ def prune_pr_checkout_recovery(
                         with _open_recovery_file(directory, manifest, manifest_info) as stream:
                             record = json.load(stream)
                         _validate_recovery_record(record, bundle, root)
+                        # A reclaim retry can reuse an older bundle: retention
+                        # starts when its record was written.
+                        created = record.get("created_at")
+                        if created is not None and datetime.fromisoformat(str(created)).timestamp() >= cutoff:
+                            continue
                         # Do not hold the restore lock across a network request.
-                        if not _recovery_pr_is_closed(record):
+                        # Ask once per PR, and stop asking once GitHub doesn't answer.
+                        number = record["lease"].get("pr_number")
+                        if type(number) is not int:
+                            continue
+                        pr = (canonical_pr_repository(record["lease"].get("canonical_repo")), number)
+                        if pr not in closed:
+                            if unanswered:
+                                continue
+                            closed[pr] = False
+                            try:
+                                closed[pr] = _recovery_pr_is_closed(record)
+                            except RuntimeError as exc:
+                                unanswered = getattr(exc, "retryable", False) is True
+                                raise
+                        if not closed[pr]:
                             continue
                     elif info is None:
                         continue
