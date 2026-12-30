@@ -2332,6 +2332,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         scanned = 0
         visited_entries = 0
         truncated: str | None = None
+        match_timed_out = False
+        walk_timed_out = False
         withheld: dict[str, int] = {}
 
         def record_withheld(reason: str) -> None:
@@ -2356,7 +2358,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             )
         try:
             for candidate in candidates:
-                _check_traversal_deadline(deadline)
+                if _traversal_time_remaining(deadline) == 0:
+                    match_timed_out = True
+                    break
                 scanned += 1
                 if scanned > self._max_scan_files:
                     truncated = f"scanned more than {self._max_scan_files} files"
@@ -2364,7 +2368,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 info = self._glob_file_info(
                     candidate, pattern, filtering=filtering, on_withheld=record_withheld,
                 )
-                _check_traversal_deadline(deadline)
+                if _traversal_time_remaining(deadline) == 0:
+                    match_timed_out = True
+                    break
                 if info is None:
                     continue
                 results.append(info)
@@ -2375,7 +2381,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if visited_entries:
                     _check_traversal_deadline(deadline)
         except _TraversalDeadlineExceeded:
-            truncated = f"ran longer than {timeout_seconds:g}s"
+            walk_timed_out = True
         except (OSError, RuntimeError, ValueError) as e:
             display_path = path if path is not None else "<default>"
             msg = f"Glob of '{display_path}' aborted partway: {e}"
@@ -2387,7 +2393,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         results.sort(key=lambda x: x.get("path", ""))
         elapsed = time.monotonic() - started
         _publish_withheld_notice(withheld)
-        timed_out = truncated is not None and truncated.startswith("ran longer than")
+        timed_out = walk_timed_out or match_timed_out
+        if timed_out:
+            truncated = f"ran longer than {timeout_seconds:g}s"
         if truncated:
             progress = f"{visited_entries} entries"
             if timed_out:
@@ -2409,7 +2417,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 f"glob timed out after {timeout_seconds:g}s; results are incomplete; "
                 "narrow the path or pattern"
             )
-            if not results:
+            # Keep a walk timeout content-free. A match-loop timeout may
+            # return entries whose verification finished before the deadline.
+            if walk_timed_out or not results:
                 _publish_content_free_error(notice)
                 return GlobResult(error=notice, matches=[], truncated=True)
             # Only echo the caller's selector; a resolved path or an entry
