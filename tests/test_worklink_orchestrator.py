@@ -9091,7 +9091,9 @@ def test_post_merge_factory_preservation_failure_keeps_original_refusal(
     ("removed", "the secret check refused changes in `data.txt`"),
     ("message", "the secret check refused a commit message or other commit metadata"),
     ("name", "the secret check refused a new or renamed file name (file name withheld)"),
+    ("quoted-name", "the secret check refused a new or renamed file name (file name withheld)"),
     ("unreadable", "could not complete the secret check (commit history)"),
+    ("rejected", "factory branch push failed"),
     ("clean", None),
 ])
 def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, monkeypatch, case, expected):
@@ -9102,6 +9104,11 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
     remote = tmp_path / "forge.git"
     token = "ghp_" + "FactoryPreservationFixture" * 2
     name = token + ".txt"
+    if case == "quoted-name":
+        # Git quotes a tab in a name as "\\t". This value counts only where no
+        # letter comes before it, so the quoted name alone looks harmless.
+        token = "AI" + "za" + "Quoted_" * 5
+        name = f"\t{token}.txt"
     message = "unpublished subject that must not appear"
     ids = {}
     pushes = []
@@ -9124,7 +9131,7 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
         git(sandbox, "commit", "-qm", "published " + token, "--allow-empty")
         git(sandbox, "push", str(remote), "HEAD:refs/heads/main")
         git(sandbox, "push", str(trusted), "HEAD:refs/remotes/origin/main")
-        path = sandbox / (name if case == "name" else "data.txt")
+        path = sandbox / (name if case in {"name", "quoted-name"} else "data.txt")
         path.write_text(token if case in {"file", "removed"} else "clean data")
         git(sandbox, "add", "--", path.name)
         git(sandbox, "commit", "-qm", message + (" " + token if case == "message" else ""))
@@ -9142,6 +9149,11 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
             # The local snapshot summary also includes paths it could not stage.
             path.unlink()
             os.mkfifo(path)
+        if case == "rejected":
+            hook = remote / "hooks" / "pre-receive"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\necho {token}\nexit 1\n")
+            hook.chmod(0o755)
         if case == "clean":
             ids["other"] = git(sandbox, "commit-tree", "HEAD^{tree}", "-m", token).stdout.strip()
 
@@ -9153,7 +9165,10 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
             if case == "clean":
                 real_run(self, "update-ref", "HEAD", ids["other"], check=True)
                 real_run(self, "update-ref", f"refs/heads/{ids['candidate']}", ids["other"], check=True)
-        return real_run(self, *args, **kwargs)
+        completed = real_run(self, *args, **kwargs)
+        if case == "clean" and "ls-remote" in args:
+            completed.stderr = b"Warning: Permanently added 'forge' to the list of known hosts."
+        return completed
 
     monkeypatch.setattr(safe_git.ControllerGitPublication, "run", observe_push)
 
@@ -9174,9 +9189,9 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
         assert git(remote, "cat-file", "-e", ids["other"], check=False).returncode != 0
         assert len(pushes) == 1
     else:
-        assert not pushes
+        assert len(pushes) == (case == "rejected")
         assert result.preserved_ref is None
-        reason = expected + "; factory sandbox and local commits retained"
+        reason = expected if case == "rejected" else expected + "; factory sandbox and local commits retained"
         assert result.preservation_error == reason
         assert git(remote, "show-ref", "--verify", ref, check=False).returncode != 0
         for oid in set(ids.values()):
@@ -9185,7 +9200,7 @@ def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, mo
         [alert] = alerts
         assert reason in alert["prompt"]
         assert str(result.checkout) in alert["prompt"]
-        if case == "name":
+        if case in {"name", "quoted-name"}:
             assert any("WORKLINK_PRESERVED issue=700" in cmd[-1] for cmd in commands)
         for output in (result.reason, json.dumps(alert), json.dumps(commands)):
             assert all(value not in output for value in (token, name, message))
@@ -16332,6 +16347,22 @@ def test_secret_check_accepts_only_a_file_name_the_base_already_has(tmp_path: Pa
     with pytest.raises(CommittedSecretRefused) as caught:
         check(candidate, published, base)
     assert caught.value.kind == "name"
+
+
+def test_secret_check_with_required_parents_keeps_their_values_at_a_new_path(tmp_path):
+    """Issue builds and PR repairs name their parents; the commit's own parent doesn't matter there."""
+    run, check = _secret_check_repo(tmp_path)
+    token = "ghp_" + "RequiredParentFixture" * 2
+    published = run("rev-parse", "HEAD")
+    (tmp_path / "old.txt").write_text(token)
+    run("add", "old.txt")
+    run("commit", "-qm", "base change")
+    base = run("rev-parse", "HEAD")
+    run("reset", "-q", "--hard", published)
+    (tmp_path / "new.txt").write_text(token + " moved")
+    run("add", "new.txt")
+    run("commit", "-qm", "own change")
+    check(run("rev-parse", "HEAD"), published, base)
 
 
 @pytest.mark.parametrize(("fault", "reason"), [

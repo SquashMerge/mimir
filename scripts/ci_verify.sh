@@ -1,7 +1,7 @@
 #!/bin/sh
 # Verify the captured commit on GitHub, never the latest run on a moving branch.
 # Requires git, gh and the Python environment installed by factory bootstrap.
-# Outage policy: exit 75 and pause. NEVER fall back to a local heavy/full run.
+# Outage policy (reading the push destination included): exit 75 and pause. NEVER fall back to a local heavy/full run.
 # 0 = every required check succeeded; 1 = secret check refusal or failed CI; 75 = unavailable.
 # CI_VERIFY_TIMEOUT_SECONDS defaults to 170 minutes, below factory's 180 minutes.
 # CI_VERIFY_START_TIMEOUT_SECONDS (10 minutes) bounds waiting for any required
@@ -10,14 +10,14 @@
 # deadline (each attempt at most 60 seconds); success resets the count.
 # Cleanup has a separate 15-second bound.
 
-trap 'exit 75' HUP INT TERM
 python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
 if [ ! -x "$python" ]; then
     echo "CI verify refused: could not complete the secret check (bootstrap Python unavailable)" >&2
     exit 1
 fi
 
-"$python" - "$0" <<'PY_VERIFY'
+# exec: a signal to this process must reach the code that pushes.
+exec "$python" - "$0" <<'PY_VERIFY'
 import atexit
 import json
 import math
@@ -35,6 +35,13 @@ def refused(reason):
     print("CI verify refused: " + reason, file=sys.stderr)
     raise SystemExit(1)
 
+
+def interrupted(_signum, _frame):
+    raise SystemExit(75)
+
+
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, interrupted)
 
 # Bootstrap installs Mimir's dependencies, including PyYAML. Cultivate need
 # not be installed: this module and its package are available in the checkout.
@@ -113,7 +120,7 @@ PERMANENT_HTTP_ERRORS = re.compile(
 )
 
 
-def command(*args, until=None):
+def command(*args, until=None, input=None):
     # This counter spans retries of one operation, not the lifetime of verify:
     # returning successfully resets it before the next push/poll operation.
     consecutive = 0
@@ -126,7 +133,7 @@ def command(*args, until=None):
             unavailable("no required checks started before command timeout")
         try:
             result = subprocess.run(
-                args, check=True, capture_output=True, text=True,
+                args, check=True, capture_output=True, text=True, input=input,
                 timeout=min(left, 60), env=git_env,
             )
             remaining()
@@ -173,17 +180,41 @@ git = (
 )
 
 
+def fetch_new_branches(advertised):
+    """Get branch tips that moved after this checkout was made, without writing a ref.
+
+    Without them, commits that are already public count as new, and a refusal
+    of those is nothing a repair of the code can fix.
+    """
+    tips = {oid for oid, _, ref in (line.partition("\t") for line in advertised.splitlines())
+            if ref.startswith("refs/heads/") and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", oid)}
+    known = scan_git("--no-replace-objects", "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                     input="".join(f"{oid}\n" for oid in sorted(tips)).encode())
+    missing = [row.split()[0].decode() for row in known.stdout.splitlines() if row.endswith(b" missing")]
+    if missing:
+        command(
+            *git, "--no-replace-objects", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch",
+            "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--stdin",
+            "--", destination, input="".join(f"{oid}\n" for oid in missing),
+        )
+
+
 def scan_git(*args, input=None):
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise SecretScanIncomplete("could not complete the secret check (deadline reached)")
-    return subprocess.run(
-        [*git, *args], input=input, capture_output=True, timeout=min(left, 60), env=git_env,
-    )
+    # A slow or overloaded host is an outage; no repair of the code can fix it.
+    try:
+        return subprocess.run(
+            [*git, *args], input=input, capture_output=True, timeout=min(remaining(), 60), env=git_env,
+        )
+    except subprocess.TimeoutExpired:
+        unavailable("the secret check timed out")
 
 
+# Network requests stay outside the check: they are retried, and a failure is
+# an outage. Only what the check finds in local history needs a repair.
+advertised = command(*git, "--no-replace-objects", "ls-remote", "--", destination)
+fetch_new_branches(advertised)
 try:
-    sha = check_push_secrets(scan_git, destination)
+    sha = check_push_secrets(scan_git, destination, advertised=advertised.encode())
 except (CommittedSecretRefused, SecretScanIncomplete) as exc:
     refused(str(exc))
 
@@ -192,6 +223,9 @@ push = (*git, "--no-replace-objects", "push", "--no-follow-tags", "--recurse-sub
 
 
 def cleanup():
+    # A second signal must not leave the qualification branch behind.
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
     try:
         subprocess.run(
             [*push, ":" + ref], timeout=15, env=git_env, capture_output=True, check=False,
@@ -200,12 +234,6 @@ def cleanup():
         pass
 
 
-def interrupted(_signum, _frame):
-    raise SystemExit(75)
-
-
-for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-    signal.signal(sig, interrupted)
 # Cleanup is needed even if the push times out after updating the remote.
 # A preflight refusal must never push anything, including a deletion.
 atexit.register(cleanup)
@@ -283,8 +311,3 @@ while True:
         wait = min(wait, max(0, start_deadline - time.monotonic()))
     time.sleep(wait)
 PY_VERIFY
-result=$?
-case "$result" in
-    0|1) exit "$result" ;;
-    *) exit 75 ;;
-esac

@@ -62,13 +62,15 @@ def display_path(path: str, matches: Iterable[str] = ()) -> str | None:
     return escaped if len(escaped) <= 240 else f"{escaped[:118]}...{escaped[-119:]}"
 
 
-def _read(git: GitBytes, kind: str, *args: str, input: bytes | None = None, missing: bool = False) -> bytes:
+def _read(
+    git: GitBytes, kind: str, *args: str, input: bytes | None = None, missing: bool = False, warnings: bool = False,
+) -> bytes:
     reason = f"could not complete the secret check ({kind})"
     try:
         result = git("--no-replace-objects", *args, input=input)
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
         raise SecretScanIncomplete(reason) from None
-    if result.stderr:
+    if result.stderr and not warnings:
         raise SecretScanIncomplete(reason)
     if missing and result.returncode == 1:
         return b""
@@ -123,14 +125,30 @@ def _parent_entry(git: GitBytes, parent: str, path: str) -> bytes:
     )
 
 
-def check_push_secrets(git: GitBytes, destination: str) -> str:
-    """Check HEAD against the push destination and return the exact commit to send."""
+def _own_parents(headers: bytes) -> tuple[str, ...]:
+    """The parent lines directly follow the tree line; later headers can quote others."""
+    parents = []
+    for line in headers.split(b"\n")[1:]:
+        if not line.startswith(b"parent "):
+            break
+        parents.append(line.removeprefix(b"parent ").decode())
+    return tuple(parents)
+
+
+def check_push_secrets(git: GitBytes, destination: str, *, advertised: bytes | None = None) -> str:
+    """Check HEAD against the push destination and return the exact commit to send.
+
+    A caller that retries network requests itself passes the output of
+    ``git ls-remote`` for the same destination as ``advertised``.
+    """
     try:
         head = _read(git, "publication commit", "rev-parse", "--verify", "HEAD^{commit}").removesuffix(b"\n")
         if not _OID.fullmatch(head):
             raise SecretScanIncomplete("could not complete the secret check (publication commit)")
 
-        advertised = _read(git, "push destination refs", "ls-remote", "--", destination)
+        if advertised is None:
+            # SSH and redirects can warn although the list is complete.
+            advertised = _read(git, "push destination refs", "ls-remote", "--", destination, warnings=True)
         tips = set()
         for line in advertised.splitlines():
             oid, tab, ref = line.partition(b"\t")
@@ -138,7 +156,7 @@ def check_push_secrets(git: GitBytes, destination: str) -> str:
                 raise SecretScanIncomplete("could not complete the secret check (push destination refs)")
             tips.add(oid)
 
-        parents = []
+        published = []
         if tips:
             # A remote tip we cannot read locally cannot exclude any history.
             # Its absence can only widen the scan, up to the full history.
@@ -152,10 +170,10 @@ def check_push_secrets(git: GitBytes, destination: str) -> str:
                 if oid != expected or kind not in {b"commit", b"tag", b"blob", b"tree", b"missing"}:
                     raise SecretScanIncomplete("could not complete the secret check (push destination commits)")
                 if kind == b"commit":
-                    parents.append(oid.decode("ascii"))
+                    published.append(oid.decode("ascii"))
 
         candidate = head.decode("ascii")
-        check_committed_secrets(git, candidate, parents, allow_full_history=True)
+        _check_history(git, candidate, published)
         return candidate
     except (CommittedSecretRefused, SecretScanIncomplete):
         raise
@@ -164,19 +182,30 @@ def check_push_secrets(git: GitBytes, destination: str) -> str:
         raise SecretScanIncomplete("could not complete the secret check (Git history)") from None
 
 
-def check_committed_secrets(
-    git: GitBytes, candidate: str, parents: Iterable[str], *, allow_full_history: bool = False,
-) -> None:
+def check_committed_secrets(git: GitBytes, candidate: str, parents: Iterable[str]) -> None:
     """Scan all unpublished commits, including work a later commit removes."""
     parents = tuple(dict.fromkeys(parents))
-    if (not parents and not allow_full_history) or any(
-        not _OID.fullmatch(os.fsencode(oid)) for oid in (candidate, *parents)
-    ):
+    if not parents:
+        raise SecretScanIncomplete("could not complete the secret check (publication commits)")
+    _check_history(git, candidate, parents, parents)
+
+
+def _check_history(
+    git: GitBytes, candidate: str, published: Iterable[str], required_parents: tuple[str, ...] | None = None,
+) -> None:
+    """Scan what ``published`` doesn't reach.
+
+    Values and names in ``required_parents`` may stay. Without them, each
+    commit is compared with its own parents: those are published or scanned
+    here too. Unrelated published branches must not decide what may stay.
+    """
+    published = tuple(published)
+    if any(not _OID.fullmatch(os.fsencode(oid)) for oid in (candidate, *published)):
         raise SecretScanIncomplete("could not complete the secret check (publication commits)")
     shallow = _read(git, "history completeness", "rev-parse", "--is-shallow-repository")
     if shallow != b"false\n":
         raise SecretScanIncomplete("could not complete the secret check (incomplete Git history)")
-    exclusions = ("--not", *parents) if parents else ()
+    exclusions = ("--not", *published) if published else ()
     commits = _read(git, "commit history", *_HISTORY, candidate, *exclusions).splitlines()
     if not commits:
         return
@@ -203,8 +232,9 @@ def check_committed_secrets(
         # A first-parent comparison finds everything that did not already
         # exist at this path in that parent. All unpublished parents are
         # visited separately. With renames disabled, destinations are adds.
-        _, parent_marker, parent_and_headers = headers.partition(b"\nparent ")
-        first_parent = (parent_and_headers.split(b"\n", 1)[0].decode(),) if parent_marker else ()
+        own_parents = _own_parents(headers)
+        first_parent = own_parents[:1]
+        parents = own_parents if required_parents is None else required_parents
         changes = _read(
             git, "commit paths", "diff-tree", "--root",
             "--no-commit-id", "--no-relative", "--no-renames", "--diff-filter=AMT",
