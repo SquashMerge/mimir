@@ -121,6 +121,10 @@ from mimir.otel_credentials import filter_otlp_env
 from ..repository import RepositoryInventory
 from mimir.secret_scan import secret_matches
 from .safe_git import ControllerGitPublication, _git_credential_settings
+from .publication_secrets import (
+    CommittedSecretRefused, SecretScanIncomplete, check_committed_secrets, display_path, new_content_matches,
+    secret_in_git_paths,
+)
 from .preserved import (
     attempt_numbers, load_dispatch_spec, preserve_attempt, preserve_retained_attempt,
     preserved_line, prior_attempts_section, prune_preserved, record_dispatch_spec, spec_text,
@@ -682,28 +686,8 @@ class CommitPolicyRefused(WorklinkError):
 
     def __init__(self, code: CommitPolicyCode, path: str, *, matches: Iterable[str] = ()) -> None:
         self.code = code
-        self.file = _commit_refusal_file(path, matches)
+        self.file = display_path(path, matches)
         super().__init__(code.describe(self.file))
-
-
-def _commit_refusal_file(path: str, matches: Iterable[str]) -> str | None:
-    # A worker controls the name as well as the contents. Check the full name
-    # before shortening or escaping it, so those operations cannot expose a
-    # truncated or reformatted credential. Also withhold recognizable fragments
-    # of the specific staged matches, even if the name alone would not match.
-    if secret_matches(path) or redact_text(path) != path:
-        return None
-    fragment_length = 8
-    path_fragments = {path[i:i + fragment_length] for i in range(len(path) - fragment_length + 1)}
-    if any(value[i:i + fragment_length] in path_fragments
-           for value in matches for i in range(len(value) - fragment_length + 1)):
-        return None
-    # ASCII JSON quotes control characters and unusual Git path bytes. Escape
-    # characters that could break code spans or be interpreted by GitHub.
-    escaped = json.dumps(path, ensure_ascii=True)[1:-1].translate(str.maketrans({
-        "`": r"\u0060", "<": r"\u003c", ">": r"\u003e", "@": r"\u0040", "&": r"\u0026",
-    }))
-    return escaped if len(escaped) <= 240 else f"{escaped[:118]}...{escaped[-119:]}"
 
 
 class FactoryPRHeadMismatch(WorklinkError):
@@ -2621,7 +2605,9 @@ class WorklinkRunner:
                 if after.fingerprints[path] != fingerprint
             })
             if altered or snapshot.index_diff != after.index_diff:
-                reason = "gate_changed_builder_content: " + ", ".join(altered[:10])
+                reason = "gate_changed_builder_content: " + ", ".join(
+                    display_path(path) or "(file name withheld)" for path in altered[:10]
+                )
                 if not altered:
                     reason = "gate_changed_builder_content: staged index changed"
                 return _publication_failed_validation(
@@ -2646,14 +2632,15 @@ class WorklinkRunner:
             root_dirty_before=root_dirty_before,
         )
         evidence_path = _write_evidence(self.home, validation.evidence)
+        # The lease records the base before the builder runs. A private Git
+        # handle recaptured after a restart can already start at a builder commit.
+        publication_base = lease.local_base or lease.base_ref
         if _can_publish_leaf(validation) and ci_resume is None:
             try:
                 _commit_checkout_changes(
                     lease.path, issue, runner=runner, publication=publication,
                     paths=builder_paths, excluded=gate_excluded,
-                    publication_base=(
-                        publication.initial_head if publication is not None else lease.local_base or lease.base_ref
-                    ),
+                    publication_base=publication.initial_head if publication is not None else publication_base,
                     max_new_untracked_files=config.defaults.max_new_untracked_files,
                     subject=commit_subject, attribution=_publication_attribution(
                         config.publication, selected_name, invocation_model,
@@ -2764,7 +2751,19 @@ class WorklinkRunner:
                     # The builder has already been retired. The pending open
                     # can outlive this controller, not reopen its worker session.
                     save_run_state(self.home, replace(recovery_state, phase="claiming", ci_deadline_at=None))
-                    _git_push(lease.path, lease.branch, runner=runner, publication=publication)
+                    try:
+                        _git_push(
+                            lease.path, lease.branch, runner=runner, publication=publication,
+                            candidate=validation.evidence.head_sha, publication_base=publication_base,
+                        )
+                    except (CommittedSecretRefused, SecretScanIncomplete):
+                        # The scan failed before any provider effect. Settle it
+                        # as an ordinary refusal, without a pending PR to recover.
+                        discard_unstarted_leaf_open(self.home, issue.issue_id, attempt)
+                        intent.prepared = False
+                        if publication is not None:
+                            publication.preserve_metadata = False
+                        raise
                     published = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
                     if published.evidence.head_sha != validation.evidence.head_sha:
                         raise WorklinkError("leaf publication head changed before provider request")
@@ -3100,6 +3099,7 @@ class WorklinkRunner:
                             lease.path, issue, runner=runner, publication=publication,
                             paths=builder_paths, excluded=gate_excluded,
                             publication_base=sha,
+                            merge_parents=(sha, integration_base) if integration_base is not None else (),
                             max_new_untracked_files=config.defaults.max_new_untracked_files,
                             subject=commit_subject, attribution=_publication_attribution(
                                 config.publication, selected_name, invocation_model,
@@ -3127,12 +3127,17 @@ class WorklinkRunner:
                         if live_head != sha:
                             ci_reason = "PR head moved by another actor"
                             break
+                        validation = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
                         if integration_base is not None:
                             _verify_ci_base_integration(
                                 lease.path, sha, integration_base, runner=runner, publication=publication,
+                                candidate=validation.evidence.head_sha or "",
                             )
-                        _git_push(lease.path, lease.branch, runner=runner, publication=publication)
-                        validation = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
+                        _git_push(
+                            lease.path, lease.branch, runner=runner, publication=publication,
+                            candidate=validation.evidence.head_sha, publication_base=sha,
+                            integration_base=integration_base,
+                        )
                         previous_sha = sha
                         sha = validation.evidence.head_sha
                         ci_deadline_at = None  # Only a newly published head gets a new wait.
@@ -9153,6 +9158,7 @@ def _assert_staged_diff_has_no_secret(
     runner: Runner,
     publication: ControllerGitPublication | None = None,
     pr_repair: bool = False,
+    merge_parents: tuple[str, ...] = (),
 ) -> None:
     """Refuse if a staged blob adds a secret-shaped token or cannot be scanned.
 
@@ -9171,10 +9177,11 @@ def _assert_staged_diff_has_no_secret(
     editable without allowing a different credential-shaped value.
     """
 
-    def run_git_bytes(*args: str) -> subprocess.CompletedProcess:
+    def run_git_bytes(*args: str, input: bytes | None = None) -> subprocess.CompletedProcess:
+        options = {"input": input} if input is not None else {}
         if publication is not None:
-            return publication.run(*args, text=False)
-        return runner(["git", "-C", str(checkout), *args], text=False)
+            return publication.run(*args, text=False, **options)
+        return runner(["git", "-C", str(checkout), *args], text=False, **options)
 
     staged = run_git_bytes(
         "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRTUXB"
@@ -9194,11 +9201,13 @@ def _assert_staged_diff_has_no_secret(
         if not raw_path:
             continue
         path = os.fsdecode(raw_path)
+        label = display_path(path)
+        safe_path = f"{label!r}" if label is not None else "(file name withheld)"
         blob = run_git_bytes("cat-file", "blob", f":{path}")
         if blob.returncode != 0 or not isinstance(blob.stdout, bytes):
             raise WorklinkError(
                 "cannot scan staged Worklink path "
-                f"{path!r} for secrets; refusing to commit/push"
+                f"{safe_path} for secrets; refusing to commit/push"
             )
         # surrogateescape preserves every byte while leaving ASCII secret shapes
         # unchanged, so legitimate binary blobs remain scannable rather than
@@ -9213,7 +9222,7 @@ def _assert_staged_diff_has_no_secret(
             if not isinstance(base_blob.stdout, bytes):
                 raise WorklinkError(
                     "cannot scan base Worklink path "
-                    f"{path!r} for secrets; refusing to commit/push"
+                    f"{safe_path} for secrets; refusing to commit/push"
                 )
             base_text = base_blob.stdout.decode("utf-8", errors="surrogateescape")
             base_matches = secret_matches(base_text)
@@ -9227,13 +9236,13 @@ def _assert_staged_diff_has_no_secret(
                 if unborn.returncode != 0 or not isinstance(unborn.stdout, bytes):
                     raise WorklinkError(
                         "cannot scan base Worklink path "
-                        f"{path!r} for secrets; refusing to commit/push"
+                        f"{safe_path} for secrets; refusing to commit/push"
                     )
                 base_matches = set()
             elif not isinstance(head.stdout, bytes):
                 raise WorklinkError(
                     "cannot scan base Worklink path "
-                    f"{path!r} for secrets; refusing to commit/push"
+                    f"{safe_path} for secrets; refusing to commit/push"
                 )
             else:
                 base_entry = run_git_bytes("ls-tree", "-z", "HEAD", "--", path)
@@ -9244,16 +9253,21 @@ def _assert_staged_diff_has_no_secret(
                 ):
                     raise WorklinkError(
                         "cannot scan base Worklink path "
-                        f"{path!r} for secrets; refusing to commit/push"
+                        f"{safe_path} for secrets; refusing to commit/push"
                     )
                 base_matches = set()
 
-        if new_matches := staged_matches - base_matches:
+        new_matches = staged_matches - base_matches
+        if new_matches and merge_parents:
+            new_matches = new_content_matches(run_git_bytes, merge_parents, path, new_matches)
+        if new_matches:
             # Do not echo the offending line — it holds the secret.
             if pr_repair:
                 raise CommitPolicyRefused(CommitPolicyCode.SECRET, path, matches=new_matches)
+            if display_path(path, new_matches) is None:
+                safe_path = "(file name withheld)"
             raise WorklinkError(
-                f"staged Worklink path {path!r} contains a secret-shaped token; refusing "
+                f"staged Worklink path {safe_path} contains a secret-shaped token; refusing "
                 "to commit/push — remove the credential from the changes"
             )
 
@@ -9262,6 +9276,7 @@ def _assert_staged_diff_has_no_secret(
 class _GateCheckoutSnapshot:
     dirty: set[str]
     untracked: set[str]
+    staged_deletions: set[str]
     fingerprints: dict[str, tuple[object, ...] | None]
     index_diff: str
 
@@ -9297,6 +9312,7 @@ def _gate_checkout_snapshot(
         raise WorklinkError("cannot snapshot Worklink gate checkout")
     dirty: set[str] = set()
     untracked: set[str] = set()
+    staged_deletions: set[str] = set()
     records = status.stdout.split("\0")
     position = 0
     while position < len(records) and records[position]:
@@ -9307,11 +9323,16 @@ def _gate_checkout_snapshot(
         dirty.add(path)
         if record[:2] == "??":
             untracked.add(path)
+        if record[0] == "D":
+            staged_deletions.add(path)
         if "R" in record[:2] or "C" in record[:2]:
             position += 1
             if position >= len(records) or not records[position]:
                 raise WorklinkError("invalid Worklink gate rename status")
-            dirty.add(records[position])
+            source = records[position]
+            dirty.add(source)
+            if record[0] == "R":
+                staged_deletions.add(source)
         position += 1
 
     fingerprints: dict[str, tuple[object, ...] | None] = {}
@@ -9358,7 +9379,7 @@ def _gate_checkout_snapshot(
             )
         else:
             fingerprints[path] = (metadata.st_mode, hashlib.sha256(data).hexdigest())
-    return _GateCheckoutSnapshot(dirty, untracked, fingerprints, index.stdout)
+    return _GateCheckoutSnapshot(dirty, untracked, staged_deletions, fingerprints, index.stdout)
 
 
 def _commit_checkout_changes(
@@ -9370,6 +9391,7 @@ def _commit_checkout_changes(
     paths: Iterable[str] | None = None,
     excluded: Iterable[str] = (),
     publication_base: str | None = None,
+    merge_parents: tuple[str, ...] = (),
     max_new_untracked_files: int = 200,
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
@@ -9411,7 +9433,7 @@ def _commit_checkout_changes(
             raise CommitPolicyRefused(CommitPolicyCode.NEW_FILES, sorted(added)[max_new_untracked_files])
         counts: dict[str, int] = {}
         for path in added:
-            top = _top_level(path)
+            top = display_path(_top_level(path)) or "(file name withheld)"
             counts[top] = counts.get(top, 0) + 1
         detail = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
         raise WorklinkError(
@@ -9419,25 +9441,29 @@ def _commit_checkout_changes(
             f"top-level directories: {detail}. Ignore build output in the repository "
             "or raise defaults.max_new_untracked_files in worklink.yaml"
         )
-    # Stage the entire allowed set, including tracked deletions and rename sources.
-    # Never leave already-staged gate output in the index.
     if not selected:
         raise WorklinkError("no Worklink changes to commit")
-    add = run_git("add", "-A", "--", *sorted(selected))
-    if add.returncode != 0:
-        raise WorklinkError((add.stderr or add.stdout).strip() or "git add failed")
+    # A staged deletion (also the source of a staged rename) is already
+    # absent from the index. Git add rejects that path unless it was recreated.
+    to_stage = selected - (snapshot.staged_deletions - snapshot.untracked)
+    if to_stage:
+        add = run_git("add", "-A", "--", *sorted(to_stage))
+        if add.returncode != 0:
+            raise WorklinkError("git add failed")
     staged = run_git("diff", "--cached", "--quiet")
     if staged.returncode == 0:
         raise WorklinkError("no staged Worklink changes to commit")
     # Fail closed before commit/push/PR if the backend staged a secret (or if
     # the scan cannot run).
-    _assert_staged_diff_has_no_secret(checkout, runner=runner, publication=publication, pr_repair=issue is None)
+    _assert_staged_diff_has_no_secret(
+        checkout, runner=runner, publication=publication, pr_repair=issue is None, merge_parents=merge_parents,
+    )
     message = _public_text(subject).strip() + "\n\n" + "".join(
         f"{_public_text(trailer)}\n" for trailer in attribution[0]
     )
     commit = run_git("commit", "-m", message)
     if commit.returncode != 0:
-        raise WorklinkError((commit.stderr or commit.stdout).strip() or "git commit failed")
+        raise WorklinkError("git commit failed")
 
 
 def _create_backend_checkout(
@@ -9676,10 +9702,11 @@ def _prepare_ci_base_integration(
 def _verify_ci_base_integration(
     checkout: Path, sha: str, base: str, *,
     runner: Runner, publication: ControllerGitPublication | None = None,
+    candidate: str = "HEAD",
 ) -> None:
     """Neither the published history nor the verified base may be dropped."""
     for ancestor in (sha, base):
-        args = ("merge-base", "--is-ancestor", ancestor, "HEAD")
+        args = ("merge-base", "--is-ancestor", ancestor, candidate)
         result = publication.run(*args) if publication else runner(["git", "-C", str(checkout), *args])
         if result.returncode != 0:
             raise WorklinkError("base integration did not preserve published head and verified live base")
@@ -9689,13 +9716,29 @@ def _git_push(
     repo: Path,
     branch: str,
     *,
+    candidate: str | None,
+    publication_base: str,
     runner: Runner,
     publication: ControllerGitPublication | None = None,
+    integration_base: str | None = None,
 ) -> None:
+    def git_bytes(*args: str, input: bytes | None = None) -> subprocess.CompletedProcess:
+        options = {"input": input} if input is not None else {}
+        return (
+            publication.run(*args, text=False, **options) if publication is not None
+            else runner(["git", "-C", str(repo), *args], text=False, **options)
+        )
+
+    parents = (publication_base, integration_base) if integration_base is not None else (publication_base,)
+    check_committed_secrets(git_bytes, candidate or "", parents)
+    # Send the literal object just scanned; never resolve the branch or HEAD
+    # again to choose what to publish.
+    refspec = f"{candidate}:refs/heads/{branch}"
+    options = ("push", "--no-follow-tags", "--recurse-submodules=no")
     result = (
-        publication.push()
+        publication.run(*options, publication.push_url, refspec)
         if publication is not None
-        else runner(["git", "-C", str(repo), "push", "-u", "origin", branch])
+        else runner(["git", "-C", str(repo), *options, "origin", refspec])
     )
     if result.returncode != 0:
         raise WorklinkError((result.stderr or result.stdout).strip() or "git push failed")
@@ -10275,6 +10318,20 @@ def _evidence_json(evidence: WorklinkEvidence) -> dict[str, Any]:
     data["commands"] = [asdict(command) for command in evidence.commands]
     data["tests"] = asdict(evidence.tests) if evidence.tests else None
     data["mcp_servers"] = list(parse_mcp_servers(evidence.mcp_servers))
+    safe_files = [
+        "(file name withheld)" if secret_in_git_paths(path) else path for path in evidence.files_changed
+    ]
+    data["files_changed"] = safe_files
+    unsafe_paths = safe_files != evidence.files_changed
+    if unsafe_paths or secret_in_git_paths(evidence.diff_stat):
+        data["diff_stat"] = ""
+    for command in data["commands"]:
+        # Git may quote or abbreviate paths, or report both names of a rename.
+        if command["cmd"].startswith(("git diff --", "git status --")) and (
+            unsafe_paths or secret_in_git_paths(command["summary"] or "")
+        ):
+            command["summary"] = ""
+
     def scrub(value: Any) -> Any:
         if isinstance(value, str):
             return redact_daemon_output(value)
@@ -10324,6 +10381,7 @@ def _runner_for_home(home: Path, chainlink_bin: str) -> Runner:
         *,
         text: bool = True,
         timeout: float = 1800,
+        input: bytes | None = None,
     ) -> subprocess.CompletedProcess:
         if isinstance(args, str):
             from .evidence import _run as run_gate
@@ -10334,7 +10392,7 @@ def _runner_for_home(home: Path, chainlink_bin: str) -> Runner:
         command_cwd = home if args and args[0] == chainlink_bin else cwd
         return subprocess.run(
             list(args), cwd=command_cwd, capture_output=True, text=text, check=False,
-            timeout=timeout, pass_fds=_leaf_open_fds(args),
+            timeout=timeout, pass_fds=_leaf_open_fds(args), input=input,
         )
 
     return run
@@ -10346,13 +10404,14 @@ def _run(
     cwd: Path | None = None,
     text: bool = True,
     timeout: float = 1800,
+    input: bytes | None = None,
 ) -> subprocess.CompletedProcess:
     if isinstance(args, str):
         from .evidence import _run as run_gate
 
         return run_gate(args, cwd=cwd, text=text, timeout=timeout)
     return subprocess.run(list(args), cwd=cwd, capture_output=True, text=text, check=False, timeout=timeout,
-                          pass_fds=_leaf_open_fds(args))
+                          pass_fds=_leaf_open_fds(args), input=input)
 
 
 def _leaf_open_fds(args: Sequence[str]) -> tuple[int, ...]:
