@@ -2570,13 +2570,26 @@ def _recovery_entry(directory: int, name: str) -> os.stat_result | None:
         return None
 
 
+def _same_recovery_entry(current: os.stat_result | None, expected: os.stat_result | None) -> bool:
+    if current is None or expected is None:
+        return current is expected
+    # Reading the artifact can advance atime without changing its identity or contents.
+    return (
+        current.st_dev, current.st_ino, current.st_mode, current.st_size,
+        current.st_mtime_ns, current.st_ctime_ns,
+    ) == (
+        expected.st_dev, expected.st_ino, expected.st_mode, expected.st_size,
+        expected.st_mtime_ns, expected.st_ctime_ns,
+    )
+
+
 @contextmanager
 def _open_recovery_file(directory: int, name: str, expected: os.stat_result):
     if not stat.S_ISREG(expected.st_mode):
         raise RuntimeError("recovery artifact is not a regular file")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
-        if os.fstat(fd) != expected:
+        if not _same_recovery_entry(os.fstat(fd), expected):
             raise RuntimeError("recovery artifact changed during inspection")
         yield stream
 
@@ -2656,8 +2669,8 @@ def prune_pr_checkout_recovery(
                         # A restore or reclaim may have changed these artifacts during lookup.
                         if (not os.path.samestat(os.fstat(directory),
                                                  os.stat(_RECOVERY_DIRECTORY, dir_fd=root_fd, follow_symlinks=False))
-                                or _recovery_entry(directory, bundle.name) != info
-                                or _recovery_entry(directory, manifest) != manifest_info):
+                                or not _same_recovery_entry(_recovery_entry(directory, bundle.name), info)
+                                or not _same_recovery_entry(_recovery_entry(directory, manifest), manifest_info)):
                             continue
                         if info is not None:
                             if record is not None:

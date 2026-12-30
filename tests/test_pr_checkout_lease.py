@@ -1625,7 +1625,7 @@ def test_recovery_prune_skips_bundle_during_verified_restore_preflight(recovery_
     assert rig.sweep()[0] == 1
 
 
-@pytest.mark.parametrize("changed", ["manifest", "bundle", "directory"])
+@pytest.mark.parametrize("changed", ["manifest", "manifest_edit", "bundle", "directory"])
 def test_recovery_prune_rechecks_artifacts_after_github_lookup(
     recovery_prune_artifacts, monkeypatch, changed,
 ):
@@ -1640,6 +1640,12 @@ def test_recovery_prune_rechecks_artifacts_after_github_lookup(
         if changed == "manifest":
             record = json.loads(manifest.read_text())
             repository._write_recovery_record(manifest, {**record, "consumed": True})
+        elif changed == "manifest_edit":
+            record = json.loads(manifest.read_text())
+            record["lease"]["pr_number"] = 2
+            manifest.write_text(json.dumps(record, sort_keys=True) + "\n")
+            mtime = manifest.stat().st_mtime + 10
+            os.utime(manifest, (mtime, mtime))
         elif changed == "bundle":
             staging = rig.directory / "new-bundle"
             staging.write_bytes(bundle.read_bytes())
@@ -1654,6 +1660,32 @@ def test_recovery_prune_rechecks_artifacts_after_github_lookup(
     ))
     assert rig.sweep() == (0, 0)
     assert ((moved / bundle.name) if changed == "directory" else bundle).is_file()
+
+
+def test_recovery_prune_ignores_manifest_access_time_changes(recovery_prune_artifacts, monkeypatch):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("recorded")
+    manifest = bundle.with_suffix(".json")
+    entry = repository._recovery_entry
+
+    def with_access_time_change(directory, name):
+        info = entry(directory, name)
+        if name != manifest.name or not rig.response.calls:
+            return info
+        # Model a read on a filesystem that updates atime, independently of the test mount.
+        return os.stat_result(
+            (*info[:7], info[7] + 86400, *info[8:]),
+            {
+                "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
+                "st_blocks": info.st_blocks,
+            },
+        )
+
+    monkeypatch.setattr(repository, "_recovery_entry", with_access_time_change)
+    assert rig.sweep()[0] == 1
+    assert not bundle.exists() and not manifest.exists()
 
 
 def test_recovery_prune_accepts_real_reclamation_record(tmp_path, monkeypatch):
