@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -29,6 +29,7 @@ from mimir.repo_test_jobs import RepoTestCompletion
 from mimir.tools import budget_gate
 from mimir_cultivate import ci, forge, repository
 from mimir_cultivate.worklink.pr_ownership import protected_pr_lock
+from tests.timing import HANG_GUARD_SECONDS
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
 _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tests"
@@ -1280,7 +1281,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
     from mimir import access_control, repo_test_jobs
     from mimir_cultivate.policy import RepoPRScopeRegistry
     from tests.test_repo_tools import _lineage_turn, _repo_scope_and_state
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     review_auth, _, _ = checked_out_review
     writable = tmp_path / "writable"
@@ -1292,7 +1293,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
     monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: REPO)
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
-    monkeypatch.setattr(registry, "publish_receipt", Mock())
+    monkeypatch.setattr(registry, "publish_receipt", AsyncMock(side_effect=lambda _, receipt: receipt.set_result(True)))
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     queued = {"status": "queued", "job_id": "rt_1"}
     monkeypatch.setattr(repository, "_queue_repo_test", AsyncMock(return_value=queued))
@@ -1311,7 +1312,7 @@ async def test_writable_repo_test_publication_checks_other_pinned_lease_off_loop
 
     assert result == queued
     assert threads and caller not in threads
-    registry.publish_receipt.assert_called_once()
+    registry.publish_receipt.assert_awaited_once()
 
 
 @pytest.mark.parametrize("author_trusted", [False, True], ids=["refused", "trusted"])
@@ -1391,12 +1392,12 @@ async def test_live_review_trust_withdrawn_before_checkout_hold(turn, checked_ou
     assert lease.revoked and auth.repo_review_state.checkout_lease is None
 
 
-@pytest.mark.parametrize("phase", ["authorization", "hold"])
+@pytest.mark.parametrize("phase", ["authorization", "hold", "prelaunch"])
 async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_review, monkeypatch, phase):
     auth, lease, launched = checked_out_review
     if phase == "authorization":
         turn.unavailable.add("outside-author")
-    else:
+    elif phase == "hold":
         hold = repository.assert_live_pr_checkout_lease
 
         def unavailable_at_hold(lease):
@@ -1404,6 +1405,16 @@ async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_r
             hold(lease)
 
         monkeypatch.setattr(repository, "assert_live_pr_checkout_lease", unavailable_at_hold)
+    else:
+        admission = repository._pr_checkout_job_admission
+
+        @asynccontextmanager
+        async def unavailable_at_launch(*args, **kwargs):
+            async with admission(*args, **kwargs) as require_authority:
+                turn.unavailable.add("outside-author")
+                yield require_authority
+
+        monkeypatch.setattr(repository, "_pr_checkout_job_admission", unavailable_at_launch)
 
     token = pollers._github_author_trust_cause.set("membership_timeout")
     try:
@@ -1414,7 +1425,7 @@ async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_r
         assert auth.ifc_state.pr_checkout_author_trust_cause[lease.scope_id] == cause
     finally:
         pollers._github_author_trust_cause.reset(token)
-    assert bool(executed) is (phase == "hold")
+    assert bool(executed) is (phase != "authorization")
     assert not launched
     assert lease.revoked and auth.repo_review_state.checkout_lease is None
 
@@ -1479,6 +1490,45 @@ async def test_live_review_trust_cancellation_releases_checkout(turn, checked_ou
         finally:
             os.close(fd)
     assert not launched and not read_blobs
+
+
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancelled_registered_checkout_keeps_root_locked_until_worker_ends(turn, monkeypatch, cancellations):
+    """Use the tool as registered: its async shim must join the worker."""
+    auth = turn.authorize(await deliver(turn, "feedback"))
+    root = repository.configured_pr_checkout_lease_root()
+    loop = asyncio.get_running_loop()
+    paused, resume, ended = asyncio.Event(), threading.Event(), threading.Event()
+    acquire = repository.acquire_pr_checkout_lease
+
+    def pause_acquisition(*args, **kwargs):
+        try:
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(HANG_GUARD_SECONDS), "checkout was not released by the test"
+            return acquire(*args, **kwargs)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(repository, "acquire_pr_checkout_lease", pause_acquisition)
+    probe = os.open(root, os.O_RDONLY)
+    call = asyncio.create_task(_review_tool(turn, auth, "repo_checkout", TARGET))
+    try:
+        await asyncio.wait_for(paused.wait(), HANG_GUARD_SECONDS)
+        for _ in range(cancellations):
+            assert call.cancel()
+            await asyncio.sleep(0.05)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not call.done() and not ended.is_set()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(call), HANG_GUARD_SECONDS)
+        assert ended.is_set() and auth.repo_review_state.checkout_lease is None
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        resume.set()
+        os.close(probe)
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), HANG_GUARD_SECONDS)
 
 
 async def test_waiting_checkout_root_locks_leave_worker_for_repo_status(turn, checked_out_review, monkeypatch):

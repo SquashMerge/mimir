@@ -6,6 +6,7 @@ from dataclasses import replace
 import errno
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,6 +16,7 @@ from mimir import agent as agent_module, mid_turn_injection as mti
 from mimir.agent import Agent, _shell_continuation_auth_context
 from mimir.models import AgentEvent, AuthContext, InformationFlowLabels, SourceLabel
 from mimir.repo_test_jobs import RepoTestJobRegistry
+from tests.timing import HANG_GUARD_SECONDS
 
 
 def _live_logs(home, *, owner=None, worker=None):
@@ -73,7 +75,7 @@ async def test_repo_test_job_prune_removes_exact_worker_logs(tmp_path, monkeypat
         registry.save(job, workers=[worker])
         return {"ok": False}
 
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     job = registry.jobs[queued["job_id"]]
     await job.task
     record_path = registry.directory / f"{job.job_id}.json"
@@ -206,7 +208,7 @@ def test_repo_test_remint_isolates_fail_closed_boundaries(case):
     assert ac.remint_repo_test_grants(event, auth) is None
 
 
-def enqueue(registry, run, **overrides):
+async def enqueue(registry, run, **overrides):
     values = dict(
         repository="o/r", pull_request=9, head_sha="a" * 40, suite="unit",
         selectors=(), channel_id="repo-test-channel", starting_turn_id="turn-1",
@@ -218,7 +220,7 @@ def enqueue(registry, run, **overrides):
         run=run,
     )
     values.update(overrides)
-    return registry.enqueue(**values)
+    return await registry.enqueue(**values)
 
 
 @pytest.mark.asyncio
@@ -246,7 +248,7 @@ async def test_pending_checkout_requires_exact_in_process_binding(tmp_path, case
     elif case == "untyped":
         binding = SimpleNamespace(**vars(binding))
     registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
-    queued = enqueue(registry, AsyncMock(return_value={"ok": True}), grant_binding=binding)
+    queued = await enqueue(registry, AsyncMock(return_value={"ok": True}), grant_binding=binding)
     job = registry.jobs[queued["job_id"]]
     try:
         if case != "queued":
@@ -270,7 +272,7 @@ async def test_repo_test_completion_content_names_pr_without_snapshot_path(tmp_p
         registry.save(job, snapshot={"path": "/private/snapshot", "head_sha": "a" * 40})
         return {"ok": True, "evidence": True}
 
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     await registry.jobs[queued["job_id"]].task
     if recovered:
         registry = RepoTestJobRegistry(registry.directory, delivered)
@@ -307,7 +309,7 @@ async def test_repo_test_failure_detail_is_bounded_and_path_free(tmp_path, detai
         error.detail = detail
         raise error
 
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     job = registry.jobs[queued["job_id"]]
     await job.task
     assert job.record["status"] == "failed"
@@ -332,10 +334,10 @@ async def test_repo_test_job_deduplication_and_durable_private_result(tmp_path):
         await release.wait()
         return {"ok": True, "legs": [{"returncode": 0, "pytest_summary": "1 passed"}]}
 
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     assert queued == dict(status="queued", job_id=queued["job_id"], suite="unit", head_sha="a" * 40)
     await started.wait()
-    assert enqueue(registry, run) == queued
+    assert await enqueue(registry, run) == queued
     assert len(registry.jobs) == 1
     release.set()
     job = registry.jobs[queued["job_id"]]
@@ -354,6 +356,48 @@ async def test_repo_test_job_deduplication_and_durable_private_result(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_repo_test_single_phase_receipt_is_durable_before_launch_or_deduplication(tmp_path, monkeypatch):
+    import threading
+
+    from mimir.tools.refusals import ToolPolicyRefusal
+    from tests.timing import HANG_GUARD_SECONDS
+
+    registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
+    writing = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    write = registry._write_record
+
+    def blocked_write(record):
+        if record["status"] == "queued":
+            assert threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(HANG_GUARD_SECONDS)
+        write(record)
+
+    async def execute(job):
+        assert json.loads((tmp_path / f"{job.job_id}.json").read_text())["status"] == "queued"
+        return {"ok": True}
+
+    run = AsyncMock(side_effect=execute)
+    monkeypatch.setattr(registry, "_write_record", blocked_write)
+    call = asyncio.create_task(enqueue(registry, run))
+    try:
+        await asyncio.wait_for(writing.wait(), HANG_GUARD_SECONDS)
+        assert not call.done()
+        run.assert_not_awaited()
+        with pytest.raises(ToolPolicyRefusal, match="has not published its queue receipt"):
+            await enqueue(registry, run)
+    finally:
+        release.set()
+        queued = await call
+        await registry.jobs[queued["job_id"]].task
+    run.assert_awaited_once()
+    assert registry.jobs[queued["job_id"]].record["status"] == "completed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "test_failure", "exception", "cancel"])
 async def test_repo_test_reserves_bound_scope_until_takeover(tmp_path, outcome):
     registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=False))
@@ -367,7 +411,7 @@ async def test_repo_test_reserves_bound_scope_until_takeover(tmp_path, outcome):
             raise RuntimeError("execution refused")
         return {"ok": outcome == "success"}
 
-    queued = enqueue(registry, run, grant_binding=binding)
+    queued = await enqueue(registry, run, grant_binding=binding)
     job = registry.jobs[queued["job_id"]]
     await started.wait()
     assert registry.pending_for_scope("O/R", 9) is job
@@ -405,7 +449,7 @@ async def test_repo_test_prune_preserves_delivered_reservation(tmp_path, monkeyp
     monkeypatch.setattr(repo_test_jobs, "_MAX_DELIVERED_RECORDS", 0)
     registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
     binding = SimpleNamespace(lease_identity=("checkout", "identity"))
-    queued = enqueue(registry, AsyncMock(return_value={"ok": True}), grant_binding=binding)
+    queued = await enqueue(registry, AsyncMock(return_value={"ok": True}), grant_binding=binding)
     job = registry.jobs[queued["job_id"]]
     await job.task
     registry.prune()
@@ -427,7 +471,7 @@ async def test_repo_test_shutdown_and_reclamation_release_only_bound_identity(tm
         await asyncio.Event().wait()
 
     binding = SimpleNamespace(lease_identity=("checkout", "identity"))
-    queued = enqueue(registry, run, grant_binding=binding)
+    queued = await enqueue(registry, run, grant_binding=binding)
     job = registry.jobs[queued["job_id"]]
     await started.wait()
     registry.release_lease(("checkout", "other-identity"))
@@ -445,7 +489,7 @@ async def test_repo_test_shutdown_and_reclamation_release_only_bound_identity(tm
 @pytest.mark.asyncio
 async def test_repo_test_without_grant_binding_does_not_reserve_scope(tmp_path):
     registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=False))
-    queued = enqueue(registry, AsyncMock(return_value={"ok": True}))
+    queued = await enqueue(registry, AsyncMock(return_value={"ok": True}))
     assert registry.pending_for_scope("o/r", 9) is None
     await registry.jobs[queued["job_id"]].task
     assert registry.pending_for_scope("o/r", 9) is None
@@ -459,7 +503,7 @@ async def test_repo_test_registry_quarantines_corruption_and_recovers_healthy(tm
     monkeypatch.setattr(repo_test_jobs, "log_durable_event_sync",
                         lambda kind, **fields: warnings.append((kind, fields)))
     registry = RepoTestJobRegistry(tmp_path, AsyncMock())
-    queued = enqueue(registry, AsyncMock())
+    queued = await enqueue(registry, AsyncMock())
     job = registry.jobs[queued["job_id"]]
     job.task.cancel()
     await asyncio.gather(job.task, return_exceptions=True)
@@ -496,7 +540,7 @@ async def test_repo_test_registry_retention_preserves_pending_records(tmp_path, 
     registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=False))
     jobs = []
     for index in range(7):
-        queued = enqueue(registry, AsyncMock(return_value={"ok": True}), head_sha=str(index) * 40)
+        queued = await enqueue(registry, AsyncMock(return_value={"ok": True}), head_sha=str(index) * 40)
         job = registry.jobs[queued["job_id"]]
         await job.task
         jobs.append(job)
@@ -536,7 +580,7 @@ async def test_repo_test_turn_cancel_does_not_cancel_job_but_operator_does(tmp_p
             reaped.set()
 
     async def turn():
-        result.update(enqueue(registry, run))
+        result.update(await enqueue(registry, run))
         await cancel_turn.wait()
 
     task = asyncio.create_task(turn())
@@ -559,7 +603,7 @@ async def test_repo_test_prestart_cleanup_failure_is_recorded_without_paths(tmp_
     registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
     cleanup = AsyncMock(side_effect=RuntimeError("/private/snapshot: cleanup failed"))
     run = AsyncMock()
-    queued = enqueue(registry, run, cleanup=cleanup)
+    queued = await enqueue(registry, run, cleanup=cleanup)
     job = registry.jobs[queued["job_id"]]
     if operation == "cancel":
         await registry.cancel(job.job_id)
@@ -577,7 +621,7 @@ async def test_repo_test_cancel_before_worker_start(tmp_path):
     complete = AsyncMock(return_value=True)
     registry = RepoTestJobRegistry(tmp_path, complete)
     run = AsyncMock()
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     await registry.cancel(queued["job_id"])
     run.assert_not_called()
     assert registry.jobs[queued["job_id"]].record["status"] == "cancelled"
@@ -590,7 +634,7 @@ async def test_repo_test_receipt_disk_failure_keeps_job_unpublished(tmp_path, mo
     wake = Mock()
     registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
     publication = asyncio.get_running_loop().create_future()
-    queued = enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
+    queued = await enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
     job = registry.jobs[queued["job_id"]]
     job.deferred_reviews = True
     record_path = tmp_path / f"{job.job_id}.json"
@@ -605,7 +649,7 @@ async def test_repo_test_receipt_disk_failure_keeps_job_unpublished(tmp_path, mo
         with monkeypatch.context() as disk_error:
             disk_error.setattr(Path, "replace", disk_full)
             with pytest.raises(OSError) as failure:
-                registry.publish_receipt(job.job_id, publication)
+                await registry.publish_receipt(job.job_id, publication)
         assert failure.value.errno == errno.ENOSPC
         assert not publication.done()
         assert job.record["publication_pending"] is True
@@ -629,7 +673,7 @@ async def test_repo_test_retires_unpublished_job_without_waking_reviews(tmp_path
     wake = Mock()
     registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
     publication = asyncio.get_running_loop().create_future()
-    queued = enqueue(registry, run, grant_binding=object(), publication_complete=publication)
+    queued = await enqueue(registry, run, grant_binding=object(), publication_complete=publication)
     job = registry.jobs[queued["job_id"]]
     assert registry.pending_for_scope("o/r", 9, include_completions=True) is job
 
@@ -653,7 +697,7 @@ async def test_repo_test_stops_before_first_step_with_open_receipt(tmp_path, ope
     wake = Mock()
     registry = RepoTestJobRegistry(tmp_path, complete, wake_deferred_reviews=wake)
     publication = asyncio.get_running_loop().create_future()
-    queued = enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
+    queued = await enqueue(registry, run, cleanup=cleanup, grant_binding=object(), publication_complete=publication)
     job = registry.jobs[queued["job_id"]]
     job.deferred_reviews = True
     # No yield since enqueue: even the worker's publication wait hasn't started.
@@ -667,7 +711,7 @@ async def test_repo_test_stops_before_first_step_with_open_receipt(tmp_path, ope
     assert job.publication is None
     assert registry.pending_for_scope("o/r", 9, include_completions=True) is None
     with pytest.raises(ToolPolicyRefusal, match="cancelled before its queue receipt"):
-        registry.publish_receipt(job.job_id, publication)
+        await registry.publish_receipt(job.job_id, publication)
     record = json.loads((tmp_path / f"{job.job_id}.json").read_text())
     assert record["status"] == status and record["publication_pending"] is True and not record["delivered"]
     run.assert_not_awaited()
@@ -679,7 +723,7 @@ async def test_repo_test_stops_before_first_step_with_open_receipt(tmp_path, ope
 @pytest.mark.asyncio
 async def test_repo_test_boot_interruption_retires_workers_and_has_no_authority(tmp_path):
     registry = RepoTestJobRegistry(tmp_path, AsyncMock())
-    queued = enqueue(registry, AsyncMock())
+    queued = await enqueue(registry, AsyncMock())
     job = registry.jobs[queued["job_id"]]
     # Model abrupt process death without cancelling the durable record.
     job.task.cancel()
@@ -704,7 +748,7 @@ async def test_repo_test_boot_interruption_retires_workers_and_has_no_authority(
 @pytest.mark.parametrize(("stored", "expected"), [("high", "high"), (None, None), ("absent", "normal")])
 async def test_repo_test_recovered_job_keeps_the_priority_of_its_starter(tmp_path, stored, expected):
     registry = RepoTestJobRegistry(tmp_path, AsyncMock())
-    queued = enqueue(registry, AsyncMock(), autonomous_priority=None if stored == "absent" else stored)
+    queued = await enqueue(registry, AsyncMock(), autonomous_priority=None if stored == "absent" else stored)
     job = registry.jobs[queued["job_id"]]
     job.task.cancel()
     await asyncio.gather(job.task, return_exceptions=True)
@@ -728,7 +772,7 @@ async def test_repo_test_runtime_shutdown_reaps_before_boot_interruption(tmp_pat
         finally:
             reaped.set()
 
-    queued = enqueue(registry, run)
+    queued = await enqueue(registry, run)
     await started.wait()
     await registry.close()
     assert reaped.is_set()
@@ -816,3 +860,116 @@ def test_repo_test_completion_inherits_queueing_turn_integrity(case):
     # it is vouched for only when nothing the queueing turn carried was tainted.
     [ingress] = [source for source in result.sources if source not in labels.sources]
     assert ingress.integrity == ("trusted" if case == "trusted" else "untrusted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancel_twice", "close"])
+@pytest.mark.parametrize("stage", ["enqueue", "publication"])
+async def test_repo_test_receipt_io_is_serial_when_call_ends(tmp_path, monkeypatch, stage, ending):
+    registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    publication = asyncio.get_running_loop().create_future()
+    entered, resume = threading.Event(), threading.Event()
+    guard, active, peak, writes = threading.Lock(), 0, 0, 0
+
+    def slow(operation, write):
+        def run(*args):
+            nonlocal active, peak, writes
+            with guard:
+                active, writes = active + 1, writes + write
+                peak = max(peak, active)
+                hold = write and writes == (1 if stage == "enqueue" else 2)
+            try:
+                if hold:
+                    entered.set()
+                    assert resume.wait(HANG_GUARD_SECONDS)
+                operation(*args)
+            finally:
+                with guard:
+                    active -= 1
+        return run
+
+    monkeypatch.setattr(registry, "_write_record", slow(registry._write_record, 1))
+    monkeypatch.setattr(registry, "_remove_receipt", slow(registry._remove_receipt, 0))
+    run, cleanup = AsyncMock(return_value={"ok": True}), AsyncMock()
+
+    async def call():
+        queued = None
+        try:
+            queued = await enqueue(registry, run, cleanup=cleanup, grant_binding=object(),
+                                   publication_complete=publication)
+            await registry.publish_receipt(queued["job_id"], publication)
+        finally:
+            if not publication.done():
+                await registry.abandon_receipt(queued["job_id"] if queued else None, publication)
+
+    task = asyncio.create_task(call())
+    assert await asyncio.to_thread(entered.wait, HANG_GUARD_SECONDS)
+    closing = asyncio.create_task(registry.close()) if ending == "close" else None
+    # The write is still held: an unserialised rollback or save overlaps it here.
+    for _ in range(3):
+        if closing is None:
+            task.cancel()
+        await asyncio.sleep(0.03)
+    resume.set()
+    if closing is not None:
+        await closing
+    [error] = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(error, asyncio.CancelledError if ending == "cancel_twice" else Exception)
+    assert peak == 1 and active == 0
+    run.assert_not_awaited()
+    assert registry.pending_for_scope("o/r", 9, include_completions=True) is None
+    if stage == "enqueue":
+        assert not registry.jobs and not list(registry.directory.iterdir())
+    else:
+        [job] = registry.jobs.values()
+        assert job.task.done()
+        cleanup.assert_awaited_once()
+        assert json.loads((registry.directory / f"{job.job_id}.json").read_text())["publication_pending"] is True
+
+
+@pytest.mark.asyncio
+async def test_repo_test_abandon_reports_cancellation_during_cleanup(tmp_path):
+    registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    publication = asyncio.get_running_loop().create_future()
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def cleanup():
+        cleaning.set()
+        await release.wait()
+
+    queued = await enqueue(registry, AsyncMock(), cleanup=cleanup, grant_binding=object(),
+                           publication_complete=publication)
+    task = asyncio.create_task(registry.abandon_receipt(queued["job_id"], publication))
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert registry.jobs[queued["job_id"]].task.done()
+
+
+@pytest.mark.asyncio
+async def test_repo_test_failed_publication_restores_the_unpublished_receipt(tmp_path, monkeypatch):
+    registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    publication = asyncio.get_running_loop().create_future()
+    run = AsyncMock()
+    queued = await enqueue(registry, run, publication_complete=publication)
+    receipt = registry.directory / f"{queued['job_id']}.json"
+    sync, written = registry._sync_receipt_directory, []
+
+    def fail_once():
+        written.append(json.loads(receipt.read_text())["publication_pending"])
+        if len(written) == 1:
+            raise OSError("directory sync failed")
+        sync()
+
+    monkeypatch.setattr(registry, "_sync_receipt_directory", fail_once)
+    with pytest.raises(OSError, match="directory sync failed"):
+        await registry.publish_receipt(queued["job_id"], publication)
+    # The process may die here: the file must already say it was never published.
+    assert written == [False, True]
+    assert not publication.done()
+    await registry.abandon_receipt(queued["job_id"], publication)
+    run.assert_not_awaited()

@@ -1140,26 +1140,15 @@ async def test_repo_test_post_execution_refusal_labels(
 async def test_missing_selector_is_pre_execution_policy_refusal_and_allows_rerun(
     tmp_path, monkeypatch,
 ):
-    from mimir_cultivate import repository as project_tests
     from mimir_cultivate import repository as repo
     from mimir.tools.refusals import ToolPolicyRefusal
 
     auth, scope, lease, _, _ = _real_attested_lease(tmp_path)
     state = auth.repo_review_state
     monkeypatch.setattr(repo, "_state", lambda *_: state)
-
-    class Git:
-        execution_started = False
-
-        def __init__(self, *_args):
-            pass
-
-        def validated_checkout_root(self):
-            return lease.path
-
-    monkeypatch.setattr(project_tests, "RepoGitTools", Git)
+    monkeypatch.setattr(repo.RepoGitTools, "validated_checkout_root", lambda self: lease.path)
     object.__setattr__(scope, "allowed_operations", frozenset({"repo.test"}))
-    monkeypatch.setattr(project_tests, "_configured_command", lambda *_args: (
+    monkeypatch.setattr(repo, "_configured_command", lambda *_args: (
         ("/usr/bin/true",), {}, "deployment", "default", True,
     ))
     with pytest.raises(ToolPolicyRefusal, match="test_selector_not_found"):

@@ -3970,7 +3970,7 @@ async def test_checkout_busy_requeues_changes_requested(fork_review, monkeypatch
         fcntl.flock(root_fd, fcntl.LOCK_EX)
     else:
         reservation = object()
-        queued = jobs.enqueue(
+        queued = await jobs.enqueue(
             repository=REPO, pull_request=372, head_sha="d" * 40, suite="focused",
             selectors=(), channel_id="poller:github-activity", starting_turn_id="earlier-turn",
             auth=None, labels=InformationFlowLabels(), run=run, grant_binding=reservation,
