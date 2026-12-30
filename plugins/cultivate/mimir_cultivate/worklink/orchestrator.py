@@ -2157,13 +2157,20 @@ class WorklinkRunner:
             )
             if preserved is None:
                 return None
+            # The snapshot stays local, but its summary goes to the tracker.
+            # Do not re-disclose a name the publication check withheld.
+            notice = replace(
+                preserved,
+                files=[path for path in preserved.files if display_path(path) is not None],
+                omitted_paths=[path for path in preserved.omitted_paths if display_path(path) is not None],
+            )
             _log_event("worklink_attempt_preserved", issue_id=record.issue_id,
                        attempt=record.attempt, ref=preserved.ref, error=preserved.error,
                        status=preserved.status, failures=preserved.failures,
-                       omitted_paths=preserved.omitted_paths,
+                       omitted_paths=notice.omitted_paths,
                        omitted_count=preserved.omitted_count)
             claims._run(  # noqa: SLF001
-                "issue", "comment", str(record.issue_id), preserved_line(preserved),
+                "issue", "comment", str(record.issue_id), preserved_line(notice),
             )
             prune_preserved(self.home, self.repo, record.issue_id,
                             keep=config.defaults.preserved_attempts_keep,
@@ -7239,8 +7246,10 @@ def _preserve_failed_factory_run(
         finally:
             os.close(checkout_fd)
         with publication:
-            publication.push(check=True)
+            publication.push_with_secret_check()
         return f"origin/{record.branch}", None
+    except (CommittedSecretRefused, SecretScanIncomplete) as exc:
+        return None, f"{exc}; factory sandbox and local commits retained"
     except Exception as exc:  # noqa: BLE001 - preservation must not replace the refusal
         return None, _factory_controller_error(exc)
 

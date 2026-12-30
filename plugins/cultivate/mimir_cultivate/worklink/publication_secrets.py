@@ -123,15 +123,61 @@ def _parent_entry(git: GitBytes, parent: str, path: str) -> bytes:
     )
 
 
-def check_committed_secrets(git: GitBytes, candidate: str, parents: Iterable[str]) -> None:
+def check_push_secrets(git: GitBytes, destination: str) -> str:
+    """Check HEAD against the push destination and return the exact commit to send."""
+    try:
+        head = _read(git, "publication commit", "rev-parse", "--verify", "HEAD^{commit}").removesuffix(b"\n")
+        if not _OID.fullmatch(head):
+            raise SecretScanIncomplete("could not complete the secret check (publication commit)")
+
+        advertised = _read(git, "push destination refs", "ls-remote", "--", destination)
+        tips = set()
+        for line in advertised.splitlines():
+            oid, tab, ref = line.partition(b"\t")
+            if not _OID.fullmatch(oid) or not tab or not ref:
+                raise SecretScanIncomplete("could not complete the secret check (push destination refs)")
+            tips.add(oid)
+
+        parents = []
+        if tips:
+            # A remote tip we cannot read locally cannot exclude any history.
+            # Its absence can only widen the scan, up to the full history.
+            ordered = sorted(tips)
+            objects = _read(
+                git, "push destination commits", "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                input=b"\n".join(ordered) + b"\n",
+            )
+            for expected, row in zip(ordered, objects.splitlines(), strict=True):
+                oid, _, kind = row.partition(b" ")
+                if oid != expected or kind not in {b"commit", b"tag", b"blob", b"tree", b"missing"}:
+                    raise SecretScanIncomplete("could not complete the secret check (push destination commits)")
+                if kind == b"commit":
+                    parents.append(oid.decode("ascii"))
+
+        candidate = head.decode("ascii")
+        check_committed_secrets(git, candidate, parents, allow_full_history=True)
+        return candidate
+    except (CommittedSecretRefused, SecretScanIncomplete):
+        raise
+    except Exception:
+        # Error details from Git parsing may contain commit messages or paths.
+        raise SecretScanIncomplete("could not complete the secret check (Git history)") from None
+
+
+def check_committed_secrets(
+    git: GitBytes, candidate: str, parents: Iterable[str], *, allow_full_history: bool = False,
+) -> None:
     """Scan all unpublished commits, including work a later commit removes."""
     parents = tuple(dict.fromkeys(parents))
-    if not parents or any(not _OID.fullmatch(os.fsencode(oid)) for oid in (candidate, *parents)):
+    if (not parents and not allow_full_history) or any(
+        not _OID.fullmatch(os.fsencode(oid)) for oid in (candidate, *parents)
+    ):
         raise SecretScanIncomplete("could not complete the secret check (publication commits)")
     shallow = _read(git, "history completeness", "rev-parse", "--is-shallow-repository")
     if shallow != b"false\n":
         raise SecretScanIncomplete("could not complete the secret check (incomplete Git history)")
-    commits = _read(git, "commit history", *_HISTORY, candidate, "--not", *parents).splitlines()
+    exclusions = ("--not", *parents) if parents else ()
+    commits = _read(git, "commit history", *_HISTORY, candidate, *exclusions).splitlines()
     if not commits:
         return
 
@@ -139,7 +185,7 @@ def check_committed_secrets(git: GitBytes, candidate: str, parents: Iterable[str
     # new content. Its path still needs checking, even for an exact rename.
     blobs = set(_read(
         git, "new blobs", *_HISTORY, "--objects", "--no-object-names",
-        "--filter=object:type=blob", candidate, "--not", *parents,
+        "--filter=object:type=blob", candidate, *exclusions,
     ).splitlines())
     blobs.discard(candidate.encode())  # Git always lists the explicitly provided positive commit.
     remaining = blobs.copy()

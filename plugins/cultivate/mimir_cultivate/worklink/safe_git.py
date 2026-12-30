@@ -21,6 +21,8 @@ import threading
 
 from mimir._rmtree import rmtree_missing_ok
 
+from .publication_secrets import check_push_secrets
+
 
 # Keep maintenance out of disposable checkouts and mirrors without modifying
 # their config or the builder's own Git environment.
@@ -433,6 +435,23 @@ class ControllerGitPublication:
             check=check,
             timeout=timeout,
         )
+
+    def push_with_secret_check(self, *, timeout: float = 120) -> None:
+        """Preserve a factory branch using the same commit and URL as the scan."""
+        def git(*args: str, input: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+            return self.run(*args, text=False, input=input, timeout=timeout)
+
+        destination = self.push_url
+        candidate = check_push_secrets(git, destination)
+        # A bare hex push source could select a ref with that name.
+        try:
+            self.run(
+                "--no-replace-objects", "push", "--no-follow-tags", "--recurse-submodules=no",
+                "--", destination, f"{candidate}^{{commit}}:{self.branch_ref}",
+                check=True, timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise SafeGitError("factory branch push failed") from None
 
     def push_existing_pr(
         self,
