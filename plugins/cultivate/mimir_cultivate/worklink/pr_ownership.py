@@ -1436,8 +1436,8 @@ def update_pr_owner(
     failures, never for a provider outage or other system failure.
     Return true when a review takes over a parked publication instead of the
     requested transition. Inspect the current attachments under the same lock.
-    If ``expected_attachments`` is supplied, reject a verdict that did not
-    observe the current attachments.
+    A handover requires ``expected_attachments`` from before the receipt and
+    branch reads. Reject a verdict that did not observe the current attachments.
     """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
@@ -1465,6 +1465,8 @@ def update_pr_owner(
         if yield_to_review_at is not None:
             if row["phase"] != "parked_ci" or row["ci"]["head"] != yield_to_review_at:
                 raise PRControlError("review handoff must match the parked publication")
+            if expected_attachments is None:
+                raise PRControlError("review handoff requires an attachment snapshot")
             preferred = _attached_review_at_head(state, row, yield_to_review_at, now, proven_receipts)
             if preferred is not None:
                 published = _consume_published_owner(state, row)
