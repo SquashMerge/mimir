@@ -164,6 +164,109 @@ def test_middleware_dispatch_holds_checkout_through_observation(tmp_path: Path) 
         os.close(fd)
 
 
+@pytest.mark.parametrize("cancel_at", ["wait", "acquisition", "timeout"])
+async def test_scoped_pr_checkout_cancellation_closes_root_flock(tmp_path, monkeypatch, cancel_at):
+    from contextlib import ExitStack
+    from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    dispatch = SimpleNamespace(
+        tool_name="repo_checkout",
+        authorization=SimpleNamespace(repo_pr_action_scope=object()),
+    )
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    flock = fcntl.flock
+    checkout_fds = set()
+
+    def observe_flock(fd, operation):
+        if not operation & fcntl.LOCK_EX:
+            return flock(fd, operation)
+        checkout_fds.add(fd)
+        loop.call_soon_threadsafe(started.set)
+        assert operation & fcntl.LOCK_NB
+        flock(fd, operation)
+        if cancel_at == "acquisition":
+            call.cancel()  # The kernel granted the lock, before the caller has bound it.
+
+    async def checkout():
+        with ExitStack() as stack:
+            await _hold_scoped_pr_dispatch_async(dispatch, stack)
+            assert cancel_at == "acquisition", "dispatch ran while a reader held the lock"
+            await asyncio.Future()  # Simulate a handler that hasn't completed.
+
+    async def timed_checkout():
+        # Expire on the first yield while the root is still locked by the reader.
+        async with asyncio.timeout(0):
+            await checkout()
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    holder = os.open(root, os.O_RDONLY)
+    flock(holder, fcntl.LOCK_SH)
+    call = asyncio.create_task(timed_checkout() if cancel_at == "timeout" else checkout())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if cancel_at == "wait":
+            call.cancel()
+            await asyncio.sleep(0)
+            call.cancel()
+        elif cancel_at == "acquisition":
+            flock(holder, fcntl.LOCK_UN)
+        done, _ = await asyncio.wait((call,), timeout=5)
+        assert call in done  # In the wait case, the holder still has its lock.
+        with pytest.raises(TimeoutError if cancel_at == "timeout" else asyncio.CancelledError):
+            call.result()
+        assert checkout_fds
+        for fd in checkout_fds:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+        flock(holder, fcntl.LOCK_UN)
+        flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(holder)
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.parametrize("invalid", ["relative", "symlink", "swapped"])
+async def test_scoped_pr_checkout_refuses_unsafe_lock_root(tmp_path, monkeypatch, invalid):
+    from contextlib import ExitStack
+    from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
+
+    root = tmp_path / "checkout"
+    target = tmp_path / "target"
+    target.mkdir()
+    dispatch = SimpleNamespace(
+        tool_name="repo_checkout",
+        authorization=SimpleNamespace(repo_pr_action_scope=object()),
+    )
+    if invalid == "relative":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", root.name)
+        error = pytest.raises(RuntimeError, match="must be an absolute path")
+    else:
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+        if invalid == "symlink":
+            root.symlink_to(target)
+            error = pytest.raises(RuntimeError, match="may not be a symlink")
+        else:
+            open_directory = os.open
+            checked_root = root.resolve()
+
+            def swap_before_open(path, *args, **kwargs):
+                if path == checked_root:
+                    root.rmdir()
+                    root.symlink_to(target)
+                return open_directory(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "open", swap_before_open)
+            error = pytest.raises(OSError, check=lambda exc: exc.errno == errno.ELOOP)
+    with ExitStack() as stack, error:
+        await _hold_scoped_pr_dispatch_async(dispatch, stack)
+
+
 def test_repo_rebase_description_matches_history_rewrite_events():
     from mimir_cultivate.repository import repo_rebase
 

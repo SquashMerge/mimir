@@ -144,10 +144,10 @@ _tool_budget_lock = Lock()
 _pr_acquisition_lock: ContextVar[tuple[Path, int] | None] = ContextVar(
     "pr_checkout_host_acquisition_lock", default=None,
 )
+_PR_ROOT_LOCK_RETRY_SECONDS = 0.05
 
 
-def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
-    """Lock the server-configured lease root before the checkout handler starts."""
+def _open_pr_checkout_acquisition_root() -> tuple[Path, int]:
     value = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "").strip()
     if not value or not Path(value).is_absolute():
         raise RuntimeError("MIMIR_PR_CHECKOUT_LEASE_ROOT must be an absolute path")
@@ -156,13 +156,32 @@ def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
     if root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = root.resolve(strict=True)
-    fd = os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    return root, os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+
+
+def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
+    """Lock the server-configured lease root before the checkout handler starts."""
+    root, fd = _open_pr_checkout_acquisition_root()
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
     except BaseException:
         os.close(fd)
         raise
     return root, fd
+
+
+async def _lock_pr_checkout_acquisition_root_async() -> tuple[Path, int]:
+    root, fd = _open_pr_checkout_acquisition_root()
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return root, fd
+            except BlockingIOError:
+                await asyncio.sleep(_PR_ROOT_LOCK_RETRY_SECONDS)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextmanager
@@ -175,8 +194,10 @@ def bind_pr_checkout_acquisition(root: Path, fd: int) -> Iterator[Path]:
         finally:
             _pr_acquisition_lock.reset(token)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 @contextmanager
@@ -4742,16 +4763,9 @@ def _taint_expired_pr_result(call: _PreparedToolCall) -> None:
 async def _hold_scoped_pr_dispatch_async(call: _PreparedToolCall, stack: ExitStack) -> None:
     """Acquire potentially contended root locks without blocking the event loop."""
     if call.tool_name == "repo_checkout" and call.authorization.repo_pr_action_scope is not None:
-        lock = asyncio.create_task(asyncio.to_thread(lock_pr_checkout_acquisition_root))
-        try:
-            root, fd = await asyncio.shield(lock)
-        except asyncio.CancelledError:
-            # A canceled to_thread keeps running. Take ownership of its fd before
-            # propagating cancellation so no root lock survives this invocation.
-            root, fd = await lock
-            with bind_pr_checkout_acquisition(root, fd):
-                pass
-            raise
+        root, fd = await _lock_pr_checkout_acquisition_root_async()
+        # Acquisition and registration run in the same task, with no await
+        # after flock succeeds until the stack owns the lock.
         stack.enter_context(bind_pr_checkout_acquisition(root, fd))
         return
     # The worker can enter the hold on this stack; it must finish before
