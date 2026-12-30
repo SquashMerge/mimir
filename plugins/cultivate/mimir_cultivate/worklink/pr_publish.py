@@ -68,10 +68,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Iterator, Protocol
 
 from .pr_ownership import (
-    BUILDER_CLEANUP_UNVERIFIED, PRAttachmentsChanged, PRControlError, RepairReceiptProofs, _receipt_versions,
-    _review_already_repaired, _review_versions, isolate_review_inputs, prove_repair_receipts, pr_control_directory,
-    pr_ledger_transaction, pr_send_pending, read_pr_ledger, review_can_recheck_bindings, review_inputs_mutable, try_arm_pr,
-    update_pr_owner,
+    BUILDER_CLEANUP_UNVERIFIED, PRAttachmentsChanged, PRControlError, RepairReceiptProofs, _attached_review_at_head,
+    _receipt_versions, _review_already_repaired, _review_versions, isolate_review_inputs, prove_repair_receipts,
+    pr_control_directory, pr_ledger_transaction, pr_send_pending, read_pr_ledger, review_can_recheck_bindings,
+    review_inputs_mutable, try_arm_pr, update_pr_owner,
 )
 from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE, SafeGitError, _git_credential_settings
 
@@ -761,18 +761,9 @@ class _Generation:
         )
         return _prove_receipts(snapshot, self.repo, self.number, head, attached_orders, self.mirror)
 
-    def update(
-        self, phase: str, *, yield_to_review_at: str | None = None,
-        proven_receipts: RepairReceiptProofs | None = None, **updates: Any,
-    ) -> bool:
-        if proven_receipts is None:
-            proven_receipts = frozenset()
-            if yield_to_review_at is not None:
-                snapshot = read_pr_ledger(self.runtime.home)
-                proven_receipts = self._review_handoff_proofs(yield_to_review_at, snapshot)
+    def update(self, phase: str, **updates: Any) -> bool:
         return update_pr_owner(self.runtime.home, self.repo, self.number, owner_id=self.owner_id,
-                               generation=self.generation, phase=phase, yield_to_review_at=yield_to_review_at,
-                               proven_receipts=proven_receipts, **updates)
+                               generation=self.generation, phase=phase, **updates)
 
 
 def _live(gen: _Generation) -> dict[str, Any]:
@@ -2420,13 +2411,14 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
             return _readmit_parked(gen)  # Confirmed: the branch moved off the parked SHA.
         current = tip == sha
     if not current:
-        # Inconclusive (no PR read, or a stale one with no branch read): stay
-        # parked and look again next cycle; only the park deadline ends it.
+        # An unreadable tip leaves a review that could take over waiting for
+        # another observation. Otherwise the deadline ends the park.
         if row["ci"]["deadline"] <= runtime.clock():
-            return _readmit_parked(gen)
+            return _apply_parked_ci(gen, "queued") or "deferred"
         return "deferred"
-    if gen.update("parked_ci", yield_to_review_at=sha):
-        return "review_requested"
+    handoff = _apply_parked_ci(gen, "parked_ci")
+    if handoff is not None:
+        return handoff
     attested = runtime.provider.handoff_attested(order, sha)
     required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
     try:
@@ -2437,42 +2429,58 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     # Only a proven failure is a reason to rebuild. Missing attestation, an
     # unproven generation or a required check that has not reported waits,
     # bounded by the park deadline.
-    # Recheck for attachments when applying the verdict: one may have arrived
-    # while the provider reads were in progress.
-    if attested is True and generation is not None and generation.failed:
-        return _readmit_parked(gen, charge=True, yield_to_review_at=sha)
-    if attested is True and required is not None and generation is not None and generation.green and required <= names:
+    charge = attested is True and generation is not None and bool(generation.failed)
+    if charge:
+        phase = "queued"
+    elif attested is True and required is not None and generation is not None and generation.green and required <= names:
         # Report before settling: nothing observes a terminal owner again, so a
         # crash in between would lose the comment. It is true even after a reset.
         with contextlib.suppress(PRPublishDeferred):
             _comment(gen, f"ci-green-{sha}", f"Hosted CI is green for `{sha}`.")
-        snapshot = read_pr_ledger(runtime.home)
-        attachments = tuple(snapshot["prs"][key]["attachments"])
-        proofs = gen._review_handoff_proofs(sha, snapshot)
+        phase = "terminal"
+    else:
+        phase = "queued" if row["ci"]["deadline"] <= runtime.clock() else "parked_ci"
+
+    # Recheck for attachments when applying the verdict: one may have arrived
+    # while the provider reads were in progress.
+    return _apply_parked_ci(gen, phase, charge=charge) or "deferred"
+
+
+def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> str | None:
+    """Offer a handover before applying the CI verdict. None means it is still pending."""
+    sha = gen.row["ci"]["head"]
+    green = phase == "terminal"
+    snapshot = read_pr_ledger(gen.runtime.home)
+    attachments = tuple(snapshot["prs"][gen.key]["attachments"])
+    proofs = gen._review_handoff_proofs(sha, snapshot) if attachments else frozenset()
+    handoff = dict(yield_to_review_at=sha, proven_receipts=proofs, expected_attachments=attachments)
+    if attachments or green:
         # CI and receipt history are about a commit, not the branch. Read the
-        # branch tip last: the PR read can still show a commit reset away.
-        tip = _head_tip(runtime, order)
+        # tip last: the PR read can still show a commit that was reset away.
+        tip = _head_tip(gen.runtime, gen.order)
         if tip is None:
-            # Look again next cycle, even past the deadline: a failed read is
-            # no reason to rebuild a repair whose CI is green.
-            return "deferred"
-        if tip != sha:
+            # Nothing is consumed without the tip. A note or an expired review
+            # cannot take over, so it must not hold back the other verdicts.
+            row = snapshot["prs"][gen.key]
+            if green or _attached_review_at_head(snapshot, row, sha, int(time.time()), proofs) is not None:
+                return "deferred"
+            handoff = dict(expected_attachments=attachments)
+        elif tip != sha:
             return _readmit_parked(gen)
-        try:
-            handed_off = gen.update("terminal", ci={**row["ci"], "outcome": "green"}, yield_to_review_at=sha,
-                                    proven_receipts=proofs, expected_attachments=attachments)
-        except PRAttachmentsChanged:
-            # A new reminder may have observed a reset after our branch read.
-            return "deferred"
-        return "review_requested" if handed_off else "green"
-    if row["ci"]["deadline"] <= runtime.clock():
-        return _readmit_parked(gen, yield_to_review_at=sha)
-    if gen.update("parked_ci", yield_to_review_at=sha):
-        return "review_requested"
-    return "deferred"
+
+    if phase == "queued":
+        return _readmit_parked(gen, charge=charge, **handoff)
+    updates = {"ci": {**gen.row["ci"], "outcome": "green"}} if green else {}
+    try:
+        if gen.update(phase, **handoff, **updates):
+            return "review_requested"
+    except PRAttachmentsChanged:
+        # A new reminder may have observed a reset after our branch read.
+        return "deferred"
+    return "green" if green else None
 
 
-def _readmit_parked(gen: _Generation, *, charge: bool = False, yield_to_review_at: str | None = None) -> str:
+def _readmit_parked(gen: _Generation, *, charge: bool = False, **handoff: Any) -> str:
     """Readmit a parked owner; only a charged failure can exhaust the retry budget."""
     exhausted = charge and gen.row["charged"] + 1 >= MAX_GENERATIONS
     fallback = exhausted and bool(gen.row["members"])
@@ -2480,9 +2488,11 @@ def _readmit_parked(gen: _Generation, *, charge: bool = False, yield_to_review_a
         if gen.update(
             "terminal" if exhausted and not fallback else "queued",
             disposition="stale" if exhausted and not fallback else "consumed",
-            charge=charge, yield_to_review_at=yield_to_review_at, standalone_fallback=fallback,
+            charge=charge, standalone_fallback=fallback, **handoff,
         ):
             return "review_requested"
+    except PRAttachmentsChanged:
+        return "deferred"
     except PRControlError:
         return "readmitted"
     if charge and gen.row["members"]:
