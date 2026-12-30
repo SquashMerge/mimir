@@ -2442,24 +2442,28 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     if attested is True and generation is not None and generation.failed:
         return _readmit_parked(gen, charge=True, yield_to_review_at=sha)
     if attested is True and required is not None and generation is not None and generation.green and required <= names:
+        # Report before settling: nothing observes a terminal owner again, so a
+        # crash in between would lose the comment. It is true even after a reset.
+        with contextlib.suppress(PRPublishDeferred):
+            _comment(gen, f"ci-green-{sha}", f"Hosted CI is green for `{sha}`.")
         snapshot = read_pr_ledger(runtime.home)
         attachments = tuple(snapshot["prs"][key]["attachments"])
         proofs = gen._review_handoff_proofs(sha, snapshot)
         # CI and receipt history are about a commit, not the branch. Read the
         # branch tip last: the PR read can still show a commit reset away.
         tip = _head_tip(runtime, order)
-        if tip != sha:
-            if tip is not None or row["ci"]["deadline"] <= runtime.clock():
-                return _readmit_parked(gen)
+        if tip is None:
+            # Look again next cycle, even past the deadline: a failed read is
+            # no reason to rebuild a repair whose CI is green.
             return "deferred"
+        if tip != sha:
+            return _readmit_parked(gen)
         try:
             handed_off = gen.update("terminal", ci={**row["ci"], "outcome": "green"}, yield_to_review_at=sha,
                                     proven_receipts=proofs, expected_attachments=attachments)
         except PRAttachmentsChanged:
             # A new reminder may have observed a reset after our branch read.
             return "deferred"
-        with contextlib.suppress(PRPublishDeferred):
-            _comment(gen, f"ci-green-{sha}", f"Hosted CI is green for `{sha}`.")
         return "review_requested" if handed_off else "green"
     if row["ci"]["deadline"] <= runtime.clock():
         return _readmit_parked(gen, yield_to_review_at=sha)

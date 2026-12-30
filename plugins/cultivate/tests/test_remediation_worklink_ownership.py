@@ -5959,7 +5959,7 @@ async def test_parked_ci_observes_later_prs_after_one_defers(publish_case, monke
 @pytest.mark.parametrize(("reset_at", "tip_available", "expired", "outcome"), [
     pytest.param("ci", True, False, "readmitted", id="reset-visible"),
     pytest.param("ci", False, False, "deferred", id="tip-unavailable"),
-    pytest.param("ci", False, True, "readmitted", id="tip-unavailable-at-deadline"),
+    pytest.param("ci", False, True, "deferred", id="tip-unavailable-at-deadline"),
     pytest.param("tip", True, False, "deferred", id="reminder-after-tip-read"),
 ])
 async def test_green_ci_does_not_consume_repair_reset_during_observation(
@@ -6010,6 +6010,45 @@ async def test_green_ci_does_not_consume_repair_reset_during_observation(
     assert _review_statuses(case, "delivery-1", "reset-reminder") == ["queued", "attached"]
     assert "repair_receipt" not in state["deliveries"]["delivery-1"]
     assert len(case.builds) == len(case.pushes) == 1
+
+
+@pytest.mark.asyncio
+async def test_green_ci_after_an_unreadable_tip_at_the_deadline_settles_without_a_builder(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    key = f"{_SLUG}#31"
+    deadline = case.row()["ci"]["deadline"]
+    case.runtime.clock = lambda: deadline
+    case.provider.ci = "green"
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(case.provider, "head_tip", lambda *_: None)
+        assert pr_publish.observe_parked_ci(case.runtime) == {key: "deferred"}
+    assert pr_publish.observe_parked_ci(case.runtime) == {key: "green"}
+    assert await case.drain() is None
+    assert len(case.builds) == len(case.pushes) == 1
+
+
+@pytest.mark.asyncio
+async def test_green_ci_is_reported_before_the_repair_settles(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    case.provider.ci = "green"
+    post = case.provider.post_comment
+    phases = []
+
+    def post_comment(repo, number, body):
+        if f"Hosted CI is green for `{published}`." in body:
+            phases.append(case.row()["phase"])
+        return post(repo, number, body)
+
+    monkeypatch.setattr(case.provider, "post_comment", post_comment)
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "green"}
+    assert phases == ["parked_ci"]
 
 
 @pytest.mark.asyncio
