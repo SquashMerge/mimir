@@ -10560,9 +10560,12 @@ def repo_checkout(
     for the current head; report unrelated failures with
     pr_comment or operator escalation and leave the PR unchanged.
     """
-    if _retained_scope(runtime, repository, pull_request) is not None:
-        raise _retained_refusal("repo_checkout")
-    return checkout_scoped_pr(repository, pull_request, runtime, from_published_head=from_published_head)
+    from mimir.tools.budget_gate import track_pr_checkout_provider
+
+    with track_pr_checkout_provider():
+        if _retained_scope(runtime, repository, pull_request) is not None:
+            raise _retained_refusal("repo_checkout")
+        return checkout_scoped_pr(repository, pull_request, runtime, from_published_head=from_published_head)
 
 
 class LeaseAttestationRefusal(ToolPolicyRefusal):

@@ -49,7 +49,7 @@ import stat
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -120,6 +120,7 @@ from ..access_control import (
     _resolve_file_tool_target,
     _resolve_operator_bounded_cwd,
     _resolve_operator_declared_cwd,
+    _settle_pr_worker,
     _validated_operator_shell_argv_artifact,
     service_filesystem_read_roots,
     service_shell_argv_for_log,
@@ -141,7 +142,15 @@ log = logging.getLogger(__name__)
 
 _tool_budget_lock = Lock()
 
-_pr_acquisition_lock: ContextVar[tuple[Path, int] | None] = ContextVar(
+
+@dataclass(frozen=True)
+class _PRCheckoutAcquisition:
+    root: Path
+    fd: int
+    provider: concurrent.futures.Future[None] | None
+
+
+_pr_acquisition_lock: ContextVar[_PRCheckoutAcquisition | None] = ContextVar(
     "pr_checkout_host_acquisition_lock", default=None,
 )
 # Short, so that a checkout finds a brief gap between reading tools.
@@ -187,10 +196,12 @@ async def _lock_pr_checkout_acquisition_root_async() -> tuple[Path, int]:
 
 
 @contextmanager
-def bind_pr_checkout_acquisition(root: Path, fd: int) -> Iterator[Path]:
+def bind_pr_checkout_acquisition(
+    root: Path, fd: int, *, provider: concurrent.futures.Future[None] | None = None,
+) -> Iterator[Path]:
     """Keep an acquired root lock on this dispatch through result observation."""
     try:
-        token = _pr_acquisition_lock.set((root, fd))
+        token = _pr_acquisition_lock.set(_PRCheckoutAcquisition(root, fd, provider))
         try:
             yield root
         finally:
@@ -213,9 +224,40 @@ def borrowed_pr_checkout_lock(root: Path) -> bool:
     binding = _pr_acquisition_lock.get()
     if binding is None:
         return False
-    if binding[0] != root:
+    if binding.root != root:
         raise RuntimeError("PR checkout acquisition root changed during dispatch")
-    return binding[1] >= 0
+    return binding.fd >= 0
+
+
+@contextmanager
+def track_pr_checkout_provider() -> Iterator[None]:
+    """Claim the async dispatch's lock before entering the synchronous provider."""
+    binding = _pr_acquisition_lock.get()
+    provider = binding.provider if binding is not None else None
+    if provider is None:
+        yield
+        return
+    # A worker can still reach this entry point after its executor awaiter was
+    # cancelled. Its copied context no longer grants it use of the root.
+    if not provider.set_running_or_notify_cancel():
+        raise asyncio.CancelledError
+    try:
+        yield
+    finally:
+        provider.set_result(None)
+
+
+async def _settle_pr_checkout_provider(provider: concurrent.futures.Future[None]) -> None:
+    # Atomically prevent a late start, or keep the borrowed lock alive until
+    # the provider exits, independently of the executor awaiter's lifetime.
+    if provider.cancel() or provider.done():
+        return
+    finished = asyncio.wrap_future(provider)
+    try:
+        await asyncio.wait((finished,))
+    except asyncio.CancelledError:
+        await _settle_pr_worker(finished)
+        raise
 
 
 def _assert_observed_pr_checkout_lease(lease: Any) -> None:
@@ -4681,7 +4723,7 @@ def _scoped_pr_dispatch_lease(call: _PreparedToolCall) -> Any | None:
     return lease
 
 
-def _enter_scoped_pr_lease(lease: Any, stack: ExitStack, *, wait: bool = True) -> bool:
+def _enter_scoped_pr_lease(lease: Any, stack: ExitStack | AsyncExitStack, *, wait: bool = True) -> bool:
     """Enter the shared hold; without ``wait``, False means a checkout has the root."""
     try:
         stack.enter_context(_hold_observed_pr_checkout_lease(lease, wait=wait))
@@ -4781,13 +4823,15 @@ def _taint_expired_pr_result(call: _PreparedToolCall) -> None:
     )))
 
 
-async def _hold_scoped_pr_dispatch_async(call: _PreparedToolCall, stack: ExitStack) -> None:
+async def _hold_scoped_pr_dispatch_async(call: _PreparedToolCall, stack: AsyncExitStack) -> None:
     """Acquire potentially contended root locks without blocking the event loop."""
     if call.tool_name == "repo_checkout" and call.authorization.repo_pr_action_scope is not None:
+        provider: concurrent.futures.Future[None] = concurrent.futures.Future()
         root, fd = await _lock_pr_checkout_acquisition_root_async()
         # Acquisition and registration run in the same task, with no await
         # after flock succeeds until the stack owns the lock.
-        stack.enter_context(bind_pr_checkout_acquisition(root, fd))
+        stack.enter_context(bind_pr_checkout_acquisition(root, fd, provider=provider))
+        stack.push_async_callback(_settle_pr_checkout_provider, provider)
         return
     lease = await run_pr_trust_check(_scoped_pr_dispatch_lease, call)
     # Each attempt frees its worker: waiting readers must not occupy the pool
@@ -5388,7 +5432,7 @@ class BudgetGateMiddleware(AgentMiddleware):
                 return _tool_call_refusal(call, privacy_refusal, arguments=None)
         capture = _ToolExecutionCapture()
         checkout_token = None
-        lease_stack = ExitStack()
+        lease_stack = AsyncExitStack()
         capture_ended = False
         exception_class = None
         try:
@@ -5459,6 +5503,8 @@ class BudgetGateMiddleware(AgentMiddleware):
             await policy_check(_finish_tool_exception, call, capture, exc)
             raise
         finally:
-            if not capture_ended:
-                _end_tool_execution(capture)
-            lease_stack.close()
+            try:
+                if not capture_ended:
+                    _end_tool_execution(capture)
+            finally:
+                await lease_stack.aclose()

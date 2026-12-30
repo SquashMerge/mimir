@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -29,6 +30,7 @@ from mimir.repo_test_jobs import RepoTestCompletion
 from mimir.tools import budget_gate
 from mimir_cultivate import ci, forge, repository
 from mimir_cultivate.worklink.pr_ownership import protected_pr_lock
+from tests.timing import HANG_GUARD_SECONDS
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
 _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tests"
@@ -1481,6 +1483,100 @@ async def test_live_review_trust_cancellation_releases_checkout(turn, checked_ou
     assert not launched and not read_blobs
 
 
+@pytest.mark.parametrize("started,cancellations", [
+    pytest.param(False, 1, id="queued"),
+    pytest.param(True, 1, id="started"),
+    pytest.param(True, 2, id="started-twice"),
+])
+async def test_repo_checkout_root_lock_survives_cancellation(turn, monkeypatch, started, cancellations):
+    auth = turn.authorize(await deliver(turn, "feedback"))
+    root = repository.configured_pr_checkout_lease_root()
+    loop = asyncio.get_running_loop()
+    paused, finished = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+    provider_entered = threading.Event()
+    results, dispatch_fds = [], []
+    checkout_tool = repository.repo_checkout.func
+    checkout = repository.checkout_scoped_pr
+    acquire = repository.acquire_pr_checkout_lease
+    open_root = budget_gate._open_pr_checkout_acquisition_root
+
+    def record_dispatch_fd():
+        path, fd = open_root()
+        dispatch_fds.append(fd)
+        return path, fd
+
+    def run_checkout(*args, **kwargs):
+        provider_entered.set()
+        result = checkout(*args, **kwargs)
+        results.append(result)
+        return result
+
+    def pause():
+        loop.call_soon_threadsafe(paused.set)
+        assert resume.wait(HANG_GUARD_SECONDS), "checkout was not released by the test"
+
+    def pause_acquisition(*args, **kwargs):
+        assert budget_gate.borrowed_pr_checkout_lock(root)
+        pause()
+        return acquire(*args, **kwargs)
+
+    def sync_provider(**kwargs):
+        try:
+            if not started:
+                # The executor has taken the job; cancelling its awaiter can
+                # no longer dequeue it, but the provider body hasn't started.
+                pause()
+            return checkout_tool(**kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    # Exercise LangChain's synchronous executor fallback with the real checkout.
+    sync_tool = repository.repo_checkout.model_copy(update={"func": sync_provider, "coroutine": None})
+
+    async def handler(**kwargs):
+        return await sync_tool.ainvoke(kwargs)
+
+    monkeypatch.setattr(budget_gate, "_open_pr_checkout_acquisition_root", record_dispatch_fd)
+    monkeypatch.setattr(repository, "checkout_scoped_pr", run_checkout)
+    if started:
+        monkeypatch.setattr(repository, "acquire_pr_checkout_lease", pause_acquisition)
+    monkeypatch.setattr(repository.repo_checkout, "coroutine", handler)
+    probe = os.open(root, os.O_RDONLY)
+    call = asyncio.create_task(_review_tool(turn, auth, "repo_checkout", TARGET))
+    try:
+        await asyncio.wait_for(paused.wait(), HANG_GUARD_SECONDS)
+        for _ in range(cancellations):
+            assert call.cancel()
+            await asyncio.sleep(0)
+            if started:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert not call.done() and not finished.is_set()
+        if started:
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(call), HANG_GUARD_SECONDS)
+        if started:
+            [result] = results
+            assert result["status"] == "checked_out"
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        [dispatch_fd] = dispatch_fds
+        with pytest.raises(OSError, check=lambda exc: exc.errno == errno.EBADF):
+            os.fstat(dispatch_fd)
+        if not started:
+            resume.set()
+            await asyncio.wait_for(finished.wait(), HANG_GUARD_SECONDS)
+            assert not provider_entered.is_set()
+            assert auth.repo_review_state.checkout_lease is None
+    finally:
+        resume.set()
+        os.close(probe)
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), HANG_GUARD_SECONDS)
+        if paused.is_set():
+            await asyncio.wait_for(finished.wait(), HANG_GUARD_SECONDS)
+
+
 async def test_waiting_checkout_root_locks_leave_worker_for_repo_status(turn, checked_out_review, monkeypatch):
     auth, lease, _ = checked_out_review
     loop = asyncio.get_running_loop()
@@ -1508,7 +1604,7 @@ async def test_waiting_checkout_root_locks_leave_worker_for_repo_status(turn, ch
     )
 
     async def checkout():
-        with ExitStack() as stack:
+        async with AsyncExitStack() as stack:
             await budget_gate._hold_scoped_pr_dispatch_async(dispatch, stack)
             assert budget_gate.borrowed_pr_checkout_lock(lease.lease_root)
 

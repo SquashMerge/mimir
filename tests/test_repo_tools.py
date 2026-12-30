@@ -166,7 +166,7 @@ def test_middleware_dispatch_holds_checkout_through_observation(tmp_path: Path) 
 
 @pytest.mark.parametrize("cancel_at", ["wait", "acquisition", "timeout"])
 async def test_scoped_pr_checkout_cancellation_closes_root_flock(tmp_path, monkeypatch, cancel_at):
-    from contextlib import ExitStack
+    from contextlib import AsyncExitStack
     from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
 
     root = tmp_path.resolve()
@@ -191,7 +191,7 @@ async def test_scoped_pr_checkout_cancellation_closes_root_flock(tmp_path, monke
             call.cancel()  # The kernel granted the lock, before the caller has bound it.
 
     async def checkout():
-        with ExitStack() as stack:
+        async with AsyncExitStack() as stack:
             await _hold_scoped_pr_dispatch_async(dispatch, stack)
             assert cancel_at == "acquisition", "dispatch ran while a reader held the lock"
             await asyncio.Future()  # Simulate a handler that hasn't completed.
@@ -232,7 +232,7 @@ async def test_scoped_pr_checkout_cancellation_closes_root_flock(tmp_path, monke
 
 @pytest.mark.parametrize("invalid", ["relative", "symlink", "swapped"])
 async def test_scoped_pr_checkout_refuses_unsafe_lock_root(tmp_path, monkeypatch, invalid):
-    from contextlib import ExitStack
+    from contextlib import AsyncExitStack
     from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
 
     root = tmp_path / "checkout"
@@ -263,13 +263,14 @@ async def test_scoped_pr_checkout_refuses_unsafe_lock_root(tmp_path, monkeypatch
 
             monkeypatch.setattr(os, "open", swap_before_open)
             error = pytest.raises(OSError, check=lambda exc: exc.errno == errno.ELOOP)
-    with ExitStack() as stack, error:
-        await _hold_scoped_pr_dispatch_async(dispatch, stack)
+    async with AsyncExitStack() as stack:
+        with error:
+            await _hold_scoped_pr_dispatch_async(dispatch, stack)
 
 
 async def test_waiting_readers_leave_worker_for_checkout_holding_root(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from contextlib import ExitStack
+    from contextlib import AsyncExitStack
     from mimir.access_control import run_pr_trust_check
     from mimir.tools import budget_gate
 
@@ -297,7 +298,7 @@ async def test_waiting_readers_leave_worker_for_checkout_holding_root(tmp_path, 
         return flock(fd, operation)
 
     async def read():
-        with ExitStack() as stack:
+        async with AsyncExitStack() as stack:
             await budget_gate._hold_scoped_pr_dispatch_async(reader_call, stack)
             with pytest.raises(BlockingIOError):
                 probe = os.open(root, os.O_RDONLY)
@@ -312,7 +313,7 @@ async def test_waiting_readers_leave_worker_for_checkout_holding_root(tmp_path, 
                       lambda executor, func, *args: run_in_executor(executor or worker, func, *args))
         readers = []
         try:
-            with ExitStack() as holding:
+            async with AsyncExitStack() as holding:
                 await budget_gate._hold_scoped_pr_dispatch_async(checkout_call, holding)
                 patch.setattr(fcntl, "flock", observe_flock)
                 readers = [asyncio.create_task(read()) for _ in range(2)]
@@ -328,7 +329,7 @@ async def test_waiting_readers_leave_worker_for_checkout_holding_root(tmp_path, 
 
 
 async def test_scoped_pr_checkout_lock_error_is_raised_without_retry(tmp_path, monkeypatch):
-    from contextlib import ExitStack
+    from contextlib import AsyncExitStack
     from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
 
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(tmp_path.resolve()))
@@ -342,8 +343,9 @@ async def test_scoped_pr_checkout_lock_error_is_raised_without_retry(tmp_path, m
         raise OSError(errno.ENOLCK, "no locks available")
 
     monkeypatch.setattr(fcntl, "flock", no_locks)
-    with ExitStack() as stack, pytest.raises(OSError) as failed:
-        await asyncio.wait_for(_hold_scoped_pr_dispatch_async(dispatch, stack), timeout=5)
+    async with AsyncExitStack() as stack:
+        with pytest.raises(OSError) as failed:
+            await asyncio.wait_for(_hold_scoped_pr_dispatch_async(dispatch, stack), timeout=5)
     assert failed.value.errno == errno.ENOLCK
     assert len(fds) == 1
     with pytest.raises(OSError):
