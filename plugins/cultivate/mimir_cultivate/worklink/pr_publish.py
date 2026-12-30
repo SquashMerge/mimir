@@ -68,10 +68,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Iterator, Protocol
 
 from .pr_ownership import (
-    BUILDER_CLEANUP_UNVERIFIED, PRAttachmentsChanged, PRControlError, RepairReceiptProofs, _receipt_versions,
-    _review_already_repaired, _review_versions, isolate_review_inputs, prove_repair_receipts, pr_control_directory,
-    pr_ledger_transaction, pr_send_pending, read_pr_ledger, review_can_recheck_bindings, review_inputs_mutable, try_arm_pr,
-    update_pr_owner,
+    BUILDER_CLEANUP_UNVERIFIED, PRAttachmentsChanged, PRControlError, RepairReceiptProofs, _attached_review_at_head,
+    _receipt_versions, _review_already_repaired, _review_versions, isolate_review_inputs, prove_repair_receipts,
+    pr_control_directory, pr_ledger_transaction, pr_send_pending, read_pr_ledger, review_can_recheck_bindings,
+    review_inputs_mutable, try_arm_pr, update_pr_owner,
 )
 from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE, SafeGitError, _git_credential_settings
 
@@ -2411,10 +2411,10 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
             return _readmit_parked(gen)  # Confirmed: the branch moved off the parked SHA.
         current = tip == sha
     if not current:
-        # An unreadable tip leaves attached reviews waiting for another
-        # observation. At the deadline, readmit only if none have attached.
+        # An unreadable tip leaves a review that could take over waiting for
+        # another observation. Otherwise the deadline ends the park.
         if row["ci"]["deadline"] <= runtime.clock():
-            return _readmit_parked(gen, expected_attachments=())
+            return _apply_parked_ci(gen, "queued") or "deferred"
         return "deferred"
     handoff = _apply_parked_ci(gen, "parked_ci")
     if handoff is not None:
@@ -2453,16 +2453,21 @@ def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> s
     snapshot = read_pr_ledger(gen.runtime.home)
     attachments = tuple(snapshot["prs"][gen.key]["attachments"])
     proofs = gen._review_handoff_proofs(sha, snapshot) if attachments else frozenset()
+    handoff = dict(yield_to_review_at=sha, proven_receipts=proofs, expected_attachments=attachments)
     if attachments or green:
         # CI and receipt history are about a commit, not the branch. Read the
         # tip last: the PR read can still show a commit that was reset away.
         tip = _head_tip(gen.runtime, gen.order)
         if tip is None:
-            return "deferred"
-        if tip != sha:
+            # Nothing is consumed without the tip. A note or an expired review
+            # cannot take over, so it must not hold back the other verdicts.
+            row = snapshot["prs"][gen.key]
+            if green or _attached_review_at_head(snapshot, row, sha, int(time.time()), proofs) is not None:
+                return "deferred"
+            handoff = dict(expected_attachments=attachments)
+        elif tip != sha:
             return _readmit_parked(gen)
 
-    handoff = dict(yield_to_review_at=sha, proven_receipts=proofs, expected_attachments=attachments)
     if phase == "queued":
         return _readmit_parked(gen, charge=charge, **handoff)
     updates = {"ci": {**gen.row["ci"], "outcome": "green"}} if green else {}
