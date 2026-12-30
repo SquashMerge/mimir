@@ -447,6 +447,189 @@ def test_service_glob_withholds_secret_bearing_file(tmp_path, monkeypatch, middl
     assert "draft.md" not in result
 
 
+def test_heartbeat_glob_counts_stat_calls(tmp_path, monkeypatch):
+    from threading import get_ident
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mimir import access_control, read_policy
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve() / "home"
+    folder = home / "state" / Path(*(f"nested-{index}" for index in range(16)))
+    folder.mkdir(parents=True)
+    (home / ".mimir").mkdir()
+    (home / "memory").mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    names = [f"note-{index:03d}.txt" for index in range(24)]
+    for name in names:
+        (folder / name).write_text("ordinary note\n")
+    auth = access_control.create_auth_context(_heartbeat(home), enforce=True)
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True, glob_timeout_seconds=60)
+    virtual = "/" + folder.relative_to(home).as_posix()
+    counts = {"stat": 0, "lstat": 0}
+    caller = get_ident()
+
+    def count_calls(name):
+        original = getattr(os, name)
+
+        def counted(path, *args, **kwargs):
+            # Include resolves above home, missing roots and the backend's
+            # provenance checks. Ignore unrelated background threads.
+            if get_ident() == caller:
+                counts[name] += 1
+            return original(path, *args, **kwargs)
+
+        return counted
+
+    token = set_current_turn(SimpleNamespace(
+        turn_id="heartbeat-glob", auth_context=auth,
+        turn_scratch_path=access_control.ensure_turn_scratch(home, "heartbeat-glob"),
+    ))
+    load_home = Mock(wraps=read_policy._load_mimir_home)
+    load_roots = Mock(wraps=access_control.service_filesystem_read_roots)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(read_policy, "_load_mimir_home", load_home)
+            patch.setattr(access_control, "service_filesystem_read_roots", load_roots)
+            patch.setattr(os, "stat", count_calls("stat"))
+            patch.setattr(os, "lstat", count_calls("lstat"))
+            result = backend.glob("*.txt", path=virtual)
+    finally:
+        reset_current_turn(token)
+
+    assert result.error is None
+    assert result.truncated is False
+    assert [entry["path"] for entry in result.matches] == [f"{virtual}/{name}" for name in names]
+    load_home.assert_called_once()
+    load_roots.assert_called_once()
+    # At most a tenth of the calls per file in the reported heartbeat turn.
+    per_file = {name: (count + len(names) - 1) // len(names) for name, count in counts.items()}
+    assert per_file["stat"] <= 310 and per_file["lstat"] <= 280, per_file
+
+
+@pytest.mark.parametrize("during_check", [False, True], ids=["between-files", "during-check"])
+def test_glob_checks_a_retargeted_link_again(tmp_path, monkeypatch, during_check):
+    from types import SimpleNamespace
+
+    from mimir import read_policy
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve()
+    folder = home / "state" / "notes"
+    folder.mkdir(parents=True)
+    first = folder / "a.txt"
+    first.write_text("ordinary note\n")
+    link = folder / "b.txt"
+    link.symlink_to(first)
+    private = home / "state" / "credentials" / "data.txt"
+    private.parent.mkdir()
+    private.write_text("operator data\n")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    original = read_policy.file_contains_secret
+
+    def retarget_after_check(path):
+        checked = original(path)
+        if path == (link if during_check else first):
+            link.unlink()
+            link.symlink_to(private)
+        return checked
+
+    monkeypatch.setattr(read_policy, "file_contains_secret", retarget_after_check)
+    token = set_current_turn(SimpleNamespace(turn_id="glob-retarget", auth_context=auth))
+    try:
+        result = backend.glob("*.txt", path="/state/notes")
+    finally:
+        reset_current_turn(token)
+
+    assert link.resolve() == private
+    assert result.error is None
+    assert [entry["path"] for entry in result.matches] == ["/state/notes/a.txt"]
+
+
+@pytest.mark.parametrize("stamp_error", [False, True], ids=["changed", "unverifiable"])
+def test_glob_rechecks_service_root_after_retarget_and_between_calls(tmp_path, monkeypatch, stamp_error):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from mimir import read_policy
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    home = tmp_path.resolve()
+    state = home / "state"
+    state.mkdir()
+    first = state / "a.txt"
+    first.write_text("ordinary note\n")
+    shared = home / "scratch"
+    shared.mkdir()
+    private = shared / "b.txt"
+    private.write_text("outside the turn's private scratch\n")
+    link = state / "b.txt"
+    link.symlink_to(first)
+    grant = home / "operator-read-root"
+    grant.symlink_to(state, target_is_directory=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    auth = replace(auth, service_authority=replace(
+        auth.service_authority, filesystem_read_roots=(str(grant),),
+    ))
+    original = read_policy.file_contains_secret
+    stat = Path.stat
+    retargeted = False
+
+    def retarget_after_check(path):
+        nonlocal retargeted
+        if path == first and not retargeted:
+            grant.unlink()
+            grant.symlink_to(shared, target_is_directory=True)
+            link.unlink()
+            link.symlink_to(private)
+            retargeted = True
+        return original(path)
+
+    def stat_route(path, **kwargs):
+        if retargeted and path == shared / "turns" and kwargs.get("follow_symlinks") is False:
+            raise OSError(errno.EIO, "cannot verify scratch route")
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(read_policy, "file_contains_secret", retarget_after_check)
+    if stamp_error:
+        monkeypatch.setattr(Path, "stat", stat_route)
+    token = set_current_turn(SimpleNamespace(turn_id="glob-root-retarget", auth_context=auth))
+    try:
+        result = backend.glob("*.txt", path="/state")
+        assert result.error is None
+        assert [entry["path"] for entry in result.matches] == ["/state/a.txt"]
+
+        # A new turn can explicitly grant a narrower directory. It must not
+        # inherit either the earlier turn's roots or its filtering decision.
+        narrowed = shared / "allowed"
+        narrowed.mkdir()
+        private.rename(narrowed / private.name)
+        link.unlink()
+        link.symlink_to(narrowed / private.name)
+        next_auth = replace(auth, service_authority=replace(
+            auth.service_authority, filesystem_read_roots=(str(narrowed),),
+        ))
+        next_token = set_current_turn(SimpleNamespace(turn_id="glob-next", auth_context=next_auth))
+        try:
+            result = backend.glob("*.txt", path="/state")
+        finally:
+            reset_current_turn(next_token)
+        assert result.error is None
+        assert [entry["path"] for entry in result.matches] == ["/state/a.txt", "/state/b.txt"]
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.mark.parametrize(("tool", "denial_reason"), [
     pytest.param("ls", "protected_name_match", id="ls"),
     pytest.param("grep", "protected_name_match", id="grep"),
@@ -694,6 +877,132 @@ def test_github_reservation_precedes_general_roots_on_both_routes(
         assert not is_current_service_scoped_read_path(log)
     finally:
         reset_current_turn(token)
+
+
+@pytest.mark.parametrize("case", ["hardlink", "descendant", "unverifiable"])
+def test_glob_model_guard_checks_live_targets(tmp_path, monkeypatch, case):
+    from mimir.read_policy import glob_read_policy_scope, is_model_read_path_protected
+
+    home = tmp_path.resolve()
+    outbox = home / "state" / "social-outbox"
+    nested = outbox / "nested"
+    nested.mkdir(parents=True)
+    plain = home / "state" / "plain.txt"
+    plain.write_text("ordinary text\n")
+    published = nested / "protected.txt"
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    stat = Path.stat
+
+    with glob_read_policy_scope():
+        assert not is_model_read_path_protected(plain)
+        if case == "hardlink":
+            os.link(plain, published)
+            assert is_model_read_path_protected(plain)
+            published.unlink()
+            assert not is_model_read_path_protected(plain)
+        elif case == "descendant":
+            assert is_model_read_path_protected(nested)
+        else:
+            def fail_on_protected_lookup(path, **kwargs):
+                if path == outbox:
+                    raise PermissionError("cannot verify protected directory")
+                return stat(path, **kwargs)
+
+            monkeypatch.setattr(Path, "stat", fail_on_protected_lookup)
+            assert is_model_read_path_protected(plain)
+
+
+def test_glob_resolved_artifact_root_is_rechecked_after_a_rename(tmp_path, monkeypatch):
+    from mimir.read_policy import (
+        framework_large_tool_results_root,
+        glob_read_policy_scope,
+        is_large_tool_results_path,
+    )
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    artifacts = framework_large_tool_results_root(home)
+    artifacts.mkdir(parents=True)
+    note = artifacts / "tool.txt"
+    note.touch()
+    relocated = home / "relocated"
+    with glob_read_policy_scope():
+        assert is_large_tool_results_path(note, resolved=note)
+        artifacts.rename(relocated)
+        artifacts.symlink_to(relocated, target_is_directory=True)
+        moved_note = relocated / note.name
+        assert is_large_tool_results_path(moved_note, resolved=moved_note)
+
+
+def test_glob_does_not_keep_an_inactive_proposal_grant(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import CapabilityTier, build_trigger_service_principal, create_auth_context
+    from mimir.models import AgentEvent
+    from mimir.proposals import PollerProposalScope, poller_worktree_path
+    from mimir.read_policy import _is_service_scoped_read_path, glob_read_policy_scope
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    service = build_trigger_service_principal(
+        canonical="poller:research", trigger="poller", profile="research",
+        tier=CapabilityTier.SCOPED_WITH_PROVENANCE,
+        capabilities=("open_proposal", "read_file"), creation_path="tests",
+    )
+    auth = create_auth_context(AgentEvent(
+        trigger="poller", channel_id="poller:research", content="go",
+        service_principal=service.canonical, service_authority=service,
+    ), enforce=True)
+    scope = PollerProposalScope(service.canonical, "glob-proposal", "paper", "https://example.org/paper")
+    worktree = poller_worktree_path(home, scope)
+    worktree.mkdir(parents=True)
+    note = worktree / "note.md"
+    note.touch()
+    auth.poller_proposal_state.scope = scope
+    auth.poller_proposal_state.worktree = worktree
+    auth.poller_proposal_state.active = True
+    token = set_current_turn(SimpleNamespace(turn_id="glob-proposal", auth_context=auth))
+    try:
+        with glob_read_policy_scope():
+            assert _is_service_scoped_read_path(note, auth, resolved=note)
+            auth.poller_proposal_state.active = False
+            assert not _is_service_scoped_read_path(note, auth, resolved=note)
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("route", ["canonical", "symlink", "unverifiable"])
+def test_glob_service_grant_still_checks_ci_log_reservation(tmp_path, monkeypatch, route):
+    from mimir.access_control import create_auth_context
+    from mimir.read_policy import _is_service_scoped_read_path, glob_read_policy_scope
+
+    home = tmp_path.resolve()
+    reserved = home / "state" / "ci-job-logs"
+    reserved.mkdir(parents=True)
+    actual = reserved / "build.log"
+    actual.touch()
+    path = actual
+    if route == "symlink":
+        path = home / "state" / "linked.log"
+        path.symlink_to(actual)
+    elif route == "unverifiable":
+        alias = home / "state" / "ci-alias"
+        alias.mkdir()
+        path = alias / "build.log"
+        path.touch()
+        samefile = Path.samefile
+
+        def fail_lookup(left, right):
+            if left == alias and right == reserved:
+                raise OSError(errno.EIO, "cannot verify CI-log directory identity")
+            return samefile(left, right)
+
+        monkeypatch.setattr(Path, "samefile", fail_lookup)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    with glob_read_policy_scope():
+        assert not _is_service_scoped_read_path(path, auth, resolved=path.resolve(strict=True))
 
 
 def test_github_log_reservation_precedes_large_tool_result_exemption(tmp_path, monkeypatch):

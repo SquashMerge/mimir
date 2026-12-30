@@ -73,7 +73,12 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from .models import AuthContext
-from .read_policy import emit_traversal_read_denial, limit_traversal_read_denials, reserved_log_read_scope
+from .read_policy import (
+    emit_traversal_read_denial,
+    glob_read_policy_scope,
+    limit_traversal_read_denials,
+    reserved_log_read_scope,
+)
 
 if TYPE_CHECKING:
     from .access_control import ProtectedResultProvenance
@@ -128,6 +133,7 @@ _grep_context: ContextVar[tuple[int, int]] = ContextVar(
 _read_withheld_notices: ContextVar[list[str] | None] = ContextVar(
     "mimir_read_withheld_notices", default=None,
 )
+_glob_requested_scope: ContextVar[str | None] = ContextVar("mimir_glob_requested_scope", default=None)
 _traversal_deadline: ContextVar[_TraversalBudget | None] = ContextVar("mimir_traversal_deadline", default=None)
 _listing_skill_catalog: ContextVar[bool] = ContextVar("mimir_listing_skill_catalog", default=False)
 
@@ -324,6 +330,11 @@ class _IncompleteLsResult(LsResult):
 
 class _LsPolicyRefusal(LsResult):
     """An explicit policy denial of the requested directory."""
+
+
+@dataclass
+class _IncompleteGlobResult(GlobResult):
+    incomplete_notice: str | None = None
 
 
 _ls_incomplete: ContextVar[list[_IncompleteLsResult] | None] = ContextVar("mimir_ls_incomplete", default=None)
@@ -1054,9 +1065,11 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
         ) -> ToolMessage:
             notices: list[str] = []
             token = _read_withheld_notices.set(notices)
+            scope_token = _glob_requested_scope.set(repr(path) if path is not None else "the default path")
             try:
                 message = stock_tool.func(pattern=pattern, runtime=runtime, path=path)
             finally:
+                _glob_requested_scope.reset(scope_token)
                 _read_withheld_notices.reset(token)
             # The upstream executor can time out before the backend returns.
             # Attest only its exact fixed error, never an arbitrary glob failure.
@@ -1072,11 +1085,13 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
         ) -> ToolMessage:
             notices: list[str] = []
             token = _read_withheld_notices.set(notices)
+            scope_token = _glob_requested_scope.set(repr(path) if path is not None else "the default path")
             try:
                 message = await stock_tool.coroutine(
                     pattern=pattern, runtime=runtime, path=path,
                 )
             finally:
+                _glob_requested_scope.reset(scope_token)
                 _read_withheld_notices.reset(token)
             if (message.status == "error"
                     and message.content == deepagents_filesystem._glob_timeout_message()):
@@ -1371,11 +1386,23 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         on_withheld: Callable[[str], None] | None = None,
     ) -> bool:
         from .memory_proposals import is_protected_model_path
+        from .read_policy import is_model_read_path_protected
 
-        if is_protected_model_path(path):
+        resolved = None
+        if tool == "glob":
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError):
+                pass
+            if is_model_read_path_protected(path, resolved=resolved):
+                return True
+        elif is_protected_model_path(path):
             return True
         try:
-            rel_parts = path.resolve().relative_to(self.cwd.resolve()).parts
+            if resolved is not None and resolved.is_relative_to(self.cwd):
+                rel_parts = resolved.relative_to(self.cwd).parts
+            else:
+                rel_parts = path.resolve().relative_to(self.cwd.resolve()).parts
         except (OSError, RuntimeError, ValueError):
             rel_parts = path.parts
         if any(part in self._traversal_excludes for part in rel_parts):
@@ -1386,10 +1413,12 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             protected_read_denial_reason,
         )
 
+        if not non_admin_read_filter_enabled() or is_mimir_home_root(path, resolved=resolved):
+            return False
         reason = (
-            protected_read_denial_reason(path, allow_log_file=tool == "grep")
-            if non_admin_read_filter_enabled() and not is_mimir_home_root(path)
-            else None
+            protected_read_denial_reason(path, allow_log_file=False, resolved=resolved, model_checked=True)
+            if resolved is not None
+            else protected_read_denial_reason(path, allow_log_file=tool == "grep")
         )
         if reason is not None:
             emit_traversal_read_denial(tool, str(path), reason)
@@ -2181,7 +2210,51 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             publish_protected_result(sources)
         return lines
 
+    def _glob_file_info(
+        self, candidate: Path, pattern: str, *, filtering: bool, on_withheld: Callable[[str], None],
+    ) -> FileInfo | None:
+        from .read_policy import protected_read_result_reason
+
+        if self._is_excluded(candidate, tool="glob") or not candidate.match(pattern):
+            return None
+        try:
+            target = self._resolve_discovered_path(candidate)
+            self._check_lexical_read_boundary(candidate, target)
+        except _ReadBoundaryViolation as exc:
+            if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
+                emit_traversal_read_denial("glob", str(candidate), exc.reason)
+                on_withheld(exc.reason)
+            return None
+        except (OSError, RuntimeError):
+            return None
+
+        reason = (
+            protected_read_result_reason(
+                candidate, allow_log_file=False, resolved=target if candidate == target else None,
+            )
+            if filtering else None
+        )
+        if reason is not None:
+            emit_traversal_read_denial("glob", str(candidate), reason)
+            on_withheld(reason)
+            return None
+        try:
+            # The directory scan and the content check do not pin this name.
+            if candidate.resolve(strict=True) != target or not target.is_file():
+                return None
+        except (OSError, RuntimeError):
+            return None
+        info = FileInfo(path=self._display_discovered_path(candidate), is_dir=False)
+        try:
+            st = target.stat()
+            info["size"] = int(st.st_size)
+            info["modified_at"] = datetime.fromtimestamp(st.st_mtime).isoformat()
+        except OSError:
+            pass
+        return info
+
     @reserved_log_read_scope()
+    @glob_read_policy_scope()
     @limit_traversal_read_denials("glob")
     def glob(
         self, pattern: str, path: str | None = None,
@@ -2218,6 +2291,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             if self._glob_timeout_seconds is None
             else self._glob_timeout_seconds
         )
+        deadline = started + timeout_seconds
+        filtering = non_admin_read_filter_enabled()
         requested_pattern = pattern
         if pattern.startswith("/"):
             pattern = pattern.lstrip("/")
@@ -2239,7 +2314,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     prefix.append(part)
                 if prefix:
                     search_path = self._resolve_read_path("/" + "/".join(prefix))
-            if non_admin_read_filter_enabled() and not is_mimir_home_root(search_path):
+            if filtering and not is_mimir_home_root(search_path):
                 reason = protected_read_result_reason(search_path, allow_log_file=False)
                 if reason is not None:
                     emit_hard_read_denial("glob", str(search_path), reason)
@@ -2253,7 +2328,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             display_path = path if path is not None else "<default>"
             return GlobResult(error=f"Error globbing path '{display_path}': {e}", matches=[])
 
-        results: list[dict[str, Any]] = []
+        results: list[FileInfo] = []
         scanned = 0
         visited_entries = 0
         truncated: str | None = None
@@ -2274,59 +2349,31 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             candidates = self._walk_files(
                 search_path,
                 tool="glob",
-                deadline=started + timeout_seconds,
+                deadline=deadline,
                 on_visit=record_visit,
                 descend=self._glob_descender(search_path, pattern),
                 on_withheld=record_withheld,
             )
         try:
             for candidate in candidates:
+                _check_traversal_deadline(deadline)
                 scanned += 1
                 if scanned > self._max_scan_files:
                     truncated = f"scanned more than {self._max_scan_files} files"
                     break
-                if self._is_excluded(candidate, tool="glob") or not candidate.match(pattern):
-                    continue
-                try:
-                    target = self._resolve_discovered_path(candidate)
-                    self._check_lexical_read_boundary(candidate, target)
-                except _ReadBoundaryViolation as exc:
-                    if exc.reason in ("service_scoped_read_boundary", "protected_name_match"):
-                        emit_traversal_read_denial("glob", str(candidate), exc.reason)
-                        record_withheld(exc.reason)
-                    continue
-                except (OSError, RuntimeError):
-                    continue
-
-                reason = (
-                    protected_read_result_reason(candidate, allow_log_file=False)
-                    if non_admin_read_filter_enabled()
-                    else None
+                info = self._glob_file_info(
+                    candidate, pattern, filtering=filtering, on_withheld=record_withheld,
                 )
-                if reason is not None:
-                    emit_traversal_read_denial("glob", str(candidate), reason)
-                    record_withheld(reason)
+                _check_traversal_deadline(deadline)
+                if info is None:
                     continue
-                try:
-                    is_file = target.is_file()
-                except (PermissionError, OSError, RuntimeError):
-                    continue
-                if not is_file:
-                    continue
-                out_path = self._display_discovered_path(candidate)
-                try:
-                    st = target.stat()
-                    results.append({
-                        "path": out_path,
-                        "is_dir": False,
-                        "size": int(st.st_size),
-                        "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(),
-                    })
-                except OSError:
-                    results.append({"path": out_path, "is_dir": False})
+                results.append(info)
                 if len(results) >= self._max_glob_matches:
                     truncated = f"matched more than {self._max_glob_matches} files"
                     break
+            else:
+                if visited_entries:
+                    _check_traversal_deadline(deadline)
         except _TraversalDeadlineExceeded:
             truncated = f"ran longer than {timeout_seconds:g}s"
         except (OSError, RuntimeError, ValueError) as e:
@@ -2336,14 +2383,18 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             results.sort(key=lambda x: x.get("path", ""))
             return GlobResult(error=msg, matches=results)
 
+        last_match = results[-1]["path"] if results else None
         results.sort(key=lambda x: x.get("path", ""))
         elapsed = time.monotonic() - started
         _publish_withheld_notice(withheld)
+        timed_out = truncated is not None and truncated.startswith("ran longer than")
         if truncated:
+            progress = f"{visited_entries} entries"
+            if timed_out:
+                progress += f" and {scanned} candidate files"
             _log_truncation(
                 "Glob",
-                f"search of '{search_path}' was cut short after {visited_entries} entries: "
-                f"{truncated}",
+                f"search of '{search_path}' was cut short after {progress}: {truncated}",
             )
         self._record_glob_search(
             pattern=requested_pattern,
@@ -2353,13 +2404,25 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             truncated=truncated is not None,
             reason=truncated,
         )
-        if truncated and truncated.startswith("ran longer than"):
-            error = (
+        if timed_out:
+            notice = (
                 f"glob timed out after {timeout_seconds:g}s; results are incomplete; "
                 "narrow the path or pattern"
             )
-            _publish_content_free_error(error)
-            return GlobResult(error=error, matches=[], truncated=True)
+            if not results:
+                _publish_content_free_error(notice)
+                return GlobResult(error=notice, matches=[], truncated=True)
+            # Only echo the caller's selector; a resolved path or an entry
+            # that didn't pass verification may name a protected resource.
+            selector = _glob_requested_scope.get() or (repr(path) if path is not None else "the default path")
+            notice = f"{notice} (search stopped within {selector})."
+            channel = _read_withheld_notices.get()
+            if channel is not None:
+                channel.append(notice)
+            return _IncompleteGlobResult(
+                matches=results, truncated=True, truncation_reason="budget",
+                incomplete_notice=f"{notice} Last verified match: {last_match!r}.",
+            )
         return GlobResult(matches=results, truncated=truncated is not None)
 
     @reserved_log_read_scope()
@@ -3830,12 +3893,13 @@ class FileToolRouter(CompositeBackend):
         backend, key, prefix = self._listing_route(path)
         return self._routed_listing(await backend.als(key), path, prefix)
 
+    @glob_read_policy_scope()
     @limit_traversal_read_denials("glob")
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         return super().glob(pattern, path)
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        with limit_traversal_read_denials("glob"):
+        with glob_read_policy_scope(), limit_traversal_read_denials("glob"):
             return await super().aglob(pattern, path)
 
     def write(self, file_path: str, content: str) -> WriteResult:
