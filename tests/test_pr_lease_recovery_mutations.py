@@ -185,17 +185,20 @@ _MUTATIONS = [
     ("_checkout_from_published", "attached.scope_id != scope.scope_id or ", "", "abandon_attached", None),
 ]
 
-for field in ("version", "producer", "bundle_id", "home", "home_id", "lease_root", "sha256"):
-    comparisons = {
-        "version": 'record.get("version") != 1',
-        "producer": 'record.get("producer") != "lease_reclaim"',
-        "bundle_id": 'record.get("bundle_id") != bundle.stem',
-        "home": 'record.get("home") != _recovery_home(root)',
-        "home_id": 'record.get("home_id") != _recovery_home_id(root)',
-        "lease_root": 'record.get("lease_root") != str(root)',
-        "sha256": 'record.get("sha256") != _bundle_digest(bundle)',
-    }
-    _MUTATIONS.append(("_read_recovery_record", comparisons[field], "False", "identity", field))
+for field, comparison in {
+    "version": 'record.get("version") != 1',
+    "producer": 'record.get("producer") != "lease_reclaim"',
+    "bundle_id": 'record.get("bundle_id") != bundle.stem',
+    "home": 'record.get("home") != _recovery_home(root)',
+    "home_id": 'record.get("home_id") != _recovery_home_id(root)',
+    "lease_root": 'record.get("lease_root") != str(root)',
+}.items():
+    _MUTATIONS.append(("_validate_recovery_record", comparison, "False", "identity", field))
+
+_MUTATIONS.append((
+    "_read_recovery_record", 'record.get("sha256") != _bundle_digest(bundle)',
+    "False", "identity", "sha256",
+))
 
 for field, expression in (
     ("canonical_repo", "scope.canonical_repo"),

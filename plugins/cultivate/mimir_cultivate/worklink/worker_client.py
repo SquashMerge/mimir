@@ -35,7 +35,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v35-exact-pr-retire"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v36-pr-checkout-prune"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -813,10 +813,28 @@ class WorkerClient:
 
     def delete_attempt(self, *, exact_pr_fds: tuple[int, int] | None = None) -> None:
         """Remove a path-addressed leaf; PR retirement also pins parent and checkout."""
+        operation = "retire_pr_checkout" if exact_pr_fds is not None else "delete_attempt"
+        response = self._delete_attempt(operation, exact_pr_fds)
+        if response != {"status": "deleted", "path": str(self.path_checkout)}:
+            raise RuntimeError(f"worker executor attempt deletion failed: {response}")
+
+    def prune_pr_checkout(self, parent: int, checkout: int, *, cutoff: float) -> int:
+        """Retire an expired PR repair only if its executor session is absent."""
+        response = self._delete_attempt("prune_pr_checkout", (parent, checkout), cutoff=cutoff)
+        if (not isinstance(response, dict) or response.keys() != {"status", "path", "freed_bytes"}
+                or response["status"] != "deleted" or response["path"] != str(self.path_checkout)
+                or type(response["freed_bytes"]) is not int or response["freed_bytes"] < 0):
+            raise RuntimeError("worker executor did not confirm PR checkout pruning")
+        return response["freed_bytes"]
+
+    def _delete_attempt(
+        self, operation: str, exact_pr_fds: tuple[int, int] | None, **fields: object,
+    ) -> Any:
         request = {
-            "version": 1, "op": "retire_pr_checkout" if exact_pr_fds is not None else "delete_attempt",
+            "version": 1, "op": operation,
             "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
             "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
+            **fields,
         }
         sock = self._connect(120)
         try:
@@ -825,11 +843,9 @@ class WorkerClient:
                 sock.send(payload)
             else:
                 sock.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", exact_pr_fds))])
-            response = json.loads(sock.recv(4096))
+            return json.loads(sock.recv(4096))
         finally:
             sock.close()
-        if response != {"status": "deleted", "path": str(self.path_checkout)}:
-            raise RuntimeError(f"worker executor attempt deletion failed: {response}")
 
     def close_repo_test(self, fd: int, *, issue: int, attempt: int) -> None:
         observed = os.fstat(fd)

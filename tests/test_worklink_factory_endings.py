@@ -54,11 +54,17 @@ SITES = {
     ("orchestrator.py", "cancel_once", "compute.cancel"): (1, "shared cancellation for explicit endings or proven safety refusal"),
     ("orchestrator.py", "_cancel_and_cleanup_factory_handle", "compute.cancel"): (1, "immediate launch refusal or declared terminal recovery"),
     ("autonomy.py", "prune_stale_attempt_checkouts_for_home", "prune_attempt_checkouts"): (1, "checkout interlock and active/still-going/15-minute stop guards"),
+    ("autonomy.py", "prune_stale_pr_remediation_checkouts_for_home", "prune_pr_remediation_checkouts"): (
+        1, "repair TTL, durable PR ledger and owner locks; executor excludes live sessions",
+    ),
     ("checkout.py", "prune_attempt_checkouts", "shutil.rmtree"): (2, "is_active callback from guarded prune pass; legacy direct caller supplies policy"),
     ("checkout.py", "cleanup_checkout", "rmtree_missing_ok"): (2, "completed checkout transition only"),
     ("orchestrator.py", "_cleanup_checkout_after_transition", "cleanup_checkout"): (1, "completed leaf transition only"),
     ("orchestrator.py", "_close_attempt_capabilities", "WorkerClient.delete_attempt"): (1, "completed leaf publication explicitly requests executor-owned deletion; never controller rmtree"),
     ("checkout.py", "retire", "WorkerClient.delete_attempt"): (1, "PR remediation retire on permission denial; the executor rechecks the pinned parent and allocation"),
+    ("checkout.py", "prune_pr_remediation_checkouts", "WorkerClient.prune_pr_checkout"): (
+        1, "expired, unowned PR remediation allocation pinned through executor pruning",
+    ),
     ("worker_exec.py", "_handle_delete_attempt", "rmtree_missing_ok"): (1, "executor only: exact attempt under trusted FD-anchored parent, symlink-safe deletion"),
     ("checkout.py", "_clone_attempt_checkout", "shutil.rmtree"): (1, "failed checkout construction before launch"),
     ("checkout.py", "create_isolated_checkout", "shutil.rmtree"): (3, "failed checkout construction before launch"),
@@ -80,11 +86,11 @@ def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
     targets = {
         "cancel_once", "compute.cancel", "_cancel_and_cleanup_factory_handle",
         "WorkerClient(None).cancel_factory_handle", "LocalSubprocessComputeBackend().cancel",
-        "prune_attempt_checkouts", "cleanup_checkout", "shutil.rmtree", "rmtree_missing_ok",
+        "prune_attempt_checkouts", "prune_pr_remediation_checkouts", "cleanup_checkout", "shutil.rmtree", "rmtree_missing_ok",
         "self._client.session_cancel", "self.client.delete_inbox", "self.client.interrupt", "self.client.delete_session",
         "backend.cancel", "session_compute.cancel",
         "OpenCodeDaemonComputeBackend(client=client).cancel",
-        "WorkerClient.delete_attempt",
+        "WorkerClient.delete_attempt", "WorkerClient.prune_pr_checkout",
     }
     for path in (*ROOT.rglob("*.py"), OPERATOR_PARK):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -97,8 +103,8 @@ def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
                     continue
                 # A typed executor deletion is audited regardless of how the
                 # WorkerClient was constructed (including a chained factory).
-                call = ("WorkerClient.delete_attempt"
-                        if isinstance(child.func, ast.Attribute) and child.func.attr == "delete_attempt"
+                call = (f"WorkerClient.{child.func.attr}"
+                        if isinstance(child.func, ast.Attribute) and child.func.attr in {"delete_attempt", "prune_pr_checkout"}
                         else ast.unparse(child.func))
                 if call in targets:
                     if any(isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -110,12 +116,12 @@ def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
                     if call in {
                         "cancel_once", "compute.cancel", "_cancel_and_cleanup_factory_handle",
                         "WorkerClient(None).cancel_factory_handle", "LocalSubprocessComputeBackend().cancel",
-                         "prune_attempt_checkouts", "cleanup_checkout",
+                         "prune_attempt_checkouts", "prune_pr_remediation_checkouts", "cleanup_checkout",
                            "self._client.session_cancel", "self.client.delete_inbox", "self.client.interrupt",
                            "self.client.delete_session",
                                "backend.cancel", "session_compute.cancel",
                                 "OpenCodeDaemonComputeBackend(client=client).cancel",
-                                "WorkerClient.delete_attempt",
+                            "WorkerClient.delete_attempt", "WorkerClient.prune_pr_checkout",
                     } or (key[0] in {"checkout.py", "orchestrator.py", "daemon_sessions.py", "factory_store.py"} and key[2] in {"shutil.rmtree", "rmtree_missing_ok"}) or (
                         key[:2] == ("worker_exec.py", "_handle_delete_attempt") and call == "rmtree_missing_ok"
                     ):

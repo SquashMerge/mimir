@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -5185,6 +5186,128 @@ async def test_worklink_reaper_job_logs_completed_sweep_when_nothing_reaped(
     assert event["issue_ids"] == []
     assert event["examined"] == 0
     assert event["skipped"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retention", "removed"), [(None, 2), ("", 2), ("16", 1), ("0", 0), ("invalid", 0)])
+async def test_worklink_reaper_prunes_pr_storage_off_loop_and_logs_one_summary(
+    tmp_path, monkeypatch, retention, removed,
+):
+    jobs = pytest.importorskip("mimir_cultivate.scheduler")
+    from mimir_cultivate import repository
+    from mimir_cultivate.worklink import autonomy, ci_recovery
+    from mimir_cultivate.worklink.claims import ReapResult
+
+    async def noop(_event):
+        return True
+
+    monkeypatch.delenv("WORKLINK_REPO", raising=False)
+    monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+    monkeypatch.setattr(ci_recovery, "adopt_legacy_starved", lambda _: None)
+    monkeypatch.setattr(ci_recovery, "resume_for_home", mock.AsyncMock())
+    monkeypatch.setattr(autonomy, "reap_stale_claims_for_home", lambda _: ReapResult(
+        reaped=[], examined=0, skipped={}, skipped_issue_ids={},
+    ))
+    monkeypatch.setattr(autonomy, "prune_stale_attempt_checkouts_for_home", lambda _: [])
+    monkeypatch.setattr(autonomy, "close_merged_chainlinks_for_home", lambda _: [])
+
+    directory = tmp_path / "leases" / ".recovery"
+    directory.mkdir(parents=True)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(directory.parent))
+    if retention is None:
+        monkeypatch.delenv("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", raising=False)
+    else:
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", retention)
+    bundle_bytes = []
+    for days in (20, 15):
+        artifact = directory / f"{days}.bundle"
+        artifact.write_text("retained work")
+        mtime = datetime.now(timezone.utc).timestamp() - days * 86400
+        os.utime(artifact, (mtime, mtime))
+        bundle_bytes.append(artifact.stat().st_blocks * 512)
+
+    loop_thread = threading.get_ident()
+    repair_sweeps = []
+    prune_bundles = repository.prune_pr_checkout_recovery
+
+    def prune_repairs(home):
+        assert threading.get_ident() != loop_thread
+        assert home == tmp_path
+        repair_sweeps.append(home)
+        return (2, 4096) if len(repair_sweeps) == 1 else (0, 0)
+
+    def off_loop_prune_bundles(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return prune_bundles(*args, **kwargs)
+
+    monkeypatch.setattr(autonomy, "prune_stale_pr_remediation_checkouts_for_home", prune_repairs)
+
+    async def resume(home):
+        # A resume can wait for CI for hours: storage is cleaned before it.
+        resumed.append(len(repair_sweeps))
+
+    resumed = []
+    monkeypatch.setattr(ci_recovery, "resume_for_home", resume)
+    monkeypatch.setattr(repository, "prune_pr_checkout_recovery", off_loop_prune_bundles)
+    sched = Scheduler(tmp_path / "scheduler.yaml", noop)
+    assert jobs.add_reaper_job(sched, tmp_path, cron_expr="*/30 * * * *")
+    fire = sched._scheduler.get_job("worklink-reaper").func
+    await fire()
+    await fire()  # An empty sweep emits no PR storage event.
+
+    events = _read_event_types(tmp_path / "logs" / "events.jsonl")
+    [summary] = [e for e in events if e["type"] == "worklink_pr_storage_pruned"]
+    assert summary["recovery_bundles"] == removed
+    assert summary["repair_checkouts"] == 2
+    assert summary["freed_bytes"] == 4096 + sum(bundle_bytes[:removed])
+    assert len(list(directory.glob("*.bundle"))) == 2 - removed
+    assert len(repair_sweeps) == 2
+    assert resumed == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worklink_installed", [True, False])
+async def test_pr_checkout_lease_reaper_prunes_bundles_on_lease_only_installations(
+    tmp_path, monkeypatch, worklink_installed,
+):
+    jobs = pytest.importorskip("mimir_cultivate.scheduler")
+    from mimir_cultivate import repository
+
+    async def noop(*_):
+        return True
+
+    root = tmp_path / "leases"
+    bundle = root / ".recovery" / "orphan.bundle"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text("retained work")
+    mtime = datetime.now(timezone.utc).timestamp() - 15 * 86400
+    os.utime(bundle, (mtime, mtime))
+    monkeypatch.delenv("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", raising=False)
+    monkeypatch.setattr(repository, "reclaim_expired_pr_checkout_leases", lambda *_a, **_kw: [])
+    monkeypatch.setattr(jobs, "_wake_reclaimed_pr_checkouts", noop)
+    loop_thread = threading.get_ident()
+    prune_bundles = repository.prune_pr_checkout_recovery
+
+    def off_loop_prune_bundles(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return prune_bundles(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "prune_pr_checkout_recovery", off_loop_prune_bundles)
+    sched = Scheduler(tmp_path / "scheduler.yaml", noop)
+    if worklink_installed:
+        assert jobs.add_reaper_job(sched, tmp_path, cron_expr="*/30 * * * *")
+    assert jobs.add_pr_checkout_lease_reaper_job(sched, root)
+    await sched._scheduler.get_job("pr-checkout-lease-reaper").func()
+
+    assert bundle.exists() == worklink_installed
+    summaries = [e for e in _read_event_types(tmp_path / "logs" / "events.jsonl")
+                 if e["type"] == "worklink_pr_storage_pruned"]
+    if worklink_installed:
+        assert not summaries
+    else:
+        [summary] = summaries
+        assert summary["recovery_bundles"] == 1
+        assert summary["repair_checkouts"] == 0
 
 
 def test_poller_reload_prunes_circuit_breakers_for_removed_pollers(tmp_path: Path):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import array
+from contextlib import contextmanager
 import ctypes
 import errno
 import fcntl
@@ -46,7 +47,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v35-exact-pr-retire"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v36-pr-checkout-prune"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -1222,8 +1223,11 @@ def _handle_delete_attempt(
     following links, then let rmtree's fd-based walker unlink worker content.
     No ownership transfer or privileged chmod/walk of worker paths is needed.
     """
-    exact_pr = request.get("op") == "retire_pr_checkout"
-    if len(fds) != (2 if exact_pr else 0) or set(request) != _ATTEMPT_DELETE_FIELDS:
+    operation = request.get("op")
+    prune = operation == "prune_pr_checkout"
+    exact_pr = prune or operation == "retire_pr_checkout"
+    fields = _ATTEMPT_DELETE_FIELDS | ({"cutoff"} if prune else set())
+    if len(fds) != (2 if exact_pr else 0) or set(request) != fields:
         raise RuntimeError("attempt deletion requires the exact contract")
     _validate_executor_identity(request)
     issue = _positive_integer(request, "issue")
@@ -1247,8 +1251,16 @@ def _handle_delete_attempt(
     if exact_pr:
         if re.fullmatch(r"pr-remediation-[0-9a-f]{64}", relative.parts[0]) is None:
             raise RuntimeError("exact PR retirement requires a remediation allocation")
-        _retire_exact_pr_checkout(path, *fds)
-        _send(connection, {"status": "deleted", "path": raw})
+        response = {"status": "deleted", "path": raw}
+        if prune:
+            cutoff = request["cutoff"]
+            if type(cutoff) is not float or not math.isfinite(cutoff):
+                raise RuntimeError("invalid PR checkout pruning cutoff")
+            with _hold_pr_checkout_without_session(path, issue, attempt):
+                response["freed_bytes"] = _retire_exact_pr_checkout(path, *fds, cutoff=cutoff)
+        else:
+            _retire_exact_pr_checkout(path, *fds)
+        _send(connection, response)
         return
     if not shutil.rmtree.avoids_symlink_attacks:
         raise RuntimeError("symlink-safe attempt deletion is unavailable")
@@ -1288,8 +1300,67 @@ def _handle_delete_attempt(
     _send(connection, {"status": "deleted", "path": raw})
 
 
-def _retire_exact_pr_checkout(path: Path, pinned_parent: int, pinned_checkout: int) -> None:
-    from .checkout import _open_pr_allocation, _pr_parent, _pr_rmtree
+@contextmanager
+def _hold_pr_checkout_without_session(path: Path, issue: int, attempt: int):
+    """Exclude admission, and refuse while a session of the current daemon is recorded.
+
+    A session can't continue after the daemon that ran it, but on a persistent
+    volume its record stays. A restart interrupts a repair without a release, so
+    only the daemon generation tells such a record from a live one. The session's
+    job service can outlive the daemon until the session deadline. A record or
+    generation that can't be read keeps the checkout.
+    """
+    from .checkout import checkout_session_key
+    from .daemon_service import RuntimePaths, directory_fd, read_json
+
+    identities = get_identities()
+    key = checkout_session_key(path, issue, attempt)
+    daemon = RuntimePaths().daemon
+    with directory_fd(daemon / "sessions") as directory:
+        info = os.fstat(directory)
+        if info.st_uid != identities.worklink_uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise RuntimeError("invalid session controller directory")
+        lock_name = f"{key}.lock"
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            lock = os.open(lock_name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        except FileExistsError:
+            lock = os.open(lock_name, flags, dir_fd=directory)
+        else:
+            try:
+                os.fchown(lock, identities.worklink_uid, identities.worklink_gid)
+            except OSError:
+                os.close(lock)
+                raise
+        try:
+            info = os.fstat(lock)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != identities.worklink_uid
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise RuntimeError("invalid session controller lock")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(info, os.stat(lock_name, dir_fd=directory, follow_symlinks=False)):
+                raise RuntimeError("session controller lock changed")
+            try:
+                record = read_json(daemon / "sessions" / f"{key}.json", uid=identities.worklink_uid, mode=0o600)
+            except FileNotFoundError:
+                pass
+            else:
+                launch = read_json(daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
+                recorded, current = record["launch_generation"], launch["launch_generation"]
+                if not all(isinstance(value, str) and value for value in (recorded, current)) or recorded == current:
+                    raise RuntimeError("PR checkout still has a session controller")
+                deadline = record["deadline_at_ms"]
+                if type(deadline) is not int or deadline > time.time() * 1000:
+                    raise RuntimeError("PR checkout session may still have running jobs")
+            yield
+        finally:
+            os.close(lock)
+
+
+def _retire_exact_pr_checkout(
+    path: Path, pinned_parent: int, pinned_checkout: int, *, cutoff: float | None = None,
+) -> int:
+    from .checkout import _open_pr_allocation, _pr_parent, _pr_rmtree, disk_usage_bytes
 
     # Reopen beneath the executor's configured root: neither the path nor the
     # controller's descriptors alone authorize recursive removal.
@@ -1299,7 +1370,22 @@ def _retire_exact_pr_checkout(path: Path, pinned_parent: int, pinned_checkout: i
         original = os.fstat(pinned_checkout)
         fd = _open_pr_allocation(parent, path.name, (original.st_dev, original.st_ino))
         try:
-            _pr_rmtree(parent, path.name)
+            freed_bytes = 0
+            observed = original
+            if cutoff is not None:
+                freed_bytes = disk_usage_bytes(fd)
+                observed = os.fstat(fd)
+                if observed.st_mtime >= cutoff:
+                    raise RuntimeError("PR checkout is no longer past the pruning cutoff")
+            try:
+                _pr_rmtree(parent, path.name)
+            except OSError:
+                if cutoff is not None:
+                    # A partial rmtree can change the checkout's directory
+                    # mtime. Keep it eligible for a retry on the next tick.
+                    os.utime(fd, ns=(observed.st_atime_ns, observed.st_mtime_ns))
+                raise
+            return freed_bytes
         finally:
             os.close(fd)
 
@@ -2197,7 +2283,7 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_cancel_factory_handle(connection, request, fds)
         elif request.get("op") == "identity":
             _handle_identity(connection, request, fds)
-        elif request.get("op") in {"delete_attempt", "retire_pr_checkout"}:
+        elif request.get("op") in {"delete_attempt", "retire_pr_checkout", "prune_pr_checkout"}:
             _handle_delete_attempt(connection, request, fds)
         elif request.get("op") == "close_repo_test":
             _handle_close_repo_test(connection, request, fds)

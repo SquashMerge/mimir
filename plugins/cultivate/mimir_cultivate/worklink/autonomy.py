@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -37,7 +37,7 @@ import shlex
 import stat
 import subprocess
 import time
-from typing import Callable, Literal, Sequence
+from typing import Callable, Iterator, Literal, Sequence
 
 from mimir._atomic import atomic_write_json
 from mimir.event_logger import log_event_sync
@@ -64,7 +64,9 @@ from .pr_ownership import (
     local_issue_claim_ids, locked_pr_ledger, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
     protected_pr_lock,
 )
-from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
+from .checkout import (
+    pr_remediation_namespace, prune_attempt_checkouts, prune_pr_remediation_checkouts, report_foreign_owned_git_objects,
+)
 from .control import _claim_mutex
 from .dispatch_failures import _find_latest_evidence_file_for_issue
 from .factory_state import (
@@ -1223,6 +1225,48 @@ def prune_stale_attempt_checkouts_for_home(
                 _clear_pruned_orphan_block(home, record, run=run)
         _prune_preserved_for_closed_issues(home, Path(repo_raw), run=run)
         return pruned
+
+
+def prune_stale_pr_remediation_checkouts_for_home(home: Path) -> tuple[int, int]:
+    """Sweep repair namespaces using durable ownership, even after a restart."""
+    from .pr_ownership import _read_ledger
+    from .pr_publish import owner_lock
+
+    @contextmanager
+    def unowned(path: Path, number: int) -> Iterator[bool]:
+        # A new owner cannot be admitted between this check and deletion.
+        # Never wait on an owner lock while holding the ledger lock: live
+        # publishers take those locks in the reverse order.
+        with protected_pr_lock(home, create=False, blocking=False) as files:
+            # A repair could only have been admitted after a ledger write.
+            # Missing durable state is not proof that its checkout is unowned.
+            ledger = _read_ledger(files, require_existing=True)
+            keys = set()
+            for key, row in ledger["prs"].items():
+                repo, _, pr = key.partition("#")
+                if pr != str(number) or row["owner_kind"] != "pr":
+                    continue
+                if path.parent.name in (
+                    pr_remediation_namespace(repo, row["owner_id"]),
+                    pr_remediation_namespace(repo, None),  # older, repository-scoped allocations
+                ):
+                    if row["phase"] != "terminal":
+                        yield False  # Includes parked CI and unverified builder cleanup.
+                        return
+                    keys.add(key)
+            for delivery, source in ledger["deliveries"].items():
+                key = source["key"]
+                repo, _, pr = key.partition("#")
+                if pr == str(number) and path.parent.name == pr_remediation_namespace(repo, delivery):
+                    keys.add(key)
+            with ExitStack() as locks:
+                yield all(locks.enter_context(owner_lock(home, key)) for key in sorted(keys))
+
+    try:
+        cutoff = time.time() - worklink_defaults(home).reaper_ttl_s
+        return prune_pr_remediation_checkouts(cutoff=cutoff, unowned=unowned)
+    except (OSError, RuntimeError, ValueError):
+        return 0, 0
 
 
 def _hold_retained_factory_attempt(child: Path, records: Sequence[FactoryRunRecord]) -> bool:

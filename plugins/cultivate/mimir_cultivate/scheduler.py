@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,7 @@ def add_reaper_job(
     from .worklink.autonomy import (
         close_merged_chainlinks_for_home,
         prune_stale_attempt_checkouts_for_home,
+        prune_stale_pr_remediation_checkouts_for_home,
         reap_stale_claims_for_home,
         report_foreign_owned_git_objects_for_home,
         report_workspace_disk_pressure,
@@ -155,8 +157,6 @@ def add_reaper_job(
             )
 
         result, _, pruned_paths, closed_chainlinks = await run_in_pool(_REAP_POOL, reap)
-        from .worklink.ci_recovery import resume_for_home
-        await resume_for_home(home)
         await log_event(
             "worklink_claims_reaped", count=len(result.reaped),
             issue_ids=[record.issue_id for record in result.reaped],
@@ -174,10 +174,47 @@ def add_reaper_job(
                 issue_ids=[record.issue_id for record in closed_chainlinks],
             )
 
+        def prune_pr_storage() -> tuple[tuple[int, int], tuple[int, int]]:
+            repairs = prune_stale_pr_remediation_checkouts_for_home(home)
+            root = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "").strip()
+            bundles = _prune_pr_checkout_recovery(Path(root)) if root else (0, 0)
+            return bundles, repairs
+
+        bundles, repairs = await run_in_pool(_REAP_POOL, prune_pr_storage)
+        await _report_pr_storage_pruned(bundles, repairs)
+
+        from .worklink.ci_recovery import resume_for_home
+        await resume_for_home(home)
+
     return scheduler.register_callable(
         name=job_id, fn=fire, default_cron=cron_expr, job_id=job_id,
         misfire_grace_time=3600, max_instances=1, coalesce=True,
     )
+
+
+def _prune_pr_checkout_recovery(lease_root: Path) -> tuple[int, int]:
+    from .repository import prune_pr_checkout_recovery
+
+    if not lease_root.is_absolute():
+        return 0, 0
+    try:
+        retention = timedelta(days=int(os.environ.get("MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS", "").strip() or "14"))
+    except (ValueError, OverflowError):
+        return 0, 0
+    if retention <= timedelta(0):
+        return 0, 0
+    return prune_pr_checkout_recovery(lease_root, older_than=retention)
+
+
+async def _report_pr_storage_pruned(bundles: tuple[int, int], repairs: tuple[int, int]) -> None:
+    bundle_count, bundle_bytes = bundles
+    repair_count, repair_bytes = repairs
+    if bundle_count or repair_count or bundle_bytes or repair_bytes:
+        await log_event(
+            "worklink_pr_storage_pruned",
+            recovery_bundles=bundle_count, repair_checkouts=repair_count,
+            freed_bytes=bundle_bytes + repair_bytes,
+        )
 
 
 def add_pr_checkout_lease_reaper_job(
@@ -191,6 +228,11 @@ def add_pr_checkout_lease_reaper_job(
             reclaim_expired_pr_checkout_leases, lease_root,
             active_paths=active_pr_checkout_lease_paths,
         )
+        # Lease-only installations have no Worklink sweep. Keep the same
+        # retention policy on their existing lease timer.
+        if scheduler._scheduler.get_job("worklink-reaper") is None:
+            bundles = await asyncio.to_thread(_prune_pr_checkout_recovery, lease_root)
+            await _report_pr_storage_pruned(bundles, (0, 0))
         await _wake_reclaimed_pr_checkouts(scheduler, lease_root)
 
     return scheduler.register_callable(

@@ -4,6 +4,7 @@ import array
 import asyncio
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from unittest.mock import Mock, call
 
@@ -331,6 +333,156 @@ def test_exact_pr_retire_refuses_unsafe_removal(attempt_deletion, monkeypatch, d
     finally:
         os.close(checkout_fd)
         os.close(parent_fd)
+
+
+@pytest.mark.parametrize("hold", [
+    "record", "record_symlink", "same_daemon", "record_without_generation", "unknown_daemon", "previous_daemon",
+    "job_deadline", "record_without_deadline",
+    "admission", "unreadable", "fresh", "lock_mode",
+    "lock_owner", "lock_hardlink", "lock_fifo", "lock_replaced", "partial", "nonfinite_cutoff", "integer_cutoff", None,
+])
+def test_pr_checkout_prune_requires_session_absence_through_deletion(attempt_deletion, monkeypatch, hold):
+    from mimir_cultivate.worklink import checkout as checkout_module, daemon_service
+
+    boundary = attempt_deletion
+    monkeypatch.setattr(checkout_module, "get_identities", lambda: boundary.identities)
+    # The socket fixture stands in for the root executor. Make its test session
+    # state controllable by the invoking UID, including on unprivileged CI.
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: SimpleNamespace(
+        worklink_uid=os.geteuid(), worklink_gid=os.getegid(),
+    ))
+    namespace = boundary.root / checkout_module.pr_remediation_namespace("owner/repo", "order-1")
+    boundary.checkout.parent.rename(namespace)
+    path = namespace / boundary.checkout.name
+    boundary.root.parent.chmod(0o755)
+    boundary.outside.chmod(0o755)
+    changed = path / "uncommitted"
+    changed.write_bytes(b"local edit" * 1024)
+    link = path / "external"
+    link.symlink_to(boundary.outside, target_is_directory=True)
+    expected_bytes = sum(p.lstat().st_blocks * 512 for p in (path, changed, link))
+    expiry = time.time() - 60
+    mtime = expiry + 10 if hold == "fresh" else expiry - 10
+    os.utime(path, (mtime, mtime))
+    if hold == "nonfinite_cutoff":
+        expiry = float("inf")
+    elif hold == "integer_cutoff":
+        expiry = int(expiry)
+    boundary.client.path_checkout = path
+
+    daemon = boundary.root.parent / "daemon"
+    sessions = daemon / "sessions"
+    sessions.mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: SimpleNamespace(daemon=daemon))
+    # Use a deployed controller record name, independent of the pruning code.
+    key = hashlib.sha256(f"{path}:41:2".encode()).hexdigest()
+    record = sessions / f"{key}.json"
+    lock_file = sessions / f"{key}.lock"
+    lock = None
+    if hold == "record":
+        record.write_text("unreleased session state can be unreadable")
+    elif hold in {
+        "same_daemon", "record_without_generation", "unknown_daemon", "previous_daemon",
+        "job_deadline", "record_without_deadline",
+    }:
+        # The record outlives the daemon that ran the session on a persistent volume.
+        ran = {"same_daemon": "current", "record_without_generation": None}.get(hold, "previous")
+        deadline = {"job_deadline": 60, "record_without_deadline": None}.get(hold, -60)
+        states = {record: {
+            "version": 1, "launch_generation": ran,
+            "deadline_at_ms": deadline and int((time.time() + deadline) * 1000),
+        }}
+        if hold != "unknown_daemon":
+            states[daemon / "launch.json"] = {"version": 1, "launch_generation": "current"}
+        daemon.chmod(0o700)
+        for state_file, state in states.items():
+            state_file.write_text(json.dumps(state))
+            state_file.chmod(0o600)
+    elif hold == "record_symlink":
+        record.symlink_to(boundary.outside / "missing")
+    elif hold == "admission":
+        lock = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    elif hold == "unreadable":
+        sessions.chmod(0o755)
+    elif hold == "lock_fifo":
+        os.mkfifo(lock_file, 0o600)
+    elif hold and hold.startswith("lock_"):
+        lock_file.touch(mode=0o600)
+        if hold == "lock_mode":
+            lock_file.chmod(0o644)
+        elif hold == "lock_hardlink":
+            os.link(lock_file, sessions / "second-lock-name")
+        elif hold == "lock_owner":
+            original = lock_file.stat()
+            fstat = os.fstat
+
+            def wrong_owner(fd):
+                info = fstat(fd)
+                return stat_with(info, st_uid=os.geteuid() + 1) if os.path.samestat(info, original) else info
+
+            monkeypatch.setattr(os, "fstat", wrong_owner)
+        elif hold == "lock_replaced":
+            flock = fcntl.flock
+            original = lock_file.stat()
+
+            def replace_lock(fd, operation):
+                flock(fd, operation)
+                if os.path.samestat(os.fstat(fd), original):
+                    lock_file.rename(sessions / "previous-lock")
+                    lock_file.touch(mode=0o600)
+
+            monkeypatch.setattr(fcntl, "flock", replace_lock)
+
+    rmtree = checkout_module._pr_rmtree
+    partial_failed = False
+
+    def checked_rmtree(parent, name):
+        nonlocal partial_failed
+        if hold != "lock_replaced":
+            with lock_file.open("rb") as stream:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if hold == "partial" and not partial_failed:
+            changed.unlink()
+            partial_failed = True
+            raise PermissionError("checkout could not be fully removed")
+        rmtree(parent, name)
+
+    monkeypatch.setattr(checkout_module, "_pr_rmtree", checked_rmtree)
+    parent = os.open(namespace, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if hold == "partial":
+            with pytest.raises(RuntimeError, match="did not confirm"):
+                boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry)
+            assert not changed.exists() and path.exists()
+            assert boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry) > 0
+            assert not path.exists()
+        elif hold in {None, "previous_daemon"}:
+            assert boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry) == expected_bytes
+            assert not path.exists()
+        else:
+            with pytest.raises(RuntimeError, match="did not confirm"):
+                boundary.client.prune_pr_checkout(parent, fd, cutoff=expiry)
+            assert changed.exists()
+        assert (boundary.outside / "canary").read_text() == "outside"
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(fd)
+        os.close(parent)
+
+
+@pytest.mark.parametrize("changes", [
+    {"path": "/different-checkout"}, {"status": "skipped"}, {"freed_bytes": True}, {"freed_bytes": -1},
+])
+def test_pr_checkout_prune_requires_confirmed_deletion(attempt_deletion, monkeypatch, changes):
+    client = attempt_deletion.client
+    response = {"status": "deleted", "path": str(client.path_checkout), "freed_bytes": 4096, **changes}
+    monkeypatch.setattr(client, "_delete_attempt", lambda *_a, **_kw: response)
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        client.prune_pr_checkout(1, 2, cutoff=1.0)
 
 
 @pytest.mark.parametrize("response", [{"status": "deleted", "path": "/sibling"},

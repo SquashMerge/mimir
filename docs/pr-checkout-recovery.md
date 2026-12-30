@@ -53,6 +53,31 @@ mimir cultivate pr-lease recovery restore --unverified <bundle-id>
   while keeping the bundle available for manual inspection/restore. Stop any
   owning turn or job before discarding a lease.
 
+### Disk retention
+
+The Worklink reaper deletes recovery bundles older than
+`MIMIR_PR_CHECKOUT_RECOVERY_RETENTION_DAYS` (default 14 days), along with their
+manifests and checkout/worktree archives. For a recorded bundle, GitHub must
+confirm that the exact PR is closed or merged. An open PR, an unavailable PR
+state, or an unreadable manifest keeps the bundle. Bundles with no manifest
+expire by age alone. A restore in progress holds the lease-root lock and
+prevents deletion. Operator-exported checkouts and the operator audit journal
+are separate from bundle retention. If the Worklink reaper isn't installed, the
+PR checkout lease reaper performs bundle cleanup on its existing schedule.
+
+The Worklink reaper also removes abandoned `pr-remediation-…/<PR>-<attempt>`
+checkouts past `defaults.reaper_ttl_s` (default one day). It checks the
+durable repair ledger, including parked CI owners, and requires the executor
+to confirm the checkout has no unreleased session of the running OpenCode
+daemon. A session record from an earlier daemon only counts until the session's
+deadline: that session can no longer continue. If ownership, the record or the
+running daemon's generation can't be read, or the ledger is missing, the
+checkout stays.
+
+When a sweep removes data, `worklink_pr_storage_pruned` reports
+`recovery_bundles`, `repair_checkouts`, and the estimated allocated `freed_bytes`.
+Failed deletions are retried on the next sweep.
+
 ## Legacy PR-write retirement (`MIMIR_PR_WRITE_RETIREMENT`)
 
 When `MIMIR_PR_WRITE_RETIREMENT` is enabled, legacy PR write leases, recovery

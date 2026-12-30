@@ -98,6 +98,205 @@ def test_claude_factory_pruning_requires_descendant_proof_without_daemon_store(t
     assert not (attempt / ".factory-runtime").exists()
 
 
+@pytest.fixture
+def repair_prune_checkouts(tmp_path, monkeypatch):
+    import shutil
+
+    from mimir_cultivate.worklink import checkout, pr_ownership
+    from mimir_cultivate.worklink.identities import WorklinkIdentities
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    root = tmp_path / "checkouts"
+    root.mkdir(mode=0o755)
+    monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(root))
+    ids = WorklinkIdentities(os.geteuid(), os.geteuid() + 1, os.getegid())
+    monkeypatch.setattr(checkout, "get_identities", lambda: ids)
+    monkeypatch.setattr(checkout, "_pr_worker_access", lambda _: 0o7)
+    with pr_ownership.pr_ledger_transaction(tmp_path) as ledger:
+        ledger["last_admitted_class"] = "pr"
+    attempted = []
+
+    def make(number, *, attempt=1001, delivery=None, age=172800):
+        namespace = checkout.pr_remediation_namespace("owner/repo", delivery)
+        path = root / namespace / f"{number}-{attempt}"
+        path.parent.mkdir(mode=0o755, exist_ok=True)
+        path.mkdir()
+        path.chmod(0o2770)
+        (path / "uncommitted").write_bytes(b"retained edit" * 1024)
+        mtime = time.time() - age
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def prune(client, parent, fd, *, cutoff):
+        path = client.path_checkout
+        attempted.append(path)
+        assert os.path.samestat(os.fstat(fd), path.lstat())
+        # Ownership is still frozen when the executor receives the deletion.
+        with pytest.raises(BlockingIOError):
+            pr_ownership.read_pr_ledger(tmp_path, blocking=False)
+        size = checkout.disk_usage_bytes(fd)
+        shutil.rmtree(path.name, dir_fd=parent)
+        return size
+
+    monkeypatch.setattr(WorkerClient, "prune_pr_checkout", prune)
+    return SimpleNamespace(root=root, make=make, attempted=attempted, prune=prune,
+                           sweep=lambda: autonomy.prune_stale_pr_remediation_checkouts_for_home(tmp_path))
+
+
+def _set_repair_phase(home, number, phase):
+    from mimir_cultivate.worklink import pr_ownership
+
+    repo = "owner/repo"
+    assert pr_ownership.admit_or_attach(
+        home, repo, number, head_repo=repo, head_ref=f"refs/heads/pr-{number}",
+        delivery_id=f"delivery-{number}", order={"head_sha": "a" * 40}, expires=int(time.time()) + 300,
+    ) == "queued"
+    if phase == "queued":
+        return
+    # Persist the same phase and slot fields as admission; no live in-memory
+    # controller is needed to keep the checkout after a restart.
+    with pr_ownership.pr_ledger_transaction(home) as ledger:
+        ledger["prs"][f"{repo}#{number}"].update(
+            phase="running", slot=True, ready_sequence=None, launch_generation=1,
+        )
+    if phase != "running":
+        pr_ownership.update_pr_owner(
+            home, repo, number, owner_id=f"delivery-{number}", generation=1, phase=phase,
+            **({"ci": {"head": "a" * 40}} if phase == "parked_ci" else {}),
+        )
+
+
+@pytest.mark.parametrize("phase", ["queued", "running", "publishing", "parked_ci", "builder_cleanup_unverified"])
+def test_repair_checkout_prune_preserves_durable_owner(tmp_path, repair_prune_checkouts, phase):
+    rig = repair_prune_checkouts
+    _set_repair_phase(tmp_path, 7, phase)
+    held = rig.make(7, delivery="delivery-7")
+    legacy = rig.make(7)
+    other_order = rig.make(7, delivery="previous-delivery")
+    other_number = rig.make(8, delivery="delivery-7")
+
+    assert rig.sweep()[0] == 2
+    assert held.exists() and legacy.exists()
+    assert set(rig.attempted) == {other_order, other_number}
+
+
+def test_repair_checkout_prune_preserves_live_controller_after_settlement(tmp_path, repair_prune_checkouts):
+    from mimir_cultivate.worklink.pr_publish import owner_lock
+
+    rig = repair_prune_checkouts
+    _set_repair_phase(tmp_path, 7, "terminal")
+    settled = rig.make(7, delivery="delivery-7")
+    with owner_lock(tmp_path, "owner/repo#7") as acquired:
+        assert acquired
+        assert rig.sweep() == (0, 0)
+        assert settled.exists() and not rig.attempted
+    assert rig.sweep()[0] == 1
+    assert not settled.exists()
+
+
+def test_repair_checkout_prune_waits_for_controller_of_legacy_and_previous_order_checkouts(
+    tmp_path, repair_prune_checkouts,
+):
+    from mimir_cultivate.worklink import pr_ownership
+    from mimir_cultivate.worklink.pr_publish import owner_lock
+
+    rig = repair_prune_checkouts
+    repo = "owner/repo"
+    # PR 7 is settled, but its controller still runs. Its older checkout is
+    # found only through the ledger row, never through a delivery.
+    _set_repair_phase(tmp_path, 7, "terminal")
+    legacy = rig.make(7)
+    # PR 8 has a newer order: the earlier order's checkout is found only
+    # through its retained delivery.
+    _set_repair_phase(tmp_path, 8, "terminal")
+    assert pr_ownership.admit_or_attach(
+        tmp_path, repo, 8, head_repo=repo, head_ref="refs/heads/pr-8", delivery_id="newer",
+        order={"head_sha": "b" * 40}, expires=int(time.time()) + 300,
+    ) == "queued"
+    previous = rig.make(8, delivery="delivery-8")
+    with owner_lock(tmp_path, f"{repo}#7"), owner_lock(tmp_path, f"{repo}#8"):
+        assert rig.sweep() == (0, 0)
+        assert legacy.exists() and previous.exists() and not rig.attempted
+    assert rig.sweep()[0] == 2
+
+
+@pytest.mark.parametrize("defect", ["corrupt", "symlink", "locked", "missing_ledger", "missing_control"])
+def test_repair_checkout_prune_requires_readable_ledger(tmp_path, repair_prune_checkouts, defect):
+    from mimir_cultivate.worklink import pr_ownership
+
+    rig = repair_prune_checkouts
+    _set_repair_phase(tmp_path, 7, "terminal")
+    stale = rig.make(7, delivery="delivery-7")
+    ledger = pr_ownership.pr_control_directory(tmp_path) / pr_ownership.LEDGER
+    if defect == "locked":
+        with pr_ownership.protected_pr_lock(tmp_path):
+            assert rig.sweep() == (0, 0)
+    else:
+        if defect == "corrupt":
+            ledger.write_text("{")
+        elif defect == "missing_ledger":
+            ledger.unlink()
+        elif defect == "missing_control":
+            ledger.parent.rename(tmp_path / "displaced-control")
+        else:
+            original = tmp_path / "redirected-ledger.json"
+            ledger.rename(original)
+            ledger.symlink_to(original)
+        assert rig.sweep() == (0, 0)
+    assert stale.exists() and not rig.attempted
+
+
+def test_repair_checkout_prune_uses_reaper_ttl_and_retries_deletion(
+    tmp_path, repair_prune_checkouts, monkeypatch,
+):
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    rig = repair_prune_checkouts
+    (tmp_path / "worklink.yaml").write_text("defaults:\n  reaper_ttl_s: 172800\n")
+    blocked = rig.make(7, attempt=1001, age=200000)
+    sibling = rig.make(7, attempt=1002, age=200000)
+    fresh = rig.make(7, attempt=1003, age=90000)
+    expected = (sibling.stat().st_blocks + (sibling / "uncommitted").stat().st_blocks) * 512
+
+    def fail_one(client, *args, **kwargs):
+        if client.path_checkout == blocked:
+            raise PermissionError("checkout still in use")
+        return rig.prune(client, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkerClient, "prune_pr_checkout", fail_one)
+        assert rig.sweep() == (1, expected)
+    assert blocked.exists() and not sibling.exists() and fresh.exists()
+    assert rig.sweep()[0] == 1
+    assert not blocked.exists() and fresh.exists()
+
+
+def test_repair_checkout_prune_does_not_follow_symlinks_or_scan_gate_namespaces(
+    tmp_path, repair_prune_checkouts,
+):
+    rig = repair_prune_checkouts
+    stale = rig.make(7)
+    outside = tmp_path / "unrelated"
+    stale.rename(outside)
+    stale.symlink_to(outside, target_is_directory=True)
+    redirected = rig.make(8, delivery="redirected").parent
+    moved = tmp_path / "redirected"
+    redirected.rename(moved)
+    redirected.symlink_to(moved, target_is_directory=True)
+    gate = rig.make(9, delivery="gate").parent
+    gate.rename(gate.with_name(gate.name.replace("pr-remediation", "pr-gate")))
+    gate = gate.with_name(gate.name.replace("pr-remediation", "pr-gate"))
+    removable = rig.make(10, delivery="retired")
+    (removable / "link").symlink_to(moved, target_is_directory=True)
+    old = time.time() - 172800
+    os.utime(removable, (old, old))
+
+    assert rig.sweep()[0] == 1
+    assert rig.attempted == [removable]
+    assert (outside / "uncommitted").exists() and (moved / "8-1001" / "uncommitted").exists()
+    assert gate.is_dir() and stale.is_symlink() and redirected.is_symlink()
+
+
 def test_incident_occurrence_is_stable_until_guarded_resolution(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     first = record_failure(

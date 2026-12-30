@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import json
+import os
 import subprocess
 import tarfile
 import time
@@ -1459,6 +1461,457 @@ def _reclaimed_repair(
     )
     assert result.reclaimed and not lease.path.exists()
     return repo, scope, root, result.recovery_bundle, head
+
+
+@pytest.fixture
+def recovery_prune_artifacts(tmp_path, monkeypatch):
+    from mimir_cultivate import forge, repository
+    from mimir.models import NormalizedPullRequestSnapshot
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    root = tmp_path / "leases"
+    directory = root / ".recovery"
+    directory.mkdir(parents=True)
+    home_id = repository._recovery_home_id(root, create=True)
+    now = datetime.now(UTC)
+    snapshot = NormalizedPullRequestSnapshot(
+        repo="owner/repo", state="closed", number=1, author="mimir-bot",
+        head_repo="owner/repo", head_remote="origin", head_ref="pr",
+        head_sha="a" * 40, base_ref="main", base_sha="b" * 40,
+    )
+    response = SimpleNamespace(snapshot=snapshot, calls=[])
+
+    def lookup(repo, number):
+        response.calls.append((repo, number))
+        if isinstance(response.snapshot, Exception):
+            raise response.snapshot
+        return response.snapshot
+
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lookup,
+    ))
+
+    def make(stem, *, days=15, recorded=True):
+        bundle = directory / f"{stem}.bundle"
+        bundle.write_bytes(b"retained draft" * 1000)
+        mtime = (now - timedelta(days=days)).timestamp()
+        os.utime(bundle, (mtime, mtime))
+        if recorded:
+            repository._write_recovery_record(bundle.with_suffix(".json"), {
+                "version": 1, "producer": "lease_reclaim", "bundle_id": stem,
+                "home": str(tmp_path), "home_id": home_id, "lease_root": str(root),
+                "lease": {"canonical_repo": snapshot.repo, "pr_number": snapshot.number},
+                "branch": snapshot.head_ref, "head": snapshot.head_sha, "consumed": False,
+                "sha256": repository._bundle_digest(bundle),
+            })
+        return bundle
+
+    return SimpleNamespace(
+        root=root, directory=directory, make=make, response=response,
+        sweep=lambda: repository.prune_pr_checkout_recovery(root, now=now),
+    )
+
+
+@pytest.mark.parametrize("state", ["closed", "merged"])
+def test_recovery_prune_expired_bundles_and_companions(recovery_prune_artifacts, state):
+    rig = recovery_prune_artifacts
+    rig.response.snapshot = replace(rig.response.snapshot, state=state)
+    expired = rig.make("recorded")
+    orphan = rig.make("orphan", recorded=False)
+    fresh = rig.make("fresh", days=13)
+    fresh_orphan = rig.make("fresh-orphan", days=13, recorded=False)
+    boundary = rig.make("exact-cutoff", days=14)
+    tarballs = [expired.with_suffix(suffix) for suffix in (".worktree.tar.gz", ".checkout.tar.gz")]
+    for archive in tarballs:
+        archive.write_bytes(b"archive" * 1000)
+    checkout = expired.with_suffix(".checkout")
+    checkout.mkdir()
+    dirty = checkout / "uncommitted"
+    dirty.write_bytes(b"dirty" * 1024)
+    link = checkout / "external"
+    link.symlink_to(fresh)
+    unrelated = rig.directory / "operator-events.jsonl"
+    unrelated.write_text("audit log")
+    export = rig.directory / f"operator-{expired.stem}"
+    export.mkdir()
+    removed = (expired, expired.with_suffix(".json"), orphan, checkout, dirty, *tarballs)
+    size = sum(path.lstat().st_blocks * 512 for path in (*removed, link))
+
+    assert rig.sweep() == (2, size)
+    assert all(not path.exists() for path in removed)
+    assert all(path.exists() for path in (fresh, fresh_orphan, boundary, unrelated, export))
+    assert rig.response.calls == [("owner/repo", 1)]
+    assert rig.sweep() == (0, 0)
+
+
+@pytest.mark.parametrize("defect", [
+    "open", "unknown", "error", "untyped", "wrong_repo", "wrong_number", "wrong_number_type",
+    "invalid_pr", "invalid_repo", "bad_record", "wrong_digest", "foreign_home",
+])
+def test_recovery_prune_keeps_uncertain_manifest_or_pr(recovery_prune_artifacts, defect):
+    from mimir_cultivate import forge
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("retained")
+    manifest = bundle.with_suffix(".json")
+    changes = {
+        "open": {"state": "open"}, "wrong_repo": {"repo": "other/repo"},
+        "wrong_number": {"number": 2}, "wrong_number_type": {"number": True},
+    }
+    if defect in changes:
+        rig.response.snapshot = replace(rig.response.snapshot, **changes[defect])
+    elif defect == "unknown":
+        rig.response.snapshot = None
+    elif defect == "error":
+        rig.response.snapshot = forge.ForgeError("GitHub unavailable")
+    elif defect == "untyped":
+        rig.response.snapshot = SimpleNamespace(**vars(rig.response.snapshot))
+    elif defect == "bad_record":
+        manifest.write_text("{")
+    else:
+        record = json.loads(manifest.read_text())
+        if defect == "invalid_pr":
+            record["lease"]["pr_number"] = True
+        elif defect == "invalid_repo":
+            record["lease"]["canonical_repo"] = "owner/.."
+            rig.response.snapshot = replace(rig.response.snapshot, repo="owner/..")
+        elif defect == "wrong_digest":
+            record["sha256"] = "0" * 64
+        else:
+            record["home_id"] = "0" * 32
+        manifest.write_text(json.dumps(record))
+    assert rig.sweep() == (0, 0)
+    assert bundle.exists() and manifest.exists()
+    if defect in {"invalid_pr", "invalid_repo", "bad_record", "foreign_home"}:
+        assert rig.response.calls == []
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_recovery_prune_skips_bundle_while_operator_restores(
+    recovery_prune_artifacts, monkeypatch, recorded,
+):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("in-use", recorded=recorded)
+
+    def restore(path, root):
+        assert path == bundle and root == rig.root
+        assert rig.sweep() == (0, 0)
+        assert path.is_file()
+        return {"status": "restored"}
+
+    monkeypatch.setattr(repository, "_assert_unverified_recovery_operator", lambda: None)
+    monkeypatch.setattr(repository, "_restore_unverified_bundle", restore)
+    assert repository.restore_pr_lease_recovery(bundle.stem, rig.root, unverified=True) == {"status": "restored"}
+    assert rig.sweep()[0] == 1
+
+
+def test_recovery_prune_skips_bundle_during_verified_restore_preflight(recovery_prune_artifacts, monkeypatch):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("verified")
+    read_record = repository._read_recovery_record
+    record = read_record(bundle, rig.root)
+    repository._write_recovery_record(bundle.with_suffix(".json"), {**record, "consumed": True})
+
+    def read_during_restore(path, root):
+        assert rig.sweep() == (0, 0)
+        return read_record(path, root)
+
+    monkeypatch.setattr(repository, "_read_recovery_record", read_during_restore)
+    assert repository.restore_pr_lease_recovery(bundle.stem, rig.root)["status"] == "consumed"
+    assert rig.sweep()[0] == 1
+
+
+@pytest.mark.parametrize("changed", ["manifest", "manifest_edit", "bundle", "directory"])
+def test_recovery_prune_rechecks_artifacts_after_github_lookup(
+    recovery_prune_artifacts, monkeypatch, changed,
+):
+    from mimir_cultivate import forge, repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("recorded")
+    manifest = bundle.with_suffix(".json")
+    moved = rig.directory.with_name("old-recovery")
+
+    def lookup(*_):
+        if changed == "manifest":
+            record = json.loads(manifest.read_text())
+            repository._write_recovery_record(manifest, {**record, "consumed": True})
+        elif changed == "manifest_edit":
+            record = json.loads(manifest.read_text())
+            record["lease"]["pr_number"] = 2
+            manifest.write_text(json.dumps(record, sort_keys=True) + "\n")
+            mtime = manifest.stat().st_mtime + 10
+            os.utime(manifest, (mtime, mtime))
+        elif changed == "bundle":
+            staging = rig.directory / "new-bundle"
+            staging.write_bytes(bundle.read_bytes())
+            staging.replace(bundle)
+        else:
+            rig.directory.rename(moved)
+            rig.directory.mkdir()
+        return rig.response.snapshot
+
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lookup,
+    ))
+    assert rig.sweep() == (0, 0)
+    assert ((moved / bundle.name) if changed == "directory" else bundle).is_file()
+
+
+def test_recovery_prune_ignores_manifest_access_time_changes(recovery_prune_artifacts, monkeypatch):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("recorded")
+    manifest = bundle.with_suffix(".json")
+    entry = repository._recovery_entry
+
+    def with_access_time_change(directory, name):
+        info = entry(directory, name)
+        if name != manifest.name or not rig.response.calls:
+            return info
+        # Model a read on a filesystem that updates atime, independently of the test mount.
+        return os.stat_result(
+            (*info[:7], info[7] + 86400, *info[8:]),
+            {
+                "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
+                "st_blocks": info.st_blocks,
+            },
+        )
+
+    monkeypatch.setattr(repository, "_recovery_entry", with_access_time_change)
+    assert rig.sweep()[0] == 1
+    assert not bundle.exists() and not manifest.exists()
+
+
+def test_recovery_prune_accepts_real_reclamation_record(tmp_path, monkeypatch):
+    from mimir.models import NormalizedPullRequestSnapshot
+    from mimir_cultivate import forge, repository
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    _, scope, root, bundle, _ = _reclaimed_repair(tmp_path)
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=scope.canonical_repo, state="closed", number=scope.pr_number, author=scope.principal,
+        head_repo=scope.head_repo, head_remote=scope.head_remote, head_ref=scope.head_ref,
+        head_sha=scope.observed_head_sha, base_ref=scope.base_ref, base_sha=scope.observed_base_sha,
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lambda *_: snapshot,
+    ))
+    after_retention = datetime.fromtimestamp(bundle.stat().st_mtime, UTC) + timedelta(days=15)
+    assert repository.prune_pr_checkout_recovery(root, now=after_retention)[0] == 1
+    assert not bundle.exists() and not bundle.with_suffix(".json").exists()
+
+
+def test_recovery_prune_rechecks_unrecorded_bundle_at_deletion(recovery_prune_artifacts, monkeypatch):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("old", recorded=False)
+    fresh = rig.directory / "fresh"
+    fresh.write_bytes(b"new draft")
+    flock = fcntl.flock
+
+    def replace_on_lock(fd, operation):
+        flock(fd, operation)
+        if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+            fresh.replace(bundle)
+
+    monkeypatch.setattr(fcntl, "flock", replace_on_lock)
+    assert rig.sweep() == (0, 0)
+    assert bundle.read_bytes() == b"new draft"
+
+
+@pytest.mark.parametrize("failed_suffix", [".bundle", ".json", ".checkout.tar.gz"])
+def test_recovery_prune_retries_failed_deletion_and_keeps_other_candidates_moving(
+    recovery_prune_artifacts, monkeypatch, failed_suffix,
+):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("a-fails")
+    manifest = bundle.with_suffix(".json")
+    blocked = bundle.with_suffix(failed_suffix)
+    if not blocked.exists():
+        blocked.write_text("archive")
+    other = rig.make("b-succeeds")
+    unlink = os.unlink
+
+    def deny(name, **kwargs):
+        if name == blocked.name:
+            raise PermissionError("cannot unlink")
+        return unlink(name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", deny)
+        assert rig.sweep()[0] == (2 if failed_suffix == ".json" else 1)
+    assert not other.exists()
+    assert blocked.exists() and manifest.exists()
+    # A failed bundle unlink still has PR ownership on the next run.
+    if failed_suffix != ".json":
+        rig.response.snapshot = replace(rig.response.snapshot, state="open")
+        assert rig.sweep() == (0, 0)
+        assert bundle.exists()
+    rig.response.snapshot = replace(rig.response.snapshot, state="closed")
+    assert rig.sweep()[0] == (0 if failed_suffix == ".json" else 1)
+    assert not blocked.exists() and not manifest.exists() and not bundle.exists()
+
+
+def test_recovery_prune_does_not_follow_artifact_symlinks(recovery_prune_artifacts, tmp_path):
+    rig = recovery_prune_artifacts
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "uncommitted"
+    target.write_text("untouched")
+
+    bundle = rig.make("linked-bundle", recorded=False)
+    bundle.rename(target)
+    bundle.symlink_to(target)
+    old = target.stat().st_mtime
+    os.utime(bundle, (old, old), follow_symlinks=False)
+    recorded = rig.make("linked-record")
+    manifest = recorded.with_suffix(".json")
+    external_manifest = outside / manifest.name
+    manifest.rename(external_manifest)
+    manifest.symlink_to(external_manifest)
+    eligible = rig.make("linked-archive")
+    eligible.with_suffix(".checkout").symlink_to(outside, target_is_directory=True)
+
+    assert rig.sweep()[0] == 1
+    assert bundle.is_symlink() and manifest.is_symlink() and recorded.exists()
+    assert not eligible.exists() and not eligible.with_suffix(".checkout").is_symlink()
+    assert target.exists() and external_manifest.exists()
+    assert rig.response.calls == [("owner/repo", 1)]  # The redirected record was never loaded.
+
+
+def test_recovery_prune_does_not_scan_a_redirected_directory(recovery_prune_artifacts, tmp_path, monkeypatch):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("orphan", recorded=False)
+    outside = tmp_path / "redirected"
+    rig.directory.rename(outside)
+    rig.directory.symlink_to(outside, target_is_directory=True)
+    listdir = os.listdir
+
+    def checked_listdir(fd):
+        assert not os.path.samestat(os.fstat(fd), outside.stat())
+        return listdir(fd)
+
+    monkeypatch.setattr(os, "listdir", checked_listdir)
+    assert rig.sweep() == (0, 0)
+    assert (outside / bundle.name).exists()
+
+
+def test_recovery_prune_keeps_a_manifest_while_its_archive_survives(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("lost-bundle")
+    archive = bundle.with_suffix(".checkout.tar.gz")
+    archive.write_bytes(b"only copy")
+    bundle.unlink()
+    assert rig.sweep() == (0, 0)
+    assert archive.exists() and bundle.with_suffix(".json").exists()
+
+
+def test_recovery_prune_does_not_count_space_still_held_by_a_hard_link(recovery_prune_artifacts, tmp_path):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("linked", recorded=False)
+    os.link(bundle, tmp_path / "copy")
+    # The link changes ctime only, so the bundle remains old enough.
+    assert rig.sweep() == (1, 0)
+    assert (tmp_path / "copy").read_bytes()
+
+
+def test_recovery_prune_measures_retention_from_the_record_of_a_reused_bundle(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    bundle = rig.make("reused")
+    manifest = bundle.with_suffix(".json")
+    archive = bundle.with_suffix(".worktree.tar.gz")
+    archive.write_bytes(b"saved at reclaim")
+    record = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**record, "created_at": datetime.now(UTC).isoformat()}))
+    assert rig.sweep() == (0, 0)
+    assert bundle.exists() and archive.exists()
+    manifest.write_text(json.dumps({
+        **record, "created_at": (datetime.now(UTC) - timedelta(days=15)).isoformat(),
+    }))
+    assert rig.sweep()[0] == 1
+
+
+def test_recovery_prune_asks_once_per_pr_and_stops_when_github_does_not_answer(recovery_prune_artifacts):
+    from mimir_cultivate import forge
+
+    rig = recovery_prune_artifacts
+    for name in ("a", "b", "c"):
+        rig.make(name)
+    other = rig.make("d")
+    record = json.loads(other.with_suffix(".json").read_text())
+    record["lease"]["pr_number"] = 2
+    other.with_suffix(".json").write_text(json.dumps(record))
+    orphan = rig.make("orphan", recorded=False)
+    answer = rig.response.snapshot
+    rig.response.snapshot = forge._GitHubRequestError("rate limited", retryable=True)
+    assert rig.sweep()[0] == 1 and not orphan.exists()
+    assert rig.response.calls == [("owner/repo", 1)]
+    rig.response.calls.clear()
+    rig.response.snapshot = answer
+    assert rig.sweep()[0] == 3 and other.exists()
+    assert rig.response.calls == [("owner/repo", 1), ("owner/repo", 2)]
+
+
+def test_recovery_prune_removes_read_only_archive_directories(recovery_prune_artifacts):
+    rig = recovery_prune_artifacts
+    checkout = rig.make("read-only").with_suffix(".checkout")
+    cache = checkout / "module-cache"
+    cache.mkdir(parents=True)
+    (cache / "source").write_text("cached")
+    cache.chmod(0o555)
+    assert rig.sweep()[0] == 1
+    assert not checkout.exists()
+
+
+@pytest.mark.parametrize("root_is_link", [False, True])
+def test_recovery_prune_follows_a_linked_parent_but_not_a_linked_root(recovery_prune_artifacts, tmp_path, root_is_link):
+    from mimir_cultivate import repository
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("linked-root")
+    link = tmp_path / "link"
+    link.symlink_to(rig.root if root_is_link else tmp_path, target_is_directory=True)
+    root = link if root_is_link else link / rig.root.name
+    assert repository.prune_pr_checkout_recovery(root)[0] == (0 if root_is_link else 1)
+    assert bundle.exists() is root_is_link
+
+
+@pytest.mark.parametrize("defect", ["created_at", "canonical_repo", "pr_number"])
+def test_recovery_prune_continues_past_a_malformed_manifest_of_a_known_pr(recovery_prune_artifacts, defect):
+    rig = recovery_prune_artifacts
+    rig.make("a-valid")  # Its answer is cached before the malformed record is read.
+    malformed = rig.make("b-malformed")
+    manifest = malformed.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    if defect == "created_at":
+        record["created_at"] = 5
+    else:
+        record["lease"][defect] = ["owner/repo"] if defect == "canonical_repo" else True
+    manifest.write_text(json.dumps(record))
+    orphan = rig.make("c-orphan", recorded=False)
+    assert rig.sweep()[0] == 2
+    assert malformed.exists() and not orphan.exists()
+
+
+def test_recovery_prune_requires_safe_archive_walker(recovery_prune_artifacts, monkeypatch):
+    import shutil
+
+    rig = recovery_prune_artifacts
+    bundle = rig.make("archive")
+    archived = bundle.with_suffix(".checkout")
+    archived.mkdir()
+    (archived / "dirty").touch()
+    other = rig.make("orphan", recorded=False)
+    monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False)
+
+    assert rig.sweep()[0] == 1
+    assert bundle.exists() and bundle.with_suffix(".json").exists() and archived.exists()
+    assert not other.exists()
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
