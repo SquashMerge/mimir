@@ -267,6 +267,104 @@ async def test_scoped_pr_checkout_refuses_unsafe_lock_root(tmp_path, monkeypatch
         await _hold_scoped_pr_dispatch_async(dispatch, stack)
 
 
+async def test_waiting_readers_leave_worker_for_checkout_holding_root(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from mimir.access_control import run_pr_trust_check
+    from mimir.tools import budget_gate
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setattr(budget_gate, "_assert_observed_pr_checkout_lease", lambda lease: None)
+    scope = object()
+    state = SimpleNamespace(action_scope=scope, checkout_lease=SimpleNamespace(lease_root=root))
+    checkout_call = SimpleNamespace(
+        tool_name="repo_checkout", authorization=SimpleNamespace(repo_pr_action_scope=scope),
+    )
+    reader_call = SimpleNamespace(
+        tool_name="repo_status", arguments={}, policy=None,
+        authorization=SimpleNamespace(repo_pr_action_scope=scope),
+        auth_context=SimpleNamespace(
+            server_discovered_pr_states=SimpleNamespace(resolve=lambda *args: state)),
+    )
+    loop = asyncio.get_running_loop()
+    contended = asyncio.Event()
+    flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        if operation & fcntl.LOCK_SH:
+            loop.call_soon_threadsafe(contended.set)
+        return flock(fd, operation)
+
+    async def read():
+        with ExitStack() as stack:
+            await budget_gate._hold_scoped_pr_dispatch_async(reader_call, stack)
+            with pytest.raises(BlockingIOError):
+                probe = os.open(root, os.O_RDONLY)
+                try:
+                    flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        run_in_executor = loop.run_in_executor
+        patch.setattr(loop, "run_in_executor",
+                      lambda executor, func, *args: run_in_executor(executor or worker, func, *args))
+        readers = []
+        try:
+            with ExitStack() as holding:
+                await budget_gate._hold_scoped_pr_dispatch_async(checkout_call, holding)
+                patch.setattr(fcntl, "flock", observe_flock)
+                readers = [asyncio.create_task(read()) for _ in range(2)]
+                await asyncio.wait_for(contended.wait(), timeout=10)
+                # The checkout handler runs in the same pool before it can release the root.
+                step = asyncio.create_task(run_pr_trust_check(lambda: "done"))
+                done, _ = await asyncio.wait((step,), timeout=5)
+                assert step in done, "waiting readers occupied the pool the checkout needs"
+                assert not any(reader.done() for reader in readers)
+            await asyncio.wait_for(asyncio.gather(*readers), timeout=10)
+        finally:
+            await asyncio.gather(*readers, return_exceptions=True)
+
+
+async def test_scoped_pr_checkout_lock_error_is_raised_without_retry(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from mimir.tools.budget_gate import _hold_scoped_pr_dispatch_async
+
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(tmp_path.resolve()))
+    dispatch = SimpleNamespace(
+        tool_name="repo_checkout", authorization=SimpleNamespace(repo_pr_action_scope=object()),
+    )
+    fds = []
+
+    def no_locks(fd, operation):
+        fds.append(fd)
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    with ExitStack() as stack, pytest.raises(OSError) as failed:
+        await asyncio.wait_for(_hold_scoped_pr_dispatch_async(dispatch, stack), timeout=5)
+    assert failed.value.errno == errno.ENOLCK
+    assert len(fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(fds[0])
+
+
+def test_pr_checkout_unlock_error_still_closes_descriptor(tmp_path, monkeypatch):
+    from mimir.tools.budget_gate import bind_pr_checkout_acquisition
+
+    fd = os.open(tmp_path, os.O_RDONLY)
+
+    def failed_unlock(fd, operation):
+        raise OSError(errno.EIO, "unlock failed")
+
+    with pytest.raises(OSError, match="unlock failed"), bind_pr_checkout_acquisition(tmp_path, fd):
+        monkeypatch.setattr(fcntl, "flock", failed_unlock)
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
 def test_repo_rebase_description_matches_history_rewrite_events():
     from mimir_cultivate.repository import repo_rebase
 
