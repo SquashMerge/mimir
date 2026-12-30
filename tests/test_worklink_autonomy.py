@@ -3843,7 +3843,7 @@ async def test_worklink_run_gates_completion_turns_as_their_starter(
             out = await shell_async._spawn_shell_job("true", runtime=SimpleNamespace(context=turn.auth_context))
             assert out.startswith("Spawned job"), out
         else:
-            test_jobs.enqueue(
+            await test_jobs.enqueue(
                 repository="o/r", pull_request=7, head_sha="a" * 40, suite="focused", selectors=(),
                 channel_id=turn.channel_id, starting_turn_id=turn.turn_id, auth=turn.auth_context,
                 labels=InformationFlowLabels(), run=AsyncMock(return_value={"ok": True}),

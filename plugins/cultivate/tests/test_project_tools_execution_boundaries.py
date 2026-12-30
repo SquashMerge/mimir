@@ -247,6 +247,7 @@ async def test_repository_execution_environment_handoff(repository_configuration
     )
     # Replace checkout authorization/storage, leaving command resolution and env assembly real.
     monkeypatch.setattr(repository, "RepoGitTools", lambda state: SimpleNamespace(
+        _require_legacy_write=lambda: None,
         validated_checkout_root=lambda: fixture.root,
     ))
     calls = []
