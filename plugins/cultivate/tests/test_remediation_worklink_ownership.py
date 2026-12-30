@@ -2471,6 +2471,87 @@ async def test_mirror_fetch_uses_changed_and_removed_helper_without_leaking(
         pr_publish.fetch_base(mirror, case.source, case.order.pr_number, case.order.base_ref, case.order.base_oid)
 
 
+def test_local_credential_settings_leave_out_inherited_helpers(publish_case, monkeypatch, tmp_path):
+    from mimir_cultivate.worklink.safe_git import _git_credential_settings
+
+    source, home = publish_case.source, tmp_path / "git-home"
+    home.mkdir()
+    _sh(source, "config", "--file", str(home / ".gitconfig"), "credential.helper", "global")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    _sh(source, "config", "--local", "credential.helper", "local")
+    assert _git_credential_settings(source, local_only=True) == (("credential.helper", "local"),)
+    assert _git_credential_settings(source)[-2:] == (("credential.helper", "global"), ("credential.helper", "local"))
+
+
+def test_mirror_fetch_uses_helper_from_an_included_local_config(publish_case, mirror_http_origin, tmp_path):
+    from mimir_cultivate.worklink import pr_publish
+
+    case, origin = publish_case, mirror_http_origin
+    included = tmp_path / "helper.gitconfig"
+    _sh(case.source, "config", "--file", str(included), "credential.helper", _mirror_http_helper(origin.password))
+    _sh(case.source, "config", "--local", "include.path", str(included))
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    pr_publish.fetch_pr_head(mirror, case.source, case.order.pr_number, case.reviewed)
+
+
+@pytest.mark.parametrize("replacement", [False, True], ids=["reset", "replaced"])
+def test_mirror_fetch_keeps_command_scope_helpers_after_local_ones(
+    publish_case, mirror_http_origin, monkeypatch, replacement,
+):
+    from mimir_cultivate.worklink import pr_publish
+
+    case, origin = publish_case, mirror_http_origin
+    local = "wrong" if replacement else origin.password
+    _sh(case.source, "config", "--local", "credential.helper", _mirror_http_helper(local))
+    overrides = [""] + ([_mirror_http_helper(origin.password)] if replacement else [])
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(overrides)))
+    for index, value in enumerate(overrides):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", "credential.helper")
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    if replacement:
+        pr_publish.fetch_pr_head(mirror, case.source, case.order.pr_number, case.reviewed)
+    else:
+        with pytest.raises(pr_publish.PRPublishDeferred, match="controller git fetch failed"):
+            pr_publish.fetch_pr_head(mirror, case.source, case.order.pr_number, case.reviewed)
+        assert origin.requests and not any(authenticated for _, authenticated in origin.requests)
+
+
+@pytest.mark.parametrize("variable", [
+    "GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+])
+def test_mirror_fetch_does_not_trace_credentials(publish_case, mirror_http_origin, monkeypatch, tmp_path, variable):
+    from mimir_cultivate.worklink import pr_publish
+
+    case, origin = publish_case, mirror_http_origin
+    _sh(case.source, "config", "--local", "credential.helper", _mirror_http_helper(origin.password))
+    mirror = pr_publish.ensure_mirror(case.runtime, case.order)
+    trace = tmp_path / "fetch.trace"
+    monkeypatch.setenv(variable, str(trace))
+    monkeypatch.setenv("GIT_TRACE_REDACT", "0")
+    pr_publish.fetch_pr_head(mirror, case.source, case.order.pr_number, case.reviewed)
+    content = trace.read_text() if trace.exists() else ""
+    encoded = base64.b64encode(f"worklink:{origin.password}".encode()).decode()
+    assert origin.password not in content and encoded not in content
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_defers_when_a_mirror_fetch_times_out(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case, real_git = publish_case, pr_publish._git
+
+    def git(repo, *args, **kwargs):
+        if args[0] == "fetch":
+            raise subprocess.TimeoutExpired(["git", "fetch"], 1)
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(pr_publish, "_git", git)
+    assert await case.drain() == "deferred"
+    assert case.builds == [] and case.row()["phase"] == "queued" and case.row()["charged"] == 0
+
+
 def test_mirror_fetch_defers_if_local_helper_config_cannot_be_read(publish_case, mirror_http_origin):
     from mimir_cultivate.worklink import pr_publish
 
