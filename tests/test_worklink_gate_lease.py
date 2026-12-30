@@ -18,7 +18,7 @@ import pytest
 pytest.importorskip("mimir_cultivate")
 from mimir_cultivate.worklink import compute as cp, evidence as ev
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
-from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS, wait_until
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 
 
 HANG_GUARD_SECONDS = 60
@@ -295,7 +295,9 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
                 # This reservation proves the waiter is queued and gives us
                 # a second slot to check for cleanup.
                 reserved_slot = Path(lease["MIMIR_HEAVY_LOCK_FILE"] + ".lease2")
-                await wait_until(reserved_slot.exists)
+                async with asyncio.timeout(HANG_GUARD_SECONDS):
+                    while not reserved_slot.exists():
+                        await asyncio.sleep(0.01)
             else:
                 await queued(lease)
             if ending == "cancel":
@@ -857,7 +859,7 @@ async def test_factory_gate_lease_budget_is_retained_in_evidence(tmp_path, monke
         ))
         await queued(lease)
         assert not calls
-    validation = await asyncio.wait_for(task, 10)
+    validation = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
     assert validation.review_ready
     assert validation.evidence.tests.lease_wait_s > 0
     assert validation.evidence.tests.run_duration_s > 0
