@@ -317,6 +317,191 @@ async def test_repo_exec_prelaunch_git_uses_worker_with_current_turn(live_exec, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["repo_exec", "repo_format"])
+@pytest.mark.parametrize("lost", ["grant", "lease"])
+async def test_writable_repo_tool_refuses_authority_lost_during_the_last_check(
+    live_exec, writable_job_call, monkeypatch, tool, lost,
+):
+    call, _ = writable_job_call
+    context, lease = live_exec.runtime.context, live_exec.state.checkout_lease
+    admitted = threading.Event()
+    renew = repository._renew_pr_checkout_handoff_locked
+    validate = repository.RepoGitTools.validated_checkout_root
+    launch = AsyncMock(side_effect=AssertionError("launched without authority"))
+
+    def renewed(*args, **kwargs):
+        renew(*args, **kwargs)
+        admitted.set()
+
+    def lose_authority(git):
+        root = validate(git)
+        if admitted.is_set():
+            if lost == "grant":
+                monkeypatch.setattr(type(context.scoped_pr_grants), "get", lambda *_args, **_kwargs: None)
+            else:
+                object.__setattr__(lease, "revoked", True)
+        return root
+
+    monkeypatch.setattr(repository, "_renew_pr_checkout_handoff_locked", renewed)
+    monkeypatch.setattr(repository.RepoGitTools, "validated_checkout_root", lose_authority)
+    monkeypatch.setattr(repository, "execute_contained", launch)
+    with pytest.raises(ToolPolicyRefusal, match="lease grant expired while queued"):
+        await call(tool)
+    assert admitted.is_set()
+    launch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["repo_exec", "repo_format"])
+async def test_writable_repo_tool_cancelled_after_renewal_restores_the_lease(
+    live_exec, writable_job_call, monkeypatch, tool,
+):
+    call, _ = writable_job_call
+    lease = live_exec.state.checkout_lease
+    metadata = lease.path / repository._METADATA
+    before, expiry = metadata.read_bytes(), lease.expires_at
+    loop, written, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    renew = repository._renew_pr_checkout_handoff_locked
+    launch = AsyncMock(side_effect=AssertionError("launched after cancellation"))
+
+    def hold(*args, **kwargs):
+        renew(*args, **kwargs)
+        assert metadata.read_bytes() != before
+        loop.call_soon_threadsafe(written.set)
+        assert resume.wait(HANG_GUARD_SECONDS)
+
+    monkeypatch.setattr(repository, "_renew_pr_checkout_handoff_locked", hold)
+    monkeypatch.setattr(repository, "execute_contained", launch)
+    task = asyncio.create_task(call(tool))
+    try:
+        await asyncio.wait_for(written.wait(), HANG_GUARD_SECONDS)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    launch.assert_not_awaited()
+    assert metadata.read_bytes() == before and lease.expires_at == expiry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["repo_exec", "repo_format"])
+@pytest.mark.parametrize("cancel_while", ["running", "retiring"])
+async def test_writable_repo_tool_retirement_wait_ends_on_cancellation(
+    live_exec, writable_job_call, monkeypatch, tool, cancel_while,
+):
+    call, _ = writable_job_call
+    lease = live_exec.state.checkout_lease
+    with pr_ownership.protected_pr_lock(live_exec.home):
+        pass
+    holder = os.open(pr_ownership.pr_control_directory(live_exec.home) / "pr-control.lock", os.O_RDWR)
+    identity, flock = os.fstat(holder), fcntl.flock
+    loop, waiting = asyncio.get_running_loop(), asyncio.Event()
+    held = False
+    if cancel_while == "running":
+        monkeypatch.setattr(repository, "_CANCELLED_RETIREMENT_SECONDS", 0.05)
+
+    async def transport(*_args, **_kwargs):
+        nonlocal held
+        flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = True
+        if cancel_while == "running":
+            waiting.set()
+            await asyncio.Event().wait()
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    def observe(fd, operation):
+        if held and operation & fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), identity):
+            loop.call_soon_threadsafe(waiting.set)
+        return flock(fd, operation)
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    monkeypatch.setattr(fcntl, "flock", observe)
+    task = asyncio.create_task(call(tool))
+    try:
+        await asyncio.wait_for(waiting.wait(), HANG_GUARD_SECONDS)
+        task.cancel()
+        # The other owner still holds the lock while the tool unwinds.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), HANG_GUARD_SECONDS)
+        for directory in (lease.lease_root, lease.path):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(holder)
+        await asyncio.gather(task, return_exceptions=True)
+    assert lease.is_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["repo_exec", "repo_format"])
+@pytest.mark.parametrize("error", [pr_ownership.PRControlError, OSError])
+async def test_writable_repo_tool_retirement_error_keeps_the_cancellation(
+    live_exec, writable_job_call, monkeypatch, tool, error,
+):
+    call, _ = writable_job_call
+    running = asyncio.Event()
+    refused = Mock(side_effect=error("renewal refused"))
+
+    async def transport(*_args, **_kwargs):
+        monkeypatch.setattr(repository, "_renew_pr_checkout_handoff", refused)
+        running.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    task = asyncio.create_task(call(tool))
+    await asyncio.wait_for(running.wait(), HANG_GUARD_SECONDS)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), HANG_GUARD_SECONDS)
+    refused.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("running", "cancels"), [(True, 1), (True, 2), (False, 1)])
+async def test_repo_exec_cancellation_never_skips_the_index_refresh(live_exec, monkeypatch, running, cancels):
+    loop = asyncio.get_running_loop()
+    launched, unwinding, resume = asyncio.Event(), asyncio.Event(), threading.Event()
+    raw = repository.RepoGitTools._raw
+    refreshed = []
+
+    async def execute(*_args, **_kwargs):
+        launched.set()
+        if running:
+            await asyncio.Event().wait()
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    def observe(git, args, **kwargs):
+        if launched.is_set() and "--show-toplevel" in args:
+            loop.call_soon_threadsafe(unwinding.set)
+            assert resume.wait(HANG_GUARD_SECONDS)
+        if "update-index" in args:
+            refreshed.append(args)
+        return raw(git, args, **kwargs)
+
+    monkeypatch.setattr(repository, "execute_contained", execute)
+    monkeypatch.setattr(repository.RepoGitTools, "_raw", observe)
+    task = asyncio.create_task(invoke(live_exec))
+    try:
+        await asyncio.wait_for(launched.wait(), HANG_GUARD_SECONDS)
+        if running:
+            task.cancel()
+        await asyncio.wait_for(unwinding.wait(), HANG_GUARD_SECONDS)
+        if cancels == 2 or not running:
+            task.cancel()
+            await asyncio.sleep(0)
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert len(refreshed) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["repo_exec", "repo_format", "repo_test"])
 @pytest.mark.parametrize("owner", ["legacy", "pending_publication", "retired"])
 async def test_writable_repo_tool_preserves_ownership_refusals(

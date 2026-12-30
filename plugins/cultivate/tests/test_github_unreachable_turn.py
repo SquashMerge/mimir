@@ -29,6 +29,7 @@ from mimir.repo_test_jobs import RepoTestCompletion
 from mimir.tools import budget_gate
 from mimir_cultivate import ci, forge, repository
 from mimir_cultivate.worklink.pr_ownership import protected_pr_lock
+from tests.timing import HANG_GUARD_SECONDS
 
 # The poller's own tests hold the offline GitHub provider, origin and checkout.
 _POLLER_TESTS = Path(forge.__file__).parent / "defaults/skills/github-poller/tests"
@@ -1409,9 +1410,9 @@ async def test_live_review_trust_unavailable_preserves_cause(turn, checked_out_r
 
         @asynccontextmanager
         async def unavailable_at_launch(*args, **kwargs):
-            async with admission(*args, **kwargs):
+            async with admission(*args, **kwargs) as require_authority:
                 turn.unavailable.add("outside-author")
-                yield
+                yield require_authority
 
         monkeypatch.setattr(repository, "_pr_checkout_job_admission", unavailable_at_launch)
 
@@ -1489,6 +1490,45 @@ async def test_live_review_trust_cancellation_releases_checkout(turn, checked_ou
         finally:
             os.close(fd)
     assert not launched and not read_blobs
+
+
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancelled_registered_checkout_keeps_root_locked_until_worker_ends(turn, monkeypatch, cancellations):
+    """Use the tool as registered: its async shim must join the worker."""
+    auth = turn.authorize(await deliver(turn, "feedback"))
+    root = repository.configured_pr_checkout_lease_root()
+    loop = asyncio.get_running_loop()
+    paused, resume, ended = asyncio.Event(), threading.Event(), threading.Event()
+    acquire = repository.acquire_pr_checkout_lease
+
+    def pause_acquisition(*args, **kwargs):
+        try:
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(HANG_GUARD_SECONDS), "checkout was not released by the test"
+            return acquire(*args, **kwargs)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(repository, "acquire_pr_checkout_lease", pause_acquisition)
+    probe = os.open(root, os.O_RDONLY)
+    call = asyncio.create_task(_review_tool(turn, auth, "repo_checkout", TARGET))
+    try:
+        await asyncio.wait_for(paused.wait(), HANG_GUARD_SECONDS)
+        for _ in range(cancellations):
+            assert call.cancel()
+            await asyncio.sleep(0.05)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not call.done() and not ended.is_set()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(call), HANG_GUARD_SECONDS)
+        assert ended.is_set() and auth.repo_review_state.checkout_lease is None
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        resume.set()
+        os.close(probe)
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), HANG_GUARD_SECONDS)
 
 
 async def test_waiting_checkout_root_locks_leave_worker_for_repo_status(turn, checked_out_review, monkeypatch):

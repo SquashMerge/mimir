@@ -9658,6 +9658,11 @@ class RepoProjectTests:
     ) -> None:
         try:
             await _checkout_io(prepared.checkout.close)
+        except asyncio.CancelledError:
+            # The checkout is closed; a cancelled caller must not keep its slot.
+            if prepared.local_slot is not None:
+                prepared.local_slot.close()
+            raise
         except (OSError, RuntimeError, ValueError) as exc:
             detail = _repo_test_failure_detail(exc)
             await safe_log_event(
@@ -10148,7 +10153,7 @@ class RepoProjectTests:
 # Model-facing repository tools
 import logging
 import base64
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import asdict
 from functools import wraps
 import os
@@ -12237,6 +12242,9 @@ async def _serialize_exec_lease(capability: _PRExecCheckout) -> AsyncIterator[No
         fcntl.flock(capability._fd, fcntl.LOCK_UN)
 
 
+_CANCELLED_RETIREMENT_SECONDS = 5.0
+
+
 @asynccontextmanager
 async def _pr_checkout_job_admission(
     state: RepoReviewState, auth_context: Any, tool_name: str,
@@ -12274,7 +12282,8 @@ async def _pr_checkout_job_admission(
             renewed = False
             metadata = lease.path / _METADATA
 
-            def validate_admission() -> None:
+            def require_authority() -> None:
+                """In-memory checks only: callers repeat them on the loop right before a launch."""
                 if (
                     auth_context.scoped_pr_grants is not grants
                     or grants.get("cultivate", scope, action.value, checkout=False) is not grant
@@ -12286,6 +12295,9 @@ async def _pr_checkout_job_admission(
                     raise GitRefusal("scope_action_denied", f"{tool_name} lease grant expired while queued")
                 if auth_context.ifc_state.has_untrusted_active_ingest():
                     raise GitRefusal("scope_action_denied", f"{tool_name} blocked by untrusted active ingest")
+
+            def validate_admission() -> None:
+                require_authority()
                 if (metadata.is_symlink() or metadata.parent.is_symlink()
                         or metadata.read_text(encoding="utf-8") != original_metadata
                         or lease.expires_at != original_expiry):
@@ -12320,16 +12332,26 @@ async def _pr_checkout_job_admission(
                     raise
                 renewed = True
 
+            cancelled = False
             try:
                 await run_pr_trust_check(renew_for_execution)
-                if auth_context.ifc_state.has_untrusted_active_ingest():
-                    raise GitRefusal("scope_action_denied", f"{tool_name} blocked by untrusted active ingest")
-                yield
+                require_authority()
+                yield require_authority
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
                 # Execution has a finite bound, including after controller death.
                 # Once it retires, return to the ordinary two-hour handoff TTL.
+                # A cancelled call must not hold its locks while another owner has
+                # the ownership lock: after a short wait it keeps the longer TTL.
                 if renewed:
-                    await _checkout_io(lambda: _renew_pr_checkout_handoff(lease, last_turn_id=lease.last_turn_id))
+                    # A refused or late renewal must not replace the cancellation.
+                    with suppress(OSError, RuntimeError, ValueError) if cancelled else nullcontext():
+                        async with asyncio.timeout(_CANCELLED_RETIREMENT_SECONDS if cancelled else None):
+                            await run_pr_trust_check(
+                                _renew_pr_checkout_handoff, lease, last_turn_id=lease.last_turn_id,
+                            )
 
 
 def _refresh_lease_index(
@@ -12436,7 +12458,7 @@ async def _exec_in_lease(
         async with _pr_checkout_job_admission(
             state, auth_context, "repo_exec", action, environment, limit,
             heavy=heavy, capability=capability,
-        ):
+        ) as require_authority:
             # Admission can queue. Recheck authority and the pinned lease before
             # handing its FD to the privileged executor.
             def check_execution() -> None:
@@ -12465,9 +12487,14 @@ async def _exec_in_lease(
                     auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
                 ) or auth_context.ifc_state.has_untrusted_active_ingest():
                     raise GitRefusal("scope_action_denied", "repo_exec authority changed during snapshot creation")
-            elif auth_context.ifc_state.has_untrusted_active_ingest():
-                # A sibling tool can publish new ingest during the last Git check.
-                raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
+
+            def repair_index() -> None:
+                git.validated_checkout_root()
+                _refresh_lease_index(git, refusal_code="exec_index_refresh_failed")
+
+            # A sibling tool can publish new ingest or lose the grant during the
+            # last check. Nothing may yield between this and the launch.
+            require_authority()
             try:
                 oom_before = read_oom_kill()
                 result = await execute_contained(
@@ -12482,15 +12509,16 @@ async def _exec_in_lease(
                 # Reclaim also runs before executor/protocol errors and cancellation
                 # escape. Repair its stat changes without masking the original error.
                 try:
-                    await run_pr_trust_check(git.validated_checkout_root)
-                    await _checkout_io(lambda: _refresh_lease_index(git, refusal_code="exec_index_refresh_failed"))
+                    # One step: a second cancellation must not skip the refresh.
+                    await _checkout_io(repair_index)
                 except Exception as refresh_error:
                     raise execution_error from refresh_error
                 raise
-            await run_pr_trust_check(git.validated_checkout_root)
             # Keep refresh inside serialization, after executor ownership reclaim.
-            if not review:
-                await _checkout_io(lambda: _refresh_lease_index(git, refusal_code="exec_index_refresh_failed"))
+            if review:
+                await run_pr_trust_check(git.validated_checkout_root)
+            else:
+                await _checkout_io(repair_index)
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
@@ -12676,8 +12704,9 @@ async def _format_in_lease(
             else:
                 async with _pr_checkout_job_admission(
                     state, auth_context, "repo_format", RepoPRAction.COMMIT, environment, timeout,
-                ):
+                ) as require_authority:
                     git.validated_checkout_root()
+                    require_authority()
                     result = await execute()
             await _checkout_io(refresh_excluded)
             observed = await _checkout_io(lambda: _format_tree(root, inventory_special=True, excluded=excluded))

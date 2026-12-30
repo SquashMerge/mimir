@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from langchain_core.messages import ToolMessage
@@ -7680,6 +7681,75 @@ async def test_repo_test_receipt_fsync_off_event_loop_before_job_starts(tmp_path
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(fd)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_snapshot_cleanup_still_closes_the_local_slot():
+    loop, closing, resume = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    slot = SimpleNamespace(close=Mock())
+
+    def close():
+        loop.call_soon_threadsafe(closing.set)
+        assert resume.wait(HANG_GUARD_SECONDS)
+
+    prepared = SimpleNamespace(
+        checkout=SimpleNamespace(close=close), local_slot=slot, repository="o/r", issue=7,
+    )
+    task = asyncio.create_task(repository.RepoProjectTests.close_prepared(None, prepared))
+    try:
+        await asyncio.wait_for(closing.wait(), HANG_GUARD_SECONDS)
+        task.cancel()
+        await asyncio.sleep(0)
+        slot.close.assert_not_called()
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    slot.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_repo_test_rechecks_pending_jobs_after_the_grant_binding(tmp_path, monkeypatch):
+    import shutil
+    from unittest.mock import AsyncMock
+    from mimir import access_control, repo_test_jobs
+    from mimir.contained_snapshot import create_git_snapshot
+    from mimir_cultivate import forge
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    scope, lease = state.action_scope, state.checkout_lease
+    binding = access_control.RepoTestGrantBinding(
+        scope, frozenset(), (str(lease.path), lease.recovery_id),
+        state.git_expected_head, scope.observed_head_sha, None, None,
+    )
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    other = SimpleNamespace(job_id="other-job", grant_binding=binding, completion_pending=False, record={
+        "repository": state.repo, "pull_request": state.pr_number, "starting_turn_id": "another-turn",
+        "key": ["another"], "status": "queued",
+    })
+
+    def bind(*_args, **_kwargs):
+        # Another call queues its job while this one validates its grant.
+        registry.jobs["other-job"] = other
+        return binding
+
+    def checkout(source, **_kwargs):
+        path = tmp_path / "snapshot"
+        create_git_snapshot(source, path, scan_tracked_credentials=False)
+        return SimpleNamespace(path=path, capability=SimpleNamespace(path=path), close=lambda: shutil.rmtree(path))
+
+    executor = repository.RepoProjectTests
+    monkeypatch.setattr(access_control, "bind_repo_test_grant", bind)
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(forge, "_client", lambda _: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *_: scope.observed_head_sha)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: executor(state, checkout_factory=checkout))
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="recheck-pending"))
+    with pytest.raises(repository.RepoTestPendingRefusal):
+        await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+    assert list(registry.jobs) == ["other-job"]
+    assert not (tmp_path / "snapshot").exists()
 
 
 @pytest.mark.asyncio
