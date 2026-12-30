@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import ctypes
@@ -58,6 +58,8 @@ _BASE_FETCH_PERMANENT_PATTERN = re.compile(
 _BASE_FETCH_STALE_LOCK_SECONDS = 10 * 60
 _EXACT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _REPOSITORY_SLUG = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+_PR_REMEDIATION_NAMESPACE = re.compile(r"pr-remediation-[0-9a-f]{64}")
+_PR_ATTEMPT_NAME = re.compile(r"([1-9][0-9]{0,18})-([1-9][0-9]{0,18})")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 PR_REMEDIATION_EVIDENCE_DIR = ".worklink-remediation-evidence"
 BASE_PERMISSIONS_REMEDIATION = (
@@ -254,16 +256,26 @@ def _assert_pr_worker_access(fd: int, *, required: int) -> None:
 def _pr_parent(
     path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] = (),
 ) -> Iterator[tuple[int, tuple[tuple[int, int], ...]]]:
-    root = _pr_root()
-    if len(path.relative_to(root).parts) != 2:
+    if len(path.relative_to(_pr_root()).parts) != 2:
         raise ValueError("exact PR checkout requires two components under the configured root")
+    with _pr_directory(path.parent, create=create, expected=expected) as directory:
+        yield directory
+
+
+@contextmanager
+def _pr_directory(
+    path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] = (),
+) -> Iterator[tuple[int, tuple[tuple[int, int], ...]]]:
+    root = _pr_root()
+    if len(path.relative_to(root).parts) > 1 or ".." in path.parts:
+        raise ValueError("exact PR directory must be the configured root or an immediate namespace")
     identities = get_identities()
     owners = {0, os.geteuid(), identities.mimir_uid} - {identities.worklink_uid}
     fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     chain: list[tuple[int, int]] = []
     try:
         directory = Path("/")
-        for component in (*path.parent.parts[1:], None):
+        for component in (*path.parts[1:], None):
             info = os.fstat(fd)
             identity = (info.st_dev, info.st_ino)
             if expected and (len(chain) >= len(expected) or expected[len(chain)] != identity):
@@ -347,6 +359,21 @@ def _pr_rmtree(parent: int, name: str) -> None:
                 raise
 
 
+def disk_usage_bytes(directory_fd: int) -> int:
+    """Estimate allocated space under a pinned directory without following links."""
+    total = 0
+    for _, directories, files, fd in os.fwalk(".", dir_fd=directory_fd, follow_symlinks=False):
+        total += os.fstat(fd).st_blocks * 512
+        for name in (*directories, *files):
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink == 1:
+                total += info.st_blocks * 512
+    return total
+
+
 def _retire_pr_projection(boundary: int, checkout: int, projection: int) -> None:
     # The workspace parent is group-writable. Move the entry into a private
     # directory and recheck what moved before performing recursive removal.
@@ -428,6 +455,19 @@ def canonical_pr_repository(repo_slug: str) -> str:
     if not _REPOSITORY_SLUG.fullmatch(slug) or any(part in {".", ".."} for part in slug.split("/")):
         raise ValueError("invalid PR repository slug")
     return slug
+
+
+def _pr_namespace(namespace: str, slug: str, owner_id: str | None) -> str:
+    scope = slug if owner_id is None else f"{slug}\0{owner_id}"
+    return f"{namespace}-{hashlib.sha256(scope.encode()).hexdigest()}"
+
+
+def pr_remediation_namespace(slug: str, owner_id: str | None) -> str:
+    return _pr_namespace("pr-remediation", slug, owner_id)
+
+
+def checkout_session_key(path: Path | str, issue: int, attempt: int) -> str:
+    return hashlib.sha256(f"{path}:{issue}:{attempt}".encode()).hexdigest()
 
 
 def _run_exact_git(
@@ -529,10 +569,8 @@ def _create_exact_pr_checkout(
     _exact_git(source, "check-ref-format", f"refs/heads/{branch}", mirror_lock_fd=mirror_lock_fd)
     slug = canonical_pr_repository(repo_slug)
     # Include the owner without changing the executor's namespace or PR-sequence shape.
-    scope = slug if owner_id is None else f"{slug}\0{owner_id}"
-    digest = hashlib.sha256(scope.encode()).hexdigest()
     root = _pr_root()
-    path = root / f"{namespace}-{digest}" / f"{pr_number}-{sequence}"
+    path = root / _pr_namespace(namespace, slug, owner_id) / f"{pr_number}-{sequence}"
     if path.is_relative_to(source):
         raise ValueError("exact PR checkout cannot be inside its source repository")
     identities = get_identities()
@@ -2195,6 +2233,66 @@ def prune_attempt_checkouts(
                 runner(["git", "-C", str(repo), "branch", "-D", branch])
             pruned.append(child)
     return pruned
+
+
+def prune_pr_remediation_checkouts(
+    *,
+    cutoff: float,
+    unowned: Callable[[Path, int], AbstractContextManager[bool]],
+) -> tuple[int, int]:
+    """Prune expired repair allocations under the caller's ownership interlock."""
+    from .worker_client import WorkerClient
+
+    count = freed_bytes = 0
+    root = _pr_root()
+    try:
+        with _pr_directory(root) as (root_fd, _):
+            scan = os.open(".", _DIRECTORY_FLAGS, dir_fd=root_fd)
+            try:
+                namespaces = os.listdir(scan)
+            finally:
+                os.close(scan)
+    except (OSError, RuntimeError):
+        return count, freed_bytes
+
+    for namespace in namespaces:
+        if not _PR_REMEDIATION_NAMESPACE.fullmatch(namespace):
+            continue
+        try:
+            with _pr_directory(root / namespace) as (parent, _):
+                scan = os.open(".", _DIRECTORY_FLAGS, dir_fd=parent)
+                try:
+                    names = os.listdir(scan)
+                finally:
+                    os.close(scan)
+                for name in names:
+                    match = _PR_ATTEMPT_NAME.fullmatch(name)
+                    if match is None:
+                        continue
+                    number, attempt = map(int, match.groups())
+                    path = root / namespace / name
+                    try:
+                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if not stat.S_ISDIR(info.st_mode) or info.st_mtime >= cutoff:
+                            continue
+                        with unowned(path, number) as allowed:
+                            if not allowed:
+                                continue
+                            fd = _open_pr_allocation(parent, name, (info.st_dev, info.st_ino))
+                            try:
+                                freed = WorkerClient.for_path_checkout(
+                                    path, issue_id=number, attempt=attempt,
+                                    run_uid=get_identities().worklink_uid,
+                                ).prune_pr_checkout(parent, fd, cutoff=cutoff)
+                            finally:
+                                os.close(fd)
+                    except (OSError, RuntimeError, ValueError):
+                        continue  # A failed retirement leaves the name for the next sweep.
+                    count += 1
+                    freed_bytes += freed
+        except (OSError, RuntimeError):
+            continue
+    return count, freed_bytes
 
 
 def _attempt_roots(repo: Path, worklink_dir: str) -> list[tuple[Path, bool]]:

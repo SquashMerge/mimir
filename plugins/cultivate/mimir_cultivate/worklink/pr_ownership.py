@@ -473,12 +473,16 @@ def _validate_ledger(state: Any) -> None:
             raise PRControlError("invalid protected leaf binding")
 
 
-def _read_ledger(files: ProtectedPRFiles | None) -> dict[str, Any]:
+def _read_ledger(files: ProtectedPRFiles | None, *, require_existing: bool = False) -> dict[str, Any]:
     if files is None:
+        if require_existing:
+            raise PRControlError("PR control ledger is unavailable")
         return _new_ledger()
     try:
         state = files.read_json(LEDGER)
     except FileNotFoundError:
+        if require_existing:
+            raise PRControlError("PR control ledger is missing") from None
         return _new_ledger()
     try:
         if isinstance(state, dict):

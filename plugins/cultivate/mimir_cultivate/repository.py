@@ -848,6 +848,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tarfile
 from typing import Callable, Iterator, Sequence
@@ -862,6 +863,8 @@ from .worklink.checkout import (
     _assert_self_contained_checkout,
     _clone_attempt_checkout,
     _default_runner,
+    canonical_pr_repository,
+    disk_usage_bytes,
 )
 
 
@@ -2533,26 +2536,152 @@ def _read_recovery_record(bundle: Path, root: Path) -> dict[str, Any]:
         raise RuntimeError("recovery bundle path is redirected")
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        if (not isinstance(record, dict) or record.get("version") != 1
-                or record.get("producer") != "lease_reclaim"
-                or record.get("bundle_id") != bundle.stem
-                or record.get("home") != _recovery_home(root)
-                or record.get("home_id") != _recovery_home_id(root)
-                or record.get("lease_root") != str(root)
-                or not isinstance(record.get("lease"), dict)
-                or not isinstance(record.get("branch"), str)
-                or not isinstance(record.get("head"), str)
-                or not _SHA_RE.fullmatch(record["head"])
-                or (record.get("published_head") is not None and (
-                    not isinstance(record["published_head"], str)
-                    or not _SHA_RE.fullmatch(record["published_head"])
-                ))
-                or type(record.get("consumed")) is not bool
-                or record.get("sha256") != _bundle_digest(bundle)):
+        _validate_recovery_record(record, bundle, root)
+        if record.get("sha256") != _bundle_digest(bundle):
             raise RuntimeError("recovery bundle provenance or integrity mismatch")
     except (OSError, ValueError) as exc:
         raise RuntimeError("recovery bundle manifest unavailable") from exc
     return record
+
+
+def _validate_recovery_record(record: Any, bundle: Path, root: Path) -> None:
+    if (not isinstance(record, dict) or record.get("version") != 1
+            or record.get("producer") != "lease_reclaim"
+            or record.get("bundle_id") != bundle.stem
+            or record.get("home") != _recovery_home(root)
+            or record.get("home_id") != _recovery_home_id(root)
+            or record.get("lease_root") != str(root)
+            or not isinstance(record.get("lease"), dict)
+            or not isinstance(record.get("branch"), str)
+            or not isinstance(record.get("head"), str)
+            or not _SHA_RE.fullmatch(record["head"])
+            or (record.get("published_head") is not None and (
+                not isinstance(record["published_head"], str)
+                or not _SHA_RE.fullmatch(record["published_head"])
+            ))
+            or type(record.get("consumed")) is not bool):
+        raise RuntimeError("recovery bundle provenance or integrity mismatch")
+
+
+def _recovery_entry(directory: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _open_recovery_file(directory: int, name: str, expected: os.stat_result):
+    if not stat.S_ISREG(expected.st_mode):
+        raise RuntimeError("recovery artifact is not a regular file")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if os.fstat(fd) != expected:
+            raise RuntimeError("recovery artifact changed during inspection")
+        yield stream
+
+
+def _recovery_pr_is_closed(record: dict[str, Any]) -> bool:
+    from .forge import _client_for_repository
+
+    repo = canonical_pr_repository(record["lease"].get("canonical_repo"))
+    number = record["lease"].get("pr_number")
+    if type(number) is not int or number < 1:
+        return False
+    snapshot = _client_for_repository(repo).get_pull_request_snapshot(repo, number)
+    return (
+        isinstance(snapshot, NormalizedPullRequestSnapshot)
+        and snapshot.repo.casefold() == repo
+        and type(snapshot.number) is int
+        and snapshot.number == number
+        and snapshot.state in {"closed", "merged"}
+    )
+
+
+def _remove_recovery_companion(directory: int, name: str) -> int:
+    info = _recovery_entry(directory, name)
+    if info is None:
+        return 0
+    if stat.S_ISDIR(info.st_mode) and name.endswith(".checkout"):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError("symlink-safe recovery archive deletion is unavailable")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            size = disk_usage_bytes(fd)
+        finally:
+            os.close(fd)
+        shutil.rmtree(name, dir_fd=directory)
+        return size
+    os.unlink(name, dir_fd=directory)  # Unlinks a symlink itself, never its target.
+    return info.st_blocks * 512 if info.st_nlink == 1 else 0
+
+
+def prune_pr_checkout_recovery(
+    lease_root: Path, *, older_than: timedelta = timedelta(days=14), now: datetime | None = None,
+) -> tuple[int, int]:
+    """Return the number of expired recovery bundles removed and their allocated bytes."""
+    from .worklink.daemon_service import directory_fd
+
+    cutoff = (now or datetime.now(UTC)).timestamp() - older_than.total_seconds()
+    deleted = freed_bytes = 0
+    root = lease_root.absolute()
+    try:
+        with directory_fd(root) as root_fd, directory_fd(root / _RECOVERY_DIRECTORY) as directory:
+            names = os.listdir(directory)
+            stems = sorted({Path(name).stem for name in names if name.endswith((".bundle", ".json"))})
+            for stem in stems:
+                bundle = root / _RECOVERY_DIRECTORY / f"{stem}.bundle"
+                manifest = bundle.with_suffix(".json").name
+                companions = tuple(bundle.with_suffix(suffix).name for suffix in (
+                    ".worktree.tar.gz", ".checkout.tar.gz", ".checkout",
+                ))
+                try:
+                    info = _recovery_entry(directory, bundle.name)
+                    if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff):
+                        continue
+                    manifest_info = _recovery_entry(directory, manifest)
+                    record = None
+                    if manifest_info is not None:
+                        with _open_recovery_file(directory, manifest, manifest_info) as stream:
+                            record = json.load(stream)
+                        _validate_recovery_record(record, bundle, root)
+                        # Do not hold the restore lock across a network request.
+                        if not _recovery_pr_is_closed(record):
+                            continue
+                    elif info is None:
+                        continue
+
+                    fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        # A restore or reclaim may have changed these artifacts during lookup.
+                        if (not os.path.samestat(os.fstat(directory),
+                                                 os.stat(_RECOVERY_DIRECTORY, dir_fd=root_fd, follow_symlinks=False))
+                                or _recovery_entry(directory, bundle.name) != info
+                                or _recovery_entry(directory, manifest) != manifest_info):
+                            continue
+                        if info is not None:
+                            if record is not None:
+                                with _open_recovery_file(directory, bundle.name, info) as stream:
+                                    if hashlib.file_digest(stream, "sha256").hexdigest() != record.get("sha256"):
+                                        continue
+                            for name in companions:
+                                freed_bytes += _remove_recovery_companion(directory, name)
+                            freed_bytes += _remove_recovery_companion(directory, bundle.name)
+                            deleted += 1
+                        elif any(_recovery_entry(directory, name) is not None for name in companions):
+                            # A manifest left by a failed unlink can be retried, but
+                            # do not remove its record if an archive still survives.
+                            continue
+                        # The manifest must outlive the bundle. A failed bundle
+                        # unlink must never turn a recorded PR into an orphan.
+                        freed_bytes += _remove_recovery_companion(directory, manifest)
+                    finally:
+                        fcntl.flock(root_fd, fcntl.LOCK_UN)
+                except (OSError, RuntimeError, ValueError, AttributeError):
+                    continue
+    except (OSError, ValueError):
+        pass
+    return deleted, freed_bytes
 
 
 def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -2560,8 +2689,11 @@ def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, An
     if root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = root.resolve(strict=True)
+    recovery = root / _RECOVERY_DIRECTORY
+    if recovery.is_symlink():
+        return []
     pending = []
-    for bundle in sorted((root / _RECOVERY_DIRECTORY).glob("*.bundle")):
+    for bundle in sorted(recovery.glob("*.bundle")):
         try:
             record = _read_recovery_record(bundle, root)
             if record.get("wake_pending") is not True:
@@ -3244,7 +3376,15 @@ def restore_pr_lease_recovery(
                 return _restore_unverified_bundle(bundle, root)
             finally:
                 os.close(fd)
-        record = _read_recovery_record(bundle, root)
+        # Preliminary manifest and bundle verification also reads the artifact.
+        # Release this read lock before acquiring PR admission, then re-read
+        # under the exclusive lease-root lock before making any changes.
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _lock_pr_lease_root(fd, fcntl.LOCK_SH)
+            record = _read_recovery_record(bundle, root)
+        finally:
+            os.close(fd)
         if record["consumed"]:
             return {"status": "consumed", "bundle_id": bundle_id}
         candidate = current_writer(record)
@@ -7491,7 +7631,6 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
-import stat
 import sys
 from collections.abc import Awaitable, Callable
 from typing import TypeVar

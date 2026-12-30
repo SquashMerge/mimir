@@ -1511,6 +1511,7 @@ async def _ended_with_previous_daemon(client: OpenCodeDaemonClient, path: Path, 
 
 
 async def _executor_operation(request: dict) -> dict:
+    from .checkout import checkout_session_key
     from .daemon_config import DAEMON_ROOT
     from .daemon_health import load_api, validate_generation
     from .daemon_service import RuntimePaths, read_json
@@ -1520,7 +1521,7 @@ async def _executor_operation(request: dict) -> dict:
     assert_worklink_identity(identities)
     paths = RuntimePaths()
     api = load_api(paths, uid=identities.worklink_uid)
-    key = hashlib.sha256(f"{request['path']}:{request['issue']}:{request['attempt']}".encode()).hexdigest()
+    key = checkout_session_key(request["path"], request["issue"], request["attempt"])
     root = Path(DAEMON_ROOT) / "sessions"
     lock = os.open(root / f"{key}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
