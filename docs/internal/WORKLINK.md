@@ -1263,7 +1263,9 @@ the pause marker. Repairs continue during the pause.
 While CI is parked, a new verified `code_change` order for a changes-requested
 review on that published SHA can take over before the checks finish. One ledger
 transaction marks the published repair's deliveries `consumed` and queues the review
-as the new owner. The handoff spends no CI retry. Otherwise, red CI readmits a new
+as the new owner. The handoff spends no CI retry. The controller reads the branch tip
+last before it hands over: a moved tip readmits the repair without spending a retry,
+and an unreadable one hands nothing over. Otherwise, red CI readmits a new
 generation, up to three; anything unproven waits for the park deadline.
 
 **Review batches.** On handoff and again before the first launch, the controller
@@ -1397,7 +1399,7 @@ submits another request after the 6-hour deadline. With the base unchanged, the
 second application has nothing to merge; otherwise it merges the newer base tip.
 Either way CI re-gates the result.
 
-A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
+A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline. An attached review that could take over waits past that deadline until the branch tip can be read or the review expires. A repair with green CI waits until the tip can be read.
 
 **Retry budget.** The bounded generations count the repair's own failures, such
 as a failed combined build or gate, red CI on its candidate, a commit-policy
