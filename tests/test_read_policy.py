@@ -879,6 +879,102 @@ def test_github_reservation_precedes_general_roots_on_both_routes(
         reset_current_turn(token)
 
 
+@pytest.mark.parametrize("change", ["linked-root", "scratch-link", "scratch-refused"])
+def test_glob_service_roots_follow_changes_within_one_call(tmp_path, monkeypatch, change):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import create_auth_context, ensure_turn_scratch
+    from mimir.read_policy import _is_service_scoped_read_path, glob_read_policy_scope
+
+    home = tmp_path.resolve()
+    (home / "allowed").mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    own = ensure_turn_scratch(home, "glob-roots")
+    turns = own.parent
+    # The configured root is a link to a link, so its own entry never changes.
+    middle = home / "middle"
+    middle.symlink_to(home / "allowed", target_is_directory=True)
+    grant = home / "grant"
+    grant.symlink_to(middle, target_is_directory=True)
+    auth = create_auth_context(_heartbeat(home), enforce=True)
+    auth = replace(auth, service_authority=replace(
+        auth.service_authority, filesystem_read_roots=(str(grant),),
+    ))
+    other = turns / "other-turn"
+    other.mkdir()
+    (other / "note.txt").touch()
+    (own / "note.txt").touch()
+    turn = SimpleNamespace(turn_id="glob-roots", auth_context=auth, turn_scratch_path=own)
+    token = set_current_turn(turn)
+
+    def allowed(path):
+        return _is_service_scoped_read_path(path, auth, resolved=path)
+
+    try:
+        with glob_read_policy_scope():
+            assert allowed(own / "note.txt")
+            assert not allowed(other / "note.txt")
+            if change == "linked-root":
+                middle.unlink()
+                middle.symlink_to(home / "scratch", target_is_directory=True)
+            elif change == "scratch-link":
+                own.rename(home / "moved")
+                own.symlink_to(other, target_is_directory=True)
+            else:
+                turn.turn_scratch_path = None
+                assert not allowed(own / "note.txt")
+            assert not allowed(other / "note.txt")
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("moves", [1, 2])
+def test_glob_judges_a_link_updated_during_its_check_once_more(tmp_path, monkeypatch, moves):
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    root = tmp_path.resolve()
+    targets = [root / f"{index}.data" for index in range(3)]
+    for target in targets:
+        target.touch()
+    link = root / "latest.txt"
+    link.symlink_to(targets[0])
+    backend = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True)
+    check = backend._check_lexical_read_boundary
+    judged = []
+
+    def move_after_check(candidate, target):
+        check(candidate, target)
+        if candidate != link:
+            return
+        judged.append(target)
+        if len(judged) <= moves:
+            link.unlink()
+            link.symlink_to(targets[len(judged)])
+
+    monkeypatch.setattr(backend, "_check_lexical_read_boundary", move_after_check)
+    result = backend.glob("latest.txt", path="/")
+
+    assert judged == targets[:2]
+    assert [entry["path"] for entry in result.matches] == (["/latest.txt"] if moves == 1 else [])
+
+
+def test_glob_omits_links_to_directories(tmp_path, monkeypatch):
+    from mimir.readonly_backend import _RootAwareFilesystemBackend
+
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    root = tmp_path.resolve()
+    (root / "folder").mkdir()
+    (root / "file.txt").touch()
+    (root / "folder.txt").symlink_to(root / "folder", target_is_directory=True)
+
+    result = _RootAwareFilesystemBackend(root_dir=root, virtual_mode=True).glob("*.txt", path="/")
+
+    assert [entry["path"] for entry in result.matches] == ["/file.txt"]
+
+
 @pytest.mark.parametrize("case", ["hardlink", "descendant", "unverifiable"])
 def test_glob_model_guard_checks_live_targets(tmp_path, monkeypatch, case):
     from mimir.read_policy import glob_read_policy_scope, is_model_read_path_protected

@@ -6684,8 +6684,8 @@ class TestBuildFileToolRoutes:
             assert f"glob timed out after {timeout}s; results are incomplete" in message.content
             assert f"(search stopped within {path!r})." in message.content
             assert checked == names[:timeout]
-            assert all(f"{path}/{name}" in message.content for name in names[:timeout - 1])
-            assert names[timeout - 1] not in message.content
+            assert all(f"{path}/{name}" in message.content for name in names[:timeout])
+            assert not any(name in message.content for name in names[timeout:])
 
             # An explicit file path avoids the work already done in the wider call.
             checked.clear()
@@ -6695,6 +6695,130 @@ class TestBuildFileToolRoutes:
             assert [match["path"] for match in result.matches] == [f"/notes/{names[timeout - 1]}"]
         finally:
             reset_current_turn(token)
+
+    @pytest.mark.parametrize("async_tool", [False, True], ids=["sync", "async"])
+    async def test_glob_routes_share_one_time_limit(self, tmp_path, monkeypatch, async_tool) -> None:
+        now = 100.0
+        checked = []
+        original = read_policy.file_contains_secret
+
+        def check_content(path):
+            nonlocal now
+            checked.append(path)
+            now += 1
+            return original(path)
+
+        monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(read_policy, "file_contains_secret", check_content)
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        backends = {}
+        for root in ("home", "first", "second"):
+            (tmp_path / root).mkdir()
+            for index in range(10):
+                (tmp_path / root / f"{root}-{index}.txt").touch()
+            backends[root] = _RootAwareFilesystemBackend(
+                root_dir=tmp_path / root, virtual_mode=True, glob_timeout_seconds=5,
+            )
+        router = FileToolRouter(
+            default=backends["home"],
+            routes={"/first/": backends["first"], "/second/": backends["second"]},
+        )
+        tool = MimirFilesystemMiddleware(backend=router)._create_glob_tool()
+        kwargs = {"pattern": "*.txt", "runtime": SimpleNamespace(tool_call_id="routed-limit")}
+        token = set_current_turn(SimpleNamespace(
+            turn_id="routed-limit", auth_context=SimpleNamespace(roles=()),
+        ))
+        try:
+            message = await tool.coroutine(**kwargs) if async_tool else tool.func(**kwargs)
+        finally:
+            reset_current_turn(token)
+
+        # A later route must neither restart the limit nor replace the matches
+        # already verified with its own timeout error.
+        assert [path.name for path in checked] == [f"home-{index}.txt" for index in range(5)]
+        assert message.status == "success"
+        assert all(f"/home-{index}.txt" in message.content for index in range(5))
+        assert message.content.count("glob timed out after 5s; results are incomplete") == 1
+
+    @pytest.mark.parametrize("matches", [0, 1], ids=["no-match", "one-match"])
+    async def test_glob_keeps_earlier_matches_when_a_later_scan_times_out(
+        self, tmp_path, monkeypatch, matches,
+    ) -> None:
+        now = 100.0
+        monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        backends = {}
+        for root in ("home", "later"):
+            (tmp_path / root).mkdir()
+            (tmp_path / root / f"{root}.txt").touch()
+            backends[root] = _RootAwareFilesystemBackend(
+                root_dir=tmp_path / root, virtual_mode=True, glob_timeout_seconds=5,
+            )
+
+        def slow_scan(*args, on_visit, **kwargs):
+            nonlocal now
+            on_visit()
+            if matches:
+                yield tmp_path / "later" / "later.txt"
+            now += 5
+            raise readonly_backend._TraversalDeadlineExceeded
+
+        monkeypatch.setattr(backends["later"], "_walk_files", slow_scan)
+        router = FileToolRouter(default=backends["home"], routes={"/later/": backends["later"]})
+        tool = MimirFilesystemMiddleware(backend=router)._create_glob_tool()
+
+        message = await tool.coroutine(pattern="*.txt", runtime=SimpleNamespace(tool_call_id="later-scan"))
+
+        assert message.status == "success"
+        assert "/home.txt" in message.content
+        assert "later.txt" not in message.content
+        assert "glob timed out after 5s; results are incomplete" in message.content
+
+    def test_glob_that_finishes_as_time_runs_out_is_complete(self, tmp_path, monkeypatch) -> None:
+        now = 100.0
+        (tmp_path / "a.txt").touch()
+        monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, glob_timeout_seconds=5)
+
+        def scan(*args, on_visit, **kwargs):
+            nonlocal now
+            on_visit()
+            yield tmp_path / "a.txt"
+            on_visit()  # The last entry isn't a candidate and uses up the time.
+            now += 5
+
+        monkeypatch.setattr(backend, "_walk_files", scan)
+        result = backend.glob("*.txt", path="/")
+
+        assert result.error is None and not result.truncated
+        assert [entry["path"] for entry in result.matches] == ["/a.txt"]
+
+    def test_glob_returns_a_file_whose_check_takes_all_the_time(self, tmp_path, monkeypatch) -> None:
+        now = 100.0
+        original = read_policy.file_contains_secret
+
+        def check_content(path):
+            nonlocal now
+            now += 6
+            return original(path)
+
+        (tmp_path / "big.log").touch()
+        monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(read_policy, "file_contains_secret", check_content)
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, glob_timeout_seconds=5)
+        token = set_current_turn(SimpleNamespace(
+            turn_id="slow-file", auth_context=SimpleNamespace(roles=()),
+        ))
+        try:
+            result = backend.glob("*.log", path="/big.log")
+        finally:
+            reset_current_turn(token)
+
+        assert now > 105
+        assert result.error is None and not result.truncated
+        assert [entry["path"] for entry in result.matches] == ["/big.log"]
 
     def test_glob_visited_count_has_no_common_case_regression(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

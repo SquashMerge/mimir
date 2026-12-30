@@ -134,6 +134,7 @@ _read_withheld_notices: ContextVar[list[str] | None] = ContextVar(
     "mimir_read_withheld_notices", default=None,
 )
 _glob_requested_scope: ContextVar[str | None] = ContextVar("mimir_glob_requested_scope", default=None)
+_shared_glob_deadline: ContextVar[_SharedGlobDeadline | None] = ContextVar("mimir_shared_glob_deadline", default=None)
 _traversal_deadline: ContextVar[_TraversalBudget | None] = ContextVar("mimir_traversal_deadline", default=None)
 _listing_skill_catalog: ContextVar[bool] = ContextVar("mimir_listing_skill_catalog", default=False)
 
@@ -333,8 +334,19 @@ class _LsPolicyRefusal(LsResult):
 
 
 @dataclass
-class _IncompleteGlobResult(GlobResult):
-    incomplete_notice: str | None = None
+class _SharedGlobDeadline:
+    """One time limit for all backends that a routed glob searches in turn."""
+
+    deadline: float | None = None
+
+
+@contextmanager
+def _shared_glob_deadline_scope() -> Iterator[None]:
+    token = _shared_glob_deadline.set(_SharedGlobDeadline())
+    try:
+        yield
+    finally:
+        _shared_glob_deadline.reset(token)
 
 
 _ls_incomplete: ContextVar[list[_IncompleteLsResult] | None] = ContextVar("mimir_ls_incomplete", default=None)
@@ -2212,6 +2224,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _glob_file_info(
         self, candidate: Path, pattern: str, *, filtering: bool, on_withheld: Callable[[str], None],
+        recheck: bool = True,
     ) -> FileInfo | None:
         from .read_policy import protected_read_result_reason
 
@@ -2240,10 +2253,16 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             return None
         try:
             # The directory scan and the content check do not pin this name.
-            if candidate.resolve(strict=True) != target or not target.is_file():
+            moved = candidate.resolve(strict=True) != target
+            if not moved and not target.is_file():
                 return None
         except (OSError, RuntimeError):
             return None
+        if moved:
+            # A link can be updated during its check: judge the new target once.
+            return self._glob_file_info(
+                candidate, pattern, filtering=filtering, on_withheld=on_withheld, recheck=False,
+            ) if recheck else None
         info = FileInfo(path=self._display_discovered_path(candidate), is_dir=False)
         try:
             st = target.stat()
@@ -2292,6 +2311,12 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             else self._glob_timeout_seconds
         )
         deadline = started + timeout_seconds
+        shared = _shared_glob_deadline.get()
+        continues_routed_search = shared is not None and shared.deadline is not None
+        if shared is not None:
+            if shared.deadline is None:
+                shared.deadline = deadline
+            deadline = min(deadline, shared.deadline)
         filtering = non_admin_read_filter_enabled()
         requested_pattern = pattern
         if pattern.startswith("/"):
@@ -2343,6 +2368,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if search_path.is_file():
             candidates = iter([search_path])
             visited_entries = 1
+            # The caller can't narrow a search of one file any further, so its
+            # check may finish. The tool's own limit still covers the call.
+            deadline = float("inf")
         else:
             def record_visit() -> None:
                 nonlocal visited_entries
@@ -2368,18 +2396,16 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 info = self._glob_file_info(
                     candidate, pattern, filtering=filtering, on_withheld=record_withheld,
                 )
+                # Its checks are finished, so a match counts even if they took
+                # the last of the time. Otherwise a slow file is never found.
+                if info is not None:
+                    results.append(info)
                 if _traversal_time_remaining(deadline) == 0:
                     match_timed_out = True
                     break
-                if info is None:
-                    continue
-                results.append(info)
                 if len(results) >= self._max_glob_matches:
                     truncated = f"matched more than {self._max_glob_matches} files"
                     break
-            else:
-                if visited_entries:
-                    _check_traversal_deadline(deadline)
         except _TraversalDeadlineExceeded:
             walk_timed_out = True
         except (OSError, RuntimeError, ValueError) as e:
@@ -2389,7 +2415,6 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             results.sort(key=lambda x: x.get("path", ""))
             return GlobResult(error=msg, matches=results)
 
-        last_match = results[-1]["path"] if results else None
         results.sort(key=lambda x: x.get("path", ""))
         elapsed = time.monotonic() - started
         _publish_withheld_notice(withheld)
@@ -2418,21 +2443,22 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 "narrow the path or pattern"
             )
             # Keep a walk timeout content-free. A match-loop timeout may
-            # return entries whose verification finished before the deadline.
+            # return the entries it verified.
             if walk_timed_out or not results:
-                _publish_content_free_error(notice)
-                return GlobResult(error=notice, matches=[], truncated=True)
+                if not continues_routed_search:
+                    _publish_content_free_error(notice)
+                    return GlobResult(error=notice, matches=[], truncated=True)
+                # An error from a later route would replace the earlier routes'
+                # verified matches: report no matches of this route instead.
+                results = []
             # Only echo the caller's selector; a resolved path or an entry
             # that didn't pass verification may name a protected resource.
             selector = _glob_requested_scope.get() or (repr(path) if path is not None else "the default path")
             notice = f"{notice} (search stopped within {selector})."
             channel = _read_withheld_notices.get()
-            if channel is not None:
+            if channel is not None and notice not in channel:
                 channel.append(notice)
-            return _IncompleteGlobResult(
-                matches=results, truncated=True, truncation_reason="budget",
-                incomplete_notice=f"{notice} Last verified match: {last_match!r}.",
-            )
+            return GlobResult(matches=results, truncated=True, truncation_reason="budget")
         return GlobResult(matches=results, truncated=truncated is not None)
 
     @reserved_log_read_scope()
@@ -3906,10 +3932,11 @@ class FileToolRouter(CompositeBackend):
     @glob_read_policy_scope()
     @limit_traversal_read_denials("glob")
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
-        return super().glob(pattern, path)
+        with _shared_glob_deadline_scope():
+            return super().glob(pattern, path)
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        with glob_read_policy_scope(), limit_traversal_read_denials("glob"):
+        with glob_read_policy_scope(), limit_traversal_read_denials("glob"), _shared_glob_deadline_scope():
             return await super().aglob(pattern, path)
 
     def write(self, file_path: str, content: str) -> WriteResult:
