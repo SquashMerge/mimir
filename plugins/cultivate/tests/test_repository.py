@@ -7945,7 +7945,7 @@ async def test_repo_test_retained_freezes_under_effect_lease(tmp_path, monkeypat
     monkeypatch.setattr(access_control, "retained_invocation_lease_active", lambda *args: host_held)
     monkeypatch.setattr(repository, "RepoGitTools", lambda **kwargs: SimpleNamespace(
         validated_checkout_root=lambda: root,
-        _command=lambda args: SimpleNamespace(stdout=state.git_expected_head),
+        _current_head=lambda: state.git_expected_head,
     ))
 
     def checkout(source, **kwargs):
