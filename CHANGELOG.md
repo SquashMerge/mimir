@@ -8,6 +8,32 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc52] — 2026-12-30
+
+- Settle repeated PR reviews when their repair receipt appears during admission, and recheck the branch before marking a green repair's reviews consumed (#2545).
+
+- Make `glob` honor its deadline while checking files, return verified partial matches if those checks run out of time, and reduce filesystem lookups in service turns.
+
+- Keep PR review tools and checkouts moving while others wait for the checkout root, and release the root lock promptly when a waiting checkout is cancelled (#2563).
+
+- Reap expired PR recovery bundles and abandoned Worklink repair checkouts while preserving active restores, open PRs, and owned checkouts. This changes the executor protocol: rebuild the image with the package. (#2569)
+
+- Give the remaining gate lease test waits the file's 60-second hang guard, so a slow process start on a busy CI runner no longer fails them (#2573).
+
+- Fix Dependabot's Python updates by allowing matching OpenTelemetry minor releases to resolve together, and update the lockfile to OpenTelemetry 1.46.2 (#2574).
+
+- Keep the agent responsive while repository tools wait for pull request ownership, check local Git before a run, or queue a background test. `repo_test` now also refuses a writable run when Worklink owns the pull request (#2576).
+
+- Authenticate private-repository PR repair fetches with the configured checkout's Git credential helpers.
+
+- Recheck the PR branch before handing a parked repair over to a new review so a reset leaves the original review and its reminders available for repair (#2581).
+
+- `glob` in a very large folder returns the matches it has verified when time runs out. Files whose name can't match the pattern no longer cost a read-policy check, a slot in the scan limit or a place in the withheld notice (#2583).
+
+- Worklink now checks unpublished commit history for secret-shaped file contents, file names, commit messages, and commit metadata before publishing issue builds or PR repairs.
+
+- Check unpublished factory commits for secrets before sending them to GitHub for CI qualification or failed-run preservation. Refused runs keep their local work and report a safe reason.
+
 ## [1.0.0rc51] — 2026-12-29
 
 - Retry PR repairs within the existing attempt limit when the secret check or new-file limit refuses a commit, and explain the refusal without exposing credential values (#2553).
