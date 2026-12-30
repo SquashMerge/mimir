@@ -8,6 +8,14 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc51] — 2026-12-29
+
+- Retry PR repairs within the existing attempt limit when the secret check or new-file limit refuses a commit, and explain the refusal without exposing credential values (#2553).
+
+- Resolve approval replies queued while a chat turn is starting, preserving message order and keeping consumed replies out of the model's input.
+
+- Apply service read scopes to home-repository Git output, including renamed and historical files, and report omitted paths by count.
+
 ## [1.0.0rc50] — 2026-12-29
 
 - Batch open PR reviews and comments into one Worklink repair, with one builder brief and publication for the included feedback (#2534).
