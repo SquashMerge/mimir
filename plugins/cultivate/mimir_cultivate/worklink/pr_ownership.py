@@ -45,6 +45,10 @@ class PRControlError(RuntimeError):
     """Authority cannot be established from controller state."""
 
 
+class PRAttachmentsChanged(PRControlError):
+    """New deliveries arrived after the observation used to settle the owner."""
+
+
 def pr_control_directory(home: Path) -> Path:
     return home.absolute() / ".mimir/cultivate/pr-control"
 
@@ -298,12 +302,9 @@ def _positive(value: Any) -> bool:
 
 
 def _valid_repair_receipt(receipt: Any) -> bool:
-    if not isinstance(receipt, dict) or receipt.keys() not in (
-        {"published_head", "omitted_excerpts"}, {"input_head", "omitted_excerpts"},
-    ):
+    if not isinstance(receipt, dict) or receipt.keys() != {"published_head", "omitted_excerpts"}:
         return False
-    # Old receipts still load, but an input SHA cannot prove a publication.
-    head, omissions = receipt.get("published_head", receipt.get("input_head")), receipt["omitted_excerpts"]
+    head, omissions = receipt["published_head"], receipt["omitted_excerpts"]
     return (
         isinstance(head, str) and _COMMIT_OID.fullmatch(head) is not None
         and isinstance(omissions, (list, tuple))
@@ -1179,7 +1180,7 @@ def prove_repair_receipts(
         receipt = delivery.get("repair_receipt", {})
         published = receipt.get("published_head")
         if published is None:
-            continue  # Includes duplicates and legacy receipts.
+            continue  # A consumed duplicate does not carry its own receipt.
         past = delivery["order"]
         if (required_coverage.isdisjoint(_covered_review_versions(past, receipt["omitted_excerpts"]))
                 and seen_only.isdisjoint(_review_versions(past.get("feedback", ())))):
@@ -1194,11 +1195,20 @@ def prove_repair_receipts(
 def _review_already_repaired(
     state: dict[str, Any], key: str, order: dict[str, Any], proven_receipts: RepairReceiptProofs,
     *, published_owner: dict[str, Any] | None = None, included_order: dict[str, Any] | None = None,
+    exact_head: str | None = None,
 ) -> bool:
     required_coverage = _covered_review_versions(order)
     if not required_coverage:
         return False
 
+    if exact_head is not None:
+        # Admission can use a receipt committed since the history read if its
+        # publication is the order's exact head. Other heads need their own proof.
+        proven_receipts = proven_receipts.union(
+            (delivery_id, published) for delivery_id, delivery in state["deliveries"].items()
+            if delivery["key"] == key
+            and (published := delivery.get("repair_receipt", {}).get("published_head")) == exact_head
+        )
     seen, covered = _receipt_versions(state, key, proven_receipts)
     if published_owner is not None:
         past = _batch_order(state, published_owner)
@@ -1355,7 +1365,9 @@ def admit_or_attach(
         row = state["prs"].get(key)
         if stale or mode == "no_job":
             status = "refused_stale" if stale else "no_job"
-        elif mode == "code_change" and _review_already_repaired(state, key, order, proven_receipts):
+        elif mode == "code_change" and _review_already_repaired(
+            state, key, order, proven_receipts, exact_head=order.get("head_oid"),
+        ):
             status = "consumed"
         elif row is None or row["phase"] == "terminal":
             if _unbound_pr_defers_admission(
@@ -1411,7 +1423,7 @@ def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
     yield_to_review_at: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
-    standalone_fallback: bool = False,
+    standalone_fallback: bool = False, expected_attachments: tuple[str, ...] | None = None,
     **updates: Any,
 ) -> bool:
     """Checkpoint one exact protected generation, park it, or settle and transfer.
@@ -1420,6 +1432,8 @@ def update_pr_owner(
     failures, never for a provider outage or other system failure.
     Return true when a review takes over a parked publication instead of the
     requested transition. Inspect the current attachments under the same lock.
+    If ``expected_attachments`` is supplied, reject a verdict that did not
+    observe the current attachments.
     """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
@@ -1441,6 +1455,8 @@ def update_pr_owner(
         if (row is None or (row["owner_kind"], row["owner_id"], row["launch_generation"]) !=
                 ("pr", owner_id, generation) or phase not in transitions.get(row["phase"], set())):
             raise PRControlError("PR generation is no longer owned")
+        if expected_attachments is not None and tuple(row["attachments"]) != expected_attachments:
+            raise PRAttachmentsChanged("PR attachments changed during observation")
         now = int(time.time())
         if yield_to_review_at is not None:
             if row["phase"] != "parked_ci" or row["ci"]["head"] != yield_to_review_at:
