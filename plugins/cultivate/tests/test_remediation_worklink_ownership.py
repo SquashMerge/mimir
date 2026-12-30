@@ -5931,7 +5931,7 @@ async def test_parked_ci_does_not_handoff_a_reset_repair(review_case, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ci", ["pending", "red", "deadline"])
+@pytest.mark.parametrize("ci", ["pending", "red", "deadline", "deadline_lagging_pr"])
 async def test_parked_ci_retries_handoff_when_branch_tip_is_unreadable(review_case, monkeypatch, ci):
     from mimir_cultivate.worklink import pr_publish
 
@@ -5941,7 +5941,7 @@ async def test_parked_ci_retries_handoff_when_branch_tip_is_unreadable(review_ca
     published = parked["ci"]["head"]
     followup = case.make_order("followup", {**_second_review(case), "commit_id": published}, head=published)
     case.provider.ci = "red" if ci == "red" else None
-    if ci == "deadline":
+    if ci in {"deadline", "deadline_lagging_pr"}:
         case.runtime.clock = lambda: parked["ci"]["deadline"]
     read_checks = case.provider.ci_generation
 
@@ -5949,10 +5949,19 @@ async def test_parked_ci_retries_handoff_when_branch_tip_is_unreadable(review_ca
         assert _admit_review_order(case, followup) == "attached"
         return read_checks(repo, head)
 
+    def attach_during_unavailable_tip(*_):
+        assert _admit_review_order(case, followup) == "attached"
+        return None
+
     key = f"{_SLUG}#31"
     with monkeypatch.context() as unavailable:
-        unavailable.setattr(case.provider, "ci_generation", observe_checks)
-        unavailable.setattr(case.provider, "head_tip", lambda *_: None)
+        if ci == "deadline_lagging_pr":
+            live = case.provider.live_pr(_SLUG, 31)
+            unavailable.setattr(case.provider, "live_pr", lambda *_: {**live, "head_oid": case.reviewed})
+            unavailable.setattr(case.provider, "head_tip", attach_during_unavailable_tip)
+        else:
+            unavailable.setattr(case.provider, "ci_generation", observe_checks)
+            unavailable.setattr(case.provider, "head_tip", lambda *_: None)
         assert pr_publish.observe_parked_ci(case.runtime) == {key: "deferred"}
     assert case.row() == {**parked, "attachments": [followup.order_id]}
     assert _review_statuses(case, "delivery-1", followup.order_id) == ["queued", "attached"]
@@ -9903,6 +9912,9 @@ async def test_pr_remediation_publish_parked_ci_waits_out_unavailable_reads(publ
         row = case.row()
         assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 1, 0)
     assert len(case.builds) == builds
+    case.runtime.clock = lambda: row["ci"]["deadline"]
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert case.row()["charged"] == 0
 
 
 @pytest.mark.asyncio

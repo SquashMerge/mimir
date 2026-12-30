@@ -2411,10 +2411,10 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
             return _readmit_parked(gen)  # Confirmed: the branch moved off the parked SHA.
         current = tip == sha
     if not current:
-        # Inconclusive (no PR read, or a stale one with no branch read): stay
-        # parked and look again next cycle; only the park deadline ends it.
+        # An unreadable tip leaves attached reviews waiting for another
+        # observation. At the deadline, readmit only if none have attached.
         if row["ci"]["deadline"] <= runtime.clock():
-            return _readmit_parked(gen)
+            return _readmit_parked(gen, expected_attachments=())
         return "deferred"
     handoff = _apply_parked_ci(gen, "parked_ci")
     if handoff is not None:
