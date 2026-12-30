@@ -144,10 +144,11 @@ _tool_budget_lock = Lock()
 _pr_acquisition_lock: ContextVar[tuple[Path, int] | None] = ContextVar(
     "pr_checkout_host_acquisition_lock", default=None,
 )
+# Short, so that a checkout finds a brief gap between reading tools.
+_PR_ROOT_LOCK_RETRY_SECONDS = 0.01
 
 
-def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
-    """Lock the server-configured lease root before the checkout handler starts."""
+def _open_pr_checkout_acquisition_root() -> tuple[Path, int]:
     value = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "").strip()
     if not value or not Path(value).is_absolute():
         raise RuntimeError("MIMIR_PR_CHECKOUT_LEASE_ROOT must be an absolute path")
@@ -156,13 +157,33 @@ def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
     if root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = root.resolve(strict=True)
-    fd = os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    return root, os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+
+
+def lock_pr_checkout_acquisition_root() -> tuple[Path, int]:
+    """Lock the server-configured lease root before the checkout handler starts."""
+    root, fd = _open_pr_checkout_acquisition_root()
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
     except BaseException:
         os.close(fd)
         raise
     return root, fd
+
+
+async def _lock_pr_checkout_acquisition_root_async() -> tuple[Path, int]:
+    # Opening a local directory is quick; only the lock can take long.
+    root, fd = _open_pr_checkout_acquisition_root()
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return root, fd
+            except BlockingIOError:
+                await asyncio.sleep(_PR_ROOT_LOCK_RETRY_SECONDS)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextmanager
@@ -175,8 +196,10 @@ def bind_pr_checkout_acquisition(root: Path, fd: int) -> Iterator[Path]:
         finally:
             _pr_acquisition_lock.reset(token)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 @contextmanager
@@ -230,13 +253,13 @@ def _assert_observed_pr_checkout_lease(lease: Any) -> None:
 
 
 @contextmanager
-def _hold_observed_pr_checkout_lease(lease: Any) -> Iterator[None]:
+def _hold_observed_pr_checkout_lease(lease: Any, *, wait: bool = True) -> Iterator[None]:
     root = Path(lease.lease_root)
     if root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     fd = os.open(root.resolve(strict=True), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        fcntl.flock(fd, fcntl.LOCK_SH | (0 if wait else fcntl.LOCK_NB))
         _assert_observed_pr_checkout_lease(lease)
         yield
     finally:
@@ -4615,22 +4638,33 @@ def _observe_scoped_pr_checkout(call: _PreparedToolCall, result: Any, token: obj
 
 def _hold_scoped_pr_dispatch(call: _PreparedToolCall, stack: ExitStack) -> None:
     """Pin the live checkout through result classification, not just execution."""
-    if not call.tool_name.startswith("repo_") or call.tool_name == "repo_cleanup":
+    if call.tool_name == "repo_checkout" and _holds_scoped_pr_root(call):
+        stack.enter_context(hold_pr_checkout_acquisition())
         return
+    lease = _scoped_pr_dispatch_lease(call)
+    if lease is not None:
+        _enter_scoped_pr_lease(lease, stack)
+
+
+def _holds_scoped_pr_root(call: _PreparedToolCall) -> bool:
+    if not call.tool_name.startswith("repo_") or call.tool_name == "repo_cleanup":
+        return False
     retained = getattr(call.auth_context, "retained_factory_scope", None)
     if (retained is not None
             and call.arguments.get("repository") == retained.repository
             and call.arguments.get("pull_request") == retained.issue_id):
-        return
+        return False
+    return call.authorization.repo_pr_action_scope is not None
+
+
+def _scoped_pr_dispatch_lease(call: _PreparedToolCall) -> Any | None:
+    """The lease this call must hold, resolved once before any wait."""
+    if not _holds_scoped_pr_root(call):
+        return None
     scope = call.authorization.repo_pr_action_scope
-    if scope is None:
-        return
-    if call.tool_name == "repo_checkout":
-        stack.enter_context(hold_pr_checkout_acquisition())
-        return
     registered = _plugin_tool(call.tool_name, call.policy)
     if registered is not None and registered.resource_scope != "repo_pr":
-        return
+        return None
     discovered = getattr(call.auth_context, "server_discovered_pr_states", None)
     registry = getattr(call.auth_context, "repo_pr_scope_registry", None)
     state = (discovered.resolve(call.arguments.get("repository"), call.arguments.get("pull_request"))
@@ -4642,10 +4676,18 @@ def _hold_scoped_pr_dispatch(call: _PreparedToolCall, stack: ExitStack) -> None:
     lease = state.checkout_lease
     if lease is None:
         if registered is None:
-            return
+            return None
         raise ToolPolicyRefusal("scoped PR checkout lease is unavailable")
+    return lease
+
+
+def _enter_scoped_pr_lease(lease: Any, stack: ExitStack, *, wait: bool = True) -> bool:
+    """Enter the shared hold; without ``wait``, False means a checkout has the root."""
     try:
-        stack.enter_context(_hold_observed_pr_checkout_lease(lease))
+        stack.enter_context(_hold_observed_pr_checkout_lease(lease, wait=wait))
+        return True
+    except BlockingIOError:
+        return False
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
         raise ToolPolicyRefusal("scoped PR checkout lease is no longer live") from exc
 
@@ -4742,21 +4784,20 @@ def _taint_expired_pr_result(call: _PreparedToolCall) -> None:
 async def _hold_scoped_pr_dispatch_async(call: _PreparedToolCall, stack: ExitStack) -> None:
     """Acquire potentially contended root locks without blocking the event loop."""
     if call.tool_name == "repo_checkout" and call.authorization.repo_pr_action_scope is not None:
-        lock = asyncio.create_task(asyncio.to_thread(lock_pr_checkout_acquisition_root))
-        try:
-            root, fd = await asyncio.shield(lock)
-        except asyncio.CancelledError:
-            # A canceled to_thread keeps running. Take ownership of its fd before
-            # propagating cancellation so no root lock survives this invocation.
-            root, fd = await lock
-            with bind_pr_checkout_acquisition(root, fd):
-                pass
-            raise
+        root, fd = await _lock_pr_checkout_acquisition_root_async()
+        # Acquisition and registration run in the same task, with no await
+        # after flock succeeds until the stack owns the lock.
         stack.enter_context(bind_pr_checkout_acquisition(root, fd))
         return
-    # The worker can enter the hold on this stack; it must finish before
-    # cancellation lets the caller close it.
-    await run_pr_trust_check(_hold_scoped_pr_dispatch, call, stack)
+    lease = await run_pr_trust_check(_scoped_pr_dispatch_lease, call)
+    # Each attempt frees its worker: waiting readers must not occupy the pool
+    # that the checkout holding the root needs to finish. The worker can enter
+    # the hold on this stack; it must finish before cancellation lets the
+    # caller close it.
+    while lease is not None and not await run_pr_trust_check(
+        _enter_scoped_pr_lease, lease, stack, wait=False,
+    ):
+        await asyncio.sleep(_PR_ROOT_LOCK_RETRY_SECONDS)
 
 
 def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage | None:

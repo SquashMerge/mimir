@@ -9,7 +9,8 @@ import os
 import sys
 import threading
 import time
-from contextlib import asynccontextmanager, nullcontext, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -1488,6 +1489,68 @@ async def test_live_review_trust_cancellation_releases_checkout(turn, checked_ou
         finally:
             os.close(fd)
     assert not launched and not read_blobs
+
+
+async def test_waiting_checkout_root_locks_leave_worker_for_repo_status(turn, checked_out_review, monkeypatch):
+    auth, lease, _ = checked_out_review
+    loop = asyncio.get_running_loop()
+    caller = threading.get_ident()
+    root_stat = lease.lease_root.stat()
+    reading, finish_read, checkout_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    status = repository.repo_status.coroutine
+    flock = fcntl.flock
+    run_in_executor = loop.run_in_executor
+
+    async def pause_status(**kwargs):
+        reading.set()  # The middleware holds a shared lock through the result.
+        await finish_read.wait()
+        return await status(**kwargs)
+
+    def observe_flock(fd, operation):
+        if operation & fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), root_stat):
+            assert operation & fcntl.LOCK_NB or threading.get_ident() != caller
+            loop.call_soon_threadsafe(checkout_waiting.set)
+        return flock(fd, operation)
+
+    dispatch = SimpleNamespace(
+        tool_name="repo_checkout",
+        authorization=SimpleNamespace(repo_pr_action_scope=lease.action_scope),
+    )
+
+    async def checkout():
+        with ExitStack() as stack:
+            await budget_gate._hold_scoped_pr_dispatch_async(dispatch, stack)
+            assert budget_gate.borrowed_pr_checkout_lock(lease.lease_root)
+
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
+        patch.setattr(loop, "run_in_executor",
+                      lambda executor, func, *args: run_in_executor(executor or worker, func, *args))
+        patch.setattr(repository.repo_status, "coroutine", pause_status)
+        reader = asyncio.create_task(_review_tool(turn, auth, "repo_status", TARGET))
+        checkouts = []
+        try:
+            await asyncio.wait_for(reading.wait(), timeout=10)
+            patch.setattr(fcntl, "flock", observe_flock)
+            checkouts = [asyncio.create_task(checkout()) for _ in range(2)]
+            await asyncio.wait_for(checkout_waiting.wait(), timeout=5)
+            assert not any(call.done() for call in checkouts)
+
+            # A reader arriving after the checkout can still take a shared lock.
+            probe = os.open(lease.lease_root, os.O_RDONLY)
+            try:
+                flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+            finish_read.set()
+            result, _ = await asyncio.wait_for(asyncio.shield(reader), timeout=10)
+            assert result.status == "success", result.content
+            await asyncio.wait_for(asyncio.gather(*checkouts), timeout=10)
+        finally:
+            # If the executor is saturated, cancel the reader to release the
+            # shared lock and allow the waiters to drain before shutdown.
+            reader.cancel()
+            await asyncio.gather(reader, *checkouts, return_exceptions=True)
 
 
 @pytest.mark.asyncio
