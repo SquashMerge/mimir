@@ -6393,12 +6393,11 @@ class TestBuildFileToolRoutes:
         assert f"argument '{argument}'" in (result.error or "")
         assert retry_text in (result.error or "")
 
-    def test_glob_reports_scan_truncation_before_matching(self, tmp_path: Path, caplog) -> None:
+    def test_glob_scan_cap_counts_only_matching_names(self, tmp_path: Path, caplog) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
-        (repo / "a.txt").write_text("x\n")
-        (repo / "b.txt").write_text("x\n")
-        (repo / "c.py").write_text("x\n")
+        for name in ("a.txt", "b.txt", "c.py", "d.py", "e.py", "f.txt"):
+            (repo / name).write_text("x\n")
         backend = _RootAwareFilesystemBackend(
             root_dir=repo,
             virtual_mode=True,
@@ -6407,9 +6406,35 @@ class TestBuildFileToolRoutes:
 
         result = backend.glob("**/*.py", path="/")
 
-        assert result.matches == []
-        assert result.error is None
+        assert [entry["path"] for entry in result.matches] == ["/c.py", "/d.py"]
+        assert result.error is None and result.truncated is True
         assert "scanned more than 2 files" in caplog.text
+
+    def test_withheld_nonmatching_file_takes_no_slot_in_the_glob_scan_cap(self, tmp_path, monkeypatch) -> None:
+        state = tmp_path / "state"
+        state.mkdir()
+        for name in ("one.txt", "two.txt"):
+            (state / name).touch()
+        monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+        auth = AuthContext(
+            principal="u", canonical_principal="u", roles=("user",),
+            event_ingress=None, trigger="user_message", channel_id="c",
+            interactivity=None, enforcement_enabled=True,
+        )
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, max_scan_files=2)
+
+        def matches():
+            token = set_current_turn(SimpleNamespace(turn_id="glob-scan-cap", auth_context=auth))
+            try:
+                result = backend.glob("*.txt", path="/")
+            finally:
+                reset_current_turn(token)
+            return [entry["path"] for entry in result.matches], result.truncated, result.error
+
+        before = matches()
+        assert before == (["/state/one.txt", "/state/two.txt"], False, None)
+        (tmp_path / "withheld.bin").touch()
+        assert matches() == before
 
     def test_bounded_glob_truncation_is_deterministic(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -6667,6 +6692,38 @@ class TestBuildFileToolRoutes:
         # The excluded third file spent the remaining budget in the walk.
         assert not any(name in message.content for name in names[2:])
 
+    def test_glob_stops_checking_subfolders_when_time_runs_out(
+        self, tmp_path, monkeypatch, traversal_clock,
+    ) -> None:
+        for index in range(20):
+            (tmp_path / f"folder-{index:02d}").mkdir()
+        backend = _RootAwareFilesystemBackend(
+            root_dir=tmp_path, virtual_mode=True, glob_timeout_seconds=5,
+        )
+        original = backend._is_excluded
+        checked = []
+
+        def check_policy(path, **kwargs):
+            traversal_clock.now += 1
+            checked.append(path.name)
+            return original(path, **kwargs)
+
+        monkeypatch.setattr(backend, "_is_excluded", check_policy)
+
+        result = backend.glob("*.txt", path="/")
+
+        assert "glob timed out after 5s; results are incomplete" in result.error
+        assert checked == [f"folder-{index:02d}" for index in range(5)]
+
+    def test_empty_glob_pattern_finds_nothing_in_a_folder_without_files(self, tmp_path) -> None:
+        (tmp_path / "folder").mkdir()
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+        result = backend.glob("", path="/")
+
+        assert result.error is None
+        assert result.matches == []
+
     def test_glob_checks_nonmatching_entry_when_its_type_probe_fails(
         self, tmp_path, monkeypatch, traversal_clock,
     ) -> None:
@@ -6697,6 +6754,28 @@ class TestBuildFileToolRoutes:
         assert result.matches == []
         check_policy.assert_called_once()
         assert check_policy.call_args.args == (candidate,)
+
+    def test_glob_counts_a_withheld_folder_whose_type_probe_fails(self, tmp_path, monkeypatch) -> None:
+        folder = tmp_path / "unknown"
+        entry = SimpleNamespace(
+            name=folder.name, path=str(folder),
+            is_symlink=Mock(side_effect=PermissionError("could not determine whether this is a link")),
+            is_dir=lambda **_: True,
+        )
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+
+        def withhold(path, *, on_withheld=None, **_):
+            if on_withheld is not None:
+                on_withheld("mimir_home_read_boundary")
+            return True
+
+        withheld = []
+        monkeypatch.setattr(backend, "_is_excluded", withhold)
+        monkeypatch.setattr(os, "scandir", lambda _: _ScandirEntries([entry]))
+        assert not list(backend._walk_files(
+            tmp_path, tool="glob", deadline=float("inf"), file_pattern="*.txt", on_withheld=withheld.append,
+        ))
+        assert withheld == ["mimir_home_read_boundary"]
 
     @pytest.mark.parametrize("timeout", [5, 100], ids=["middle-of-folder", "last-file"])
     @pytest.mark.parametrize("async_tool", [False, True], ids=["sync", "async"])

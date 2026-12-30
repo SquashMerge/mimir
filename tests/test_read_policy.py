@@ -529,6 +529,7 @@ def test_narrow_heartbeat_glob_skips_policy_for_nonmatching_files(tmp_path, monk
     alias.symlink_to(main_note)
     for index in range(500):
         (folder / f"unused-{index:03d}.bin").touch()
+    (nested / "unused.bin").touch()
 
     monkeypatch.setenv("MIMIR_HOME", str(home))
     backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True, glob_timeout_seconds=8)

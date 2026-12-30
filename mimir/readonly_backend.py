@@ -1496,16 +1496,6 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             visited[0] = True
             yield entry
 
-    @staticmethod
-    def _glob_nonmatching_is_dir(entry: os.DirEntry[str]) -> bool | None:
-        """Classify a nonmatching name without following it; None requires policy."""
-        try:
-            if not entry.is_symlink():
-                return entry.is_dir(follow_symlinks=False)
-        except OSError:
-            pass
-        return None
-
     def _walk_files(
         self,
         root: Path,
@@ -1570,16 +1560,17 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         raise _GlobWalkDeadlineExceeded
                     candidate = Path(entry.path)
                     notify_withheld = on_withheld
-                    if file_pattern is not None and not candidate.match(file_pattern):
-                        is_known_dir = self._glob_nonmatching_is_dir(entry)
-                        if is_known_dir is False:
-                            # The name still takes a slot in glob's file scan cap.
-                            yield candidate
-                            continue
-                        if is_known_dir is None:
-                            # Check links and uncertain entries as usual. Only
-                            # matching names and traversal folders count in the notice.
-                            notify_withheld = None
+                    name_matches = file_pattern is None or candidate.match(file_pattern)
+                    if not name_matches:
+                        # Only a folder is still of interest. Links and entries
+                        # of unknown type are checked before they are told apart.
+                        try:
+                            if entry.is_symlink():
+                                notify_withheld = None
+                            elif not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            pass
                     if self._is_excluded(
                         candidate, tool=tool, on_withheld=notify_withheld,
                     ):
@@ -1597,7 +1588,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     if is_dir:
                         directories.append(candidate)
                     elif glob_walk:
-                        yield candidate
+                        if name_matches:
+                            yield candidate
                     else:
                         files.append(candidate)
         except OSError as exc:
@@ -2450,11 +2442,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if scanned > self._max_scan_files:
                     truncated = f"scanned more than {self._max_scan_files} files"
                     break
-                info = None
-                if file_pattern is None or candidate.match(file_pattern):
-                    info = self._glob_file_info(
-                        candidate, pattern, filtering=filtering, on_withheld=record_withheld,
-                    )
+                info = self._glob_file_info(
+                    candidate, pattern, filtering=filtering, on_withheld=record_withheld,
+                )
                 # Its checks are finished, so a match counts even if they took
                 # the last of the time. Otherwise a slow file is never found.
                 if info is not None:
