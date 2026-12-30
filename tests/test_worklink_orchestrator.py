@@ -1906,7 +1906,7 @@ def test_selected_test_env_survives_state_evidence_and_recovery(
         save_run_state(tmp_path, WorklinkRunState(
             issue_id=441, attempt=1, backend="fake", compute_name="fake_compute",
             handle_substrate="fake_compute", handle_identifier="original-job",
-            branch="issue/441-a1", base_ref="main", local_base="main", repo=str(repo),
+            branch="issue/441-a1", base_ref="main", local_base=_FAKE_CHECKOUT_BASE, repo=str(repo),
             repo_url="git@github.com:jasoncarreira/mimir.git", test_command="echo ok",
             started_at=datetime.now(UTC).isoformat(), test_env=selected,
         ))
@@ -1914,7 +1914,7 @@ def test_selected_test_env_survives_state_evidence_and_recovery(
         monkeypatch.setattr(ChainlinkClaims, "_issue_has_label", lambda *_: True)
         monkeypatch.setattr(orchestrator, "_create_observation_worktree", lambda *a, **kw: CheckoutLease(
             issue_id=441, attempt=1, repo=repo, path=worktree, branch="issue/441-a1",
-            base_ref="main", local_base="main", isolated_checkout=True,
+            base_ref=kw["base"], local_base=kw["local_base"], isolated_checkout=True,
         ))
         monkeypatch.setattr(orchestrator, "_remove_observation_worktree", lambda *a, **kw: None)
         result = asyncio.run(controller.reattach(441))
@@ -2026,7 +2026,7 @@ def test_gate_heartbeat_prevents_reaping_and_stops_with_run(
         save_run_state(tmp_path, WorklinkRunState(
             issue_id=441, attempt=1, backend="fake", compute_name="fake_compute",
             handle_substrate="fake_compute", handle_identifier="original-job",
-            branch="issue/441-a1", base_ref="main", local_base="main", repo=str(repo),
+            branch="issue/441-a1", base_ref="main", local_base=_FAKE_CHECKOUT_BASE, repo=str(repo),
             repo_url="git@github.com:jasoncarreira/mimir.git", test_command="echo ok",
             started_at=now.isoformat(),
         ))
@@ -2034,7 +2034,7 @@ def test_gate_heartbeat_prevents_reaping_and_stops_with_run(
         monkeypatch.setattr(ChainlinkClaims, "_issue_has_label", lambda *_: True)
         monkeypatch.setattr(orchestrator, "_create_observation_worktree", lambda *a, **kw: CheckoutLease(
             issue_id=441, attempt=1, repo=repo, path=worktree, branch="issue/441-a1",
-            base_ref="main", local_base="main", isolated_checkout=True,
+            base_ref=kw["base"], local_base=kw["local_base"], isolated_checkout=True,
         ))
         monkeypatch.setattr(orchestrator, "_remove_observation_worktree", lambda *a, **kw: None)
 
@@ -2383,7 +2383,7 @@ def test_worklink_runner_happy_path_fake_backend(tmp_path: Path) -> None:
     # never from the parent repo — the isolated-checkout shape has the branch only
     # inside lease.path, so a parent-repo push fails "src refspec ... does not match".
     assert ["git", "-C", str(worktree), "push", "--no-follow-tags", "--recurse-submodules=no", "origin",
-            f"{_FAKE_CHECKOUT_HEAD}:refs/heads/issue/441-a1"] in calls
+            f"{_FAKE_CHECKOUT_HEAD}^{{commit}}:refs/heads/issue/441-a1"] in calls
     assert not any(
         isinstance(c, list) and c[:3] == ["git", "-C", str(repo)] and len(c) > 3 and c[3] == "push"
         for c in calls
@@ -16125,7 +16125,7 @@ def _stage_file(repo: Path, name: str, content: bytes) -> None:
     subprocess.run(["git", "-C", str(repo), "add", "--", name], check=True)
 
 
-def test_issue_publication_pushes_the_scanned_commit_even_when_head_changes(tmp_path: Path) -> None:
+def test_issue_publication_pushes_the_scanned_commit_even_when_a_ref_shadows_its_oid(tmp_path: Path) -> None:
     from mimir_cultivate.worklink.orchestrator import _git_push
 
     repo, remote = tmp_path / "repo", tmp_path / "remote.git"
@@ -16144,8 +16144,15 @@ def test_issue_publication_pushes_the_scanned_commit_even_when_head_changes(tmp_
     candidate = git("rev-parse", "HEAD")
     token = b"ghp_" + b"UnscannedHeadFixture" * 2
     _commit_seed(repo, {"fix.txt": token + b"\n"})
+    unscanned = git("rev-parse", "HEAD")
 
-    _git_push(repo, "main", candidate=candidate, publication_base=base, runner=_real_git_runner)
+    def runner(args, **kwargs):
+        if args[3] == "push":
+            # The ref appears after the scan, so it cannot affect the history reads.
+            git("update-ref", f"refs/heads/{candidate}", unscanned)
+        return _real_git_runner(args, **kwargs)
+
+    _git_push(repo, "main", candidate=candidate, publication_base=base, runner=runner)
     assert git(f"--git-dir={remote}", "rev-parse", "refs/heads/main") == candidate
 
 
@@ -16574,7 +16581,7 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
         "Generated-By: Cultivate Worklink (unknown, unknown)\n"
     )) in calls
     assert ("push", "--no-follow-tags", "--recurse-submodules=no",
-            publication.push_url, f"{_FAKE_CHECKOUT_HEAD}:refs/heads/issue/1-a1") in calls
+            publication.push_url, f"{_FAKE_CHECKOUT_HEAD}^{{commit}}:refs/heads/issue/1-a1") in calls
 
 
 def test_authorized_publication_ignores_hostile_checkout_git_metadata(tmp_path: Path) -> None:

@@ -9731,9 +9731,8 @@ def _git_push(
 
     parents = (publication_base, integration_base) if integration_base is not None else (publication_base,)
     check_committed_secrets(git_bytes, candidate or "", parents)
-    # Send the literal object just scanned; never resolve the branch or HEAD
-    # again to choose what to publish.
-    refspec = f"{candidate}:refs/heads/{branch}"
+    # A bare hex push source can select a same-named ref instead of the scanned commit.
+    refspec = f"{candidate}^{{commit}}:refs/heads/{branch}"
     options = ("push", "--no-follow-tags", "--recurse-submodules=no")
     result = (
         publication.run(*options, publication.push_url, refspec)
