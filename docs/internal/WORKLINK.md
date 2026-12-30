@@ -340,6 +340,26 @@ recording and Worklink completion require a passing verify bound to the head's
 committed `.factory.json` command and recorded integration worktree. Worklink's
 independent final repository gate still runs after that check passes.
 
+Factory publication has three commit upload paths:
+
+| Upload | Owner and check |
+| --- | --- |
+| Qualification branch (`refs/heads/qualify/factory-<sha>`) | `scripts/ci_verify.sh` scans the exact commit before pushing it. It runs the shared scanner from the checkout with the Python environment created by `.factory.json` bootstrap. A match or unreadable local history is a verification failure (exit 1), eligible for repair. A push destination that cannot be read, or a scan that runs out of time, is an outage (exit 75). |
+| Feature branch after a failed run with merged slices | Worklink's `_preserve_failed_factory_run` checks the exact commit before pushing. On a refusal the sandbox and its local commits are retained; the operator notice says where to find them. |
+| Final PR feature branch (Step 6) | The external feature-factory pushes the recorded feature ref before `gh pr create` or a configured publishing command. This package-owned push has no independent Worklink secret check. The default PR creation uses the branch already pushed; an overridden publishing command can have additional effects. |
+
+The first two paths use the push destination's advertised commits for the scan
+boundary, rather than the sandbox's local `origin` or cached tracking refs. A
+tip unavailable locally cannot exclude history, so qualification first
+fetches branches that moved since the checkout was made. It writes no refs.
+Preservation doesn't fetch: it can then check more history, and at worst keeps
+the branch local.
+A value may stay at a path where one of the commit's own parents already has it,
+and a merge may carry it to another path. Refusal diagnostics omit
+matched values, unsafe file names and commit text. Qualification branch cleanup
+only deletes a ref; local attempt snapshots and Step 7's fetch into the
+operator checkout do not upload commits to the forge.
+
 For the rc30 deploy, update the operator Dockerfile mirror's `MIMIR_FACTORY_VERSION`
 and `@opencode/cli` pins and park retained runs with a published snapshot. A run
 parked on 0.15.0 keeps its gates, slices, lock and decision semantics on 0.15.1.

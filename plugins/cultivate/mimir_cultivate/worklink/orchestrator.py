@@ -5446,8 +5446,9 @@ class WorklinkRunner:
                 and (current.host == "claude_code" or current.handle is not None
                      and current.handle.substrate == "opencode_daemon"))
             can_preserve = not (session_deferred or host_unverified or isinstance(exc, FactorySandboxOwnershipError))
-            preserved_ref, preservation_error = (None, None) if not can_preserve else _preserve_failed_factory_run(
-                home=self.home, trusted_repo=self.repo, record=current)
+            # Off the event loop: the secret check can read a lot of history.
+            preserved_ref, preservation_error = (None, None) if not can_preserve else await asyncio.to_thread(
+                _preserve_failed_factory_run, home=self.home, trusted_repo=self.repo, record=current)
             reason = original_reason
             if published:
                 # The child may already have opened its PR before a later status,
@@ -7239,8 +7240,10 @@ def _preserve_failed_factory_run(
         finally:
             os.close(checkout_fd)
         with publication:
-            publication.push(check=True)
+            publication.push_with_secret_check()
         return f"origin/{record.branch}", None
+    except (CommittedSecretRefused, SecretScanIncomplete) as exc:
+        return None, f"{exc}; factory sandbox and local commits retained"
     except Exception as exc:  # noqa: BLE001 - preservation must not replace the refusal
         return None, _factory_controller_error(exc)
 

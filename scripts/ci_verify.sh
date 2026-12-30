@@ -1,8 +1,8 @@
 #!/bin/sh
 # Verify the captured commit on GitHub, never the latest run on a moving branch.
-# Requires git, gh and Python 3 (available after factory bootstrap).
-# Outage policy: exit 75 and pause. NEVER fall back to a local heavy/full run.
-# 0 = every required check succeeded; 1 = test failure/timed_out; 75 = unavailable.
+# Requires git, gh and the Python environment installed by factory bootstrap.
+# Outage policy (reading the push destination included): exit 75 and pause. NEVER fall back to a local heavy/full run.
+# 0 = every required check succeeded; 1 = secret check refusal or failed CI; 75 = unavailable.
 # CI_VERIFY_TIMEOUT_SECONDS defaults to 170 minutes, below factory's 180 minutes.
 # CI_VERIFY_START_TIMEOUT_SECONDS (10 minutes) bounds waiting for any required
 # check to appear; CI_VERIFY_POLL_SECONDS (30 seconds) controls polling frequency.
@@ -10,37 +10,49 @@
 # deadline (each attempt at most 60 seconds); success resets the count.
 # Cleanup has a separate 15-second bound.
 
-sha=$(git rev-parse HEAD) || exit 75
-ref="refs/heads/qualify/factory-$sha"
+python="${UV_PROJECT_ENVIRONMENT:-.venv}/bin/python"
+if [ ! -x "$python" ]; then
+    echo "CI verify refused: could not complete the secret check (bootstrap Python unavailable)" >&2
+    exit 1
+fi
 
-cleanup() {
-    result=$?
-    trap - 0 HUP INT TERM
-    python3 - "$ref" <<'PY_CLEANUP'
-import subprocess
-import sys
-
-try:
-    subprocess.run(
-        ["git", "push", "origin", ":" + sys.argv[1]],
-        timeout=15, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-except (OSError, subprocess.TimeoutExpired):
-    pass
-PY_CLEANUP
-    exit "$result"
-}
-trap cleanup 0
-trap 'exit 75' HUP INT TERM
-
-python3 - "$sha" <<'PY_VERIFY'
+# exec: a signal to this process must reach the code that pushes.
+exec "$python" - "$0" <<'PY_VERIFY'
+import atexit
 import json
 import math
 import os
+from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
+from uuid import uuid4
+
+
+def refused(reason):
+    print("CI verify refused: " + reason, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def interrupted(_signum, _frame):
+    raise SystemExit(75)
+
+
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, interrupted)
+
+# Bootstrap installs Mimir's dependencies, including PyYAML. Cultivate need
+# not be installed: this module and its package are available in the checkout.
+root = Path(sys.argv[1]).resolve().parents[1]
+sys.path[:0] = [str(root), str(root / "plugins/cultivate")]
+try:
+    from mimir_cultivate.worklink.publication_secrets import (
+        CommittedSecretRefused, SecretScanIncomplete, check_push_secrets,
+    )
+except Exception:
+    refused("could not complete the secret check (scanner unavailable)")
 
 REQUIRED_CHECKS = (
     "pytest (3.11)",
@@ -82,9 +94,11 @@ budget = seconds("CI_VERIFY_TIMEOUT_SECONDS", 170 * 60)
 if budget > 170 * 60:
     unavailable("deadline must not exceed 170 minutes")
 deadline = started + budget
-start_deadline = min(deadline, started + seconds("CI_VERIFY_START_TIMEOUT_SECONDS", 600))
+start_budget = seconds("CI_VERIFY_START_TIMEOUT_SECONDS", 600)
 poll_seconds = seconds("CI_VERIFY_POLL_SECONDS", 30)
-sha = sys.argv[1]
+git_env = {
+    **os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GIT_NO_LAZY_FETCH": "1",
+}
 
 
 def remaining():
@@ -106,7 +120,7 @@ PERMANENT_HTTP_ERRORS = re.compile(
 )
 
 
-def command(*args, until=None):
+def command(*args, until=None, input=None):
     # This counter spans retries of one operation, not the lifetime of verify:
     # returning successfully resets it before the next push/poll operation.
     consecutive = 0
@@ -119,9 +133,8 @@ def command(*args, until=None):
             unavailable("no required checks started before command timeout")
         try:
             result = subprocess.run(
-                args, check=True, capture_output=True, text=True,
-                timeout=min(left, 60),
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"},
+                args, check=True, capture_output=True, text=True, input=input,
+                timeout=min(left, 60), env=git_env,
             )
             remaining()
             return result.stdout
@@ -133,7 +146,7 @@ def command(*args, until=None):
             evidence = (exc.stderr or "") + "\n" + (exc.stdout or "")
             if PERMANENT_HTTP_ERRORS.search(evidence) or not TRANSIENT_ERRORS.search(evidence):
                 unavailable(f"{args[0]} failed with a non-transient error")
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
             unavailable(f"{args[0]} could not run ({type(exc).__name__})")
         remaining()
         if until is not None and time.monotonic() >= command_deadline:
@@ -149,7 +162,7 @@ def command(*args, until=None):
 
 
 # origin's fetch URL is a local sandbox path; only its push URL identifies GitHub.
-push_url = command("git", "remote", "get-url", "--push", "origin").strip()
+push_url = command("git", "remote", "get-url", "--push", "--all", "origin").removesuffix("\n")
 match = re.fullmatch(
     r"(?:https://github[.]com/|ssh://git@github[.]com/|git@github[.]com:)"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:[.]git)?/?",
@@ -158,7 +171,74 @@ match = re.fullmatch(
 if match is None:
     unavailable("cannot derive owner/name from origin push URL")
 REPO = match.group(1)
-command("git", "push", "origin", f"{sha}:refs/heads/qualify/factory-{sha}")
+
+# Use the captured URL for both operations. A command-local remote with an
+# explicit pushurl prevents pushInsteadOf from selecting a different target.
+destination = "mimir-qualify-" + uuid4().hex
+git = (
+    "git", "-c", f"remote.{destination}.url={push_url}", "-c", f"remote.{destination}.pushurl={push_url}",
+)
+
+
+def fetch_new_branches(advertised):
+    """Get branch tips that moved after this checkout was made, without writing a ref.
+
+    Without them, commits that are already public count as new, and a refusal
+    of those is nothing a repair of the code can fix.
+    """
+    tips = {oid for oid, _, ref in (line.partition("\t") for line in advertised.splitlines())
+            if ref.startswith("refs/heads/") and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", oid)}
+    known = scan_git("--no-replace-objects", "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                     input="".join(f"{oid}\n" for oid in sorted(tips)).encode())
+    missing = [row.split()[0].decode() for row in known.stdout.splitlines() if row.endswith(b" missing")]
+    if missing:
+        command(
+            *git, "--no-replace-objects", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch",
+            "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--stdin",
+            "--", destination, input="".join(f"{oid}\n" for oid in missing),
+        )
+
+
+def scan_git(*args, input=None):
+    # A slow or overloaded host is an outage; no repair of the code can fix it.
+    try:
+        return subprocess.run(
+            [*git, *args], input=input, capture_output=True, timeout=min(remaining(), 60), env=git_env,
+        )
+    except subprocess.TimeoutExpired:
+        unavailable("the secret check timed out")
+
+
+# Network requests stay outside the check: they are retried, and a failure is
+# an outage. Only what the check finds in local history needs a repair.
+advertised = command(*git, "--no-replace-objects", "ls-remote", "--", destination)
+fetch_new_branches(advertised)
+try:
+    sha = check_push_secrets(scan_git, destination, advertised=advertised.encode())
+except (CommittedSecretRefused, SecretScanIncomplete) as exc:
+    refused(str(exc))
+
+ref = f"refs/heads/qualify/factory-{sha}"
+push = (*git, "--no-replace-objects", "push", "--no-follow-tags", "--recurse-submodules=no", "--", destination)
+
+
+def cleanup():
+    # A second signal must not leave the qualification branch behind.
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    try:
+        subprocess.run(
+            [*push, ":" + ref], timeout=15, env=git_env, capture_output=True, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+# Cleanup is needed even if the push times out after updating the remote.
+# A preflight refusal must never push anything, including a deletion.
+atexit.register(cleanup)
+command(*push, f"{sha}^{{commit}}:{ref}")
+start_deadline = min(deadline, time.monotonic() + start_budget)
 seen_required = False
 
 
@@ -231,8 +311,3 @@ while True:
         wait = min(wait, max(0, start_deadline - time.monotonic()))
     time.sleep(wait)
 PY_VERIFY
-result=$?
-case "$result" in
-    0|1) exit "$result" ;;
-    *) exit 75 ;;
-esac

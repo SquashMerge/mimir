@@ -35,6 +35,7 @@ from typing import Any
 from mimir._atomic import atomic_write_json
 from mimir.redaction import redact_text
 
+from .publication_secrets import display_path, secret_in_git_paths
 from .safe_git import ControllerGitPublication, SafeGitError
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -507,13 +508,24 @@ def preserve_retained_attempt(
     )
 
 
+def _public_names(paths: list[str]) -> list[str]:
+    """The snapshot stays local, but this line goes to the tracker.
+
+    Names can be in Git's C-style quotes, which can hide where a value starts.
+    """
+    return [
+        path if display_path(path) is not None and not secret_in_git_paths(path) else "(file name withheld)"
+        for path in paths
+    ]
+
+
 def preserved_line(record: PreservedAttempt) -> str:
     fields = {
         "ref": record.ref, "base": record.base_sha, "head": record.head_sha,
-        "files": record.files, "gate": record.gate, "reason": record.reason,
+        "files": _public_names(record.files), "gate": record.gate, "reason": record.reason,
         "patch_truncated": record.patch_truncated,
         "status": record.status,
-        "omitted_paths": record.omitted_paths,
+        "omitted_paths": _public_names(record.omitted_paths),
         "omitted_count": record.omitted_count,
     }
     if record.error is not None:

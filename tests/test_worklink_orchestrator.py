@@ -8168,6 +8168,7 @@ def _run_factory_preflight_case(
     factory_resolver: str = 'printf %s "$MIMIR_WORK_ITEM_JSON"',
     source_description: str = "",
     intake_calls: list | None = None,
+    prepare_post_merge: Callable[[Path, Path], None] | None = None,
 ) -> tuple[object, list[WorkSpec], list[str], list[list[str]]]:
     import mimir_cultivate.worklink.orchestrator as orchestrator
     _install_source_control_fixture(monkeypatch, intake_calls)
@@ -8202,6 +8203,7 @@ def _run_factory_preflight_case(
         }
     )
     commands: list[list[str]] = []
+    post_merge_prepared = False
     defaults = {
         "user.name": cp([], stdout="Factory Author\n"),
         "user.email": cp([], stdout="factory@example.com\n"),
@@ -8215,6 +8217,9 @@ def _run_factory_preflight_case(
                 return cp(args, stdout=epic)
             if args[:4] == ["git", "-C", str(repo), "config"]:
                 return cp(args, stdout="git@github.com:owner/repo.git\n")
+            # Keep preflight stubbed: the real repository is created by supervise.
+            if post_merge_prepared and args[:3] == ["git", "-C", str(repo)]:
+                return _real_git_runner(args)
             if args[:5] == ["git", "-C", str(checkout), "config", "--get"]:
                 result = configured_results[args[-1]]
                 return cp(args, result.returncode, result.stdout, result.stderr)
@@ -8308,6 +8313,7 @@ def _run_factory_preflight_case(
     monkeypatch.setattr(OpenCodeDaemonComputeBackend, "launch", launch)
     if outcome is not None:
         async def supervise(*args: object, **kwargs: object) -> object:
+            nonlocal post_merge_prepared
             current = kwargs["factory_record"]
             current = replace(current, children_reaped=True)
             kwargs["factory_record"] = current
@@ -8319,6 +8325,9 @@ def _run_factory_preflight_case(
                 assert isinstance(current, FactoryRunRecord)
                 sandbox = Path(current.sandbox)
                 sandbox.mkdir(parents=True, exist_ok=True)
+                if prepare_post_merge is not None:
+                    prepare_post_merge(repo, sandbox)
+                    post_merge_prepared = True
                 status = parse_factory_status({
                     "run_id": current.run_id,
                     "issue_key": str(current.issue_id),
@@ -8996,13 +9005,11 @@ def test_post_merge_factory_failure_pushes_branch_before_record_becomes_failed(
         def __exit__(self, *args: object) -> None:
             return None
 
-        def push(self, *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        def push_with_secret_check(self) -> None:
             current = load_factory_record(tmp_path, "chainlink-700")
             assert current is not None
             assert current.controller_phase == "terminal"
-            assert check is True
             pushed.append(current.branch)
-            return cp([])
 
     def capture(
         checkout_fd: int,
@@ -9077,6 +9084,126 @@ def test_post_merge_factory_preservation_failure_keeps_original_refusal(
     failed = load_factory_record(tmp_path, "chainlink-700")
     assert failed is not None
     assert failed.controller_error == result.reason
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("file", "the secret check refused changes in `data.txt`"),
+    ("removed", "the secret check refused changes in `data.txt`"),
+    ("message", "the secret check refused a commit message or other commit metadata"),
+    ("name", "the secret check refused a new or renamed file name (file name withheld)"),
+    ("quoted-name", "the secret check refused a new or renamed file name (file name withheld)"),
+    ("unreadable", "could not complete the secret check (commit history)"),
+    ("rejected", "factory branch push failed"),
+    ("clean", None),
+])
+def test_preserve_failed_factory_secret_history_and_operator_notice(tmp_path, monkeypatch, case, expected):
+    from mimir_cultivate.worklink import dispatch_failures, orchestrator, safe_git
+
+    # As in the preflight fixture, the controller and worker share the test uid.
+    monkeypatch.setattr(orchestrator, "assert_base_repo_not_worker_writable", lambda *a, **kw: None)
+    remote = tmp_path / "forge.git"
+    token = "ghp_" + "FactoryPreservationFixture" * 2
+    name = token + ".txt"
+    if case == "quoted-name":
+        # Git quotes a tab in a name as "\\t". This value counts only where no
+        # letter comes before it, so the quoted name alone looks harmless.
+        token = "AI" + "za" + "Quoted_" * 5
+        name = f"\t{token}.txt"
+    message = "unpublished subject that must not appear"
+    ids = {}
+    pushes = []
+
+    def git(cwd, *args, check=True):
+        return subprocess.run(
+            ["git", "-C", str(cwd), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+             "-c", "commit.gpgsign=false", *args],
+            text=True, capture_output=True, check=check, timeout=15,
+        )
+
+    def prepare(trusted, sandbox):
+        git(tmp_path, "init", "-q", "--bare", str(remote))
+        git(trusted, "init", "-q", "-b", "main")
+        # The worker starts from a local clone, and its work is present on the
+        # local source. The controller must check the captured push URL instead.
+        git(trusted, "remote", "add", "origin", str(trusted))
+        git(trusted, "remote", "set-url", "--push", "origin", str(remote))
+        git(sandbox, "init", "-q", "-b", "feature/chainlink-700")
+        git(sandbox, "commit", "-qm", "published " + token, "--allow-empty")
+        git(sandbox, "push", str(remote), "HEAD:refs/heads/main")
+        git(sandbox, "push", str(trusted), "HEAD:refs/remotes/origin/main")
+        path = sandbox / (name if case in {"name", "quoted-name"} else "data.txt")
+        path.write_text(token if case in {"file", "removed"} else "clean data")
+        git(sandbox, "add", "--", path.name)
+        git(sandbox, "commit", "-qm", message + (" " + token if case == "message" else ""))
+        ids["original"] = git(sandbox, "rev-parse", "HEAD").stdout.strip()
+        if case in {"removed", "unreadable"}:
+            git(sandbox, "rm", "data.txt")
+            git(sandbox, "commit", "-qm", "remove the file")
+            if case == "unreadable":
+                missing = ids["original"]
+                (sandbox / ".git" / "objects" / missing[:2] / missing[2:]).unlink()
+        ids["candidate"] = git(sandbox, "rev-parse", "HEAD").stdout.strip()
+        if case != "unreadable":
+            git(sandbox, "push", str(trusted), "HEAD:refs/heads/source-copy")
+        if case == "name":
+            # The local snapshot summary also includes paths it could not stage.
+            path.unlink()
+            os.mkfifo(path)
+        if case == "rejected":
+            hook = remote / "hooks" / "pre-receive"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\necho {token}\nexit 1\n")
+            hook.chmod(0o755)
+        if case == "clean":
+            ids["other"] = git(sandbox, "commit-tree", "HEAD^{tree}", "-m", token).stdout.strip()
+
+    real_run = safe_git.ControllerGitPublication.run
+
+    def observe_push(self, *args, **kwargs):
+        if "push" in args and str(remote) in args:
+            pushes.append(args)
+            if case == "clean":
+                real_run(self, "update-ref", "HEAD", ids["other"], check=True)
+                real_run(self, "update-ref", f"refs/heads/{ids['candidate']}", ids["other"], check=True)
+        completed = real_run(self, *args, **kwargs)
+        if case == "clean" and "ls-remote" in args:
+            completed.stderr = b"Warning: Permanently added 'forge' to the list of known hosts."
+        return completed
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "run", observe_push)
+
+    result, _, _, commands = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"}, autonomous=True,
+        outcome="post_merge_refusal", prepare_post_merge=prepare,
+    )
+    assert result.status == "failed", result.reason
+    assert result.checkout.is_dir()
+    assert git(result.checkout, "rev-parse", "HEAD").stdout.strip() == ids["candidate"]
+    record = load_factory_record(tmp_path, "chainlink-700")
+    assert record is not None and record.controller_error == result.reason
+    ref = "refs/heads/feature/chainlink-700"
+    if expected is None:
+        assert result.preserved_ref == "origin/feature/chainlink-700"
+        assert result.preservation_error is None
+        assert git(remote, "rev-parse", ref).stdout.strip() == ids["candidate"]
+        assert git(remote, "cat-file", "-e", ids["other"], check=False).returncode != 0
+        assert len(pushes) == 1
+    else:
+        assert len(pushes) == (case == "rejected")
+        assert result.preserved_ref is None
+        reason = expected if case == "rejected" else expected + "; factory sandbox and local commits retained"
+        assert result.preservation_error == reason
+        assert git(remote, "show-ref", "--verify", ref, check=False).returncode != 0
+        for oid in set(ids.values()):
+            assert git(remote, "cat-file", "-e", f"{oid}^{{commit}}", check=False).returncode != 0
+        _, alerts = dispatch_failures.pending_failure_alerts(dispatch_failures.dispatch_failure_state_dir(tmp_path))
+        [alert] = alerts
+        assert reason in alert["prompt"]
+        assert str(result.checkout) in alert["prompt"]
+        if case in {"name", "quoted-name"}:
+            assert any("WORKLINK_PRESERVED issue=700" in cmd[-1] for cmd in commands)
+        for output in (result.reason, json.dumps(alert), json.dumps(commands)):
+            assert all(value not in output for value in (token, name, message))
 
 
 @pytest.mark.parametrize("already_published", [False, True])
@@ -16220,6 +16347,22 @@ def test_secret_check_accepts_only_a_file_name_the_base_already_has(tmp_path: Pa
     with pytest.raises(CommittedSecretRefused) as caught:
         check(candidate, published, base)
     assert caught.value.kind == "name"
+
+
+def test_secret_check_with_required_parents_keeps_their_values_at_a_new_path(tmp_path):
+    """Issue builds and PR repairs name their parents; the commit's own parent doesn't matter there."""
+    run, check = _secret_check_repo(tmp_path)
+    token = "ghp_" + "RequiredParentFixture" * 2
+    published = run("rev-parse", "HEAD")
+    (tmp_path / "old.txt").write_text(token)
+    run("add", "old.txt")
+    run("commit", "-qm", "base change")
+    base = run("rev-parse", "HEAD")
+    run("reset", "-q", "--hard", published)
+    (tmp_path / "new.txt").write_text(token + " moved")
+    run("add", "new.txt")
+    run("commit", "-qm", "own change")
+    check(run("rev-parse", "HEAD"), published, base)
 
 
 @pytest.mark.parametrize(("fault", "reason"), [
