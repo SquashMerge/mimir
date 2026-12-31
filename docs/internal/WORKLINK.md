@@ -1281,12 +1281,21 @@ a logged 24-hour maintenance pause for that mirror. Successful maintenance clear
 the pause marker. Repairs continue during the pause.
 
 While CI is parked, a new verified `code_change` order for a changes-requested
-review on that published SHA can take over before the checks finish. One ledger
-transaction marks the published repair's deliveries `consumed` and queues the review
-as the new owner. The handoff spends no CI retry. The controller reads the branch tip
-last before it hands over: a moved tip readmits the repair without spending a retry,
-and an unreadable one hands nothing over. Otherwise, red CI readmits a new
-generation, up to three; anything unproven waits for the park deadline.
+review on the current head can take over before the checks finish. The handoff
+marks the published repair's deliveries `consumed` and queues the review as
+the new owner in one ledger transaction, without charging a retry.
+
+A moved branch tip supersedes the CI wait when it contains the published
+commit and every authenticated updater passes the publication trust check.
+Worklink records the published commit and the new tip, grants the same review
+receipts as for green CI, and leaves the new head's CI and review to normal
+triage. An attached repeat can settle from those receipts; an uncovered
+change request on the new tip can take over and build from that tip. Worklink
+checks the branch tip again before settlement. A rewrite or untrusted push
+readmits the original order without a receipt or a retry charge. If ancestry
+or updater trust is unproven, the order stays parked until the existing
+deadline, then readmits without charge. Red CI on the still-current published
+commit continues to readmit a repair within the retry budget.
 
 **Review batches.** On handoff and again before the first launch, the controller
 collects compatible, unexpired `code_change` deliveries under the PR ledger lock.
@@ -1330,7 +1339,8 @@ its own with an excerpt can still get a repair. Moving an inline comment's
 commit or line does not make it new, but editing its body does, even outside the
 excerpt limit. A receipt counts only if its published commit is the order head
 or a proven ancestor of it. When settling attached feedback after a publication,
-Worklink checks ancestry against the newly published commit. Before a new build,
+Worklink checks ancestry against the published commit or the proven trusted
+tip that superseded it. Before a new build,
 it leaves proven, already repaired feedback out of the brief. A reminder whose
 feedback is entirely covered settles without a builder. A reminder that also
 names a queued review does not add the repaired review back to that batch.

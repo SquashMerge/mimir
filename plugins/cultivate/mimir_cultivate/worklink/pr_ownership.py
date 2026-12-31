@@ -1290,7 +1290,7 @@ def _consume_published_owner(state: dict[str, Any], row: dict[str, Any]) -> bool
 def _attached_review_at_head(
     state: dict[str, Any], row: dict[str, Any], head: str, now: int, proven_receipts: RepairReceiptProofs,
 ) -> str | None:
-    """Pick the oldest new change request bound to this published commit."""
+    """Pick the oldest uncovered change request bound to the observed head."""
     for delivery_id in row["attachments"]:
         delivery = state["deliveries"][delivery_id]
         order = delivery["order"]
@@ -1305,6 +1305,7 @@ def _attached_review_at_head(
 def _advance_owner(
     state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
     published: bool = False, preferred: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
+    receipt_head: str | None = None,
 ) -> None:
     published_head = (row["ci"] or {}).get("head") if published else None
     if published:
@@ -1334,9 +1335,10 @@ def _advance_owner(
     elif remaining:
         _queue_delivery(state, row, remaining[0], remaining[1:])
     if row["phase"] == "queued":
-        # These proofs are tied to the last publication, which is also where a
-        # descendant repair will start. Reprove them before building.
-        _fill_review_batch(state, row, now, receipt_proofs={published_head: proven_receipts} if published else None)
+        # Keep the proofs tied to the head observed at settlement. Reprove
+        # them before building.
+        _fill_review_batch(state, row, now,
+                           receipt_proofs={receipt_head or published_head: proven_receipts} if published else None)
 
 
 def _queue_delivery(
@@ -1448,6 +1450,7 @@ def update_pr_owner(
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
     yield_to_review_at: str | None = None, proven_receipts: RepairReceiptProofs = frozenset(),
     standalone_fallback: bool = False, expected_attachments: tuple[str, ...] | None = None,
+    superseded_by: str | None = None,
     **updates: Any,
 ) -> bool:
     """Checkpoint one exact protected generation, park it, or settle and transfer.
@@ -1458,6 +1461,7 @@ def update_pr_owner(
     requested transition. Inspect the current attachments under the same lock.
     A handover requires ``expected_attachments`` from before the receipt and
     branch reads. Reject a verdict that did not observe the current attachments.
+    ``superseded_by`` is a proven trusted descendant of the parked publication.
     """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
@@ -1470,7 +1474,10 @@ def update_pr_owner(
     }
     if (updates.keys() - {"cas", "result", "ci", "comment", "controller_identity"}
             or disposition not in {"consumed", "stale", "expired"}
-            or (standalone_fallback and phase != "queued")):
+            or (standalone_fallback and phase != "queued")
+            or (superseded_by is not None and (
+                yield_to_review_at is None or phase != "terminal" or disposition != "consumed" or charge
+            ))):
         raise ValueError("invalid PR generation update")
     key = _pr_key(repository, number)
     freed = False
@@ -1487,12 +1494,15 @@ def update_pr_owner(
                 raise PRControlError("review handoff must match the parked publication")
             if expected_attachments is None:
                 raise PRControlError("review handoff requires an attachment snapshot")
-            preferred = _attached_review_at_head(state, row, yield_to_review_at, now, proven_receipts)
+            preferred = _attached_review_at_head(state, row, superseded_by or yield_to_review_at, now, proven_receipts)
             if preferred is not None:
                 published = _consume_published_owner(state, row)
                 _advance_owner(state, row, covered=(), now=now, published=published, preferred=preferred,
-                               proven_receipts=proven_receipts)
+                               proven_receipts=proven_receipts, receipt_head=superseded_by)
                 return True
+        if superseded_by is not None:
+            updates["ci"] = {**row["ci"], "outcome": "superseded"}
+            updates["result"] = {**(row["result"] or {}), "superseded_by": superseded_by}
         if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
             raise PRControlError("cannot park without a protected CI checkpoint")
         if standalone_fallback and (not row["members"] or pr_send_pending(row)):
@@ -1520,7 +1530,8 @@ def update_pr_owner(
             else:
                 for delivery_id in (owner_id, *row["members"]):
                     state["deliveries"][delivery_id]["status"] = disposition
-            _advance_owner(state, row, covered=covered, now=now, published=published, proven_receipts=proven_receipts)
+            _advance_owner(state, row, covered=covered, now=now, published=published, proven_receipts=proven_receipts,
+                           receipt_head=superseded_by)
         elif covered:
             for delivery_id in tuple(row["attachments"]):
                 if delivery_id in covered:

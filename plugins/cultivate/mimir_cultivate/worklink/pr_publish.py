@@ -781,9 +781,10 @@ def _live(gen: _Generation) -> dict[str, Any]:
 
 def _trusted_move(gen: _Generation, old: str, new: str, *, fetched: bool = False) -> None:
     """Accept a moved head only with ancestry and an authenticated trusted updater."""
-    if not fetched:
-        fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, new)
-    if not _is_ancestor(gen.mirror, old, new):
+    contains = _contains(gen, new, old, fetched=fetched)
+    if contains is None:
+        raise PRPublishDeferred("the PR head ancestry could not be verified")
+    if not contains:
         raise PRPublishRefused("pr_head_rewritten", "the PR head was rewritten; refusing to merge it")
     # The provider returns every actor on the authenticated activity chain
     # from the old head to the new one; each must be independently trusted.
@@ -831,15 +832,16 @@ def _have_head(gen: _Generation, head: str, *, lagged: bool) -> None:
         fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, head)
 
 
-def _contains(gen: _Generation, head: str, oid: str) -> bool | None:
+def _contains(gen: _Generation, head: str, oid: str, *, fetched: bool = False) -> bool | None:
     """Whether ``head`` contains ``oid``; None when the ancestry cannot be proven yet."""
     try:
-        fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, head)
-        result = _git(gen.mirror, "merge-base", "--is-ancestor", oid, head, check=False)
+        if not fetched:
+            fetch_pr_head(gen.mirror, gen.runtime.identity_repo, gen.number, head)
+        result = _mirror_git(gen.mirror, "merge-base", "--is-ancestor", oid, head, check=False)
         if result.returncode == 128:
-            # The exact fetched head brings its history. A missing candidate
-            # cannot be in it, even if the controller mirror was rebuilt.
-            candidate = _git(gen.mirror, "cat-file", "-e", oid, check=False)
+            # The exact head brings its history. A missing candidate cannot
+            # be in it, even if the controller mirror was rebuilt.
+            candidate = _mirror_git(gen.mirror, "cat-file", "-e", oid, check=False)
             if candidate.returncode == 1 and not candidate.stderr:
                 return False
     except (PRPublishDeferred, OSError, subprocess.SubprocessError):
@@ -2379,10 +2381,11 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
         return _readmit_parked(gen)  # Confirmed: the next generation settles the closed PR.
     current = isinstance(live, dict) and live.get("state") == "open" and live.get("head_oid") == sha
     if not current:
+        snapshot = read_pr_ledger(runtime.home)
         # A PR read trailing the parked SHA while its branch is at it is a lag, not a move.
         tip = _head_tip(runtime, order)
         if tip not in (None, sha):
-            return _readmit_parked(gen)  # Confirmed: the branch moved off the parked SHA.
+            return _observe_parked_move(gen, tip, snapshot)
         current = tip == sha
     if not current:
         # An unreadable tip leaves a review that could take over waiting for
@@ -2428,7 +2431,7 @@ def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> s
     attachments = tuple(snapshot["prs"][gen.key]["attachments"])
     proofs = gen._review_handoff_proofs(sha, snapshot) if attachments else frozenset()
     handoff = dict(yield_to_review_at=sha, proven_receipts=proofs, expected_attachments=attachments)
-    if attachments or green:
+    if attachments or phase != "parked_ci":
         # CI and receipt history are about a commit, not the branch. Read the
         # tip last: the PR read can still show a commit that was reset away.
         tip = _head_tip(gen.runtime, gen.order)
@@ -2440,7 +2443,7 @@ def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> s
                 return "deferred"
             handoff = dict(expected_attachments=attachments)
         elif tip != sha:
-            return _readmit_parked(gen)
+            return _observe_parked_move(gen, tip, snapshot)
 
     if phase == "queued":
         return _readmit_parked(gen, charge=charge, **handoff)
@@ -2452,6 +2455,41 @@ def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> s
         # A new reminder may have observed a reset after our branch read.
         return "deferred"
     return "green" if green else None
+
+
+def _observe_parked_move(gen: _Generation, tip: str, snapshot: dict[str, Any]) -> str:
+    """Settle a published repair only when a trusted move preserves it."""
+    sha = gen.row["ci"]["head"]
+    try:
+        # A reset can point to an exact commit we already have while the PR
+        # ref still lags. Otherwise publication fetches and verifies the tip.
+        _resolve(gen.mirror, tip)
+    except (PRPublishDeferred, OSError, subprocess.SubprocessError):
+        fetched = False
+    else:
+        fetched = True
+    try:
+        _trusted_move(gen, sha, tip, fetched=fetched)
+    except PRPublishRefused:
+        return _readmit_parked(gen)
+    except PRPublishDeferred:
+        return _readmit_parked(gen) if gen.row["ci"]["deadline"] <= gen.runtime.clock() else "deferred"
+
+    attachments = tuple(snapshot["prs"][gen.key]["attachments"])
+    proofs = gen._review_handoff_proofs(tip, snapshot) if attachments else frozenset()
+    # Ancestry, updater and receipt reads can outlast the observed tip.
+    latest = _head_tip(gen.runtime, gen.order)
+    if latest is None and gen.row["ci"]["deadline"] <= gen.runtime.clock():
+        return _readmit_parked(gen)
+    if latest != tip:
+        return "deferred"  # The next observation judges the newer tip.
+    try:
+        if gen.update("terminal", yield_to_review_at=sha, superseded_by=tip,
+                      proven_receipts=proofs, expected_attachments=attachments):
+            return "review_requested"
+    except PRAttachmentsChanged:
+        return "deferred"
+    return "superseded"
 
 
 def _readmit_parked(gen: _Generation, *, charge: bool = False, **handoff: Any) -> str:
