@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1094,11 +1095,89 @@ assert path.is_dir(), "a forked child removed the parent's config directory"
     assert not path.exists()
 
 
+def test_gh_config_directory_outlives_its_creator_while_a_background_job_uses_it(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    seen = tmp_path / "seen"
+    job = f"""
+import os, pathlib, time
+deadline = time.monotonic() + {SUBPROCESS_HANG_GUARD_SECONDS}
+while not pathlib.Path({str(release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+pathlib.Path({str(seen) + ".tmp"!r}).write_text(str(os.path.isdir(os.environ["GH_CONFIG_DIR"])))
+os.replace({str(seen) + ".tmp"!r}, {str(seen)!r})
+"""
+    script = """
+import asyncio, os, sys
+from pathlib import Path
+from mimir.shell_jobs import ShellJobRegistry
+from mimir.tools import _shell_env, shell_async
+
+registry = shell_async._REGISTRY = ShellJobRegistry(jobs_dir=Path(sys.argv[1]))
+_shell_env.direct_exec_env = lambda argv=None: {**os.environ, "GH_CONFIG_DIR": _shell_env._GH_CONFIG_DIR}
+_shell_env.bind_direct_exec_argv([sys.executable, "-c", sys.argv[2]])
+print(_shell_env._GH_CONFIG_DIR)
+print(asyncio.run(shell_async._spawn_shell_job(command="gh api user")), file=sys.stderr)
+assert len(registry.running_jobs()) == 1
+"""
+    config_dir: Path | None = None
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path / "jobs"), job],
+            env={**os.environ, "TMPDIR": str(tmp_path)},
+            capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+        )
+        assert result.returncode == 0, result.stderr
+        config_dir = Path(result.stdout.strip())
+        assert not seen.exists(), "the job ended before its creator"
+    finally:
+        release.touch()
+    deadline = time.monotonic() + SUBPROCESS_HANG_GUARD_SECONDS
+    while not seen.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert seen.read_text() == "True"
+    assert config_dir.is_dir()
+
+
+@pytest.mark.parametrize("exit_code", [None, 0], ids=["running", "finished"])
+def test_gh_config_cleanup_waits_only_for_running_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int | None,
+) -> None:
+    callbacks = []
+    monkeypatch.setattr(_shell_env, "atexit", SimpleNamespace(register=callbacks.append))
+    monkeypatch.setattr(_shell_env.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(_shell_env, "_gh_config_jobs", [])
+    path = Path(_shell_env._make_isolated_gh_config_dir("mimir-gh-config-"))
+    job = SimpleNamespace(exit_code=None)
+    _shell_env.keep_gh_config_dir_for(job)
+    # A later job must not make the registry forget one that is still running.
+    _shell_env.keep_gh_config_dir_for(SimpleNamespace(exit_code=0))
+    job.exit_code = exit_code
+    callbacks[0]()
+    assert path.exists() is (exit_code is None)
+
+
+def test_gh_config_cleanup_leaves_a_replacement_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callbacks = []
+    monkeypatch.setattr(_shell_env, "atexit", SimpleNamespace(register=callbacks.append))
+    monkeypatch.setattr(_shell_env, "_gh_config_jobs", [])
+    monkeypatch.setattr(_shell_env.tempfile, "tempdir", str(tmp_path))
+    path = Path(_shell_env._make_isolated_gh_config_dir("mimir-gh-config-"))
+    path.rename(tmp_path / "moved")
+    path.mkdir()
+    callbacks[0]()
+    assert path.is_dir()
+
+
 def test_gh_config_cleanup_ignores_rmdir_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     callbacks = []
     monkeypatch.setattr(_shell_env, "atexit", SimpleNamespace(register=callbacks.append))
+    monkeypatch.setattr(_shell_env, "_gh_config_jobs", [])
     monkeypatch.setattr(_shell_env.tempfile, "tempdir", str(tmp_path))
     path = Path(_shell_env._make_isolated_gh_config_dir("mimir-gh-config-"))
     # A failed rmdir must not turn into a chmod or recursive deletion at exit.

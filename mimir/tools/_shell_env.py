@@ -23,17 +23,31 @@ from ..otel_credentials import filter_otlp_env, is_sensitive_otlp_env
 
 if TYPE_CHECKING:
     from ..access_control import DeclaredShellCommand
+    from ..shell_jobs import ShellJob
+
+# Background jobs that were given an isolated gh config directory. They run in
+# their own session and may outlive this process.
+_gh_config_jobs: list[ShellJob] = []
+
+
+def keep_gh_config_dir_for(job: ShellJob) -> None:
+    """Don't remove the isolated gh config directories while ``job`` is running."""
+    _gh_config_jobs[:] = [other for other in _gh_config_jobs if other.exit_code is None]
+    _gh_config_jobs.append(job)
 
 
 def _make_isolated_gh_config_dir(prefix: str) -> str:
     owner_pid = os.getpid()
     directory = tempfile.mkdtemp(prefix=prefix)
+    created = os.lstat(directory)
 
     def cleanup() -> None:
-        if os.getpid() == owner_pid:
-            # The directory is empty and read-only. Removing it needs neither
-            # a permission change nor a recursive walk at interpreter shutdown.
-            with suppress(OSError):
+        if os.getpid() != owner_pid or any(job.exit_code is None for job in _gh_config_jobs):
+            return
+        # The directory is empty and read-only. Removing it needs neither
+        # a permission change nor a recursive walk at interpreter shutdown.
+        with suppress(OSError):
+            if os.path.samestat(os.lstat(directory), created):
                 os.rmdir(directory)
 
     atexit.register(cleanup)

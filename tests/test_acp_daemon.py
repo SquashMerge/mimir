@@ -68,6 +68,8 @@ def test_failure(home):
     result = subprocess.run(
         [
             sys.executable, "-m", "pytest", "--noconftest", "--disable-warnings",
+            # A forked copy hangs when it cancels its parent's faulthandler timer.
+            "-p", "no:faulthandler",
             "-p", "no:cacheprovider", "-o", "addopts=", "-qs", str(probe),
         ],
         cwd=Path(__file__).resolve().parents[1],
