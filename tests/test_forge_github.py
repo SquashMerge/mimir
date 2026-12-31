@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from mimir import github_identity as core_identity
+from mimir import github_etags, github_identity as core_identity
 from langchain_core.tools import ToolException
 import requests
 
@@ -48,12 +48,12 @@ def _scope() -> RepoPRActionScope:
 
 
 class Response:
-    def __init__(self, payload, *, status=200, content_type="application/json") -> None:
+    def __init__(self, payload, *, status=200, content_type="application/json", headers=None) -> None:
         import json
 
         self._payload = payload
         self.status_code = status
-        self.headers = {"Content-Type": content_type}
+        self.headers = {"Content-Type": content_type, **(headers or {})}
         self.content = (
             (json.dumps(payload) if content_type == "application/json" else payload).encode()
             if isinstance(payload, str)
@@ -106,7 +106,10 @@ class Session:
 
     def request(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class PagingSession(Session):
@@ -1432,6 +1435,278 @@ def test_streamed_invalid_json_preserves_error_and_closes() -> None:
     with pytest.raises(ForgeError, match="forge returned invalid JSON"):
         GitHubForgeClient(session=Session([response]))._request("GET", "/test")
     assert response.closed
+
+
+@pytest.fixture
+def etag_cache(monkeypatch):
+    monkeypatch.setattr(github_etags, "github_etag_cache", github_etags.GitHubETagCache())
+
+
+def _etags_sent(session):
+    return [options["headers"].get("If-None-Match") for _, _, options in session.calls]
+
+
+def test_request_etag_revalidates_and_replaces_response_with_fresh_copies(etag_cache):
+    old, new = {"head": {"sha": "old"}}, {"head": {"sha": "new"}}
+    session = Session([
+        Response(old, headers={"ETag": 'W/"old"'}),
+        Response(b"", status=304, content_type="", headers={"ETag": '"old"'}),
+        Response(new, headers={"ETag": '"new"'}),
+        Response(b"", status=304, content_type=""),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session, timeout=2.5)
+    path = "/repos/owner/repo/pulls/17"
+
+    client._request("GET", path)["head"]["sha"] = "altered"
+    unchanged = client._request("GET", path)
+    assert unchanged == old
+    unchanged["head"]["sha"] = "altered again"
+    assert client._request("GET", path) == new
+    assert client._request("GET", path) == new
+    assert _etags_sent(session) == [None, 'W/"old"', 'W/"old"', '"new"']
+    assert [call[2]["timeout"] for call in session.calls] == [2.5] * 4
+
+
+def test_api_pr_read_revalidates_etag_saved_by_forge_client(etag_cache, monkeypatch):
+    from urllib import error, request
+
+    path, token = "/repos/owner/repo/pulls/17", "test-token"
+    pr = {"number": 17}
+    session = Session([Response(pr, headers={"ETag": '"pr"'})])
+    assert GitHubForgeClient(token=token, session=session)._request("GET", path) == pr
+
+    def not_modified(req, *, timeout):
+        assert req.full_url == f"https://api.github.com{path}"
+        assert req.get_header("If-none-match") == '"pr"'
+        raise error.HTTPError(req.full_url, 304, "Not Modified", {}, None)
+
+    monkeypatch.setattr(request, "urlopen", not_modified)
+    assert github_module._api_pr_read(path.lstrip("/"), token) == (200, pr)
+
+
+@pytest.mark.parametrize("changed", ["url", "accept", "token"])
+def test_request_etag_is_bound_to_url_accept_and_token(etag_cache, changed):
+    path = "/repos/owner/repo/pulls/17?view=1"
+    accept = "application/vnd.github+json"
+    session = Session([
+        Response({"private": True}, headers={"ETag": '"private"'}),
+        Response(b"", status=304),
+    ])
+    client = GitHubForgeClient(token="first-token", session=session)
+    assert client._request("GET", path, accept=accept) == {"private": True}
+
+    if changed == "url":
+        path = path.replace("view=1", "view=2")
+    elif changed == "accept":
+        accept = "application/json"
+    else:
+        client = GitHubForgeClient(token="second-token", session=session)
+    with pytest.raises(ForgeError, match="304 without a matching saved response"):
+        client._request("GET", path, accept=accept)
+    assert _etags_sent(session) == [None, None]
+
+
+@pytest.mark.parametrize("failure", [403, 404, 503, "timeout"])
+def test_request_etag_answer_is_never_used_or_deleted_on_failure(etag_cache, failure):
+    failed_response = (requests.Timeout() if failure == "timeout"
+                       else Response({"error": True}, status=failure, headers={"ETag": '"error"'}))
+    body = {"authorized": True}
+    session = Session([
+        Response(body, headers={"ETag": '"before"'}),
+        failed_response,
+        Response(b"", status=304),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session)
+
+    assert client._request("GET", "/test") == body
+    with pytest.raises(github_module._GitHubRequestError) as caught:
+        client._request("GET", "/test")
+    assert caught.value.status_code == (None if failure == "timeout" else failure)
+    assert client._request("GET", "/test") == body
+    assert _etags_sent(session) == [None, '"before"', '"before"']
+
+
+def test_request_etag_revoked_collaborator_permission_is_refused(etag_cache, monkeypatch):
+    user = {"login": "alice", "id": 42}
+    session = Session([
+        Response({"permission": "admin", "user": user}, headers={"ETag": '"admin"'}),
+        Response(b"", status=304),
+        Response({"permission": "none", "user": user}, headers={"ETag": '"revoked"'}),
+        Response(b"", status=304),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session)
+    monkeypatch.setattr(client, "author_is_trusted", lambda *_: True)
+
+    assert client._attestor_is_admin("owner/repo", "alice", 42) is True
+    assert client._attestor_is_admin("owner/repo", "alice", 42) is True
+    assert client._attestor_is_admin("owner/repo", "alice", 42) is False
+    assert client._attestor_is_admin("owner/repo", "alice", 42) is False
+    assert _etags_sent(session) == [None, '"admin"', '"admin"', '"revoked"']
+
+
+def test_request_etag_full_last_page_is_fetched_without_a_validator(etag_cache):
+    first = [{"id": number} for number in range(50)]
+    last = [{"id": number} for number in range(50, 100)]
+    added = [{"id": 100}]
+    session = Session([
+        Response({"jobs": first}, headers={
+            "ETag": '"first"', "Link": '<https://api.github.com/test?page=2>; rel="next"',
+        }),
+        Response({"jobs": last}, headers={"ETag": '"full-last"'}),
+        Response({"jobs": []}),
+        Response(b"", status=304),
+        Response({"jobs": last}, headers={
+            "ETag": '"full-last"', "Link": '<https://api.github.com/test?page=3>; rel="next"',
+        }),
+        Response({"jobs": added}),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session)
+    assert client._paginate("/test", collection_key="jobs") == first + last
+    assert client._paginate("/test", collection_key="jobs") == first + last + added
+    assert _etags_sent(session) == [None, None, None, '"first"', None, None]
+
+
+def test_request_etag_uses_current_size_limit_on_304(etag_cache):
+    too_large = {"body": "x" * 128}
+    session = Session([
+        Response(too_large, headers={"ETag": '"large"'}), Response(b"", status=304),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session)
+    assert client._request("GET", "/test", max_bytes=256) == too_large
+    with pytest.raises(ForgeResponseTooLarge, match="size limit"):
+        client._request("GET", "/test", max_bytes=64)
+    assert _etags_sent(session) == [None, '"large"']
+
+
+def test_request_etag_miss_is_unanswered(etag_cache):
+    from types import SimpleNamespace
+    from mimir.github_checks import github_check, github_trust_unanswered
+
+    response = Response(b"", status=304, headers={"X-RateLimit-Remaining": "0"})
+    session = Session([response])
+    client = GitHubForgeClient(token="test-token", session=session)
+    context = SimpleNamespace(ifc_state=SimpleNamespace(pr_trust_unanswered={}))
+    with github_check(context, "owner/repo", 17):
+        with pytest.raises(ForgeError, match="304 without a matching saved response"):
+            client._request("GET", "/repos/owner/repo/pulls/17")
+    assert github_trust_unanswered(context, "owner/repo", 17) == "http_304"
+    assert response.closed
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(("method", "body"), [
+    ("PATCH", {"write": True}),
+    ("DELETE", None),
+    ("GET", {"different": "representation"}),
+])
+def test_request_etag_only_conditions_bodyless_gets(etag_cache, method, body):
+    session = Session([
+        Response({"read": True}, headers={"ETag": '"read"'}),
+        Response({"write": True}, headers={"ETag": '"write"'}),
+        Response(b"", status=304),
+    ])
+    client = GitHubForgeClient(token="test-token", session=session)
+    assert client._request("GET", "/test") == {"read": True}
+    assert client._request(method, "/test", body=body) == {"write": True}
+    assert client._request("GET", "/test") == {"read": True}
+    assert _etags_sent(session) == [None, None, '"read"']
+
+
+class RecordedHTTPAdapter(requests.adapters.BaseAdapter):
+    """Use Requests' real preparation and redirect handling without network I/O."""
+
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.sent = []
+
+    def send(self, request, **kwargs):
+        self.sent.append(request.headers.copy())
+        fake = next(self.responses)
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = fake.status_code
+        response.headers = requests.structures.CaseInsensitiveDict(fake.headers)
+        response._content = fake.content
+        response._content_consumed = True
+        return response
+
+    def close(self):
+        pass
+
+
+def test_request_etag_never_follows_a_validator_onto_a_redirect(etag_cache):
+    redirect = Response(b"", status=302, headers={"Location": "https://api.github.com/other"})
+    redirected = Response({"redirected": True}, headers={"ETag": '"redirected"'})
+    adapter = RecordedHTTPAdapter([
+        redirect, redirected,
+        Response({"original": True}, headers={"ETag": '"original"'}),
+        redirect, redirected,
+        Response(b"", status=304),
+        redirect, Response(b"", status=304),
+    ])
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        client = GitHubForgeClient(token="test-token", session=session)
+        assert client._request("GET", "/test") == {"redirected": True}
+        assert client._request("GET", "/test") == {"original": True}
+        assert client._request("GET", "/test") == {"redirected": True}
+        assert client._request("GET", "/test") == {"original": True}
+        with pytest.raises(ForgeError, match="304 without a matching saved response"):
+            client._request("GET", "/test")
+    assert [headers.get("If-None-Match") for headers in adapter.sent] == [
+        None, None, None, '"original"', None, '"original"', '"original"', None,
+    ]
+
+
+@pytest.mark.parametrize("source", ["session", "netrc", "default-header"])
+def test_request_etag_does_not_cross_requests_auth_overrides(etag_cache, monkeypatch, source):
+    token = "" if source == "default-header" else "test-token"
+    adapter = RecordedHTTPAdapter([
+        Response({"original": True}, headers={"ETag": '"original"'}),
+        Response(b"", status=304),
+    ])
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        client = GitHubForgeClient(token=token, session=session)
+        assert client._request("GET", "/test") == {"original": True}
+        if source == "session":
+            session.auth = ("other-user", "other-password")
+        elif source == "netrc":
+            session.trust_env = True
+            monkeypatch.setattr(requests.sessions, "get_netrc_auth", lambda _: ("other-user", "other-password"))
+            monkeypatch.setattr(requests.utils, "get_netrc_auth", requests.sessions.get_netrc_auth)
+        else:
+            session.headers["Authorization"] = "Bearer other-token"
+        with pytest.raises(ForgeError, match="304 without a matching saved response"):
+            client._request("GET", "/test")
+    assert [headers.get("If-None-Match") for headers in adapter.sent] == [None, None]
+
+
+@pytest.mark.parametrize("header", ["Authorization", "Accept", "If-None-Match"])
+def test_request_etag_checks_effective_representation_headers(etag_cache, monkeypatch, header):
+    adapter = RecordedHTTPAdapter([
+        Response({"original": True}, headers={"ETag": '"original"'}),
+        Response(b"", status=304),
+    ])
+    send = adapter.send
+
+    def change_header_on_second_request(request, **kwargs):
+        if adapter.sent:
+            request.headers[header] = "different"
+        return send(request, **kwargs)
+
+    monkeypatch.setattr(adapter, "send", change_header_on_second_request)
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        client = GitHubForgeClient(token="test-token", session=session)
+        assert client._request("GET", "/test") == {"original": True}
+        with pytest.raises(ForgeError, match="304 without a matching saved response"):
+            client._request("GET", "/test")
+    assert adapter.sent[1]["If-None-Match"] == ("different" if header == "If-None-Match" else '"original"')
 
 
 def _file_diff(path: str, body_bytes: int) -> str:

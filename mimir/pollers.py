@@ -98,6 +98,7 @@ import weakref
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from .background_io import run_in_pool
+from . import github_etags
 from .github_checks import asks_again, note_unanswered
 from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
@@ -1193,17 +1194,46 @@ def _github_api_attestation(
         headers["Authorization"] = f"Bearer {token}"
     if body is not None:
         headers["Content-Type"] = "application/json"
+    url = f"https://api.github.com/{endpoint.lstrip('/')}"
     request = urllib.request.Request(
-        f"https://api.github.com/{endpoint.lstrip('/')}", headers=headers,
+        url, headers=headers,
         data=json.dumps(body).encode() if body is not None else None,
     )
+    conditional = None
+    if body is None:
+        conditional = github_etags.github_etag_cache.begin(url, headers["Accept"], headers.get("Authorization", ""))
+        if conditional.etag is not None:
+            request.add_unredirected_header("If-None-Match", conditional.etag)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            raw = response.read()
+        try:
+            opened = urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
+        except urllib.error.HTTPError as exc:
+            if body is not None or exc.code != 304:
+                raise
+            # urllib reports a 304 as HTTPError even for a conditional GET.
+            opened = exc
+        with opened as response:
+            status = response.status
+            response_headers = getattr(response, "headers", None) or {}
+            # urllib records redirects on the original request, even if the
+            # chain returns to the original URL.
+            if getattr(request, "redirect_dict", None) or getattr(response, "url", url) != url:
+                conditional = None
+            if body is None and status == 304:
+                saved = conditional.revalidated(response_headers) if conditional is not None else None
+                if saved is None:
+                    _github_attestation_failure.set("unexpected_status")
+                    note_unanswered(304, response_headers)
+                    return None
+                raw = saved.raw
+                status = 200
+            else:
+                raw = response.read()
             payload = json.loads(raw) if raw else None
-            failed = response.status not in {200, 204, 404}
-            answered = _github_http_answered(response.status)
-            return response.status, payload
+            github_etags.github_etag_cache.remember(conditional, response.status, response_headers, raw, payload)
+            failed = status not in {200, 204, 404}
+            answered = _github_http_answered(status)
+            return status, payload
     except urllib.error.HTTPError as exc:
         try:
             raw = exc.read()
