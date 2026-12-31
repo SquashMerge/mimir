@@ -79,6 +79,23 @@ def test_etag_full_last_page_discards_its_previous_validator():
     assert cache.begin(path, _ACCEPT, _AUTHORIZATION).etag is None
 
 
+@pytest.mark.parametrize("page_size", ["200", "invalid", "0"])
+def test_etag_last_page_is_not_saved_when_github_picks_the_page_size(page_size):
+    # GitHub returns at most 100 rows, and picks a size itself for an invalid one.
+    cache = GitHubETagCache()
+    path = f"{_URL}?per_page={page_size}"
+    _store(cache, path, '"full"', [{"id": n} for n in range(100)])
+    assert cache.begin(path, _ACCEPT, _AUTHORIZATION).etag is None
+
+
+def test_etag_replacing_an_entry_frees_its_bytes():
+    cache = GitHubETagCache(max_bytes=3000)
+    _store(cache, f"{_URL}/kept", '"kept"', {"id": 0})
+    for number in range(10):
+        _store(cache, f"{_URL}/busy", f'"{number}"', {"body": "a" * 1024})
+    assert cache.begin(f"{_URL}/kept", _ACCEPT, _AUTHORIZATION).etag == '"kept"'
+
+
 def test_etag_full_wrapped_last_page_uses_githubs_default_page_size():
     cache = GitHubETagCache()
     _store(cache, _URL, '"full"', {"total_count": 30, "check_runs": [{"id": n} for n in range(30)]})

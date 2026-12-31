@@ -1582,13 +1582,14 @@ def test_request_etag_miss_is_unanswered(etag_cache):
     from types import SimpleNamespace
     from mimir.github_checks import github_check, github_trust_unanswered
 
-    response = Response(b"", status=304, headers={"X-RateLimit-Remaining": "0"})
+    response = Response(b"", status=304, headers={"X-RateLimit-Remaining": "0", "ETag": '"unknown"'})
     session = Session([response])
     client = GitHubForgeClient(token="test-token", session=session)
     context = SimpleNamespace(ifc_state=SimpleNamespace(pr_trust_unanswered={}))
     with github_check(context, "owner/repo", 17):
-        with pytest.raises(ForgeError, match="304 without a matching saved response"):
+        with pytest.raises(ForgeError, match="304 without a matching saved response") as caught:
             client._request("GET", "/repos/owner/repo/pulls/17")
+    assert caught.value.retryable is True
     assert github_trust_unanswered(context, "owner/repo", 17) == "http_304"
     assert response.closed
     assert len(session.calls) == 1
@@ -1683,6 +1684,52 @@ def test_request_etag_does_not_cross_requests_auth_overrides(etag_cache, monkeyp
         with pytest.raises(ForgeError, match="304 without a matching saved response"):
             client._request("GET", "/test")
     assert [headers.get("If-None-Match") for headers in adapter.sent] == [None, None]
+
+
+def test_request_etag_is_not_saved_for_a_url_the_session_changes(etag_cache):
+    adapter = RecordedHTTPAdapter([
+        Response([{"number": 17}], headers={"ETag": '"list"'}),
+        Response([{"number": 24}], headers={"ETag": '"list"'}),
+    ])
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        client = GitHubForgeClient(token="test-token", session=session)
+        session.params = {"state": "open"}
+        assert client._request("GET", "/test") == [{"number": 17}]
+        session.params = {"state": "closed"}
+        assert client._request("GET", "/test") == [{"number": 24}]
+    assert [headers.get("If-None-Match") for headers in adapter.sent] == [None, None]
+
+
+def test_request_etag_is_not_saved_after_a_redirect_back_to_the_same_url(etag_cache):
+    adapter = RecordedHTTPAdapter([
+        Response(b"", status=302, headers={"Location": "https://api.github.com/other"}),
+        Response(b"", status=302, headers={"Location": "https://api.github.com/test"}),
+        Response({"id": 1}, headers={"ETag": '"one"'}),
+        Response({"id": 2}),
+    ])
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        client = GitHubForgeClient(token="test-token", session=session)
+        assert client._request("GET", "/test") == {"id": 1}
+        assert client._request("GET", "/test") == {"id": 2}
+    assert [headers.get("If-None-Match") for headers in adapter.sent] == [None] * 4
+
+
+def test_request_etag_keeps_the_sessions_response_hooks(etag_cache):
+    seen = []
+    adapter = RecordedHTTPAdapter([
+        Response({"id": 1}, headers={"ETag": '"one"'}), Response(b"", status=304),
+    ])
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://api.github.com/", adapter)
+        session.hooks["response"].append(lambda response, **_: seen.append(response.status_code))
+        client = GitHubForgeClient(token="test-token", session=session)
+        assert client._request("GET", "/test") == client._request("GET", "/test") == {"id": 1}
+    assert seen == [200, 304]
 
 
 @pytest.mark.parametrize("header", ["Authorization", "Accept", "If-None-Match"])

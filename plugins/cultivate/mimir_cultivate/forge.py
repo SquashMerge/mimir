@@ -698,7 +698,9 @@ class GitHubForgeClient:
                 prepared = getattr(response, "request", None)
                 if getattr(response, "history", ()) or (
                     prepared is not None and (
-                        prepared.headers.get("Authorization", "") != authorization
+                        # A session can add query parameters while it prepares the request.
+                        prepared.url != url
+                        or prepared.headers.get("Authorization", "") != authorization
                         or prepared.headers.get("Accept") != accept
                         or prepared.headers.get("If-None-Match") != conditional.etag
                     )
