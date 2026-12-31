@@ -1080,51 +1080,43 @@ async def test_live_review_trust_keeps_loop_responsive(turn, checked_out_review,
     auth, lease, launched = checked_out_review
     calls = []
     request = turn.http
-
-    def slow_request(endpoint, *args, **kwargs):
-        calls.append((endpoint, threading.get_ident()))
-        time.sleep(1)
-        return request(endpoint, *args, **kwargs)
-
-    monkeypatch.setattr(turn, "http", slow_request)
     loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
-    gaps = []
-    started = asyncio.Event()
 
-    async def tick():
-        previous = loop.time()
-        started.set()
-        while True:
-            await asyncio.sleep(0.02)
-            now = loop.time()
-            gaps.append(now - previous)
-            previous = now
+    def request_while_loop_runs(endpoint, *args, **kwargs):
+        if threading.get_ident() == loop_thread:
+            pytest.fail(f"GitHub request ran on the event loop: {endpoint}")
+        # Only the event loop can release the response, and only by running
+        # several turns while the request is pending. The timeout is a hang guard
+        # for a loop waiting synchronously on the worker or one of its locks.
+        release = threading.Event()
 
-    ticker = asyncio.create_task(tick())
-    await started.wait()
-    try:
-        if tool == "repo_exec":
-            result, executed = await _review_tool(turn, auth, tool, REVIEW_EXEC)
-            assert result.status == "success" and executed, result.content
-            assert "command ran" in result.content and launched == [REVIEW_EXEC["argv"]]
-        else:
-            backend = WriteGuardBackend(lease.lease_root, [])
-            with policy_scope(turn.policy), _review_turn(auth):
-                read = await backend.aread(str(lease.path / "file.txt"))
-            assert read.error is None
-            assert read.file_data is not None and "pull request" in read.file_data["content"]
-        # Let the ticker observe even a stall immediately before the return.
-        await asyncio.sleep(0.03)
-    finally:
-        ticker.cancel()
-        with suppress(asyncio.CancelledError):
-            await ticker
+        def turn_loop(turns):
+            if turns:
+                loop.call_later(0.02, turn_loop, turns - 1)
+            else:
+                release.set()
 
-    assert max(gaps) < 0.5
-    assert any(path == PULL for path, _ in calls)
-    assert any("/collaborators/" in path for path, _ in calls)
-    assert all(thread != loop_thread for _, thread in calls)
+        loop.call_soon_threadsafe(turn_loop, 10)
+        if not release.wait(HANG_GUARD_SECONDS):
+            pytest.fail(f"Event loop did not release the pending GitHub request: {endpoint}")
+        calls.append(endpoint)
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(turn, "http", request_while_loop_runs)
+    if tool == "repo_exec":
+        result, executed = await _review_tool(turn, auth, tool, REVIEW_EXEC)
+        assert result.status == "success" and executed, result.content
+        assert "command ran" in result.content and launched == [REVIEW_EXEC["argv"]]
+    else:
+        backend = WriteGuardBackend(lease.lease_root, [])
+        with policy_scope(turn.policy), _review_turn(auth):
+            read = await backend.aread(str(lease.path / "file.txt"))
+        assert read.error is None
+        assert read.file_data is not None and "pull request" in read.file_data["content"]
+
+    assert PULL in calls
+    assert any("/collaborators/" in path for path in calls)
 
 
 @pytest.mark.parametrize("tool", ["aread", "als", "aglob", "agrep"])
