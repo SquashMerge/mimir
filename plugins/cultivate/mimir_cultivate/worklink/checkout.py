@@ -1343,7 +1343,12 @@ def _fetch_base_from_origin(
         lock_failures = 0
         network_failures = 0
         while True:
-            result = runner(["git", "-C", str(repo), "fetch", "origin", remote_base])
+            # The local clone copies or links object files. Let automatic
+            # maintenance finish before the fetch returns and the clone starts.
+            result = runner([
+                "git", "-C", str(repo), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                "fetch", "origin", remote_base,
+            ])
             if result.returncode == 0:
                 return result
             if ref_locked(result):

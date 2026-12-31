@@ -80,7 +80,10 @@ def test_create_worktree_uses_attempt_scoped_branch_and_path(tmp_path: Path) -> 
             "--untracked-files=all", "--ignored=no",
         ],
         ["git", "-C", str(tmp_path), "ls-files", "-z"],
-        ["git", "-C", str(tmp_path), "fetch", "origin", "main"],
+        [
+            "git", "-C", str(tmp_path), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+            "fetch", "origin", "main",
+        ],
         ["git", "-C", str(tmp_path), "rev-parse", "--verify", "origin/main"],
         [
             "git",
@@ -1196,7 +1199,7 @@ def test_base_fetch_failure_gates_build_and_logs_real_reason(tmp_path: Path) -> 
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         calls.append(list(args))
-        if args[:4] == ["git", "-C", str(tmp_path), "fetch"]:
+        if args[-3:-1] == ["fetch", "origin"]:
             return subprocess.CompletedProcess(list(args), 128, stdout="", stderr="network down\n")
         return completed(args)
 
@@ -1224,7 +1227,10 @@ def test_base_fetch_failure_gates_build_and_logs_real_reason(tmp_path: Path) -> 
             "--untracked-files=all", "--ignored=no",
         ],
         ["git", "-C", str(tmp_path), "ls-files", "-z"],
-        ["git", "-C", str(tmp_path), "fetch", "origin", "main"],
+        [
+            "git", "-C", str(tmp_path), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+            "fetch", "origin", "main",
+        ],
         ["git", "-C", str(tmp_path), "for-each-ref", "--format=%(refname) %(objectname)"],
     ]
     assert events == [
@@ -1273,7 +1279,7 @@ def test_fresh_base_fetch_serialized_across_processes(tmp_path: Path, shared_rep
         checkout_module.fcntl.flock = observed_flock
 
         def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            if args[3] == "fetch":
+            if args[-3:-1] == ["fetch", "origin"]:
                 events.put(("fetch", number))
                 if number == 1:
                     assert release_fetch.wait(20)
@@ -1347,7 +1353,7 @@ def test_base_fetch_ref_lock_retries_are_bounded(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             if len(fetches) <= failures:
                 return subprocess.CompletedProcess(args, 1, "", "error: cannot lock ref 'refs/remotes/origin/main'")
@@ -1394,7 +1400,7 @@ def test_base_fetch_network_retries(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             if not recover or len(fetches) == 1:
                 return subprocess.CompletedProcess(args, 128, "", stderr)
@@ -1448,7 +1454,7 @@ def test_base_fetch_real_faults_are_not_retried(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             return subprocess.CompletedProcess(args, 128, "Could not resolve host", stderr)
         return completed(args)
@@ -1489,7 +1495,7 @@ def test_base_fetch_network_retry_stops_on_auth_fault(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             return subprocess.CompletedProcess(args, 128, "", next(errors))
         return completed(args)
 
@@ -1570,7 +1576,7 @@ def test_all_alternates_are_backed_up_and_pruned_before_fetch(tmp_path: Path) ->
 
     lease = create_worktree(repo, issue_id=967, attempt=1, runner=runner)
 
-    fetches = [call for call in calls if call[:4] == ["git", "-C", str(repo), "fetch"]]
+    fetches = [call for call in calls if call[:3] == ["git", "-C", str(repo)] and call[-3:-1] == ["fetch", "origin"]]
     assert len(fetches) == 1
     assert not alternates.exists()
     backups = list(alternates.parent.glob("alternates.worklink-backup*"))
