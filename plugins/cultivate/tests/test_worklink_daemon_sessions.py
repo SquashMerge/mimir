@@ -95,7 +95,11 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
                         lambda selected: selected == exact_pr_root.identities or pytest.fail("wrong helper identity"))
 
     def git(repo, *args):
-        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+        # The suite's own setting went with the GIT_ variables above. Background
+        # maintenance would change the checkout while the test compares it.
+        return subprocess.check_output(
+            ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo), *args], text=True,
+        ).strip()
 
     git(source, "init", "-q", "-b", "main")
     git(source, "config", "user.email", "fixture@example.com")
