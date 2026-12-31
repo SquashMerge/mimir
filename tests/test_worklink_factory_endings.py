@@ -33,13 +33,14 @@ SITES = {
         1, "rearm or quiescent release; a resume request cannot retire the initial session",
     ),
     ("daemon_sessions.py", "_retire_missing_initial_dispatch", "self._delete_empty_session"): (
-        1, "after dispatch grace, fresh empty-session proof and a recheck after closing jobs",
+        1, "after dispatch grace and a fresh empty-session proof; jobs close only after the removal",
     ),
     ("daemon_sessions.py", "_retire_missing_initial_dispatch", "self._retire"): (
         1, "confirmed missing first input; the destination is absent and owned work is closed",
     ),
-    ("daemon_sessions.py", "_retire_missing_initial_dispatch", "rmtree_missing_ok"): (
-        1, "attempt HOME only after verified non-admission and durable retirement, under the attempt lock",
+    ("daemon_sessions.py", "remove_home", "rmtree_missing_ok"): (
+        1, "attempt HOME only after verified non-admission and durable retirement, under the attempt lock; "
+        "a retired replay finishes it only while no replacement record exists",
     ),
     ("daemon_sessions.py", "release", "self._delete_empty_session"): (
         1, "cancellation verified an empty initial session after dispatch grace",

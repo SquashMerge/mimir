@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1179,7 +1180,7 @@ async def test_epic_lost_command_ack_and_log_eof_restart_never_replay(tmp_path, 
         await reattached.cleanup(handle)
 
 
-@pytest.mark.parametrize("delivery", ["lost", "helper-killed", "within-grace"])
+@pytest.mark.parametrize("delivery", ["lost", "helper-killed", "within-grace", "read-failed", "delete-failed", "stopped"])
 async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, monkeypatch, cleanup_clock, delivery):
     from mimir_cultivate.worklink import orchestrator as orch
     from mimir_cultivate.worklink.backends.registry import BackendRegistry
@@ -1247,6 +1248,8 @@ async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, mon
         checkpoint = executor / "sessions" / f"{key}.json"
         at_wire, let_handler_exit, pending_poll, started_poll = (asyncio.Event() for _ in range(4))
         old_sid = None
+        stopped = False
+        grace_over, reading, retired = (threading.Event() for _ in range(3))
         current = FactoryStatus(run_id, False, str(sandbox))
         dispatch = daemon._dispatch
 
@@ -1255,8 +1258,20 @@ async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, mon
                                  branch=branch, pr_base="main", pr_draft=False, lock="fresh",
                                  dead_lock=False, lock_session=sid, next="gate:story", next_present=True)
 
-        monkeypatch.setattr(FeatureFactoryBackend, "status", lambda *args, **kw: current)
+        def read_status(*args, **kwargs):  # The runner calls this in a worker thread.
+            nonlocal stopped
+            if delivery == "stopped" and grace_over.is_set():
+                # Retirement and the operator's stop both land during this read.
+                reading.set()
+                assert retired.wait(HANG_GUARD_SECONDS)
+                time.sleep(0.2)  # Let the supervision task take the outcome.
+                stopped = True
+            return current
+
+        monkeypatch.setattr(FeatureFactoryBackend, "status", read_status)
         monkeypatch.setattr(FeatureFactoryBackend, "poll_interval_s", 0.01)
+        if delivery == "stopped":
+            monkeypatch.setattr(orch, "operator_stop_requested", lambda *args, **kw: stopped)
 
         async def command(request, payload):
             nonlocal old_sid, current
@@ -1312,6 +1327,9 @@ async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, mon
                     pending_poll.set()
                 elif response["execution_state"] == "started":
                     started_poll.set()
+                elif response["execution_state"] == "not_admitted" and delivery == "stopped":
+                    assert await asyncio.to_thread(reading.wait, HANG_GUARD_SECONDS)
+                    retired.set()
             return response
 
         monkeypatch.setattr(daemon, "_dispatch", command)
@@ -1354,6 +1372,12 @@ async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, mon
                 daemon.finish(old_sid)
                 current = replace(current, status="blocked", lock="absent", lock_session=None)
             else:
+                # One failed call must not cost the attempt: the next poll repeats the proof.
+                if delivery == "read-failed":
+                    daemon.faults[("GET", f"/api/session/{old_sid}/inbox")].append(SyntheticFault(status=503))
+                elif delivery == "delete-failed":
+                    daemon.faults[("DELETE", f"/api/session/{old_sid}")].append(SyntheticFault(status=503))
+                grace_over.set()
                 cleanup_clock.jump(grace_s - elapsed + 1)
             result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
         finally:
@@ -1369,7 +1393,10 @@ async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, mon
         if delivery == "within-grace":
             assert result.status == "blocked" and claims.attempts_used(comments) == 1
             assert daemon.sessions[old_sid].messages[0]["id"] == item["id"]
+        elif delivery == "stopped":
+            assert (result.status, result.reason) == ("interrupted", "operator requested stop")
         else:
+            assert not any(daemon.faults.values()), "the injected failure was never reached"
             assert (result.status, result.attempt) == ("refused", 1), result.reason
             assert claims.attempts_used(comments) == 0
             assert old_sid not in daemon.sessions

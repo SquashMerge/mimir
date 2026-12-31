@@ -90,6 +90,12 @@ an unchanged log watermark, empty inbox and history, and no descendants, forms,
 shells or jobs. Worklink removes that empty session before releasing the claim
 as `session_not_admitted`, which credits the attempt within the existing retry
 allowance. A prompt found in the inbox or history is supervised in the same session.
+Removing the session is the fence: a prompt that arrives after the last read is
+lost with it, and the work starts again in a new session. If a read or the removal
+fails, the next poll repeats the whole check. A failure that lasts until 360
+seconds after dispatch is reported. An epic usually reaches its startup deadline
+(300 seconds by default) first; it then keeps its session and claim, because
+nothing was proven, and the attempt counts.
 Unverified cancellation retains checkout/controller state; it never kills or
 vacuums the shared daemon. Historical active V1 handles must be safely parked
 and recovered by an operator into a fresh session, never guessed PID resumption.

@@ -813,7 +813,8 @@ class SessionController:
             raise DaemonClientError("unowned input in fresh session")
         if users and not self.record.input_id:
             self._persist(input_id=next(iter(users)), admission_state="admitted",
-                          operator_resume="admitted" if self.record.operator_resume == "dispatching"
+                          # Dispatch has already consumed this resume; a later one is a new request.
+                          operator_resume="none" if self.record.operator_resume == "dispatching"
                           else self.record.operator_resume)
         jobs_active = False
         if not self._cancelling:
@@ -918,7 +919,17 @@ class SessionController:
 
     async def _observe(self, *, stdout_limit: int, tmpdir: Path | None) -> SessionOutcome:
         async with self._lock:
-            if await self._retire_missing_initial_dispatch(tmpdir):
+            try:
+                retired = await self._retire_missing_initial_dispatch(tmpdir)
+            except (OSError, RuntimeError, ValueError) as exc:
+                # A failed call proves nothing about the input. Let the next poll
+                # repeat the proof, but report a failure that outlasts another grace.
+                if int(time.time() * 1000) - (self.record.initial_dispatch_at_ms or 0) >= 2 * SESSION_ADMISSION_GRACE_MS:
+                    raise
+                log.warning("OpenCode session admission check failed; retrying on the next poll: %s",
+                            self._redacted(str(exc), 512))
+                return SessionOutcome(self.record.opencode_session_id, "pending", self.record.cancellation_state)
+            if retired:
                 error = SessionError(
                     "session_not_admitted", f"OpenCode {self.record.kind} session never admitted its first input",
                 )
@@ -1046,37 +1057,46 @@ class SessionController:
     async def _retire_missing_initial_dispatch(self, tmpdir: Path | None) -> bool:
         from mimir._rmtree import rmtree_missing_ok
 
+        def remove_home() -> None:
+            # Retirement is already durable: a leftover directory must not turn
+            # a proven missing admission into a failed attempt.
+            try:
+                rmtree_missing_ok(self.path.with_suffix(".home"), make_writable=True)
+            except OSError as exc:
+                log.warning("cannot remove the home of a retired OpenCode session: %s", self._redacted(str(exc), 512))
+
         if not (self._is_unresolved_initial_dispatch()
                 and self.record.last_seq == self.record.baseline_seq
                 and self.record.execution_state in {"pending", "incomplete"}):
             return False
         if self._retired:
-            # Recover an observation reply lost after durable retirement.
+            # Recover an observation reply lost after durable retirement, and
+            # finish its cleanup unless a replacement already owns this HOME.
+            if not self.path.exists():
+                remove_home()
             return True
         if not self._dispatch_grace_elapsed("initial_dispatch_at_ms"):
             return False
         sid = self.record.opencode_session_id
         exists = await self._cleanup_call("opencode.session_exists", self.client.session_exists(sid))
-        if exists and not await self._dispatch_quiescent(initial=True):
-            return False
-        job_error = await self._close_session_jobs(JOB_CLOSE_TIMEOUT_S)
-        if job_error is not None:
-            raise job_error
         if exists:
-            # Closing the relay can queue work. Recheck before removing the
-            # destination of a delayed send. This path never interrupts a turn.
             if not await self._dispatch_quiescent(initial=True):
                 return False
-            self._persist(stop_requested=True, cancellation_state="requested")
+            # Remove the destination of a delayed send. Until that succeeds the
+            # send can still arrive, so leave the job relay open and the record
+            # without a stop request: the session must remain usable.
             await self._delete_empty_session()
         elif (self.record.cleanup_processes
               or await self._cleanup_call("opencode.running_shells", self._owned_shells())):
             return False
+        job_error = await self._close_session_jobs(JOB_CLOSE_TIMEOUT_S)
+        if job_error is not None:
+            raise job_error
         self._persist(stop_requested=True, cancellation_state="verified", cleanup_error=None)
         self._retire(tmpdir)
         # The job shutdown marker lives under HOME. Keep it through retirement
         # and remove the home while the attempt lock still excludes a replacement.
-        rmtree_missing_ok(self.path.with_suffix(".home"), make_writable=True)
+        remove_home()
         return True
 
     def _is_unresolved_resume(self) -> bool:
@@ -1293,7 +1313,11 @@ class SessionController:
                 raise self._cleanup_diagnostic(exc, message=f"{exc}; daemon failure: {error}") from None
             self._persist(cancellation_state="verified", release_attestation=error.evidence())
         elif self._verified_empty_session:
-            await self._delete_empty_session()
+            try:
+                await self._delete_empty_session()
+            except SessionOperationError as exc:
+                self._failed_cancellation(exc)
+                raise
         self._retire(tmpdir)
 
     async def _delete_empty_session(self) -> None:
@@ -1305,9 +1329,7 @@ class SessionController:
             if await self._cleanup_call("opencode.running_shells", self._owned_shells()):
                 raise DaemonClientError("retained_running_shells")
         except (OSError, RuntimeError, ValueError) as exc:
-            diagnostic = self._cleanup_diagnostic(exc)
-            self._failed_cancellation(diagnostic)
-            raise diagnostic from None
+            raise self._cleanup_diagnostic(exc) from None
 
     def _retire(self, tmpdir: Path | None) -> None:
         from mimir._rmtree import rmtree_missing_ok

@@ -6381,7 +6381,7 @@ class WorklinkRunner:
                 return
             outcome = wait_task.result().session_outcome
             if (outcome is not None and outcome.execution_state == "not_admitted"
-                    and outcome.cancellation_state == "verified"):
+                    and outcome.cancellation_state == "verified" and not host_stop_requested()):
                 error = SessionNotAdmittedError(
                     uncertain=False, handle=handle, generation=handle.launch_generation,
                     reason=outcome.error.message if outcome.error is not None else "OpenCode epic session never admitted",

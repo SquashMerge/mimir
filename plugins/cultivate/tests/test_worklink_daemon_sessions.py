@@ -1213,6 +1213,38 @@ async def test_lost_operator_resume_recovers_after_its_own_grace(tmp_path, clean
         assert sum(method == "POST" and route == "/api/session" for method, route, *_ in daemon.requests) == 1
 
 
+async def test_cancel_waits_out_the_grace_of_a_lost_operator_resume(tmp_path, cleanup_clock):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path, "epic")
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid, outcome="interrupted")
+        daemon.faults[("POST", f"/api/session/{sid}/prompt")].append(SyntheticFault(status=503))
+        with pytest.raises(DaemonClientError, match="HTTP failure"):
+            await controller.recover_epic(issue=2125, attempt=1, action="session_resume")
+        assert not await controller.cancel(timeout_s=0.5)
+        assert controller.record.cancellation_state == "unverified"
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 + 1)
+        assert await controller.cancel(timeout_s=5), controller.cancellation_error
+
+
+async def test_operator_can_resume_again_after_a_resume_with_a_lost_reply(tmp_path):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path, "epic")
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid, outcome="interrupted")
+        prompt = f"/api/session/{sid}/prompt"
+        daemon.faults[("POST", prompt)].append(SyntheticFault(after=True, disconnect=True))
+        with pytest.raises(DaemonClientError):
+            await controller.recover_epic(issue=2125, attempt=1, action="session_resume")
+        assert await controller.recover_epic(issue=2125, attempt=1, action="session_rearm",
+                                             reattach_timeout_s=3600) == {"recovery": "continued"}
+        assert (await controller.observe()).execution_state == "started"
+        daemon.finish(sid, outcome="interrupted")
+        await controller.observe()
+        assert await controller.recover_epic(issue=2125, attempt=1, action="session_resume") == {"resumed": True}
+        assert sum(method == "POST" and route == prompt for method, route, *_ in daemon.requests) == 2
+
+
 @pytest.mark.parametrize("state", ["queued", "running", "ended", "during-read", "before-retry", "watermark-only"])
 async def test_operator_resume_lost_ack_never_replays_even_after_grace(tmp_path, monkeypatch, cleanup_clock, state):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
@@ -2079,18 +2111,18 @@ async def test_uncertain_admission_does_not_trust_failed_reads(
         assert controller.path.exists()
 
 
-@pytest.mark.parametrize(("route", "fault", "error"), [
-    ("/api/session/{sid}", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/session", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/session/{sid}/form", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/session/{sid}/inbox", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/session/{sid}/inbox", SyntheticFault(body=b""), "invalid"),
-    ("/api/session/{sid}/message", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/shell", SyntheticFault(status=503), "HTTP failure"),
-    ("/api/experimental/session/{sid}/log", SyntheticFault(content_type="text/event-stream"), "missing log watermark"),
+@pytest.mark.parametrize(("route", "fault"), [
+    ("/api/session/{sid}", SyntheticFault(status=503)),
+    ("/api/session", SyntheticFault(status=503)),
+    ("/api/session/{sid}/form", SyntheticFault(status=503)),
+    ("/api/session/{sid}/inbox", SyntheticFault(status=503)),
+    ("/api/session/{sid}/inbox", SyntheticFault(body=b"")),
+    ("/api/session/{sid}/message", SyntheticFault(status=503)),
+    ("/api/shell", SyntheticFault(status=503)),
+    ("/api/experimental/session/{sid}/log", SyntheticFault(content_type="text/event-stream")),
 ])
 async def test_epic_admission_poll_keeps_session_when_a_read_gives_no_proof(
-    tmp_path, monkeypatch, cleanup_clock, route, fault, error,
+    tmp_path, monkeypatch, cleanup_clock, route, fault,
 ):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await cut_off_initial_input(
@@ -2100,8 +2132,7 @@ async def test_epic_admission_poll_keeps_session_when_a_read_gives_no_proof(
         cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
         daemon.faults[("GET", route.format(sid=sid))].append(fault)
         before = len(daemon.requests)
-        with pytest.raises(DaemonClientError, match=error):
-            await controller.observe()
+        assert (await controller.observe()).execution_state == "pending"
         assert controller.path.exists() and daemon.sessions[sid].messages == []
         assert all(method == "GET" for method, *_ in daemon.requests[before:])
         outcome = await controller.observe()
@@ -2144,7 +2175,7 @@ async def test_epic_admission_poll_does_not_retire_activity(tmp_path, monkeypatc
                 nonlocal shell_reads
                 result = await running_shells(directory)
                 shell_reads += 1
-                if shell_reads == 2:
+                if shell_reads == 1:
                     daemon.enqueue(sid, "late")
                     daemon.sessions[sid].log.clear()
                 return result
@@ -2191,28 +2222,90 @@ async def test_initial_admission_poll_requires_job_shutdown(tmp_path, monkeypatc
         def shutdown_unverified(*args, **kwargs):
             raise RuntimeError("cannot verify closed relay")
 
-        monkeypatch.setattr("mimir_cultivate.worklink.jobs.require_jobs_closed", shutdown_unverified)
-        with pytest.raises(SessionOperationError, match="jobs.verify_closed"):
-            await controller.observe()
-        assert controller.path.exists() and sid in daemon.sessions
+        with monkeypatch.context() as patch:
+            patch.setattr("mimir_cultivate.worklink.jobs.require_jobs_closed", shutdown_unverified)
+            assert (await controller.observe()).execution_state == "pending"
+            assert controller.path.exists() and sid not in daemon.sessions
+        # The session is already gone; the next poll only has to finish.
+        assert (await controller.observe()).execution_state == "not_admitted"
+        assert not controller.path.exists()
 
 
-async def test_initial_admission_poll_rechecks_after_job_shutdown(tmp_path, monkeypatch, cleanup_clock):
+@pytest.mark.parametrize("arrives", [False, True])
+async def test_initial_admission_poll_keeps_the_session_usable_when_removal_fails(
+    tmp_path, monkeypatch, cleanup_clock, arrives,
+):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, timeout_s=300)
         sid = controller.record.opencode_session_id
         cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
         close_jobs = controller._close_session_jobs
+        closed = []
 
-        async def close_before_delivery(timeout_s):
-            result = await close_jobs(timeout_s)
+        async def record_close(timeout_s):
+            closed.append(sid in daemon.sessions)
+            return await close_jobs(timeout_s)
+
+        monkeypatch.setattr(controller, "_close_session_jobs", record_close)
+        # The daemon applies nothing in one case and only loses the reply in the other.
+        daemon.faults[("DELETE", f"/api/session/{sid}")].append(
+            SyntheticFault(status=503) if arrives else SyntheticFault(after=True, disconnect=True))
+        outcome = await controller.observe()
+        assert (outcome.execution_state, outcome.cancellation_state) == ("pending", "none")
+        assert not closed and not controller.record.stop_requested
+        if arrives:
             item = daemon.enqueue(sid, "late input")
             daemon.deliver(sid, item["id"])
-            return result
+            assert (await controller.observe()).execution_state == "started"
+            daemon.finish(sid)
+            assert (await controller.observe()).execution_state == "succeeded"
+            assert not closed and controller.path.exists()
+        else:
+            assert sid not in daemon.sessions
+            assert (await controller.observe()).execution_state == "not_admitted"
+            assert closed == [False]
 
-        monkeypatch.setattr(controller, "_close_session_jobs", close_before_delivery)
-        assert (await controller.observe()).execution_state == "started"
-        assert controller.path.exists() and daemon.sessions[sid].active
+
+async def test_initial_admission_poll_reports_a_lasting_failure(tmp_path, monkeypatch, cleanup_clock):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, timeout_s=900)
+        sid = controller.record.opencode_session_id
+        inbox = daemon.faults[("GET", f"/api/session/{sid}/inbox")]
+        elapsed = cleanup_clock.wall_time() - controller.record.initial_dispatch_at_ms / 1000
+        cleanup_clock.jump(2 * SESSION_ADMISSION_GRACE_MS / 1000 - elapsed - 1)
+        inbox.append(SyntheticFault(status=503))
+        assert (await controller.observe()).execution_state == "pending"
+        cleanup_clock.jump(2)
+        inbox.append(SyntheticFault(status=503))
+        with pytest.raises(DaemonClientError, match="HTTP failure"):
+            await controller.observe()
+        assert controller.path.exists() and sid in daemon.sessions
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_retired_admission_replay_finishes_home_cleanup(tmp_path, monkeypatch, cleanup_clock, replaced):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await cut_off_initial_input(daemon, client, tmp_path, monkeypatch, cleanup_clock, timeout_s=300)
+        sid = controller.record.opencode_session_id
+        home = controller.path.with_suffix(".home")
+        home.mkdir(mode=0o700)
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000)
+
+        def interrupted(path, **kwargs):
+            raise OSError("interrupted after retirement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("mimir._rmtree.rmtree_missing_ok", interrupted)
+            # The admission is proven missing, whatever happens to the directory.
+            assert (await controller.observe()).execution_state == "not_admitted"
+        assert home.exists() and not controller.path.exists()
+        recovered = SessionController.recover_owned(
+            client, controller.path, session_id=sid, generation="generation-1", checkout=tmp_path,
+        )
+        if replaced:
+            controller.path.write_text("{}")  # A new session of this attempt owns the HOME now.
+        assert (await recovered.observe()).execution_state == "not_admitted"
+        assert home.exists() is replaced
 
 
 async def test_initial_admission_poll_retries_retirement_with_job_witness(
@@ -2236,8 +2329,7 @@ async def test_initial_admission_poll_retries_retirement_with_job_witness(
 
         with monkeypatch.context() as patch:
             patch.setattr(Path, "replace", fail_retirement)
-            with pytest.raises(OSError, match="interrupted before retirement"):
-                await controller.observe()
+            assert (await controller.observe()).execution_state == "pending"
         assert sid not in daemon.sessions and controller.path.exists() and marker.exists()
         recovered = SessionController.recover(client, controller.path, generation="generation-1", checkout=tmp_path)
         assert (await recovered.observe()).execution_state == "not_admitted"
