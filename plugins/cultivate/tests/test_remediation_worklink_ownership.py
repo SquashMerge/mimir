@@ -1117,6 +1117,8 @@ _COMPLETE = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["repa
 
 def _sh(repo, *args, check=True):
     # Background maintenance could change a repository while a test compares it.
+    if args[0] == "push":  # Git doesn't pass -c settings on to the target repository.
+        args = ("push", "--receive-pack=git -c maintenance.auto=false -c gc.auto=0 receive-pack", *args[1:])
     result = subprocess.run(
         ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo), *args], capture_output=True, text=True,
     )
