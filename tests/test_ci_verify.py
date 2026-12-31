@@ -647,8 +647,6 @@ def test_signal_to_the_command_stops_it_before_anything_is_sent(ci: FakeCI) -> N
             time.sleep(0.02)
         proc.send_signal(signal.SIGTERM)  # Only this process, not its group.
         assert proc.wait(timeout=HANG_GUARD_SECONDS) == 75
-        # Nobody is left who could push after the command has ended.
-        assert not any("push" in call and "remote" not in call for call in ci.calls())
         # dash writes a long here-document from a child. That finished child stays
         # in the group until init reaps it, shortly after the command has ended.
         give_up = time.monotonic() + HANG_GUARD_SECONDS
@@ -661,6 +659,8 @@ def test_signal_to_the_command_stops_it_before_anything_is_sent(ci: FakeCI) -> N
                 pass  # macOS reports a group that is still being reaped this way.
             assert time.monotonic() < give_up, "a process outlived the command"
             time.sleep(0.02)
+        # Nobody is left who could still push.
+        assert not any("push" in call and "remote" not in call for call in ci.calls())
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
