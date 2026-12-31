@@ -177,6 +177,7 @@ class PythonKernelManager:
         self._processes: dict[asyncio.subprocess.Process, int] = {}
         self._reapers: set[asyncio.Task[None]] = set()
         self._directory: Path | None = None
+        self._directory_owner_pid: int | None = None
         self._output_descriptors: dict[Path, int] = {}
         self._directory_descriptors: dict[Path, int] = {}
         self._closed = False
@@ -269,6 +270,7 @@ class PythonKernelManager:
             if state.directory is None:
                 if self._directory is None:
                     self._directory = Path(tempfile.mkdtemp(prefix="mimir-python-kernel-"))
+                    self._directory_owner_pid = os.getpid()
                     self._directory.chmod(0o700)
                 state.directory = Path(tempfile.mkdtemp(dir=self._directory)).resolve()
                 state.directory.chmod(0o700)
@@ -454,7 +456,11 @@ class PythonKernelManager:
             state.directory = None
 
     async def close(self) -> None:
-        if self._closed:
+        # A fork inherits the manager but must leave its parent's workers and
+        # scratch directory alone.
+        if self._closed or (
+            self._directory_owner_pid is not None and self._directory_owner_pid != os.getpid()
+        ):
             return
         self._closed = True
         async with self._admission:

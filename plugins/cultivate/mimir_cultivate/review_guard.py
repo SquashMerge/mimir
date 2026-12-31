@@ -6,7 +6,6 @@ import json
 import os
 import shlex
 import subprocess
-import tempfile
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -14,7 +13,11 @@ from typing import Any
 
 from langchain_core.tools import ToolException
 
-from mimir.tools._shell_env import _DIRECT_EXEC_ARGV, direct_exec_env
+from mimir.tools._shell_env import (
+    _DIRECT_EXEC_ARGV,
+    _make_isolated_gh_config_dir,
+    direct_exec_env,
+)
 from mimir.tools.extra import _effective_shell_cwd
 from mimir.tools.refusals import ToolPolicyRefusal
 from .review_checks import approval_blocker
@@ -25,8 +28,7 @@ _locks: dict[tuple[str, int, str, str, str], threading.Lock] = {}
 _lock_users: dict[tuple[str, int, str, str, str], int] = {}
 _LOCK_ACQUIRE_TIMEOUT_SECONDS = 15.0
 _GH_EXECUTABLE = "gh"
-_GH_CONFIG_DIR = tempfile.mkdtemp(prefix="cultivate-gh-review-")
-Path(_GH_CONFIG_DIR).chmod(0o500)
+_GH_CONFIG_DIR = _make_isolated_gh_config_dir("cultivate-gh-review-")
 
 
 @dataclass(frozen=True)

@@ -22,6 +22,8 @@ import asyncio
 import os
 import shlex
 import subprocess
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +50,25 @@ from tests.isolation_fixtures import (  # noqa: F401  (autouse fixtures)
     real_coding_cli,
     stub_opencode,
 )
+
+
+@pytest.fixture(autouse=True)
+def _acp_scratch(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """Keep kernel scratch from failed tests and forced proxy exits under pytest."""
+    name = request.node.path.name
+    if name.startswith("test_acp_") or name == "test_client_provider.py":
+        scratch = tmp_path_factory.getbasetemp() / "acp-scratch"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        with pytest.MonkeyPatch.context() as patch:
+            # tempfile caches its default in this process. Fresh subprocesses
+            # running the ACP proxy instead pick it up from TMPDIR.
+            patch.setattr(tempfile, "tempdir", str(scratch))
+            patch.setenv("TMPDIR", str(scratch))
+            yield
+    else:
+        yield
 
 
 @pytest.fixture

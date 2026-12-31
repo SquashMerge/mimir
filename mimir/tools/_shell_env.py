@@ -7,11 +7,13 @@ parsed argv and execute it with no shell expansion layer.
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shlex
 import sys
 import tempfile
+from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,23 @@ from ..otel_credentials import filter_otlp_env, is_sensitive_otlp_env
 
 if TYPE_CHECKING:
     from ..access_control import DeclaredShellCommand
+
+
+def _make_isolated_gh_config_dir(prefix: str) -> str:
+    owner_pid = os.getpid()
+    directory = tempfile.mkdtemp(prefix=prefix)
+
+    def cleanup() -> None:
+        if os.getpid() == owner_pid:
+            # The directory is empty and read-only. Removing it needs neither
+            # a permission change nor a recursive walk at interpreter shutdown.
+            with suppress(OSError):
+                os.rmdir(directory)
+
+    atexit.register(cleanup)
+    os.chmod(directory, 0o500)
+    return directory
+
 
 _TRUSTED_PATH_DIRS = (
     "/usr/local/sbin",
@@ -45,8 +64,7 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 # credential is the process GITHUB_TOKEN, confirmed against
 # MIMIR_GITHUB_SELF_LOGIN before every call. A selected forge hook may
 # substitute its own isolated dir, never an ambient one.
-_GH_CONFIG_DIR = tempfile.mkdtemp(prefix="mimir-gh-config-")
-Path(_GH_CONFIG_DIR).chmod(0o500)
+_GH_CONFIG_DIR = _make_isolated_gh_config_dir("mimir-gh-config-")
 # Core's floor for git, shared with the authorization-time probe so the probe
 # and the executed child resolve the same configuration sources.
 GIT_ENV_PINS = {

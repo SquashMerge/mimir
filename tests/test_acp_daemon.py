@@ -4,15 +4,18 @@ import asyncio
 import json
 import os
 import shutil
-import stat
-import tempfile
 import socket
+import stat
 import struct
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.timing import HANG_GUARD_SECONDS
+from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS
 
 from mimir.acp import sdk
 from mimir.acp.daemon import (
@@ -30,8 +33,54 @@ class _Channels:
         pass
 
 
-def _short_home() -> Path:
-    return Path(tempfile.mkdtemp(prefix="mimir-acp-", dir="/tmp"))
+@pytest.fixture(name="home")
+def short_home() -> Iterator[Path]:
+    # macOS Unix socket paths are limited to 103 bytes; pytest's basetemp can
+    # already be longer than that.
+    owner_pid = os.getpid()
+    home = Path(tempfile.mkdtemp(prefix="mimir-acp-", dir="/tmp"))
+    try:
+        yield home
+    finally:
+        if os.getpid() == owner_pid:
+            shutil.rmtree(home)
+
+
+def test_short_home_is_removed_after_a_failure(tmp_path: Path) -> None:
+    home_record = tmp_path / "home"
+    probe = tmp_path / "test_failure.py"
+    probe.write_text(f"""
+import os
+from pathlib import Path
+import pytest
+from tests.test_acp_daemon import short_home
+
+def test_failure(home):
+    Path({str(home_record)!r}).write_text(str(home))
+    pid = os.fork()
+    if pid == 0:
+        return  # Let the forked copy run pytest's fixture teardown.
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert home.is_dir(), "forked teardown removed its parent's directory"
+    pytest.fail("deliberate test failure")
+""")
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "--noconftest", "--disable-warnings",
+            "-p", "no:cacheprovider", "-o", "addopts=", "-qs", str(probe),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    home = Path(home_record.read_text())
+    try:
+        assert "Failed: deliberate test failure" in result.stdout, result.stdout
+        assert not home.exists()
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def _bundle(home: Path) -> SimpleNamespace:
@@ -78,8 +127,7 @@ def test_explicit_enable_fails_without_peer_credentials(monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-async def test_daemon_creates_owner_only_socket_and_removes_it(tmp_path: Path) -> None:
-    home = _short_home()
+async def test_daemon_creates_owner_only_socket_and_removes_it(home: Path) -> None:
     daemon = AcpDaemon(_bundle(home))
     await daemon.start()
     assert stat.S_IMODE(daemon.directory.stat().st_mode) == 0o700
@@ -89,12 +137,10 @@ async def test_daemon_creates_owner_only_socket_and_removes_it(tmp_path: Path) -
     assert socket_stat.st_uid == os.getuid()
     await daemon.stop()
     assert not daemon.socket_path.exists()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_daemon_rejects_symlink_directory(tmp_path: Path) -> None:
-    home = _short_home()
+async def test_daemon_rejects_symlink_directory(home: Path) -> None:
     target = home / "target"
     target.mkdir()
     (home / ".mimir").mkdir()
@@ -105,8 +151,7 @@ async def test_daemon_rejects_symlink_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_socket_is_not_unlinked(tmp_path: Path) -> None:
-    home = _short_home()
+async def test_live_socket_is_not_unlinked(home: Path) -> None:
     first = AcpDaemon(_bundle(home))
     await first.start()
     identity = first.socket_path.lstat().st_ino
@@ -115,15 +160,14 @@ async def test_live_socket_is_not_unlinked(tmp_path: Path) -> None:
         await second.start()
     assert first.socket_path.lstat().st_ino == identity
     await first.stop()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsafe", ["mode", "owner", "type"])
 async def test_daemon_rejects_unsafe_directory(
     unsafe: str,
+    home: Path,
 ) -> None:
-    home = _short_home()
     parent = home / ".mimir"
     parent.mkdir()
     directory = parent / "acp"
@@ -138,13 +182,11 @@ async def test_daemon_rejects_unsafe_directory(
         daemon._uid = os.getuid() + 1
     with pytest.raises(AcpDaemonError, match="unsafe file type|owned|mode"):
         await daemon.start()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsafe", ["mode", "type", "symlink"])
-async def test_daemon_rejects_unsafe_existing_socket(unsafe: str) -> None:
-    home = _short_home()
+async def test_daemon_rejects_unsafe_existing_socket(unsafe: str, home: Path) -> None:
     directory = home / ".mimir" / "acp"
     directory.mkdir(parents=True, mode=0o700)
     path = directory / "daemon.sock"
@@ -162,12 +204,10 @@ async def test_daemon_rejects_unsafe_existing_socket(unsafe: str) -> None:
     daemon = AcpDaemon(_bundle(home))
     with pytest.raises(AcpDaemonError, match="unsafe file type|symlink|mode"):
         await daemon.start()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_stale_socket_is_revalidated_and_replaced() -> None:
-    home = _short_home()
+async def test_stale_socket_is_revalidated_and_replaced(home: Path) -> None:
     directory = home / ".mimir" / "acp"
     directory.mkdir(parents=True, mode=0o700)
     path = directory / "daemon.sock"
@@ -182,12 +222,10 @@ async def test_stale_socket_is_revalidated_and_replaced() -> None:
     writer.close()
     await writer.wait_closed()
     await daemon.stop()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_stop_does_not_unlink_successor_socket() -> None:
-    home = _short_home()
+async def test_stop_does_not_unlink_successor_socket(home: Path) -> None:
     daemon = AcpDaemon(_bundle(home))
     await daemon.start()
     original = daemon.socket_path.with_name("original.sock")
@@ -201,7 +239,6 @@ async def test_stop_does_not_unlink_successor_socket() -> None:
     successor.close()
     daemon.socket_path.unlink()
     original.unlink()
-    shutil.rmtree(home)
 
 
 class _Transport:
@@ -236,22 +273,20 @@ class _Writer:
 
 
 @pytest.mark.asyncio
-async def test_peer_uid_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
-    home = _short_home()
+async def test_peer_uid_rejection(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid() + 1)
     writer = _Writer()
     await daemon._admit_peer(asyncio.StreamReader(), writer)
     assert writer.closed
     assert daemon._admitted == 0
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_single_peer_cap_refuses_second_with_actionable_error(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     daemon._agent = object()
     release = asyncio.Event()
@@ -283,14 +318,13 @@ async def test_single_peer_cap_refuses_second_with_actionable_error(
     release.set()
     await asyncio.gather(*(peer.task for peer in tuple(daemon._peers)))
     await asyncio.sleep(0)
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_clean_close_allows_immediate_reconnect(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     monkeypatch.setattr("mimir.acp.daemon.ACP_PEER_RETIRE_TIMEOUT", 60.0)
@@ -322,14 +356,13 @@ async def test_clean_close_allows_immediate_reconnect(
     second_writer.close()
     await second_writer.wait_closed()
     await daemon.stop()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_tcp_reset_retires_inflight_peer_and_allows_prompt_reconnect(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     handler_started = asyncio.Event()
     transport_dead = asyncio.Event()
@@ -418,14 +451,13 @@ async def test_tcp_reset_retires_inflight_peer_and_allows_prompt_reconnect(
     server.close()
     await server.wait_closed()
     await daemon._stop_peers()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_eof_retires_write_only_inflight_peer_before_dispatcher_drain(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     update_sent = asyncio.Event()
     transport_dead = asyncio.Event()
@@ -484,14 +516,13 @@ async def test_eof_retires_write_only_inflight_peer_before_dispatcher_drain(
     server.close()
     await server.wait_closed()
     await daemon._stop_peers()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_startup_failure_rolls_back_owned_socket(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
 
     async def fail(*args: object, **kwargs: object) -> None:
@@ -501,14 +532,13 @@ async def test_startup_failure_rolls_back_owned_socket(
     with pytest.raises(RuntimeError, match="listener failure"):
         await daemon.start()
     assert not daemon.socket_path.exists()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_preauth_timeout_cancels_connection_runner(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     daemon._agent = object()
     cancelled = asyncio.Event()
@@ -526,16 +556,15 @@ async def test_preauth_timeout_cancels_connection_runner(
         await daemon._run_peer(asyncio.StreamReader(), writer)
     assert cancelled.is_set()
     assert writer.closed
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["timeout", "success", "cancelled"])
 async def test_admitted_peer_completion_retrieves_and_reports_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, home: Path,
     caplog: pytest.LogCaptureFixture, outcome: str,
 ) -> None:
-    daemon = AcpDaemon(_bundle(tmp_path))
+    daemon = AcpDaemon(_bundle(home))
     daemon._agent = object()
     retrieved = []
     create_task = asyncio.create_task
@@ -590,8 +619,8 @@ async def test_admitted_peer_completion_retrieves_and_reports_failure(
 @pytest.mark.asyncio
 async def test_shutdown_closes_at_most_four_peers_concurrently(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     active = 0
     maximum = 0
@@ -619,14 +648,13 @@ async def test_shutdown_closes_at_most_four_peers_concurrently(
     release.set()
     await stopping
     assert maximum == 4
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_shutdown_aborts_after_cancel_deadline(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     release = asyncio.Event()
 
@@ -649,14 +677,13 @@ async def test_shutdown_aborts_after_cancel_deadline(
     assert writer.transport.aborted
     release.set()
     await task
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_total_shutdown_deadline_never_awaits_stuck_cleanup(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     release = asyncio.Event()
 
@@ -674,14 +701,13 @@ async def test_total_shutdown_deadline_never_awaits_stuck_cleanup(
         await asyncio.wait_for(daemon.stop(), 60.0)
     release.set()
     await peer_task
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_authenticated_connection_outlives_preauth_deadline(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     release = asyncio.Event()
     authenticated = asyncio.Event()
 
@@ -709,14 +735,13 @@ async def test_authenticated_connection_outlives_preauth_deadline(
     release.set()
     await task
     assert writer.closed
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_postauth_watchdog_terminates_non_draining_peer(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     authenticated = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -753,14 +778,13 @@ async def test_postauth_watchdog_terminates_non_draining_peer(
     assert authenticated.is_set()
     assert cancelled.is_set()
     assert writer.closed
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_transport_dead_peer_skips_watchdog_drain_timeout(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     peer = sdk.AcpPeer(object(), object())
     drain_started = asyncio.Event()
@@ -777,14 +801,13 @@ async def test_transport_dead_peer_skips_watchdog_drain_timeout(
     await asyncio.wait_for(drain_started.wait(), HANG_GUARD_SECONDS)
     peer.mark_transport_dead()
     await asyncio.wait_for(watchdog, 10)
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_live_peer_watchdog_keeps_full_drain_window(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     peer = sdk.AcpPeer(object(), object())
     observed_timeouts: list[float | None] = []
@@ -809,14 +832,13 @@ async def test_live_peer_watchdog_keeps_full_drain_window(
         await daemon._watch_peer(BlockedWriter(), peer)
     assert observed_timeouts == [30.0]
     assert peer.closed is False
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_transport_death_retires_only_that_peer(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
 
     class Agent:
         def on_connect(self, peer: object) -> int:
@@ -832,12 +854,10 @@ async def test_transport_death_retires_only_that_peer(
     await daemon._run_peer(asyncio.StreamReader(), writer)
     assert writer.closed
     assert not writer.transport.aborted
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_existing_socket_owner_is_verified() -> None:
-    home = _short_home()
+async def test_existing_socket_owner_is_verified(home: Path) -> None:
     directory = home / ".mimir" / "acp"
     directory.mkdir(parents=True, mode=0o700)
     path = directory / "daemon.sock"
@@ -849,12 +869,10 @@ async def test_existing_socket_owner_is_verified() -> None:
     daemon._uid = os.getuid() + 1
     with pytest.raises(AcpDaemonError, match="not owned"):
         await daemon._remove_stale_socket()
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_shutdown_grace_allows_peer_completion_without_cancellation() -> None:
-    home = _short_home()
+async def test_shutdown_grace_allows_peer_completion_without_cancellation(home: Path) -> None:
     daemon = AcpDaemon(_bundle(home))
     closed = asyncio.Event()
     cancelled = False
@@ -877,19 +895,16 @@ async def test_shutdown_grace_allows_peer_completion_without_cancellation() -> N
     await daemon._stop_peers()
     assert task.done()
     assert not cancelled
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
-async def test_daemon_rejects_symlink_parent() -> None:
-    home = _short_home()
+async def test_daemon_rejects_symlink_parent(home: Path) -> None:
     target = home / "target"
     target.mkdir()
     (home / ".mimir").symlink_to(target, target_is_directory=True)
     daemon = AcpDaemon(_bundle(home))
     with pytest.raises(AcpDaemonError, match="parent directory.*symlink"):
         await daemon.start()
-    shutil.rmtree(home)
 
 
 def test_peer_uid_uses_so_peercred(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -928,8 +943,8 @@ def test_peer_uid_fails_closed_when_unverifiable(
 @pytest.mark.asyncio
 async def test_preauth_cancellation_resistance_is_post_abort_bounded(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     daemon._agent = object()
     cancelled = asyncio.Event()
@@ -995,7 +1010,6 @@ async def test_preauth_cancellation_resistance_is_post_abort_bounded(
     assert not ordering_violations, ordering_violations
     assert unrelated_completed.is_set()
     assert not daemon._connection_runners
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
@@ -1006,8 +1020,8 @@ async def test_preauth_cancellation_resistance_is_post_abort_bounded(
 async def test_connection_failure_leaves_separate_peer_and_runtime_turn_alive(
     failure: str,
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
-    home = _short_home()
     survivor_started = asyncio.Event()
     survivor_release = asyncio.Event()
     runtime_completed = asyncio.Event()
@@ -1067,7 +1081,6 @@ async def test_connection_failure_leaves_separate_peer_and_runtime_turn_alive(
     assert not survivor.done()
     survivor_release.set()
     await survivor
-    shutil.rmtree(home)
 
 
 def _resistant_close(
@@ -1178,6 +1191,7 @@ async def test_resistant_close_does_not_pin_a_cancelled_runner(
 @pytest.mark.asyncio
 async def test_resistant_close_still_lets_the_daemon_retire_the_generation(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """``_finish_runner`` must retire such a peer without giving up.
 
@@ -1189,7 +1203,6 @@ async def test_resistant_close_still_lets_the_daemon_retire_the_generation(
     """
     import mimir.acp.sdk as sdk
 
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     entered, release = asyncio.Event(), asyncio.Event()
     captured: list[asyncio.Task[None]] = []
@@ -1215,12 +1228,12 @@ async def test_resistant_close_still_lets_the_daemon_retire_the_generation(
     finally:
         release.set()
         await asyncio.wait({runner, *captured}, timeout=2.0)
-        shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_second_peer_is_refused_while_an_old_close_is_still_pending(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """The admission fence must outlast the runner, not just the wait.
 
@@ -1235,7 +1248,6 @@ async def test_second_peer_is_refused_while_an_old_close_is_still_pending(
     """
     import mimir.acp.sdk as sdk
 
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     daemon._uid = os.getuid()
@@ -1277,19 +1289,17 @@ async def test_second_peer_is_refused_while_an_old_close_is_still_pending(
     finally:
         release.set()
         await asyncio.wait({runner, *captured}, timeout=2.0)
-        shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_capacity_returns_once_the_old_close_terminates(
-    monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """A close that does finish must not fence admission forever.
 
     The fence prunes completed tasks, so a slow-but-terminating close costs a
     refusal window rather than bricking admission until the process restarts.
     """
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     release = asyncio.Event()
 
@@ -1303,12 +1313,12 @@ async def test_capacity_returns_once_the_old_close_terminates(
     release.set()
     await task
     assert daemon._unretired_generations() == 0
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_an_abandoned_close_that_fails_keeps_admission_closed(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """Finishing is not retiring: a late failure must not return capacity.
 
@@ -1317,7 +1327,6 @@ async def test_an_abandoned_close_that_fails_keeps_admission_closed(
     would admit a replacement on a teardown that did not succeed, and would
     also swallow the failure, since nothing retrieves the task's result.
     """
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     daemon._uid = os.getuid()
@@ -1347,15 +1356,13 @@ async def test_an_abandoned_close_that_fails_keeps_admission_closed(
 
     # The failure was consumed, so it cannot resurface as a lost-exception warning.
     assert isinstance(task.exception(), RuntimeError)
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_an_abandoned_close_that_honours_cancellation_returns_capacity(
-    monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """A close that stops on cancel has retired: nothing is left running."""
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     started = asyncio.Event()
 
@@ -1374,12 +1381,12 @@ async def test_an_abandoned_close_that_honours_cancellation_returns_capacity(
 
     assert daemon._unretired_generations() == 0
     assert daemon._failed_retirements == 0
-    shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_close_that_raises_on_forced_cancel_still_fences_admission(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """A close that fails *while being cancelled* must not free the slot.
 
@@ -1394,7 +1401,6 @@ async def test_close_that_raises_on_forced_cancel_still_fences_admission(
     """
     import mimir.acp.sdk as sdk
 
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     daemon._uid = os.getuid()
@@ -1437,12 +1443,12 @@ async def test_close_that_raises_on_forced_cancel_still_fences_admission(
         assert b"error" in bytes(writer.data)
     finally:
         await asyncio.wait({runner}, timeout=1.0)
-        shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_close_that_raises_in_the_first_grace_interval_fences_admission(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """A close can fail before any forced cancellation, and must still fence.
 
@@ -1453,7 +1459,6 @@ async def test_close_that_raises_in_the_first_grace_interval_fences_admission(
     """
     import mimir.acp.sdk as sdk
 
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     daemon._uid = os.getuid()
@@ -1506,12 +1511,12 @@ async def test_close_that_raises_in_the_first_grace_interval_fences_admission(
     finally:
         release.set()
         await asyncio.wait({runner}, timeout=1.0)
-        shutil.rmtree(home)
 
 
 @pytest.mark.asyncio
 async def test_close_failure_surfaced_by_the_shield_fences_admission(
     monkeypatch: pytest.MonkeyPatch,
+    home: Path,
 ) -> None:
     """A close that simply fails -- no cancellation anywhere -- must fence too.
 
@@ -1521,7 +1526,6 @@ async def test_close_failure_surfaced_by_the_shield_fences_admission(
     """
     import mimir.acp.sdk as sdk
 
-    home = _short_home()
     daemon = AcpDaemon(_bundle(home))
     monkeypatch.setattr("mimir.acp.daemon._peer_uid", lambda sock: os.getuid())
     daemon._uid = os.getuid()
@@ -1552,4 +1556,3 @@ async def test_close_failure_surfaced_by_the_shield_fences_admission(
     await daemon._admit_peer(asyncio.StreamReader(), writer)
     assert daemon._admitted == 0, "replacement admitted after failed teardown"
     assert b"error" in bytes(writer.data)
-    shutil.rmtree(home)
