@@ -2431,7 +2431,7 @@ def _apply_parked_ci(gen: _Generation, phase: str, *, charge: bool = False) -> s
     attachments = tuple(snapshot["prs"][gen.key]["attachments"])
     proofs = gen._review_handoff_proofs(sha, snapshot) if attachments else frozenset()
     handoff = dict(yield_to_review_at=sha, proven_receipts=proofs, expected_attachments=attachments)
-    if attachments or green:
+    if attachments or phase != "parked_ci":
         # CI and receipt history are about a commit, not the branch. Read the
         # tip last: the PR read can still show a commit that was reset away.
         tip = _head_tip(gen.runtime, gen.order)
@@ -2478,8 +2478,11 @@ def _observe_parked_move(gen: _Generation, tip: str, snapshot: dict[str, Any]) -
     attachments = tuple(snapshot["prs"][gen.key]["attachments"])
     proofs = gen._review_handoff_proofs(tip, snapshot) if attachments else frozenset()
     # Ancestry, updater and receipt reads can outlast the observed tip.
-    if _head_tip(gen.runtime, gen.order) != tip:
-        return "deferred"
+    latest = _head_tip(gen.runtime, gen.order)
+    if latest is None and gen.row["ci"]["deadline"] <= gen.runtime.clock():
+        return _readmit_parked(gen)
+    if latest != tip:
+        return "deferred"  # The next observation judges the newer tip.
     try:
         if gen.update("terminal", yield_to_review_at=sha, superseded_by=tip,
                       proven_receipts=proofs, expected_attachments=attachments):

@@ -4286,20 +4286,18 @@ async def test_pr_remediation_publish_parked_ci_readmits_only_on_proven_need(pub
         case.provider.ci = "green"
         case.provider.required_checks = lambda repo, base: frozenset({"tests", "lint"})
     def unexpected_tip_read(*_):
-        pytest.fail("CI observation without attachments does not need another branch read")
+        pytest.fail("A pending wait without attachments does not need another branch read")
 
-    with monkeypatch.context() as no_tip_read:
-        no_tip_read.setattr(case.provider, "head_tip", unexpected_tip_read)
-        outcomes = pr_publish.observe_parked_ci(case.runtime)
-        if ci != "red":
+    if ci != "red":
+        with monkeypatch.context() as no_tip_read:
+            no_tip_read.setattr(case.provider, "head_tip", unexpected_tip_read)
             # Green CI without the recorded attestation or a required check is not
             # proof; it waits, bounded by the park deadline.
-            assert outcomes == {f"{_SLUG}#31": "deferred"} and case.row()["phase"] == "parked_ci"
-            case.runtime.clock = lambda: time.time() + pr_publish.CI_PARK_SECONDS + 1
-            assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
-        else:
-            assert outcomes == {f"{_SLUG}#31": "readmitted"}
-        assert pr_publish.observe_parked_ci(case.runtime) == {}
+            assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "deferred"}
+        assert case.row()["phase"] == "parked_ci"
+        case.runtime.clock = lambda: time.time() + pr_publish.CI_PARK_SECONDS + 1
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert pr_publish.observe_parked_ci(case.runtime) == {}
     row = case.row()
     assert row["phase"] == "queued" and row["result"]["published"] == published
     assert row["owner_id"] == "delivery-1" and row["charged"] == (1 if ci == "red" else 0)
@@ -5811,6 +5809,68 @@ async def test_parked_ci_trusted_moved_head_records_receipt_and_settles_repeat(r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["red", "deadline"])
+async def test_parked_ci_does_not_rebuild_when_the_pr_read_misses_a_trusted_push(review_case, monkeypatch, verdict):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    live = case.provider.live_pr(_SLUG, 31)
+    head = _collaborator_push(case)
+    case.provider.live_pr(_SLUG, 31)  # The exact pull ref catches up.
+    monkeypatch.setattr(case.provider, "live_pr", lambda *_: live)
+    if verdict == "red":
+        case.provider.ci = "red"
+    else:
+        case.runtime.clock = lambda: parked["ci"]["deadline"]
+
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "superseded"}
+    row = case.row()
+    assert (row["phase"], row["launch_generation"], row["charged"]) == ("terminal", 1, 0)
+    assert row["result"] == {**parked["result"], "superseded_by": head}
+    assert await case.drain() is None and len(case.builds) == len(case.pushes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("verdict", "charged"), [("red", 1), ("deadline", 0)])
+async def test_parked_ci_verdict_without_attachments_does_not_wait_for_an_unreadable_tip(
+    review_case, monkeypatch, verdict, charged,
+):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    monkeypatch.setattr(case.provider, "head_tip", lambda *_: None)
+    if verdict == "red":
+        case.provider.ci = "red"
+    else:
+        case.runtime.clock = lambda: case.row()["ci"]["deadline"]
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert (case.row()["phase"], case.row()["charged"]) == ("queued", charged)
+
+
+@pytest.mark.asyncio
+async def test_parked_ci_moved_head_with_an_unreadable_final_tip_ends_at_the_deadline(review_case, monkeypatch):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = review_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    head = _collaborator_push(case)
+    tips = iter([head, None, head, None])
+    monkeypatch.setattr(case.provider, "head_tip", lambda *_: next(tips))
+    key = f"{_SLUG}#31"
+    assert pr_publish.observe_parked_ci(case.runtime) == {key: "deferred"}
+    assert case.row() == parked
+    case.runtime.clock = lambda: parked["ci"]["deadline"]
+    assert pr_publish.observe_parked_ci(case.runtime) == {key: "readmitted"}
+    row = case.row()
+    assert (row["phase"], row["slot"], row["charged"], row["result"]) == ("queued", False, 0, parked["result"])
+    assert "repair_receipt" not in ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]
+
+
+@pytest.mark.asyncio
 async def test_parked_ci_hands_moved_head_to_new_review_in_one_build(review_case):
     from mimir_cultivate.worklink import pr_publish
 
@@ -5822,11 +5882,16 @@ async def test_parked_ci_hands_moved_head_to_new_review_in_one_build(review_case
     assert _admit_review_order(case, repeat) == "attached"
     assert _admit_review_order(case, older) == "attached"
     head = _collaborator_push(case)
-    current = case.make_order("current", _second_review(case), head=head)
+    second = _second_review(case)
+    current = case.make_order("current", second, head=head)
     assert _admit_review_order(case, current) == "attached"
+    # This reminder adds only the repaired review, so it must not join the batch.
+    mixed = case.make_order("mixed", case.first_review, second, head=head)
+    assert _admit_review_order(case, mixed) == "attached"
 
     assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "review_requested"}
     row = case.row()
+    assert (row["members"], row["attachments"]) == ([older.order_id], [mixed.order_id])
     assert (row["phase"], row["slot"], row["owner_id"], row["charged"]) == ("queued", False, current.order_id, 0)
     assert _review_statuses(case, "delivery-1", repeat.order_id, older.order_id) == ["consumed", "consumed", "queued"]
     assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["repair_receipt"]["published_head"] == published
