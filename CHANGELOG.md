@@ -8,6 +8,24 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc53] — 2026-12-31
+
+- Stop rebuilding a published Worklink PR repair when a trusted push preserves it during the CI wait. Keep its review receipt and let the new head's checks and feedback drive any follow-up repair (#2487).
+
+- Reduce GitHub rate-limit usage on repeated PR and author-trust reads by revalidating responses with ETags on every check (#2535).
+
+- Recover Worklink epics after a lost first OpenCode command and leaves after a first-prompt HTTP error without charging an attempt. Allow undelivered epic resumes to be retried without losing session history (#2560).
+
+- Clean up ACP daemon test homes and isolated GitHub CLI config directories, and keep Python kernel test scratch space under pytest’s temporary root (#2580).
+
+- Fix a race in the CI verification signal test by waiting for the shell helper to be reaped (#2586).
+
+- Prevent background Git maintenance from racing with checkout comparisons in Worklink checkout and PR repair tests (#2587).
+
+- Prevent Git maintenance started by a Worklink base fetch, including another build's, from racing with the build checkout clone (#2588).
+
+- Verify that pinned-review tools keep the event loop responsive during GitHub trust checks without relying on CI timing (#2590).
+
 ## [1.0.0rc52] — 2026-12-30
 
 - Settle repeated PR reviews when their repair receipt appears during admission, and recheck the branch before marking a green repair's reviews consumed (#2545).
