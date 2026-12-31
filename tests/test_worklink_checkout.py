@@ -236,7 +236,14 @@ def test_prune_attempt_checkouts_covers_relocated_isolated_checkouts(tmp_path: P
 
 
 def _git(cwd: Path, *args: str) -> str:
-    out = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
+    # attempt_root removes the suite's own setting. Background maintenance could
+    # change a repository while a test lists or compares it.
+    if args[0] == "push":  # Git doesn't pass -c settings on to the target repository.
+        args = ("push", "--receive-pack=git -c maintenance.auto=false -c gc.auto=0 receive-pack", *args[1:])
+    out = subprocess.run(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(cwd), *args],
+        capture_output=True, text=True, check=True,
+    )
     return out.stdout.strip()
 
 
