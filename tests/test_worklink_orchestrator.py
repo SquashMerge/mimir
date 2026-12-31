@@ -7813,7 +7813,7 @@ def test_epic_launch_order_carries_the_builder_model(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
     "timeout", "created", "created-initial", "budget", "admitted-failure", "timeout-after-dispatch",
-    "unverified-cancel", "unverified-recovery", "missing-record", "unverified-record", "occupied-lock",
+    "unverified-admission-outcome", "unverified-cancel", "unverified-recovery", "missing-record", "unverified-record", "occupied-lock",
     "unexpected-sandbox", "outside-boundary", "symlinked-sandbox-parent",
     "hold-at-claim", "manual-deferral",
 ])
@@ -7914,6 +7914,8 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
 
     def status(self, *args, **kwargs):
         assert kwargs["sandbox"] == sandbox
+        if observes_checkpoint:
+            return FactoryStatus(run_id, False, str(sandbox))
         assert live_status is not None, "the next driver must initialize an absent sandbox"
         return live_status
 
@@ -7938,6 +7940,7 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
     operations = []
     creates = 0
     start_fails = scenario == "admitted-failure"
+    observes_checkpoint = scenario in {"timeout-after-dispatch", "unverified-admission-outcome"}
 
     class Executor:
         def sendmsg(self, buffers, ancillary):
@@ -7964,9 +7967,9 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
                                           lock_session="ses_admitted" if start_fails else None)
                     response = {"opencode_session_id": "ses_admitted"}
             elif operation == "session_observe" and sid is None:
-                if retained_created or scenario == "timeout-after-dispatch":
+                if retained_created or observes_checkpoint:
                     response = {"admission_state": "retained", "opencode_session_id": "ses_checkpoint",
-                                "retained_admission_state": "dispatching" if scenario == "timeout-after-dispatch" else "created"}
+                                "retained_admission_state": "dispatching" if observes_checkpoint else "created"}
                 elif scenario == "unverified-recovery":
                     response = {"admission_state": "absent", "unexpected_field": True}
                 else:
@@ -7975,6 +7978,15 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
                 assert sid == old_sid
                 response = {"recovery": "fresh"}
             elif operation == "session_observe":
+                if observes_checkpoint:
+                    assert sid == "ses_checkpoint"
+                    unverified_admission = scenario == "unverified-admission-outcome"
+                    return json.dumps({
+                        "opencode_session_id": sid, "cancellation_state": "none",
+                        "execution_state": "not_admitted" if unverified_admission else "failed",
+                        "error_detail": {"type": "session_not_admitted" if unverified_admission else "provider.auth",
+                                         "message": "provider failed after admission"},
+                    }).encode()
                 assert sid == "ses_admitted"
                 response = {"opencode_session_id": sid, "cancellation_state": "none",
                             "execution_state": "failed" if start_fails else "succeeded"}
@@ -8003,8 +8015,8 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
         with failure_state_transaction(state_dir) as state:
             state["issues"][str(issue_id)]["retry_after"] = when.isoformat()
 
-    fails_initially = start_fails or scenario in {
-        "timeout-after-dispatch", "unverified-cancel", "unverified-recovery", "missing-record",
+    fails_initially = start_fails or observes_checkpoint or scenario in {
+        "unverified-cancel", "unverified-recovery", "missing-record",
     }
     retries = 0 if fails_initially else MAX_SESSION_ADMISSION_DEFERRALS if scenario == "budget" else 1
     for index in range(retries + 1):
@@ -8048,7 +8060,7 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
         failed = [fields for event, fields in events if event == "worklink_run_failed"][-1]
         assert failed["attempt_consumed"] is (not deferred)
         detail = "OpenCode session creation timed out inside the helper"
-        if start_fails:
+        if start_fails or observes_checkpoint:
             detail = "provider failed after admission"
         elif retained_created and scenario != "unverified-cancel":
             detail = "OpenCode epic session never admitted"

@@ -8,13 +8,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from mimir_cultivate.worklink.backends.base import LaunchHandle, SessionTransportLostError, WorkOrder
+from mimir_cultivate.worklink.backends.base import LaunchHandle, SessionHelperTimeoutError, SessionTransportLostError, WorkOrder
 from mimir_cultivate.worklink.backends.feature_factory import FeatureFactoryBackend, FactoryStatus
 from mimir_cultivate.worklink.claims import ClaimRecord
 from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend, ComputeCleanupError
@@ -123,20 +125,15 @@ async def admit(tmp_path, daemon, client, *, timeout_s=30):
     return spec, boundary, compute, handle, record
 
 
-def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
+def wire_daemon_executor(tmp_path, monkeypatch, daemon):
     """Use the real executor operation, replacing only the UID/socket boundary."""
-    import hashlib
-    from mimir_cultivate.worklink import daemon_config, daemon_health, daemon_service, daemon_sessions, identities
+    from mimir_cultivate.worklink import daemon_config, daemon_gate, daemon_health, daemon_service, daemon_sessions, identities
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
     root = tmp_path / "executor"
     root.mkdir(mode=0o700)
     (root / "sessions").mkdir(mode=0o700)
     (root / "tmp").mkdir(mode=0o700)
-    key = hashlib.sha256(f"{boundary.checkout}:2125:1".encode()).hexdigest()
-    path = root / "sessions" / f"{key}.json"
-    boundary.controller.path.replace(path)
-    boundary.controller.path = boundary.controller._record_path = path
     daemon_service.atomic_json(root / "launch.json", {"launch_generation": "epic-generation"},
                               uid=os.geteuid(), gid=os.getegid(), mode=0o600)
     monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
@@ -145,12 +142,36 @@ def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
     monkeypatch.setattr(daemon_health, "load_api", lambda paths, uid: {
         "url": daemon.base_url, "username": daemon.username, "password": daemon.password})
     monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: SimpleNamespace(daemon=root))
+    monkeypatch.setattr(daemon_gate, "prepare_daemon_health",
+                        lambda env: {"ok": True, "launch_generation": "epic-generation"})
+
     async def rpc(self, operation, payload):
         info = self.path_checkout.stat()
-        return await daemon_sessions._executor_operation({
+        request = {
             "op": operation, "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
-            "device": info.st_dev, "inode": info.st_ino, **payload})
+            "device": info.st_dev, "inode": info.st_ino, **payload}
+        if operation == "session_observe" and payload["opencode_session_id"] is not None:
+            request["stdout_limit"] = payload.get("stdout_limit", 64 * 1024 * 1024)
+            with tempfile.TemporaryFile(dir=root) as output, monkeypatch.context() as patch:
+                patch.setenv("WORKLINK_SESSION_OUTPUT_FD", str(output.fileno()))
+                response = await daemon_sessions._executor_operation(request)
+                output.seek(0)
+                return {**response, "stdout": output.read().decode()}
+        return await daemon_sessions._executor_operation(request)
+
     monkeypatch.setattr(WorkerClient, "_session_rpc", rpc)
+    return root, rpc
+
+
+def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
+    from mimir_cultivate.worklink.checkout import checkout_session_key
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    root, _ = wire_daemon_executor(tmp_path, monkeypatch, daemon)
+    key = checkout_session_key(str(boundary.checkout), 2125, 1)
+    path = root / "sessions" / f"{key}.json"
+    boundary.controller.path.replace(path)
+    boundary.controller.path = boundary.controller._record_path = path
     return WorkerClient.for_path_checkout(boundary.checkout, issue_id=2125, attempt=1, run_uid=os.geteuid())
 
 
@@ -1157,6 +1178,240 @@ async def test_epic_lost_command_ack_and_log_eof_restart_never_replay(tmp_path, 
         assert len([route for _, route, _, _ in daemon.requests if route.endswith("/command")]) == 1
         await reattached.cancel(handle)
         await reattached.cleanup(handle)
+
+
+@pytest.mark.parametrize("delivery", ["lost", "helper-killed", "within-grace", "read-failed", "delete-failed", "stopped"])
+async def test_factory_runner_recovers_uncertain_initial_admission(tmp_path, monkeypatch, cleanup_clock, delivery):
+    from mimir_cultivate.worklink import orchestrator as orch
+    from mimir_cultivate.worklink.backends.registry import BackendRegistry
+    from mimir_cultivate.worklink.checkout import CheckoutLease, checkout_session_key
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+    from mimir_cultivate.worklink.dispatch_failures import (
+        dispatch_failure_state_dir, failure_state_transaction, load_failure_state,
+    )
+    from mimir_cultivate.worklink.factory_state import FACTORY_ADMISSION_DEFERRED
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+    from tests.test_worklink_orchestrator import (
+        ISSUE_JSON, TRACKER_LOCK_CLAIMANT, _orchestrator_runner, _stub_factory_launch_identity,
+    )
+
+    issue_id, run_id = 441, "chainlink-441"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({"resolve": 'echo "$MIMIR_WORK_ITEM_JSON"'}))
+    root = tmp_path / ".worklink"
+    checkout = root / "repo/441-1/checkout"
+    checkout.mkdir(parents=True)
+    sandbox = checkout / ".factory-sandboxes" / run_id
+    branch = f"feature/{run_id}"
+    issue = json.loads(ISSUE_JSON)
+    issue["labels"].append("worklink:epic")
+    calls, tracker = _orchestrator_runner(repo, checkout, issue_json=json.dumps(issue), track_claims=True)
+
+    def runner(args, **kwargs):
+        if args[:3] == ["git", "-C", str(checkout)]:
+            values = {
+                ("rev-parse", "--show-toplevel"): str(checkout),
+                ("rev-parse", "--absolute-git-dir"): str(checkout / ".git"),
+                ("config", "--get", "remote.origin.url"): "https://github.com/jasoncarreira/mimir.git",
+                ("branch", "--show-current"): "main",
+                ("rev-parse", "--verify", "main"): "a" * 40,
+                ("rev-parse", "HEAD"): "a" * 40,
+            }
+            if tuple(args[3:]) in values:
+                return subprocess.CompletedProcess(args, 0, values[tuple(args[3:])] + "\n", "")
+        return tracker(args, **kwargs)
+
+    (tmp_path / "worklink.yaml").write_text(
+        "defaults:\n  max_claim_attempts: 1\n  allow_autonomous_local_subprocess: true\n",
+    )
+    monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(root))
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "codex-plus:gpt-test")
+    monkeypatch.setenv("MIMIR_FACTORY_STARTUP_STATUS_TIMEOUT_S", "300")
+    monkeypatch.setattr(orch, "_create_backend_checkout", lambda *args, attempt, **kw:
+                        CheckoutLease(issue_id, attempt, repo, checkout, "main", "main", isolated_checkout=True))
+    monkeypatch.setattr(orch, "_factory_git_runner", lambda runner: runner)
+    monkeypatch.setattr(orch, "_git_credential_settings", lambda *_: ())
+    monkeypatch.setattr(orch, "assert_base_repo_not_worker_writable", lambda *args, **kw: None)
+    monkeypatch.setattr(orch, "_sweep_retained_attempts", lambda *args, **kw: None)
+    monkeypatch.setattr(orch, "_request_tracker_transition", lambda *args, **kw: None)
+    monkeypatch.setattr(FeatureFactoryBackend, "admit", lambda self: Path(self.entrypoint))
+    monkeypatch.setattr(FeatureFactoryBackend, "heartbeat", lambda *args, **kw: None)
+    monkeypatch.setattr(BackendRegistry, "select_compute", lambda *args, **kw: OpenCodeDaemonComputeBackend())
+    _stub_factory_launch_identity(monkeypatch)
+
+    async with FakeOpenCodeDaemon() as daemon:
+        executor, rpc = wire_daemon_executor(tmp_path, monkeypatch, daemon)
+        key = checkout_session_key(str(checkout), issue_id, 1)
+        checkpoint = executor / "sessions" / f"{key}.json"
+        at_wire, let_handler_exit, pending_poll, started_poll = (asyncio.Event() for _ in range(4))
+        old_sid = None
+        stopped = False
+        grace_over, reading, retired = (threading.Event() for _ in range(3))
+        current = FactoryStatus(run_id, False, str(sandbox))
+        dispatch = daemon._dispatch
+
+        def running(sid):
+            return FactoryStatus(run_id, True, str(sandbox), status="running", mode="autonomous",
+                                 branch=branch, pr_base="main", pr_draft=False, lock="fresh",
+                                 dead_lock=False, lock_session=sid, next="gate:story", next_present=True)
+
+        def read_status(*args, **kwargs):  # The runner calls this in a worker thread.
+            nonlocal stopped
+            if delivery == "stopped" and grace_over.is_set():
+                # Retirement and the operator's stop both land during this read.
+                reading.set()
+                assert retired.wait(HANG_GUARD_SECONDS)
+                time.sleep(0.2)  # Let the supervision task take the outcome.
+                stopped = True
+            return current
+
+        monkeypatch.setattr(FeatureFactoryBackend, "status", read_status)
+        monkeypatch.setattr(FeatureFactoryBackend, "poll_interval_s", 0.01)
+        if delivery == "stopped":
+            monkeypatch.setattr(orch, "operator_stop_requested", lambda *args, **kw: stopped)
+
+        async def command(request, payload):
+            nonlocal old_sid, current
+            if not request.path.endswith("/command"):
+                return await dispatch(request, payload)
+            sid = request.path.split("/")[-2]
+            if old_sid is None:
+                old_sid = sid
+                assert json.loads(checkpoint.read_text())["admission_state"] == "dispatching"
+                at_wire.set()
+                if delivery == "helper-killed":
+                    await let_handler_exit.wait()
+                else:
+                    await cleanup_clock.advance(6)  # The real executor's HTTP timeout is 5s.
+                return daemon._fault(request, SyntheticFault(status=499))
+            assert old_sid not in daemon.sessions
+            response = await dispatch(request, payload)
+            daemon.finish(sid)
+            sandbox.mkdir(parents=True)
+            current = replace(running(sid), status="blocked", lock="absent", lock_session=None)
+            return response
+
+        async def transport(self, operation, payload):
+            if operation == "session_create" and old_sid is None:
+                if delivery == "helper-killed":
+                    child = asyncio.create_task(rpc(self, operation, payload))
+                    try:
+                        await asyncio.wait_for(at_wire.wait(), HANG_GUARD_SECONDS)
+                        child.cancel()  # The helper exits across the POST, before its exception handler.
+                        with pytest.raises(asyncio.CancelledError):
+                            await child
+                    finally:
+                        let_handler_exit.set()
+                    raise SessionHelperTimeoutError("helper killed")
+                try:
+                    return await rpc(self, operation, payload)
+                except DaemonClientError as exc:
+                    if not exc.transport_timeout:
+                        pytest.fail(f"unexpected daemon create failure: {exc}")
+                    raise SessionHelperTimeoutError("create timed out") from exc
+                except (RuntimeError, ValueError) as exc:
+                    pytest.fail(f"unexpected executor create failure: {exc}")
+            response = await rpc(self, operation, payload)
+            if operation == "session_create":
+                home = checkpoint.with_suffix(".home")
+                assert home.is_dir()
+                await self.session_release(LaunchHandle(
+                    "opencode_daemon", old_sid, opencode_session_id=old_sid, launch_generation="epic-generation",
+                ))
+                assert home.is_dir(), "a retry of the old release must preserve the replacement home"
+            elif old_sid is not None and operation == "session_observe" and payload["opencode_session_id"] == old_sid:
+                if response["execution_state"] == "pending":
+                    pending_poll.set()
+                elif response["execution_state"] == "started":
+                    started_poll.set()
+                elif response["execution_state"] == "not_admitted" and delivery == "stopped":
+                    assert await asyncio.to_thread(reading.wait, HANG_GUARD_SECONDS)
+                    retired.set()
+            return response
+
+        monkeypatch.setattr(daemon, "_dispatch", command)
+        monkeypatch.setattr(WorkerClient, "_session_rpc", transport)
+
+        async def run():
+            return await WorklinkRunner(tmp_path, repo, runner=runner, agent_id="agent").run_epic(
+                issue_id, autonomous=True,
+            )
+
+        async def saw_poll(event, task):
+            poll = asyncio.create_task(event.wait())
+            try:
+                done, _ = await asyncio.wait((poll, task), timeout=HANG_GUARD_SECONDS,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                assert poll in done and not task.done(), task.result().reason if task.done() else "missing poll"
+            finally:
+                poll.cancel()
+                await asyncio.gather(poll, return_exceptions=True)
+
+        claims = ChainlinkClaims(agent_id="agent", runner=tracker, home_path=tmp_path, max_attempts=1)
+        task = asyncio.create_task(run())
+        try:
+            await saw_poll(pending_poll, task)
+            record = json.loads(checkpoint.read_text())
+            assert record["admission_state"] == ("dispatching" if delivery == "helper-killed" else "uncertain")
+            assert str(issue_id) in tracker.locks.table
+            assert list(daemon.sessions) == [old_sid]
+            assert not any(method == "DELETE" or route.endswith("/interrupt") for method, route, *_ in daemon.requests)
+            grace_s = SESSION_ADMISSION_GRACE_MS / 1000
+            elapsed = cleanup_clock.wall_time() - record["initial_dispatch_at_ms"] / 1000
+            if delivery == "within-grace":
+                cleanup_clock.jump(grace_s - elapsed - 1)
+                item = daemon.enqueue(old_sid, "delayed /feature input")
+                daemon.deliver(old_sid, item["id"])
+                sandbox.mkdir(parents=True)
+                current = running(old_sid)
+                cleanup_clock.jump(2)
+                await saw_poll(started_poll, task)
+                daemon.finish(old_sid)
+                current = replace(current, status="blocked", lock="absent", lock_session=None)
+            else:
+                # One failed call must not cost the attempt: the next poll repeats the proof.
+                if delivery == "read-failed":
+                    daemon.faults[("GET", f"/api/session/{old_sid}/inbox")].append(SyntheticFault(status=503))
+                elif delivery == "delete-failed":
+                    daemon.faults[("DELETE", f"/api/session/{old_sid}")].append(SyntheticFault(status=503))
+                grace_over.set()
+                cleanup_clock.jump(grace_s - elapsed + 1)
+            result = await asyncio.wait_for(task, HANG_GUARD_SECONDS)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert str(issue_id) not in tracker.locks.table
+        assert calls.count(["chainlink", "locks", "release", str(issue_id)]) == 1
+        assert sum(route.endswith("/command") for _, route, *_ in daemon.requests) == 1
+        assert not checkpoint.exists()
+        comments = claims._issue_comments(issue_id, strict=True)
+        if delivery == "within-grace":
+            assert result.status == "blocked" and claims.attempts_used(comments) == 1
+            assert daemon.sessions[old_sid].messages[0]["id"] == item["id"]
+        elif delivery == "stopped":
+            assert (result.status, result.reason) == ("interrupted", "operator requested stop")
+        else:
+            assert not any(daemon.faults.values()), "the injected failure was never reached"
+            assert (result.status, result.attempt) == ("refused", 1), result.reason
+            assert claims.attempts_used(comments) == 0
+            assert old_sid not in daemon.sessions
+            deferred = load_factory_record(tmp_path, run_id)
+            assert deferred.controller_phase == FACTORY_ADMISSION_DEFERRED and deferred.children_reaped
+            state_dir = dispatch_failure_state_dir(tmp_path)
+            failure = load_failure_state(state_dir)["issues"][str(issue_id)]
+            assert failure["failure_kind"] == "session_not_admitted" and not failure["attempt_consumed"]
+            with failure_state_transaction(state_dir) as state:
+                state["issues"][str(issue_id)]["retry_after"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+            replacement = await run()
+            assert replacement.status == "blocked", replacement.reason
+            assert len(daemon.sessions) == 1 and old_sid not in daemon.sessions, replacement.reason
+            assert sum(route.endswith("/command") for _, route, *_ in daemon.requests) == 2
+            assert claims.attempts_used(claims._issue_comments(issue_id, strict=True)) == 1
 
 
 @pytest.mark.parametrize("mode", ["queued", "active", "idle", "noop", "delete_race"])

@@ -26,12 +26,33 @@ SITES = {
         2, "attempt HOME after verified release; "
         "orphaned TMPDIR only after daemon replacement, session absence and jobs closure",
     ),
-    ("daemon_sessions.py", "release", "rmtree_missing_ok"): (
-        1, "attempt TMPDIR after verified or operator-attested quiescence and jobs closure, "
-        "before durable retirement; retired replay skips deletion",
+    ("daemon_sessions.py", "_observe", "self._retire_missing_initial_dispatch"): (
+        1, "poll after the initial send; the retirement helper verifies grace and non-admission",
     ),
-    ("daemon_sessions.py", "release", "self.client.delete_session"): (
-        1, "only a verified empty initial dispatch after grace; prevent late admission before durable retirement",
+    ("daemon_sessions.py", "recover_epic", "self._retire_missing_initial_dispatch"): (
+        1, "rearm or quiescent release; a resume request cannot retire the initial session",
+    ),
+    ("daemon_sessions.py", "_retire_missing_initial_dispatch", "self._delete_empty_session"): (
+        1, "after dispatch grace and a fresh empty-session proof; jobs close only after the removal",
+    ),
+    ("daemon_sessions.py", "_retire_missing_initial_dispatch", "self._retire"): (
+        1, "confirmed missing first input; the destination is absent and owned work is closed",
+    ),
+    ("daemon_sessions.py", "remove_home", "rmtree_missing_ok"): (
+        1, "attempt HOME only after verified non-admission and durable retirement, under the attempt lock; "
+        "a retired replay finishes it only while no replacement record exists",
+    ),
+    ("daemon_sessions.py", "release", "self._delete_empty_session"): (
+        1, "cancellation verified an empty initial session after dispatch grace",
+    ),
+    ("daemon_sessions.py", "release", "self._retire"): (
+        1, "after verified or operator-attested quiescence and jobs closure",
+    ),
+    ("daemon_sessions.py", "_delete_empty_session", "self.client.delete_session"): (
+        1, "remove the verified empty session to prevent late admission before durable retirement",
+    ),
+    ("daemon_sessions.py", "_retire", "rmtree_missing_ok"): (
+        1, "attempt TMPDIR after verified release, before durable retirement; retired replay skips deletion",
     ),
     ("control.py", "stop_worklink", "WorkerClient(None).cancel_factory_handle"): (1, "explicit operator stop; verified process identity"),
     ("control.py", "stop_worklink", "LocalSubprocessComputeBackend().cancel"): (2, "explicit operator stop for factory or leaf; verified process identity"),
@@ -83,6 +104,7 @@ SITES = {
 
 def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
     calls: Counter[tuple[str, str, str]] = Counter()
+    retirement_calls = {"self._retire_missing_initial_dispatch", "self._delete_empty_session", "self._retire"}
     targets = {
         "cancel_once", "compute.cancel", "_cancel_and_cleanup_factory_handle",
         "WorkerClient(None).cancel_factory_handle", "LocalSubprocessComputeBackend().cancel",
@@ -106,7 +128,7 @@ def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
                 call = (f"WorkerClient.{child.func.attr}"
                         if isinstance(child.func, ast.Attribute) and child.func.attr in {"delete_attempt", "prune_pr_checkout"}
                         else ast.unparse(child.func))
-                if call in targets:
+                if call in targets or (path.name == "daemon_sessions.py" and call in retirement_calls):
                     if any(isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))
                            and parent is not node and parent.lineno <= child.lineno <= parent.end_lineno
                            for parent in ast.walk(node)):
@@ -122,7 +144,10 @@ def test_factory_cancellation_and_attempt_deletion_sites_are_closed() -> None:
                                "backend.cancel", "session_compute.cancel",
                                 "OpenCodeDaemonComputeBackend(client=client).cancel",
                             "WorkerClient.delete_attempt", "WorkerClient.prune_pr_checkout",
-                    } or (key[0] in {"checkout.py", "orchestrator.py", "daemon_sessions.py", "factory_store.py"} and key[2] in {"shutil.rmtree", "rmtree_missing_ok"}) or (
+                    } or (key[0] == "daemon_sessions.py" and call in retirement_calls) or (
+                        key[0] in {"checkout.py", "orchestrator.py", "daemon_sessions.py", "factory_store.py"}
+                        and call in {"shutil.rmtree", "rmtree_missing_ok"}
+                    ) or (
                         key[:2] == ("worker_exec.py", "_handle_delete_attempt") and call == "rmtree_missing_ok"
                     ):
                         calls[key] += 1

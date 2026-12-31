@@ -434,9 +434,15 @@ class WorkerClient:
                     raise error_type(uncertain=True, generation=str(generation),
                                      reason=f"{timeout_reason}; admission recovery unverified") from None
                 raise recovery_error from None
+            if request.kind == "epic" and recovered is not None and retained_stage in {
+                "dispatching", "uncertain", "admitted",
+            }:
+                # Recovery took the attempt lock after the sender exited.
+                # Supervise this session: the command may still arrive, and
+                # the first-send grace can outlast the create helper.
+                return recovered
             # A checkpoint in `created` is an identity for cleanup, not a
-            # successful create. An explicit timeout is a failed create even
-            # if the recovered record shows that dispatch had already begun.
+            # successful create. Leaves reconcile a helper timeout separately.
             if request.kind in {"leaf", "epic"} and (retained_stage == "created" or (timeout and recovered is None)):
                 reason = f"OpenCode {request.kind} session never admitted"
                 if timeout:
