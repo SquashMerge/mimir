@@ -3395,6 +3395,157 @@ def test_github_author_trust_is_server_attested_and_fail_closed(
     )
 
 
+@pytest.fixture
+def etag_https(monkeypatch):
+    """Exercise urllib's real HTTP status and redirect handling without I/O."""
+    from email.message import Message
+    from io import BytesIO
+    from urllib.response import addinfourl
+    from mimir import github_etags
+
+    monkeypatch.setattr(github_etags, "github_etag_cache", github_etags.GitHubETagCache())
+
+    def install(*replies):
+        replies = iter(replies)
+        calls = []
+
+        class StubHTTPS(pollers.urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                calls.append(request)
+                reply = next(replies)
+                if isinstance(reply, Exception):
+                    raise reply
+                status, payload, headers = reply
+                message = Message()
+                for name, value in headers.items():
+                    message[name] = value
+                content = BytesIO(json.dumps(payload).encode() if payload is not None else b"")
+                response = addinfourl(content, message, request.full_url, status)
+                response.msg = "fixture response"
+                return response
+
+        urllib = pollers.urllib.request
+        opener = urllib.build_opener(urllib.ProxyHandler({}), StubHTTPS())
+        monkeypatch.setattr(urllib, "urlopen", opener.open)
+        return calls
+
+    return install
+
+
+def test_github_author_attestation_etag_rechecks_current_membership(etag_https, monkeypatch):
+    monkeypatch.delenv("MIMIR_GITHUB_TRUSTED_BOT_LOGINS", raising=False)
+    absent = (404, None, {})
+    calls = etag_https(
+        absent, (200, {"state": "active"}, {"ETag": '"active"'}),
+        absent, (304, None, {}),
+        absent, TimeoutError("GitHub did not answer"),
+        absent, (200, {"state": "pending"}, {"ETag": '"pending"'}),
+        absent, (304, None, {}),
+    )
+    verdicts = [
+        _github_author_is_trusted("acme/widget", "alice", "server-token", timeout=2.5)
+        for _ in range(5)
+    ]
+    assert verdicts == [True, True, None, False, False]
+    assert [request.selector for request in calls[::2]] == ["/repos/acme/widget/collaborators/alice"] * 5
+    assert [request.selector for request in calls[1::2]] == ["/orgs/acme/memberships/alice"] * 5
+    assert [request.get_header("If-none-match") for request in calls[1::2]] == [
+        None, '"active"', '"active"', '"active"', '"pending"',
+    ]
+    assert [request.timeout for request in calls] == [2.5] * 10
+
+
+def test_api_pr_read_etag_returns_fresh_copies_and_keeps_graphql_unchanged(etag_https):
+    pytest.importorskip("mimir_cultivate")
+    from mimir_cultivate.forge import _api_pr_read
+
+    path, token = "repos/acme/widget/pulls/17", "server-token"
+    pr = {"number": 17, "head": {"sha": "old"}}
+    query = {"query": "query { viewer { login } }"}
+    response = {"data": {"viewer": {"login": "alice"}}}
+    calls = etag_https(
+        (200, pr, {"ETag": '"pr"'}), (304, None, {}), (304, None, {}),
+        (200, response, {"ETag": '"graphql"'}), (200, response, {"ETag": '"graphql"'}),
+    )
+    first = _api_pr_read(path, token)
+    assert first == (200, pr)
+    first[1]["head"]["sha"] = "changed"
+    second = _api_pr_read(path, token)
+    assert second == (200, pr)
+    second[1]["head"]["sha"] = "changed again"
+    assert _api_pr_read(path, token) == (200, pr)
+    assert pollers._github_api_attestation("graphql", token, body=query) == (200, response)
+    assert pollers._github_api_attestation("graphql", token, body=query) == (200, response)
+    assert [request.get_header("If-none-match") for request in calls] == [None, '"pr"', '"pr"', None, None]
+    assert [request.get_method() for request in calls] == ["GET", "GET", "GET", "POST", "POST"]
+
+
+def test_github_attestation_etag_miss_is_unanswered(etag_https):
+    from mimir.github_checks import github_check, github_trust_unanswered
+
+    calls = etag_https((304, None, {"X-RateLimit-Remaining": "0"}))
+    context = SimpleNamespace(ifc_state=SimpleNamespace(pr_trust_unanswered={}))
+    with github_check(context, "acme/widget", 17):
+        assert pollers._github_api_attestation("repos/acme/widget/pulls/17", "server-token") is None
+    assert github_trust_unanswered(context, "acme/widget", 17) == "http_304"
+    assert pollers._github_attestation_failure.get() == "unexpected_status"
+    assert len(calls) == 1
+
+
+def test_github_attestation_etag_304_obeys_slow_read_budget(etag_https, monkeypatch):
+    calls = etag_https((200, {"state": "active"}, {"ETag": '"member"'}), (304, None, {}))
+    monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 0)
+    fire = pollers._GithubFireAttestation()
+
+    def read():
+        return pollers._github_api_attestation("orgs/acme/memberships/alice", "server-token", timeout=0.5)
+
+    assert pollers._github_attest_in_fire(fire, read, read_limit=2) == (200, {"state": "active"})
+    assert pollers._github_attest_in_fire(fire, read, read_limit=2) == (200, {"state": "active"})
+    assert (fire.attempts, fire.answered_attempts, fire.unanswered_reads) == (2, 2, 0)
+    assert pollers._github_attest_in_fire(fire, read, read_limit=2) is None
+    assert [request.timeout for request in calls] == [0.5, 0.5]
+    assert [request.get_header("If-none-match") for request in calls] == [None, '"member"']
+
+
+def test_github_attestation_etag_does_not_save_or_reuse_a_redirected_answer(etag_https):
+    original = "/repos/acme/widget/pulls/17"
+    redirect = (302, None, {"Location": original})
+    pr = {"number": 17}
+    calls = etag_https(
+        (200, pr, {"ETag": '"original"'}),
+        redirect, (200, {"redirected": True}, {"ETag": '"redirected"'}),
+        redirect, (304, None, {}),
+    )
+
+    def read():
+        return pollers._github_api_attestation(original, "server-token")
+
+    assert read() == (200, pr)
+    assert read() == (200, {"redirected": True})
+    assert read() is None
+    assert [request.get_header("If-none-match") for request in calls] == [
+        None, '"original"', None, '"original"', None,
+    ]
+
+
+def test_github_attestation_etag_checks_final_response_url(etag_https, monkeypatch):
+    from contextlib import nullcontext
+
+    etag_https((200, {"number": 17}, {"ETag": '"original"'}))
+    path = "repos/acme/widget/pulls/17"
+    assert pollers._github_api_attestation(path, "server-token") == (200, {"number": 17})
+
+    def wrong_url(request, *, timeout):
+        assert request.get_header("If-none-match") == '"original"'
+        return nullcontext(SimpleNamespace(
+            status=304, url="https://api.github.com/repos/acme/widget/pulls/18", headers={},
+        ))
+
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", wrong_url)
+    assert pollers._github_api_attestation(path, "server-token") is None
+
+
 @pytest.mark.parametrize("repo, author", [
     pytest.param(None, "alice", id="missing-repo"),
     pytest.param("acme/widget", None, id="deleted-user"),

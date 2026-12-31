@@ -407,6 +407,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 
+from mimir import github_etags
 from mimir import github_identity as _core_identity
 from mimir.github_identity import GitHubIdentityFailureKind
 from mimir.github_identity import credential_fingerprint as _credential_fingerprint
@@ -569,6 +570,12 @@ def confirm_github_identity(principal: str, token: str | None = None) -> str:
         raise _as_forge_identity_error(exc) from exc
 
 
+def _strip_validator_on_redirect(response: requests.Response, **_kwargs: Any) -> None:
+    # Requests runs response hooks before copying the request for a redirect.
+    if response.is_redirect:
+        response.request.headers.pop("If-None-Match", None)
+
+
 class GitHubForgeClient:
     """Construct and execute bounded GitHub requests inside the adapter."""
 
@@ -659,29 +666,71 @@ class GitHubForgeClient:
             json.dumps(dict(body), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ) > _MAX_BODY_BYTES:
             raise _ContentFreeForgeError("forge request body exceeded size limit")
+        headers = self._headers(accept)
+        is_get = method.upper() == "GET"
+        authorization = headers.get("Authorization", "")
+        conditional = None
+        options = {}
+        # Session auth and .netrc can override the explicit Authorization header.
+        if (
+            is_get and body is None and getattr(self._session, "auth", None) is None
+            and (authorization or not getattr(self._session, "headers", {}).get("Authorization"))
+            and not (getattr(self._session, "trust_env", False) and requests.utils.get_netrc_auth(url))
+        ):
+            conditional = github_etags.github_etag_cache.begin(url, accept, authorization)
+            if conditional.etag is not None:
+                headers["If-None-Match"] = conditional.etag
+                hooks = getattr(self._session, "hooks", {}).get("response", ())
+                options["hooks"] = {"response": [*hooks, _strip_validator_on_redirect]}
         response = None
         try:
             response = self._session.request(
                 method,
                 url,
-                headers=self._headers(accept),
+                headers=headers,
                 json=dict(body) if body is not None else None,
                 timeout=self._timeout,
                 stream=True,
+                **options,
             )
-            # Error responses need only enough bytes to enforce small caps;
-            # their payload is never returned or used to choose the reason.
-            limit = min(max_bytes + 1, 65_536) if response.status_code >= 400 else max_bytes + 1
-            collected = bytearray()
-            for chunk in response.iter_content(chunk_size=65_536):
-                collected.extend(chunk[:limit - len(collected)])
-                if len(collected) >= limit:
-                    break
+            response_headers = getattr(response, "headers", None) or {}
+            if conditional is not None:
+                prepared = getattr(response, "request", None)
+                if getattr(response, "history", ()) or (
+                    prepared is not None and (
+                        # A session can add query parameters while it prepares the request.
+                        prepared.url != url
+                        or prepared.headers.get("Authorization", "") != authorization
+                        or prepared.headers.get("Accept") != accept
+                        or prepared.headers.get("If-None-Match") != conditional.etag
+                    )
+                ):
+                    conditional = None
+            if is_get and response.status_code == 304:
+                saved = conditional.revalidated(response_headers) if conditional is not None else None
+                if saved is None:
+                    note_unanswered(304, response_headers)
+                    raise _ContentFreeGitHubRequestError(
+                        "forge returned HTTP 304 without a matching saved response",
+                        retryable=True, status_code=304,
+                    )
+                raw, content_type = saved.raw, saved.content_type
+            else:
+                # Error responses need only enough bytes to enforce small caps;
+                # their payload is never returned or used to choose the reason.
+                limit = min(max_bytes + 1, 65_536) if response.status_code >= 400 else max_bytes + 1
+                collected = bytearray()
+                for chunk in response.iter_content(chunk_size=65_536):
+                    collected.extend(chunk[:limit - len(collected)])
+                    if len(collected) >= limit:
+                        break
+                raw = bytes(collected)
+                content_type = response_headers.get("Content-Type", "")
         except requests.RequestException as exc:
             warning = (
                 "; the write may have been applied; check pr_reviews / pr_comments "
                 "before retrying"
-                if method.upper() != "GET" else ""
+                if not is_get else ""
             )
             if not warning:  # A write is never sent twice.
                 note_unanswered("timeout" if isinstance(exc, requests.Timeout) else "transport")
@@ -691,7 +740,6 @@ class GitHubForgeClient:
         finally:
             if response is not None:
                 response.close()
-        raw = bytes(collected)
         if len(raw) > max_bytes:
             if not truncate_text or response.status_code >= 400:
                 raise _ContentFreeResponseTooLarge("forge response exceeded size limit")
@@ -702,8 +750,8 @@ class GitHubForgeClient:
             prefix = raw[:max_bytes - len(_FILE_TRUNCATION_MARKER.encode("utf-8"))]
             return prefix.decode("utf-8", errors="ignore") + _FILE_TRUNCATION_MARKER
         if response.status_code >= 400:
-            if method.upper() == "GET":
-                note_unanswered(response.status_code, getattr(response, "headers", None))
+            if is_get:
+                note_unanswered(response.status_code, response_headers)
             retryable = response.status_code == 429 or response.status_code >= 500
             retryability = "retryable" if retryable else "not retryable"
             reasons = {
@@ -726,22 +774,23 @@ class GitHubForgeClient:
                 retryable=retryable,
                 status_code=response.status_code,
             )
+        raw_file = accept == "application/vnd.github.raw"
         if not raw:
-            return "" if accept == "application/vnd.github.raw" else None
-        if accept == "application/vnd.github.raw":
+            payload = "" if raw_file else None
+        elif raw_file or "application/json" not in content_type:
             try:
-                return raw.decode("utf-8")
+                payload = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise ForgeError("forge returned invalid text (binary file refused)") from exc
-        if "application/json" not in response.headers.get("Content-Type", ""):
-            try:
-                return raw.decode("utf-8")
-            except UnicodeDecodeError as exc:
+                if raw_file:
+                    raise ForgeError("forge returned invalid text (binary file refused)") from exc
                 raise _ContentFreeForgeError("forge returned invalid text") from exc
-        try:
-            return json.loads(raw)
-        except ValueError as exc:
-            raise _ContentFreeForgeError("forge returned invalid JSON") from exc
+        else:
+            try:
+                payload = json.loads(raw)
+            except ValueError as exc:
+                raise _ContentFreeForgeError("forge returned invalid JSON") from exc
+        github_etags.github_etag_cache.remember(conditional, response.status_code, response_headers, raw, payload)
+        return payload
 
     def _paginate(
         self, endpoint: str, *, collection_key: str | None = None,
