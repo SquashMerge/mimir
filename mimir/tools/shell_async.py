@@ -363,6 +363,7 @@ async def _spawn_shell_job(
             direct_exec_redact_names,
             filter_shell_env_overlay,
             interactive_shell_env_overlay,
+            keep_gh_config_dir_for,
             login_shell_command,
             refuse_protected_shell_operands,
         )
@@ -409,6 +410,8 @@ async def _spawn_shell_job(
             command,  # original (clean) command recorded for display
             **spawn_kwargs,
         )
+        if spawn_kwargs["env_overlay"].get("GH_CONFIG_DIR"):
+            keep_gh_config_dir_for(job)
         job.intent_cwd = effective_intent_cwd
         if "ifc_labels" not in spawn_kwargs:
             job.ifc_labels = (

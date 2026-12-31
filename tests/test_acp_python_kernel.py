@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import pytest
 
 import mimir.acp.python_kernel as kernel
 from mimir.acp.python_kernel import PythonKernelManager, PythonKernelUnavailable
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 
 
 pytestmark = pytest.mark.timeout(120)
@@ -80,6 +82,69 @@ async def test_repl_executes_statements_and_reprs_final_expression(tmp_path: Pat
         assert reused["kernel"] == "reused"
     finally:
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_inherited_manager_leaves_its_parent_kernel_running(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = PythonKernelManager()
+    try:
+        assert (await manager.execute("one", tmp_path, "value = 42"))["ok"]
+        directory = manager._directory
+        assert directory is not None
+        assert directory.is_relative_to(tmp_path_factory.getbasetemp())
+
+        # Exercise the inherited object's close path without forking a live
+        # asyncio loop and its subprocess watcher.
+        with monkeypatch.context() as patch:
+            patch.setattr(kernel, "os", SimpleNamespace(**{
+                **vars(os), "getpid": lambda: os.getpid() + 1,
+            }))
+            await manager.close()
+
+        assert directory.is_dir()
+        result = await manager.execute("one", tmp_path, "value")
+        assert result["kernel"] == "reused"
+        assert result["value"] == "42"
+    finally:
+        await manager.close()
+    assert not directory.exists()
+
+
+def test_kernel_scratch_from_forced_subprocess_exit_stays_under_pytest(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    script = """
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+
+from mimir.acp import python_kernel
+
+async def main():
+    manager = python_kernel.PythonKernelManager()
+    python_kernel.prepare_command = lambda *args, **kwargs: SimpleNamespace(execution_mode="confined")
+
+    async def forced_exit(*args):
+        print(manager._directory, flush=True)
+        os._exit(0)
+
+    manager._spawn = forced_exit
+    await manager.execute("one", sys.argv[1], "42")
+
+asyncio.run(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    directory = Path(result.stdout.strip())
+    assert directory.is_dir()
+    assert directory.name.startswith("mimir-python-kernel-")
+    assert directory.is_relative_to(tmp_path_factory.getbasetemp())
 
 
 @pytest.mark.asyncio
