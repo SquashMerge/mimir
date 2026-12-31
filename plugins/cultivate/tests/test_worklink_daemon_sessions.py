@@ -1189,13 +1189,17 @@ async def test_lost_operator_resume_recovers_after_its_own_grace(tmp_path, clean
         cleanup_clock.jump(grace_s - 1)
         with pytest.raises(DaemonClientError, match="retained_resume_already_dispatched"):
             await recovered.recover_epic(issue=2125, attempt=1, action="session_resume")
+        with pytest.raises(DaemonClientError, match="retained_resume_already_dispatched"):
+            await recovered.recover_epic(issue=2125, attempt=1, action="session_release_quiescent")
         assert await recovered.recover_epic(issue=2125, attempt=1, action="session_rearm",
                                             reattach_timeout_s=3600) == {"recovery": "continued"}
         assert recovered.record.operator_resume == "dispatching"
         assert sum(method == "POST" and route == prompt for method, route, *_ in daemon.requests) == 1
         cleanup_clock.jump(2)
         if recovery == "cancel":
-            assert await recovered.cancel(timeout_s=0.2)
+            before = len(daemon.requests)
+            assert await recovered.cancel(timeout_s=5), recovered.cancellation_error
+            assert all(method == "GET" for method, *_ in daemon.requests[before:])
             assert recovered.path.exists() and recovered.record.cancellation_state == "verified"
         else:
             expected = {"session_resume": {"resumed": True}, "session_release_quiescent": {"released": True},
