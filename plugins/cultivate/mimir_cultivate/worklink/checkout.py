@@ -1198,34 +1198,36 @@ def create_isolated_checkout(
         os.chmod(runtime, 0o2770)
         path = path / "checkout"
 
-    start_point = _prepare_fresh_base(
+    # Keep the lock until the clone is complete: another build's base fetch may
+    # run maintenance, which rewrites the objects that this clone copies or links.
+    with _locked_fresh_base(
         repo,
         base,
         base_fetch=base_fetch,
         runner=runner,
         event_logger=event_logger,
-    )
-    start_sha = runner(["git", "-C", str(repo), "rev-parse", "--verify", start_point])
-    if start_sha.returncode != 0:
-        raise RuntimeError((start_sha.stderr or start_sha.stdout).strip() or "git rev-parse failed")
-    local_base = start_sha.stdout.strip()
+    ) as start_point:
+        start_sha = runner(["git", "-C", str(repo), "rev-parse", "--verify", start_point])
+        if start_sha.returncode != 0:
+            raise RuntimeError((start_sha.stderr or start_sha.stdout).strip() or "git rev-parse failed")
+        local_base = start_sha.stdout.strip()
 
-    parent_push = runner(["git", "-C", str(repo), "remote", "get-url", "--push", "origin"])
-    if parent_push.returncode != 0 or not parent_push.stdout.strip():
-        raise RuntimeError(
-            (parent_push.stderr or parent_push.stdout).strip()
-            or "git remote get-url --push origin failed"
-        )
-    wanted_push_target = parent_push.stdout.strip()
+        parent_push = runner(["git", "-C", str(repo), "remote", "get-url", "--push", "origin"])
+        if parent_push.returncode != 0 or not parent_push.stdout.strip():
+            raise RuntimeError(
+                (parent_push.stderr or parent_push.stdout).strip()
+                or "git remote get-url --push origin failed"
+            )
+        wanted_push_target = parent_push.stdout.strip()
 
-    previous_umask = os.umask(0o007) if worker_accessible else None
-    try:
-        _clone_attempt_checkout(
-            repo, path, runner=runner, event_logger=event_logger, no_hardlinks=worker_accessible
-        )
-    finally:
-        if previous_umask is not None:
-            os.umask(previous_umask)
+        previous_umask = os.umask(0o007) if worker_accessible else None
+        try:
+            _clone_attempt_checkout(
+                repo, path, runner=runner, event_logger=event_logger, no_hardlinks=worker_accessible
+            )
+        finally:
+            if previous_umask is not None:
+                os.umask(previous_umask)
 
     try:
         set_remote = runner(
@@ -1343,7 +1345,12 @@ def _fetch_base_from_origin(
         lock_failures = 0
         network_failures = 0
         while True:
-            result = runner(["git", "-C", str(repo), "fetch", "origin", remote_base])
+            # The local clone copies or links object files. Let automatic
+            # maintenance finish before the fetch returns and the clone starts.
+            result = runner([
+                "git", "-C", str(repo), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                "fetch", "origin", remote_base,
+            ])
             if result.returncode == 0:
                 return result
             if ref_locked(result):
@@ -1445,6 +1452,22 @@ def _prepare_fresh_base(
     event_logger: EventLogger | None,
 ) -> str:
     """Return a fetched, locally resolvable base that contains origin's fetched tip."""
+    with _locked_fresh_base(
+        repo, base, base_fetch=base_fetch, runner=runner, event_logger=event_logger,
+    ) as start_point:
+        return start_point
+
+
+@contextmanager
+def _locked_fresh_base(
+    repo: Path,
+    base: str,
+    *,
+    base_fetch: bool,
+    runner: Runner,
+    event_logger: EventLogger | None,
+) -> Iterator[str]:
+    """Yield the fetched base while no other build can fetch into ``repo``."""
     if not base_fetch:
         raise RuntimeError("base repo fetch is disabled; refusing to build on an unverified base")
     _assert_base_repo_clean(repo, runner=runner, event_logger=event_logger)
@@ -1457,7 +1480,7 @@ def _prepare_fresh_base(
     lock_dir = (objects.parent if objects is not None else repo / ".git").resolve()
     lock = lock_dir / "worklink-base-fetch.lock"
     with _FileLock(lock):
-        return _fetch_and_verify_base(repo, base, runner=runner, event_logger=event_logger)
+        yield _fetch_and_verify_base(repo, base, runner=runner, event_logger=event_logger)
 
 
 def _fetch_and_verify_base(

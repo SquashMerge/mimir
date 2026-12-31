@@ -1721,6 +1721,13 @@ def test_custom_work_order_can_still_use_issue_and_parent_ids(tmp_path: Path) ->
     assert "CI-wait budget: not applicable to a local gate" in order
 
 
+def _base_fetch_command(repo: Path, base: str) -> list[str]:
+    return [
+        "git", "-C", str(repo), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+        "fetch", "origin", base,
+    ]
+
+
 def _orchestrator_runner(
     repo: Path,
     worktree: Path,
@@ -1786,8 +1793,7 @@ def _orchestrator_runner(
             return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
         if (
             fetch_failure_base is not None
-            and isinstance(args, list)
-            and args == ["git", "-C", str(repo), "fetch", "origin", fetch_failure_base]
+            and args == _base_fetch_command(repo, fetch_failure_base)
         ):
             return cp(args, returncode=128, stderr=f"fatal: couldn't find remote ref {fetch_failure_base}\n")
         if isinstance(args, list) and args[3:] == [
@@ -2389,7 +2395,7 @@ def test_worklink_runner_happy_path_fake_backend(tmp_path: Path) -> None:
         for c in calls
     )
     # Default base: checkout cut from main, PR targets main explicitly.
-    assert ["git", "-C", str(repo), "fetch", "origin", "main"] in calls
+    assert _base_fetch_command(repo, "main") in calls
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
     assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     pr_calls = [c for c in calls if isinstance(c, list) and c[:3] == ["gh", "pr", "create"]]
@@ -5592,8 +5598,9 @@ def test_worklink_runner_cuts_worktree_and_pr_from_configured_base(tmp_path: Pat
 
     assert result.status == "completed"
     # Checkout is cut from the configured base, not main.
-    assert ["git", "-C", str(repo), "fetch", "origin", "integration/worklink"] in calls
-    assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
+    fetch = _base_fetch_command(repo, "integration/worklink")
+    clone = ["git", "clone", "--local", "--quiet", str(repo), str(worktree)]
+    assert calls.index(fetch) < calls.index(clone)
     assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     # And the PR targets that base (the feature-branch / stacking model).
     pr_calls = [c for c in calls if isinstance(c, list) and c[:3] == ["gh", "pr", "create"]]
@@ -5624,7 +5631,7 @@ def test_leaf_target_branch_selects_checkout_pr_work_spec_and_evidence(tmp_path:
     )
 
     assert result.status == "completed"
-    assert ["git", "-C", str(repo), "fetch", "origin", "feature/acp"] in calls
+    assert _base_fetch_command(repo, "feature/acp") in calls
     assert compute.specs[0].base_ref == "feature/acp"
     pr_call = next(call for call in calls if isinstance(call, list) and call[:3] == ["gh", "pr", "create"])
     assert pr_call[pr_call.index("--base") + 1] == "feature/acp"
@@ -5658,7 +5665,10 @@ def test_unknown_leaf_target_branch_fails_without_falling_back_to_main(tmp_path:
     assert result.status == "failed"
     assert result.reason == "base repo fetch failed for origin/feature/does-not-exist"
     assert backend.orders == []
-    assert ["git", "-C", str(repo), "fetch", "origin", "main"] not in calls
+    assert not any(
+        isinstance(c, list) and c[:3] == ["git", "-C", str(repo)] and c[-3:] == ["fetch", "origin", "main"]
+        for c in calls
+    )
 
 
 def test_worklink_runner_uses_repository_base_over_deployment_default(tmp_path: Path) -> None:
@@ -5697,7 +5707,7 @@ repositories:
         )
 
     assert result.status == "completed"
-    assert ["git", "-C", str(repo), "fetch", "origin", "repository-base"] in calls
+    assert _base_fetch_command(repo, "repository-base") in calls
     pr_calls = [call for call in calls if isinstance(call, list) and call[:3] == ["gh", "pr", "create"]]
     assert pr_calls[0][pr_calls[0].index("--base") + 1] == "repository-base"
     assert "echo repository-tests" in backend.orders[0].prompt
@@ -5720,7 +5730,7 @@ def test_worklink_run_base_override_beats_config(tmp_path: Path) -> None:
     )
 
     assert result.status == "completed"
-    assert ["git", "-C", str(repo), "fetch", "origin", "release/2.0"] in calls
+    assert _base_fetch_command(repo, "release/2.0") in calls
     assert ["git", "clone", "--local", "--quiet", str(repo), str(worktree)] in calls
     assert ["git", "-C", str(worktree), "checkout", "-B", "issue/441-a1", _FAKE_CHECKOUT_BASE] in calls
     assert not any(
@@ -5750,7 +5760,8 @@ def test_worklink_disabled_base_fetch_fails_before_backend_dispatch(tmp_path: Pa
     assert result.reason == "base repo fetch is disabled; refusing to build on an unverified base"
     assert backend.orders == []
     assert not any(
-        isinstance(c, list) and c[:4] == ["git", "-C", str(repo), "fetch"] for c in calls
+        isinstance(c, list) and c[:3] == ["git", "-C", str(repo)] and c[-3:-1] == ["fetch", "origin"]
+        for c in calls
     )
     assert not any(
         isinstance(c, list) and c[:5] == ["git", "-C", str(repo), "worktree", "add"]
@@ -6074,7 +6085,7 @@ def test_base_fetch_dns_retry_proceeds_to_backend(
     monkeypatch.setattr(checkout.time, "sleep", delays.append)
 
     def runner(args: Sequence[str] | str, **kwargs: Any) -> subprocess.CompletedProcess:
-        if isinstance(args, list) and args[:4] == ["git", "-C", str(repo), "fetch"]:
+        if args == _base_fetch_command(repo, "main"):
             fetches.append(args)
             if len(fetches) == 1:
                 return cp(args, returncode=128, stderr="fatal: Could not resolve host: github.com")
@@ -6178,7 +6189,7 @@ def test_base_fetch_contention_defers_without_consuming_attempt(
                 issue["comments"] = [{"body": comment} for comment in comments]
                 issue["labels"] = sorted(labels)
                 return cp(args, stdout=json.dumps(issue))
-            if args[:4] == ["git", "-C", str(repo), "fetch"]:
+            if args == _base_fetch_command(repo, "main"):
                 calls.append(args)
                 fetches.append(args)
                 if failure not in {"after_checkout", "after_checkout_network"}:

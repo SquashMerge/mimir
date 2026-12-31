@@ -80,7 +80,10 @@ def test_create_worktree_uses_attempt_scoped_branch_and_path(tmp_path: Path) -> 
             "--untracked-files=all", "--ignored=no",
         ],
         ["git", "-C", str(tmp_path), "ls-files", "-z"],
-        ["git", "-C", str(tmp_path), "fetch", "origin", "main"],
+        [
+            "git", "-C", str(tmp_path), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+            "fetch", "origin", "main",
+        ],
         ["git", "-C", str(tmp_path), "rev-parse", "--verify", "origin/main"],
         [
             "git",
@@ -1196,7 +1199,7 @@ def test_base_fetch_failure_gates_build_and_logs_real_reason(tmp_path: Path) -> 
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         calls.append(list(args))
-        if args[:4] == ["git", "-C", str(tmp_path), "fetch"]:
+        if args[-3:-1] == ["fetch", "origin"]:
             return subprocess.CompletedProcess(list(args), 128, stdout="", stderr="network down\n")
         return completed(args)
 
@@ -1224,7 +1227,10 @@ def test_base_fetch_failure_gates_build_and_logs_real_reason(tmp_path: Path) -> 
             "--untracked-files=all", "--ignored=no",
         ],
         ["git", "-C", str(tmp_path), "ls-files", "-z"],
-        ["git", "-C", str(tmp_path), "fetch", "origin", "main"],
+        [
+            "git", "-C", str(tmp_path), "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+            "fetch", "origin", "main",
+        ],
         ["git", "-C", str(tmp_path), "for-each-ref", "--format=%(refname) %(objectname)"],
     ]
     assert events == [
@@ -1239,6 +1245,59 @@ def test_base_fetch_failure_gates_build_and_logs_real_reason(tmp_path: Path) -> 
             },
         )
     ]
+
+
+@pytest.mark.parametrize("hardlink_failure", [False, True])
+def test_isolated_checkout_holds_the_base_lock_until_the_clone_is_complete(
+    tmp_path: Path, hardlink_failure: bool,
+) -> None:
+    """Another build's fetch may run maintenance on the objects being cloned."""
+    _origin, repo, _stale_sha, fresh_sha = _repo_with_stale_local_main(tmp_path)
+    lock = repo / ".git" / "worklink-base-fetch.lock"
+    held: list[tuple[str, bool]] = []
+
+    def lock_is_held() -> bool:
+        with lock.open() as handle:
+            try:
+                checkout_module.fcntl.flock(
+                    handle.fileno(), checkout_module.fcntl.LOCK_EX | checkout_module.fcntl.LOCK_NB,
+                )
+            except BlockingIOError:
+                return True
+            return False
+
+    def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["git", "clone"]:
+            held.append(("copy" if "--no-hardlinks" in args else "link", lock_is_held()))
+            if hardlink_failure and "--no-hardlinks" not in args:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: failed to create link 'x'")
+        if args[3:5] == ["checkout", "-B"]:
+            held.append(("checkout", lock_is_held()))
+        return subprocess.run(args, capture_output=True, text=True, check=False)
+
+    lease = create_isolated_checkout(repo, issue_id=2588, attempt=1, runner=runner)
+
+    assert _git(lease.path, "rev-parse", "HEAD") == fresh_sha
+    clones = [("link", True), ("copy", True)] if hardlink_failure else [("link", True)]
+    # Work inside the new checkout no longer needs the base repository.
+    assert held == [*clones, ("checkout", False)]
+
+
+def test_failed_isolated_clone_releases_the_base_lock(tmp_path: Path) -> None:
+    _origin, repo, _stale_sha, _fresh_sha = _repo_with_stale_local_main(tmp_path)
+
+    def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["git", "clone"]:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: clone broke")
+        return subprocess.run(args, capture_output=True, text=True, check=False)
+
+    with pytest.raises(RuntimeError, match="clone broke"):
+        create_isolated_checkout(repo, issue_id=2588, attempt=1, runner=runner)
+
+    with (repo / ".git" / "worklink-base-fetch.lock").open() as handle:
+        checkout_module.fcntl.flock(
+            handle.fileno(), checkout_module.fcntl.LOCK_EX | checkout_module.fcntl.LOCK_NB,
+        )
 
 
 @pytest.mark.parametrize("shared_repo", [True, False])
@@ -1273,7 +1332,7 @@ def test_fresh_base_fetch_serialized_across_processes(tmp_path: Path, shared_rep
         checkout_module.fcntl.flock = observed_flock
 
         def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            if args[3] == "fetch":
+            if args[-3:-1] == ["fetch", "origin"]:
                 events.put(("fetch", number))
                 if number == 1:
                     assert release_fetch.wait(20)
@@ -1347,7 +1406,7 @@ def test_base_fetch_ref_lock_retries_are_bounded(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             if len(fetches) <= failures:
                 return subprocess.CompletedProcess(args, 1, "", "error: cannot lock ref 'refs/remotes/origin/main'")
@@ -1394,7 +1453,7 @@ def test_base_fetch_network_retries(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             if not recover or len(fetches) == 1:
                 return subprocess.CompletedProcess(args, 128, "", stderr)
@@ -1448,7 +1507,7 @@ def test_base_fetch_real_faults_are_not_retried(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             fetches.append(list(args))
             return subprocess.CompletedProcess(args, 128, "Could not resolve host", stderr)
         return completed(args)
@@ -1489,7 +1548,7 @@ def test_base_fetch_network_retry_stops_on_auth_fault(
     monkeypatch.setattr(checkout_module.time, "sleep", delays.append)
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if args[3] == "fetch":
+        if args[-3:-1] == ["fetch", "origin"]:
             return subprocess.CompletedProcess(args, 128, "", next(errors))
         return completed(args)
 
@@ -1570,7 +1629,7 @@ def test_all_alternates_are_backed_up_and_pruned_before_fetch(tmp_path: Path) ->
 
     lease = create_worktree(repo, issue_id=967, attempt=1, runner=runner)
 
-    fetches = [call for call in calls if call[:4] == ["git", "-C", str(repo), "fetch"]]
+    fetches = [call for call in calls if call[:3] == ["git", "-C", str(repo)] and call[-3:-1] == ["fetch", "origin"]]
     assert len(fetches) == 1
     assert not alternates.exists()
     backups = list(alternates.parent.glob("alternates.worklink-backup*"))
