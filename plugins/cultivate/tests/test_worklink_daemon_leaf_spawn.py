@@ -12,8 +12,8 @@ from mimir_cultivate.worklink.backends.base import LaunchHandle, SessionError, S
 from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
 from mimir_cultivate.worklink.compute import ComputeResult, OpenCodeDaemonComputeBackend
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
-from mimir_cultivate.worklink.daemon_sessions import SessionController
-from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon, SyntheticFault, effective_permission
+from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS, SessionController
+from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon, SyntheticFault, cleanup_clock, effective_permission
 
 
 class SessionBoundary:
@@ -463,8 +463,9 @@ async def test_controller_redacts_current_api_and_publishing_credentials(tmp_pat
 @pytest.mark.parametrize("phase, failure", [("initial", "cancel"), ("repair", "cancel"),
                                             ("initial", "wait_cancel"), ("repair", "wait_cancel"),
                                             ("repair", "lost_ack"), ("repair", "exception"),
-                                            ("repair", "stop"), ("initial", "gate_cancel"), ("repair", "gate_cancel")])
-async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path, monkeypatch, phase, failure):
+                                            ("repair", "stop"), ("initial", "gate_cancel"), ("repair", "gate_cancel"),
+                                            ("initial", "http-503"), ("initial", "http-401")])
+async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path, monkeypatch, cleanup_clock, phase, failure):
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
     from types import SimpleNamespace
     from mimir_cultivate.worklink import orchestrator as orch
@@ -480,6 +481,7 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
     calls, runner = _orchestrator_runner(repo, checkout, track_claims=True)
+    http_failure = failure.startswith("http-")
     stopped = False
     observations = 0
     monkeypatch.setattr(orch, "operator_stop_requested", lambda *args: stopped)
@@ -533,6 +535,22 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         boundary.issue_id = 441
         boundary.pause_wait = failure == "wait_cancel"
         boundary.pause_after = 1 if phase == "initial" else 2
+        polled = []
+        if http_failure:
+            daemon.faults[("POST", "/api/session/ses_000000000000000000000001/prompt")].append(
+                SyntheticFault(status=int(failure.removeprefix("http-"))))
+            observe_session = boundary.session_observe
+
+            async def poll_session(handle, **kwargs):
+                outcome = await observe_session(handle, **kwargs)
+                if not polled:
+                    cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - 2)
+                elif len(polled) == 1:
+                    cleanup_clock.jump(3)
+                polled.append(outcome.execution_state)
+                return outcome
+
+            monkeypatch.setattr(boundary, "session_observe", poll_session)
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
                             lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs)
@@ -579,6 +597,9 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         assert boundary.creates == (1 if phase == "initial" else 2)
         if failure == "cancel":
             task.cancel()
+        if http_failure:
+            assert boundary.controller.record.admission_state == "uncertain"
+            boundary.finish = False
         boundary.acknowledge.set()
         if failure == "wait_cancel":
             # Hang guard, not a latency budget.
@@ -593,7 +614,8 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
                 pytest.fail(f"expected interruption, got {task.result()}; cancellation={boundary.controller.record.cancellation_state}")
         else:
             result = await task
-            expected_status = "stopped" if failure == "stop" else "blocked" if failure == "lost_ack" else "failed"
+            expected_status = ("refused" if http_failure else "stopped" if failure == "stop"
+                               else "blocked" if failure == "lost_ack" else "failed")
             assert result.status == expected_status, result.reason
             if failure == "lost_ack":
                 assert boundary.recoveries == 1
@@ -604,6 +626,18 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         evidence = json.loads(evidence_files[-1].read_text())
         assert evidence["opencode_session_id"] == sid
         state = load_run_state(tmp_path, 441)
+        if http_failure:
+            from mimir_cultivate.worklink.claims import ChainlinkClaims
+            from mimir_cultivate.worklink.dispatch_failures import dispatch_failure_state_dir, load_failure_state
+
+            assert polled == ["pending", "pending", "not_admitted"]
+            failure_record = load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"]["441"]
+            assert failure_record["failure_kind"] == "session_not_admitted"
+            assert not failure_record["attempt_consumed"]
+            accounting = ChainlinkClaims(agent_id=TRACKER_LOCK_CLAIMANT, runner=runner, home_path=tmp_path)
+            assert accounting.attempts_used(accounting._issue_comments(441, strict=True)) == 0
+            assert state is None and sid not in daemon.sessions
+            assert "441" not in runner.locks.table
         if (phase, failure) == ("initial", "cancel"):
             # Reattach contract for a cancelled FIRST launch. The compute
             # backend cancelled and cleaned up the admitted session before
