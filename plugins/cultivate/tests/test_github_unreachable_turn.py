@@ -1086,10 +1086,18 @@ async def test_live_review_trust_keeps_loop_responsive(turn, checked_out_review,
     def request_while_loop_runs(endpoint, *args, **kwargs):
         if threading.get_ident() == loop_thread:
             pytest.fail(f"GitHub request ran on the event loop: {endpoint}")
-        # Only the event loop can release the response. The timeout is a hang
-        # guard for a loop waiting synchronously on the worker or one of its locks.
+        # Only the event loop can release the response, and only by running
+        # several turns while the request is pending. The timeout is a hang guard
+        # for a loop waiting synchronously on the worker or one of its locks.
         release = threading.Event()
-        loop.call_soon_threadsafe(release.set)
+
+        def turn_loop(turns):
+            if turns:
+                loop.call_later(0.02, turn_loop, turns - 1)
+            else:
+                release.set()
+
+        loop.call_soon_threadsafe(turn_loop, 10)
         if not release.wait(HANG_GUARD_SECONDS):
             pytest.fail(f"Event loop did not release the pending GitHub request: {endpoint}")
         calls.append(endpoint)
