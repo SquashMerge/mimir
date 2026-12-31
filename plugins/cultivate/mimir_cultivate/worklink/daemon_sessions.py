@@ -30,6 +30,11 @@ log = logging.getLogger(__name__)
 CONTROLLER_LOCK_TIMEOUT_S = 10.0
 CONTROLLER_LOCK_RETRY_S = 0.05
 SESSION_ADMISSION_GRACE_MS = 180_000
+_RETAINED_ACTIVITY = frozenset({
+    "retained_running_shells", "retained_pending_resume", "retained_pending_input",
+    "retained_pending_form", "retained_running_jobs", "retained_process_cleanup_unverified",
+    "retained_activity_changed",
+})
 
 # Two passes (including job shutdown) and the controller lock wait must fit
 # inside SESSION_HELPER_TIMEOUT_S, with time left to checkpoint and respond.
@@ -166,6 +171,8 @@ class ControllerRecord:
     release_attestation: dict | None = None
     created_at_ms: int | None = None
     initial_dispatch_at_ms: int | None = None
+    resume_dispatch_at_ms: int | None = None
+    resume_baseline_seq: int | None = None
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -213,6 +220,14 @@ class ControllerRecord:
             type(self.initial_dispatch_at_ms) is not int or self.initial_dispatch_at_ms <= 0
         ):
             raise ValueError("invalid initial dispatch time")
+        if self.resume_dispatch_at_ms is not None and (
+            type(self.resume_dispatch_at_ms) is not int or self.resume_dispatch_at_ms <= 0
+        ):
+            raise ValueError("invalid resume dispatch time")
+        if self.resume_baseline_seq is not None and (
+            type(self.resume_baseline_seq) is not int or not 0 <= self.resume_baseline_seq <= self.last_seq
+        ):
+            raise ValueError("invalid resume dispatch sequence")
         for value in (self.checkout_device, self.baseline_seq, self.last_seq,
                       self.job_down_since_ms, self.job_progress_at_ms):
             if type(value) is not int or value < 0:
@@ -492,7 +507,7 @@ class SessionController:
             raise
         except DaemonClientError as exc:
             controller._persist(admission_state="uncertain", **(
-                {"execution_state": "incomplete"} if exc.status == 401 else {}
+                {"execution_state": "incomplete"} if exc.status == 401 and request.kind == "spawn" else {}
             ))
             if exc.transport_timeout:
                 raise
@@ -797,7 +812,9 @@ class SessionController:
         if users and self.record.admission_state == "created":
             raise DaemonClientError("unowned input in fresh session")
         if users and not self.record.input_id:
-            self._persist(input_id=next(iter(users)), admission_state="admitted")
+            self._persist(input_id=next(iter(users)), admission_state="admitted",
+                          operator_resume="admitted" if self.record.operator_resume == "dispatching"
+                          else self.record.operator_resume)
         jobs_active = False
         if not self._cancelling:
             from .jobs import session_jobs
@@ -856,11 +873,11 @@ class SessionController:
             self._persist(job_service_failure=reason)
             raise JobServiceIdle(reason)
 
-    async def observe(self, *, stdout_limit: int = 64 * 1024 * 1024) -> SessionOutcome:
+    async def observe(self, *, stdout_limit: int = 64 * 1024 * 1024, tmpdir: Path | None = None) -> SessionOutcome:
         try:
             if self.record.job_service_failure is not None:
                 raise JobServiceIdle(self.record.job_service_failure)
-            outcome = await self._bounded(self._observe(stdout_limit=stdout_limit))
+            outcome = await self._bounded(self._observe(stdout_limit=stdout_limit, tmpdir=tmpdir))
         except TimeoutError:
             await self.cancel()
             outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
@@ -899,8 +916,13 @@ class SessionController:
                     )
         return None
 
-    async def _observe(self, *, stdout_limit: int) -> SessionOutcome:
+    async def _observe(self, *, stdout_limit: int, tmpdir: Path | None) -> SessionOutcome:
         async with self._lock:
+            if await self._retire_missing_initial_dispatch(tmpdir):
+                error = SessionError(
+                    "session_not_admitted", f"OpenCode {self.record.kind} session never admitted its first input",
+                )
+                return SessionOutcome(self.record.opencode_session_id, "not_admitted", "verified", error)
             if (self.record.kind == "leaf" and self.record.admission_state == "created"
                     and self.record.execution_state == "pending" and not self.record.stop_requested):
                 # The helper holds the attempt lock. A record still in `created`
@@ -1011,10 +1033,71 @@ class SessionController:
             and self.record.operator_resume == "none"
         )
 
+    def _dispatch_grace_elapsed(self, field_name: str) -> bool:
+        now = int(time.time() * 1000)
+        dispatched_at_ms = getattr(self.record, field_name)
+        if dispatched_at_ms is None:
+            # Legacy checkpoints have no send time. Start the grace period
+            # on first recovery, even if the daemon is currently unreachable.
+            self._persist(**{field_name: now})
+            return False
+        return now - dispatched_at_ms >= SESSION_ADMISSION_GRACE_MS
+
+    async def _retire_missing_initial_dispatch(self, tmpdir: Path | None) -> bool:
+        from mimir._rmtree import rmtree_missing_ok
+
+        if not (self._is_unresolved_initial_dispatch()
+                and self.record.last_seq == self.record.baseline_seq
+                and self.record.execution_state in {"pending", "incomplete"}):
+            return False
+        if self._retired:
+            # Recover an observation reply lost after durable retirement.
+            return True
+        if not self._dispatch_grace_elapsed("initial_dispatch_at_ms"):
+            return False
+        sid = self.record.opencode_session_id
+        exists = await self._cleanup_call("opencode.session_exists", self.client.session_exists(sid))
+        if exists and not await self._dispatch_quiescent(initial=True):
+            return False
+        job_error = await self._close_session_jobs(JOB_CLOSE_TIMEOUT_S)
+        if job_error is not None:
+            raise job_error
+        if exists:
+            # Closing the relay can queue work. Recheck before removing the
+            # destination of a delayed send. This path never interrupts a turn.
+            if not await self._dispatch_quiescent(initial=True):
+                return False
+            self._persist(stop_requested=True, cancellation_state="requested")
+            await self._delete_empty_session()
+        elif (self.record.cleanup_processes
+              or await self._cleanup_call("opencode.running_shells", self._owned_shells())):
+            return False
+        self._persist(stop_requested=True, cancellation_state="verified", cleanup_error=None)
+        self._retire(tmpdir)
+        # The job shutdown marker lives under HOME. Keep it through retirement
+        # and remove the home while the attempt lock still excludes a replacement.
+        rmtree_missing_ok(self.path.with_suffix(".home"), make_writable=True)
+        return True
+
+    def _is_unresolved_resume(self) -> bool:
+        return (self.record.kind == "epic" and self.record.operator_resume == "dispatching"
+                and self.record.admission_state == "dispatching" and self.record.input_id is None)
+
+    async def _dispatch_quiescent(self, *, initial: bool = False) -> bool:
+        try:
+            return await self.quiescence(initial_dispatch=initial, resume_dispatch=not initial) is None
+        except DaemonClientError as exc:
+            if exc.reason not in _RETAINED_ACTIVITY:
+                raise
+            return False
+
     async def _cancel_pass(self) -> bool:
         self._verified_empty_session = False
         sid = self.record.opencode_session_id
         epic = self.record.kind == "epic"
+        if (self._is_unresolved_resume() and self._dispatch_grace_elapsed("resume_dispatch_at_ms")
+                and await self._dispatch_quiescent()):
+            return True
         dispatched_at_ms = self.record.initial_dispatch_at_ms
         # An interrupt cannot rule out delivery of an abandoned request. Wait
         # out the grace period before taking any reads used to prove emptiness.
@@ -1188,7 +1271,6 @@ class SessionController:
 
     async def release(self, *, confirm_quiescent: bool = False, tmpdir: Path | None = None) -> None:
         """Free the admission slot without discarding verified retirement proof."""
-        from mimir._rmtree import rmtree_missing_ok
         from .jobs import reference_path, require_jobs_closed
 
         if self._retired:
@@ -1211,17 +1293,26 @@ class SessionController:
                 raise self._cleanup_diagnostic(exc, message=f"{exc}; daemon failure: {error}") from None
             self._persist(cancellation_state="verified", release_attestation=error.evidence())
         elif self._verified_empty_session:
-            # Interrupt does not prevent a delayed prompt from arriving.
-            # Remove its destination before freeing the admission slot.
-            sid = self.record.opencode_session_id
-            try:
-                await self._cleanup_call("opencode.delete_session", self.client.delete_session(sid))
-                if await self._cleanup_call("opencode.running_shells", self._owned_shells()):
-                    raise DaemonClientError("retained_running_shells")
-            except (OSError, RuntimeError, ValueError) as exc:
-                diagnostic = self._cleanup_diagnostic(exc)
-                self._failed_cancellation(diagnostic)
-                raise diagnostic from None
+            await self._delete_empty_session()
+        self._retire(tmpdir)
+
+    async def _delete_empty_session(self) -> None:
+        # Interrupt does not prevent a delayed prompt from arriving.
+        # Remove its destination before freeing the admission slot.
+        sid = self.record.opencode_session_id
+        try:
+            await self._cleanup_call("opencode.delete_session", self.client.delete_session(sid))
+            if await self._cleanup_call("opencode.running_shells", self._owned_shells()):
+                raise DaemonClientError("retained_running_shells")
+        except (OSError, RuntimeError, ValueError) as exc:
+            diagnostic = self._cleanup_diagnostic(exc)
+            self._failed_cancellation(diagnostic)
+            raise diagnostic from None
+
+    def _retire(self, tmpdir: Path | None) -> None:
+        from mimir._rmtree import rmtree_missing_ok
+        from .jobs import reference_path
+
         # Clean scratch before retiring the record. If cleanup fails, the same
         # release can retry, and a fresh session cannot claim the attempt yet.
         if tmpdir is not None:
@@ -1245,7 +1336,7 @@ class SessionController:
         if self.record.kind != "epic":
             raise DaemonClientError("retained_not_epic_driver")
 
-    async def quiescence(self) -> str | None:
+    async def quiescence(self, *, initial_dispatch: bool = False, resume_dispatch: bool = False) -> str | None:
         """Read-only, stable ended witness across the entire owned tree.
 
         Unlike cancellation this must never stop live work or drain resumes.
@@ -1253,6 +1344,8 @@ class SessionController:
         """
         async def witness(*, shells: bool = True):
             tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(self.record.opencode_session_id))
+            if initial_dispatch and len(tree) != 1:
+                return None
             tails = {}
             for session in tree:
                 sid = session["id"]
@@ -1266,9 +1359,15 @@ class SessionController:
                         m["type"] == "synthetic" for m in inbox["data"]) else "retained_pending_input")
                     raise DaemonClientError(reason)
                 messages = await self._cleanup_call("opencode.messages", self._messages(sid, metadata_only=True))
-                # An empty never-started descendant is idle; the driver must
-                # have a durable ended turn, not merely an absent heartbeat.
-                if not messages and sid != self.record.opencode_session_id:
+                if initial_dispatch and messages:
+                    return None
+                if resume_dispatch and sid == self.record.opencode_session_id and (
+                    [m["id"] for m in messages if m["type"] == "user"] != self.record.baseline_message_ids
+                ):
+                    return None
+                # Except for a proved initial dispatch failure, the driver
+                # needs a durable ended turn. Never-started descendants can be empty.
+                if not messages and (initial_dispatch or sid != self.record.opencode_session_id):
                     tails[sid] = None
                 elif not messages or messages[-1]["type"] != "idle":
                     return None
@@ -1284,12 +1383,20 @@ class SessionController:
                 raise DaemonClientError("retained_running_jobs")
             return tails
 
+        was_cancelling = self._cancelling
         self._cancelling = True
         try:
             async with asyncio.timeout(25):
                 first = await witness()
                 if first is None:
                     return "retained_running"
+                if initial_dispatch or resume_dispatch:
+                    await self._cleanup_call("opencode.log", self._read_log())
+                    # Older resume checkpoints retain the exact historical
+                    # user IDs but did not record a pre-send watermark.
+                    baseline = self.record.baseline_seq if initial_dispatch else self.record.resume_baseline_seq
+                    if baseline is not None and self.record.last_seq != baseline:
+                        return "retained_running"
                 second = await witness(shells=False)
                 if first != second:
                     raise DaemonClientError("retained_activity_changed")
@@ -1297,7 +1404,7 @@ class SessionController:
         except TimeoutError:
             raise DaemonClientError("retained_quiescence_timeout") from None
         finally:
-            self._cancelling = False
+            self._cancelling = was_cancelling
 
     async def _reattach_epic(self, *, operator_rearm: bool, timeout_s: float | None,
                              continued: bool = False) -> dict[str, str]:
@@ -1310,7 +1417,7 @@ class SessionController:
             return decision
 
         changes: dict[str, object] = {}
-        if continued:
+        if continued and not self._is_unresolved_resume():
             changes["operator_resume"] = "none"
         if timeout_s is not None and (self.record.operator_reattach_pending or continued):
             # Start the new budget at dispatch, not while the issue waits
@@ -1336,14 +1443,16 @@ class SessionController:
             return {"recovery": "fresh"}
         if self._retired:
             raise DaemonClientError("retained_already_released: use rearm-session --sync-base")
-        # A dispatched resume is never replayed, including after a lost ACK.
-        if action == "session_rearm" and self.record.operator_resume != "none":
+        resume_unresolved = self._is_unresolved_resume()
+        resume_grace_elapsed = resume_unresolved and self._dispatch_grace_elapsed("resume_dispatch_at_ms")
+        resume_missing = resume_grace_elapsed and await self._dispatch_quiescent()
+        if action == "session_rearm" and self.record.operator_resume != "none" and not resume_missing:
             return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
-        if action == "session_resume" and self.record.operator_resume != "none":
+        if action == "session_resume" and self.record.operator_resume != "none" and not resume_missing:
             raise DaemonClientError("retained_resume_already_dispatched")
-        if (action != "session_resume" and self._is_unresolved_initial_dispatch()
-                and not await self.client.session_exists(self.record.opencode_session_id)):
-            await self.release(tmpdir=tmpdir)
+        if action == "session_release_quiescent" and resume_unresolved and not resume_grace_elapsed:
+            raise DaemonClientError("retained_resume_already_dispatched")
+        if action != "session_resume" and await self._retire_missing_initial_dispatch(tmpdir):
             return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
         try:
             reason = await self.quiescence()
@@ -1361,10 +1470,11 @@ class SessionController:
 
             require_retained_checkout_access(self.record)
             self._persist(deadline_at_ms=int(time.time() * 1000) + 86400000)
-            messages = await self._messages()
-            users = [m["id"] for m in messages if m["type"] == "user"]
-            if len(users) > 16:
-                raise DaemonClientError("retained_resume_history_bound")
+            users = self.record.baseline_message_ids
+            if not resume_missing:
+                users = [m["id"] for m in await self._messages() if m["type"] == "user"]
+                if len(users) > 16:
+                    raise DaemonClientError("retained_resume_history_bound")
             base_sync = None
             if sync_base:
                 from .session_base_sync import operator_base_sync
@@ -1374,12 +1484,15 @@ class SessionController:
                 # that arrived while the operator sync was running.
                 if await self.quiescence():
                     raise DaemonClientError("base_sync_session_not_quiescent")
+            await self._publish_epic_deadline()
+            await self._read_log()
+            if resume_missing and not await self._dispatch_quiescent():
+                raise DaemonClientError("retained_resume_already_dispatched")
             # Persist intent BEFORE delivery. A lost ACK must not send twice.
             self._persist(baseline_message_ids=users, input_id=None, admission_state="dispatching",
                           execution_state="pending", stop_requested=False, cancellation_state="none",
-                          deadline_at_ms=int(time.time() * 1000) + 86400000,
-                          operator_resume="dispatching")
-            await self._publish_epic_deadline()
+                          operator_resume="dispatching", resume_dispatch_at_ms=int(time.time() * 1000),
+                          resume_baseline_seq=self.record.last_seq)
             text = (f"Continue the persisted factory run {self.record.factory_run_id or f'chainlink-{issue}'} using factory resume semantics. "
                     "Resume its saved state and next step; do not create a new run or story.")
             admitted = await self.client.prompt(self.record.opencode_session_id, text, resume=True)
@@ -1665,7 +1778,9 @@ async def _executor_operation(request: dict) -> dict:
             if request["op"] == "session_observe":
                 ended = SessionOutcome(request["opencode_session_id"], "interrupted", "verified", SessionError(
                     "daemon_restarted", "OpenCode daemon was replaced; the session ended with its daemon"))
-                outcome = asdict(ended if controller is None else await controller.observe(stdout_limit=request["stdout_limit"]))
+                outcome = asdict(ended if controller is None else await controller.observe(
+                    stdout_limit=request["stdout_limit"], tmpdir=tmpdir,
+                ))
                 raw = outcome.pop("stdout").encode()
                 output_fd = int(os.environ["WORKLINK_SESSION_OUTPUT_FD"])
                 os.ftruncate(output_fd, 0)

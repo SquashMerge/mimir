@@ -40,7 +40,7 @@ class SessionAdmissionError(RuntimeError):
 
 
 class SessionNotAdmittedError(SessionAdmissionError):
-    """Create failed before the session could dispatch input."""
+    """The session did not admit the requested input."""
 
 
 class SessionAdmissionTimeoutError(SessionAdmissionError):

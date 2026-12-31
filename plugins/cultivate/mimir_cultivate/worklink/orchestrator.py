@@ -5963,6 +5963,8 @@ class WorklinkRunner:
         recovery_session: str | None = None,
         autonomous: bool = False,
     ) -> WorklinkRunResult:
+        from .backends.base import SessionNotAdmittedError
+
         incident_owner = self._incident_owner or self._begin_incident_invocation(
             autonomous
         )
@@ -6374,6 +6376,19 @@ class WorklinkRunner:
                 and wait_task.result().session_outcome is not None
                 and wait_task.result().session_outcome.execution_state == "succeeded")
 
+        def check_host_admission() -> None:
+            if handle.opencode_session_id is None or not wait_task.done() or wait_task.cancelled() or wait_task.exception():
+                return
+            outcome = wait_task.result().session_outcome
+            if (outcome is not None and outcome.execution_state == "not_admitted"
+                    and outcome.cancellation_state == "verified"):
+                error = SessionNotAdmittedError(
+                    uncertain=False, handle=handle, generation=handle.launch_generation,
+                    reason=outcome.error.message if outcome.error is not None else "OpenCode epic session never admitted",
+                )
+                error.quiescent = True
+                raise error
+
         async def idle_park_reason() -> str | None:
             if handle.substrate != "opencode_daemon":
                 return f"factory driver idle: no progress since {last_change_at}"
@@ -6399,6 +6414,7 @@ class WorklinkRunner:
             if host_stop_requested():
                 status = None
                 return  # The loop reconciles stop before any write or heartbeat.
+            check_host_admission()
             # An inaccessible control executable cannot recover by polling. Keep
             # the original path in the terminal operator_required incident; the
             # normal finally still verifies owned-host cancellation before cleanup.
@@ -6450,6 +6466,7 @@ class WorklinkRunner:
                 stopped = await finish_requested_stop()
                 if stopped is not None:
                     return stopped
+                check_host_admission()
                 if initial_observation_error is not None:
                     error = initial_observation_error
                     initial_observation_error = None
@@ -6537,6 +6554,7 @@ class WorklinkRunner:
                     else:
                         status_contended = False
                         observed = True
+                check_host_admission()
                 pre_manifest = last_status is None and status == FactoryStatus(
                     run_id=factory_record.run_id,
                     valid=False,
@@ -6815,6 +6833,7 @@ class WorklinkRunner:
                         raise WorklinkError(
                             f"{host_label} process stopped without a drainable supervision result"
                         ) from exc
+                    check_host_admission()
                     retain_result(result, "failed")
                     stopped = await finish_requested_stop()
                     if stopped is not None:

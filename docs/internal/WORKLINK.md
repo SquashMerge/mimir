@@ -82,6 +82,14 @@ an idle before the input, an HTTP acknowledgment or a model turn alone is not
 completion. Epic status remains
 authoritative through node factory.js, with lock session equal to OpenCode
 session ID. Evidence records `opencode_session_id` (null before session creation).
+After an uncertain first send, the factory runner polls the owned session even
+if the create helper timed out or exited during dispatch. A first-prompt HTTP
+error on a leaf follows the same observation rule. Worklink waits 180 seconds
+from dispatch before treating it as missing. Successful daemon reads must show
+an unchanged log watermark, empty inbox and history, and no descendants, forms,
+shells or jobs. Worklink removes that empty session before releasing the claim
+as `session_not_admitted`, which credits the attempt within the existing retry
+allowance. A prompt found in the inbox or history is supervised in the same session.
 Unverified cancellation retains checkout/controller state; it never kills or
 vacuums the shared daemon. Historical active V1 handles must be safely parked
 and recovered by an operator into a fresh session, never guessed PID resumption.
@@ -523,6 +531,12 @@ executor together by rebuilding the executor image before enabling this layout.
   context; its `reason` never selects an
   action. `needs-human` and lock-refusal exits are parked and resumable, not
   terminal. A relaunch never archives, replaces, or removes a retained run.
+- **Interrupted operator resume**: A `resume-session` send has its own 180-second
+  grace period. Afterward, the operator can retry it or release the session if
+  the tree is quiescent, its historical user inputs are unchanged, and the log
+  watermark has not advanced since the send. A queued or delivered resume
+  cannot be replayed. A failed read does not establish that the resume was
+  lost. Release keeps the session history.
 - **Operator base sync after deployment**: A retired epic driver cannot accept
   `resume-session` input. Use
   `mimir worklink rearm-session <issue> --attempt <attempt> --confirm-quiescent --sync-base`.
