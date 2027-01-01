@@ -28,9 +28,9 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1109,31 +1109,42 @@ def test_run_returns_completed_process_on_timeout_when_check_false(
     assert "timed out after 30s" in (result.stderr or "")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX FIFO and process group")
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell and process group")
 def test_run_timeout_releases_git_index_lock(tmp_path, monkeypatch):
     _git("init", "-q", "-b", "main", cwd=tmp_path)
     (tmp_path / "file.txt").write_text("new file\n")
-    fifo = tmp_path / ".gitignore"
-    os.mkfifo(fifo)
+    attributes = tmp_path / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("* filter=stall\n")
+    ready = tmp_path / ".git" / "ready"
+    _git("config", "filter.stall.clean",
+         f"trap '' TERM; : > '{ready}'; exec sleep 40", cwd=tmp_path)
     lock = tmp_path / ".git" / "index.lock"
     run_git = git_bootstrap._run_git_command
-    signal_git = git_bootstrap._signal_git_group
+    spawn = subprocess.Popen
+
+    class WaitingGit(spawn):
+        """Return only when Git waits for the filter, with its lock ready for removal."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert time.monotonic() < deadline, "Git add did not run the filter"
+                time.sleep(0.005)
+            assert lock.exists()
 
     def short_timeout(cmd, **kwargs):
-        kwargs["timeout"] = 2
+        kwargs["timeout"] = 0.01
         return run_git(cmd, **kwargs)
 
-    def record_lock(proc, sig):
-        if sig == signal.SIGTERM:
-            assert lock.exists(), "Git add did not acquire its index lock"
-        return signal_git(proc, sig)
-
     monkeypatch.setattr(git_bootstrap, "_run_git_command", short_timeout)
-    monkeypatch.setattr(git_bootstrap, "_signal_git_group", record_lock)
-    result = git_bootstrap._run(["git", "add", "-A"], cwd=tmp_path, capture=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", WaitingGit)
+        result = git_bootstrap._run(["git", "add", "-A"], cwd=tmp_path, capture=True)
     assert result.returncode == 124
     assert not lock.exists()
-    fifo.unlink()
+    attributes.unlink()
     _git("add", "-A", cwd=tmp_path)
     assert _git("diff", "--cached", "--name-only", cwd=tmp_path).stdout == "file.txt\n"
 

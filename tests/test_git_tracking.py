@@ -813,35 +813,51 @@ def _repo_git(repo: Path, *args: str) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX FIFO and process group")
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell and process group")
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
 async def test_interrupted_add_releases_index_lock_for_next_turn(
     home_repo, tmp_path, monkeypatch, cancel,
 ):
-    fifo = home_repo / ".gitignore"
+    attributes = home_repo / ".git" / "info" / "attributes"
+    ready = tmp_path / "ready"
     lock = home_repo / ".git" / "index.lock"
-    git_once = git_tracking._git_once
+    git_once, spawn = git_tracking._git_once, subprocess.Popen
     blocked_add = asyncio.Event()
+
+    class WaitingGit(spawn):
+        """Return from the stalled add only when Git waits for the filter."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if attributes.exists() and not blocked_add.is_set():
+                deadline = time.monotonic() + 30
+                while not ready.exists():
+                    assert time.monotonic() < deadline, "Git add did not run the filter"
+                    time.sleep(0.005)
+                assert lock.exists()
+                blocked_add.set()
 
     async def stall_first_add(*args, cwd, timeout):
         if args[:2] == ("add", "-A") and not blocked_add.is_set():
-            # Status and the untracked-file scan already ran. The real Git add
-            # takes index.lock before opening this FIFO, which has no writer.
-            os.mkfifo(fifo)
-            blocked_add.set()
-            timeout = 60 if cancel else 3
+            # Git runs this filter while it holds index.lock. Don't go by the
+            # lock file alone: Git creates it shortly before it registers it for
+            # removal, and a signal between the two leaves it behind.
+            _repo_git(home_repo, "config", "filter.stall.clean",
+                      f"trap '' TERM; : > '{ready}'; exec sleep 40")
+            attributes.parent.mkdir(exist_ok=True)
+            attributes.write_text("* filter=stall\n")
+            timeout = 60 if cancel else 0.01
         return await git_once(*args, cwd=cwd, timeout=timeout)
 
     monkeypatch.setattr(git_tracking, "_git_once", stall_first_add)
+    monkeypatch.setattr(subprocess, "Popen", WaitingGit)
     (home_repo / "README.md").write_text("turn change\n")
     turn = asyncio.create_task(git_tracking.commit_turn_changes(
         home=home_repo, turn_id="interrupted", trigger="test",
     ))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             await blocked_add.wait()
-            while not lock.exists():
-                await asyncio.sleep(0.005)
         if cancel:
             turn.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -855,7 +871,7 @@ async def test_interrupted_add_releases_index_lock_for_next_turn(
     finally:
         turn.cancel()
         await asyncio.gather(turn, return_exceptions=True)
-        fifo.unlink(missing_ok=True)
+        attributes.unlink(missing_ok=True)
 
     lock_left_behind = lock.exists()
     await git_tracking.commit_turn_changes(home=home_repo, turn_id="next", trigger="test")
