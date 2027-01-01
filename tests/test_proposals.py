@@ -1025,7 +1025,8 @@ def test_abandon_refuses_uninspectable_worktree_even_with_discard(home: Path, mo
     original_git = proposals._git
 
     def broken_status(args, cwd):
-        if args and args[0] == "status":
+        if "status" in args:
+            assert args[:2] == ["--no-optional-locks", "status"]
             return SimpleNamespace(returncode=128, stdout="", stderr="status failed")
         return original_git(args, cwd)
 

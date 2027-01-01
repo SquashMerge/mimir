@@ -1224,7 +1224,10 @@ def finalize_proposal(
 
 def proposal_discard_diffstat(worktree: Path) -> str:
     """Describe staged, unstaged and untracked edits that force-removal would lose."""
-    status = _git(["status", "--porcelain=v1", "--untracked-files=all"], cwd=worktree)
+    status = _git(
+        ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
+        cwd=worktree,
+    )
     if status.returncode != 0:
         raise ValueError("cannot inspect proposal changes; refusing to abandon")
     if not status.stdout.strip():
