@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from .memory_proposals import is_protected_model_path, protected_model_targets, same_model_target
 from .plugins.core import policy_membership
-from .secret_scan import contains_secret
+from .secret_scan import iter_secret_patterns
 
 if TYPE_CHECKING:
     from .tools.refusals import ToolPolicyRefusal
@@ -52,6 +52,10 @@ _PEM_PRIVATE_KEY_PATTERN = re.compile(
 _BASIC_AUTH_URL_PATTERN = re.compile(
     r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@", re.IGNORECASE,
 )
+DEFAULT_FILE_SCAN_LIMIT_MIB = 10
+_SECRET_SCAN_LIMIT_BYTES = DEFAULT_FILE_SCAN_LIMIT_MIB * 1024 * 1024
+_SECRET_SCAN_BLOCK_BYTES = 64 * 1024
+SECRET_SCAN_TOO_LARGE = "secret_scan_too_large"
 
 
 READ_RESOURCE_OPERATIONS = policy_membership("read_resource_operations")
@@ -1169,25 +1173,69 @@ def _may_match_ci_log_root(path: Path, resolved: Path | None) -> bool:
         return True
 
 
+def _read_secret_patterns(path: Path | None) -> Iterator[re.Pattern[str]]:
+    yield from iter_secret_patterns()
+    yield _PEM_PRIVATE_KEY_PATTERN
+    if path is not None and path.name.lower() == "config" and path.parent.name.lower() == ".git":
+        yield _BASIC_AUTH_URL_PATTERN
+
+
 def text_contains_secret(text: str, *, path: Path | None = None) -> bool:
     """Detect protected credential bodies, including path-specific config forms."""
-    if contains_secret(text) or _PEM_PRIVATE_KEY_PATTERN.search(text):
-        return True
-    return (
-        path is not None
-        and path.name.lower() == "config"
-        and path.parent.name.lower() == ".git"
-        and _BASIC_AUTH_URL_PATTERN.search(text) is not None
-    )
+    return any(pattern.search(text) for pattern in _read_secret_patterns(path))
+
+
+def _file_secret_denial_reason(
+    path: Path, *, check_deadline: Callable[[], None] | None = None,
+) -> str | None:
+    """Return a denial for a secret or an incomplete scan; propagate deadline aborts."""
+    if check_deadline is not None:
+        check_deadline()
+    try:
+        # No read-ahead, and don't wait for a writer if the path became a FIFO.
+        with open(
+            path, "rb", buffering=0,
+            opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0)),
+        ) as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                return "protected_read_result"
+            # A file at the cap also leaves no room for an EOF check.
+            if metadata.st_size >= _SECRET_SCAN_LIMIT_BYTES:
+                return SECRET_SCAN_TOO_LARGE
+            if check_deadline is not None:
+                check_deadline()
+            raw = bytearray()
+            while len(raw) < _SECRET_SCAN_LIMIT_BYTES:
+                block = handle.read(min(_SECRET_SCAN_BLOCK_BYTES, _SECRET_SCAN_LIMIT_BYTES - len(raw)))
+                if check_deadline is not None:
+                    check_deadline()
+                if block is None:
+                    return "protected_read_result"
+                if not block:
+                    break
+                raw.extend(block)
+            else:
+                # At the cap, we cannot confirm EOF without reading more bytes.
+                return SECRET_SCAN_TOO_LARGE
+    except (OSError, RuntimeError):
+        return "protected_read_result"
+
+    # Preserve read_text's UTF-8 replacement and universal newline handling.
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for pattern in _read_secret_patterns(path):
+        if check_deadline is not None:
+            check_deadline()
+        if pattern.search(text):
+            return "protected_read_result"
+    if check_deadline is not None:
+        check_deadline()
+    return None
 
 
 def file_contains_secret(path: Path) -> bool:
-    """Scan one file, failing closed when it cannot be inspected."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, RuntimeError):
-        return True
-    return text_contains_secret(text, path=path)
+    """Return True for a secret match or a file that could not be fully checked."""
+    return _file_secret_denial_reason(path) is not None
 
 
 def is_tracked_file_in_current_pr_lease(path: Path) -> bool:
@@ -1238,6 +1286,7 @@ def is_tracked_file_in_current_pr_lease(path: Path) -> bool:
 
 def protected_read_result_reason(
     path: Path, *, text: str | None = None, allow_log_file: bool = True, resolved: Path | None = None,
+    check_deadline: Callable[[], None] | None = None,
 ) -> str | None:
     """Name the path or content rule that withholds one resolved result."""
     auth = _read_auth_context()
@@ -1249,13 +1298,17 @@ def protected_read_result_reason(
     path_reason = _protected_read_denial_reason(path, auth, log_access, resolved=resolved)
     if path_reason is not None:
         return path_reason
-    contains_protected_content = (
-        text_contains_secret(text, path=path)
-        if text is not None
-        else path.is_file() and file_contains_secret(path)
-    )
-    if contains_protected_content and not is_tracked_file_in_current_pr_lease(path):
-        return "protected_read_result"
+    reason = None
+    if text is not None:
+        if text_contains_secret(text, path=path):
+            reason = "protected_read_result"
+    elif path.is_file():
+        reason = _file_secret_denial_reason(path, check_deadline=check_deadline)
+    if reason is not None:
+        if check_deadline is not None:
+            check_deadline()
+        if not is_tracked_file_in_current_pr_lease(path):
+            return reason
     return None
 
 

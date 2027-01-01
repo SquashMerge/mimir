@@ -2109,6 +2109,43 @@ def test_saturated_traversal_root_does_not_block_ls_or_grep_on_another_root(
         assert not wait(worker_futures, timeout=5).not_done
 
 
+def test_ls_secret_scan_stops_after_first_block_at_deadline(tmp_path, monkeypatch, traversal_clock):
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    monkeypatch.setattr(read_policy, "non_admin_read_filter_enabled", lambda: True)
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 32)
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 4)
+    path = tmp_path / "unchecked.txt"
+    path.write_bytes(b"a second block is available")
+    blocks = []
+
+    @contextmanager
+    def open_until_deadline(*args, **kwargs):
+        with open(*args, **kwargs) as handle:
+            def read(size):
+                block = handle.read(size)
+                blocks.append(block)
+                traversal_clock.now = traversal_clock.deadline
+                return block
+
+            yield SimpleNamespace(fileno=handle.fileno, read=read)
+
+    monkeypatch.setattr(read_policy, "open", open_until_deadline, raising=False)
+    patterns = Mock(wraps=read_policy._read_secret_patterns)
+    monkeypatch.setattr(read_policy, "_read_secret_patterns", patterns)
+    released = threading.Event()
+    slots = SimpleNamespace(acquire=lambda *, timeout: True, release=released.set)
+    monkeypatch.setattr(readonly_backend, "_traversal_worker_slots", lambda _root: slots)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, ls_timeout_seconds=_FAKE_TRAVERSAL_BUDGET)
+
+    result = backend.ls("/")
+
+    assert released.wait(timeout=5)
+    assert "ls timed out" in result.incomplete_notice
+    assert not result.entries
+    assert blocks == [b"a se"]
+    patterns.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("failure", ["timeout", "symlink-loop", "looping-child"])
@@ -6790,16 +6827,18 @@ class TestBuildFileToolRoutes:
             (folder / name).touch()
         now = 100.0
         checked = []
-        original = read_policy.file_contains_secret
+        original = read_policy._file_secret_denial_reason
 
-        def check_content(path):
+        def check_content(path, **kwargs):
             nonlocal now
+            reason = original(path, **kwargs)
             checked.append(path.name)
             now += 1
-            return original(path)
+            return reason
 
         monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
-        monkeypatch.setattr(read_policy, "file_contains_secret", check_content)
+        monkeypatch.setattr(readonly_backend.deepagents_filesystem, "GLOB_TIMEOUT", 2 * timeout)
+        monkeypatch.setattr(read_policy, "_file_secret_denial_reason", check_content)
         monkeypatch.delenv("MIMIR_HOME", raising=False)
         backend = _RootAwareFilesystemBackend(
             root_dir=tmp_path, virtual_mode=True, glob_timeout_seconds=timeout,
@@ -6836,16 +6875,17 @@ class TestBuildFileToolRoutes:
     async def test_glob_routes_share_one_time_limit(self, tmp_path, monkeypatch, async_tool) -> None:
         now = 100.0
         checked = []
-        original = read_policy.file_contains_secret
+        original = read_policy._file_secret_denial_reason
 
-        def check_content(path):
+        def check_content(path, **kwargs):
             nonlocal now
+            reason = original(path, **kwargs)
             checked.append(path)
             now += 1
-            return original(path)
+            return reason
 
         monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
-        monkeypatch.setattr(read_policy, "file_contains_secret", check_content)
+        monkeypatch.setattr(read_policy, "_file_secret_denial_reason", check_content)
         monkeypatch.delenv("MIMIR_HOME", raising=False)
         backends = {}
         for root in ("home", "first", "second"):
@@ -6932,16 +6972,16 @@ class TestBuildFileToolRoutes:
 
     def test_glob_returns_a_file_whose_check_takes_all_the_time(self, tmp_path, monkeypatch) -> None:
         now = 100.0
-        original = read_policy.file_contains_secret
+        original = read_policy._file_secret_denial_reason
 
-        def check_content(path):
+        def check_content(path, **kwargs):
             nonlocal now
             now += 6
-            return original(path)
+            return original(path, **kwargs)
 
         (tmp_path / "big.log").touch()
         monkeypatch.setattr("mimir.readonly_backend.time", SimpleNamespace(monotonic=lambda: now))
-        monkeypatch.setattr(read_policy, "file_contains_secret", check_content)
+        monkeypatch.setattr(read_policy, "_file_secret_denial_reason", check_content)
         monkeypatch.delenv("MIMIR_HOME", raising=False)
         backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True, glob_timeout_seconds=5)
         token = set_current_turn(SimpleNamespace(
@@ -6955,6 +6995,56 @@ class TestBuildFileToolRoutes:
         assert now > 105
         assert result.error is None and not result.truncated
         assert [entry["path"] for entry in result.matches] == ["/big.log"]
+
+    @pytest.mark.parametrize("single_file", [False, True], ids=["directory", "exact-file"])
+    @pytest.mark.parametrize("async_tool", [False, True], ids=["sync", "async"])
+    async def test_glob_secret_scan_stops_before_next_pattern(
+        self, tmp_path, monkeypatch, traversal_clock, single_file, async_tool,
+    ) -> None:
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 32)
+        tool_timeout = 2 * _FAKE_TRAVERSAL_BUDGET
+        monkeypatch.setattr(readonly_backend.deepagents_filesystem, "GLOB_TIMEOUT", tool_timeout)
+        safe = tmp_path / "safe.txt"
+        slow = tmp_path / "unchecked.txt"
+        safe.write_text("safe\n")
+        slow.write_text("unchecked\n")
+        timeout = tool_timeout if single_file else _FAKE_TRAVERSAL_BUDGET
+        deadline = traversal_clock.now + timeout
+
+        def search_first(text):
+            if text == "unchecked\n":
+                traversal_clock.now = deadline
+            return None
+
+        first = Mock(side_effect=search_first)
+        second = Mock(return_value=None)
+        monkeypatch.setattr(read_policy, "iter_secret_patterns", lambda: iter([
+            SimpleNamespace(search=first), SimpleNamespace(search=second),
+        ]))
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path)
+        monkeypatch.setattr(backend, "_walk_files", lambda *args, **kwargs: iter((safe, slow)))
+        tool = MimirFilesystemMiddleware(backend=backend)._create_glob_tool()
+        kwargs = {
+            "pattern": "*.txt",
+            "path": "/unchecked.txt" if single_file else "/",
+            "runtime": SimpleNamespace(tool_call_id="secret-scan-deadline"),
+        }
+        token = set_current_turn(SimpleNamespace(turn_id="secret-scan-deadline", auth_context=SimpleNamespace(roles=())))
+        try:
+            message = await tool.coroutine(**kwargs) if async_tool else tool.func(**kwargs)
+        finally:
+            reset_current_turn(token)
+
+        assert f"glob timed out after {timeout}s; results are incomplete" in message.content
+        if single_file:
+            assert message.status == "error"
+            first.assert_called_once_with("unchecked\n")
+            second.assert_not_called()
+        else:
+            assert message.status == "success"
+            assert "/safe.txt" in message.content and "/unchecked.txt" not in message.content
+            second.assert_called_once_with("safe\n")
 
     def test_glob_visited_count_has_no_common_case_regression(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -7190,6 +7280,34 @@ class TestBuildFileToolRoutes:
         assert grep_result.matches == [{"path": "/safe.txt", "line": 1, "text": "needle safe"}]
         assert ls_result.error is None
         assert [entry["path"] for entry in ls_result.entries] == ["/safe.txt"]
+
+    def test_oversized_file_is_withheld_from_read_ls_and_glob(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.delenv("MIMIR_HOME", raising=False)
+        monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 48)
+        (tmp_path / "safe.txt").write_text("safe\n")
+        (tmp_path / "private.txt").write_text("ghp_" + "a" * 30)
+        (tmp_path / "oversized.txt").write_text("oversized file contents\n" * 3)
+        backend = _RootAwareFilesystemBackend(root_dir=tmp_path)
+        tools = {tool.name: tool for tool in MimirFilesystemMiddleware(backend=backend).tools}
+        runtime = SimpleNamespace(tool_call_id="oversized-secret-scan")
+        token = set_current_turn(SimpleNamespace(turn_id="oversized-secret-scan", auth_context=SimpleNamespace(roles=())))
+        try:
+            read = tools["read_file"].func(file_path="/oversized.txt", runtime=runtime)
+            ls = tools["ls"].func(path="/", runtime=runtime)
+            glob = tools["glob"].func(pattern="*.txt", path="/", runtime=runtime)
+        finally:
+            reset_current_turn(token)
+
+        assert read.status == "error"
+        assert "secret_scan_too_large" in read.content
+        assert "too large to check for secrets" in read.content
+        assert "oversized file contents" not in read.content
+        for message in (ls, glob):
+            assert message.status == "success"
+            assert "/safe.txt" in message.content
+            assert "oversized.txt" not in message.content
+            assert "private.txt" not in message.content
+            assert "read policy withheld" not in message.content
 
     @pytest.mark.parametrize("role", ["admin", "user"])
     def test_ls_and_grep_keep_discovered_names_with_dots_but_reject_traversal(

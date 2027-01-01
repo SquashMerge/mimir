@@ -15,6 +15,7 @@ Keep this list in sync with ``templates/git/pre-commit`` PATTERNS.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 # One entry per pre-commit PATTERNS line (same floors, same shapes).
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -41,6 +42,11 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b[A-Za-z0-9_-]{25,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{27,}\b"),
     re.compile(r"\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b"),
 )
+
+
+def iter_secret_patterns() -> Iterator[re.Pattern[str]]:
+    """Yield the shared patterns in search order."""
+    return iter(_SECRET_PATTERNS)
 
 
 def secret_matches(text: str) -> set[str]:

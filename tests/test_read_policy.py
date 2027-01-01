@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import errno
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from mimir import read_policy
 from mimir.read_policy import (
     _has_protected_read_name,
     configured_non_admin_read_roots,
@@ -17,6 +21,153 @@ from mimir.read_policy import (
     protected_read_denial_reason,
     resolve_non_admin_read_target,
 )
+
+
+@pytest.mark.parametrize("at_end", [False, True], ids=["start", "end"])
+def test_file_secret_scan_checks_whole_text_just_under_limit(tmp_path, monkeypatch, at_end):
+    limit = 128
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", limit)
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 16)
+    secret = b'{"access_token"' + b" " * 32 + b': "' + b"x" * 24 + b'"}'
+    padding = b"\n" * (limit - len(secret) - 1)
+    path = tmp_path / "note.txt"
+    path.write_bytes(padding + secret if at_end else secret + padding)
+
+    assert path.stat().st_size == limit - 1
+    assert read_policy.file_contains_secret(path)
+
+    path.write_bytes(b"!" * (limit - 1))
+    assert not read_policy.file_contains_secret(path)
+
+
+def test_file_secret_scan_keeps_git_config_specific_rule(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 16)
+    git = tmp_path / ".GIT"
+    git.mkdir()
+    ordinary = tmp_path / "config"
+    config = git / "CONFIG"
+    content = "[remote]\r\n\turl = https://user:password@example.test/repo\r\n"
+    for path in (ordinary, config):
+        path.write_bytes(content.encode())
+
+    assert not read_policy.text_contains_secret(content, path=ordinary)
+    assert read_policy.text_contains_secret(content, path=config)
+    assert not read_policy.file_contains_secret(ordinary)
+    assert read_policy.file_contains_secret(config)
+
+
+@pytest.mark.parametrize("size", [16, 17], ids=["at-cap", "over-cap"])
+def test_file_secret_scan_refuses_oversized_file_without_reading_it(tmp_path, monkeypatch, size):
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"x" * size)
+
+    @contextmanager
+    def open_without_reading(*args, **kwargs):
+        with open(*args, **kwargs) as handle:
+            def read(_size):
+                pytest.fail("an oversized file should be refused before reading")
+
+            yield SimpleNamespace(fileno=handle.fileno, read=read)
+
+    monkeypatch.setattr(read_policy, "open", open_without_reading, raising=False)
+    assert read_policy.file_contains_secret(path)
+    assert read_policy.protected_read_result_reason(path) == "secret_scan_too_large"
+
+    # The existing PR exemption still applies to the content check's new reason.
+    monkeypatch.setattr(read_policy, "is_tracked_file_in_current_pr_lease", lambda target: target == path)
+    assert read_policy.protected_read_result_reason(path) is None
+
+
+def test_file_secret_scan_limits_reads_when_file_grows_beyond_reported_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 7)
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"x" * 8)
+    read_sizes = []
+
+    @contextmanager
+    def open_growing_file(*args, **kwargs):
+        with open(*args, **kwargs) as handle:
+            def read(size):
+                block = handle.read(size)
+                if not read_sizes:
+                    with path.open("ab") as writer:
+                        writer.write(b"y" * 16)
+                read_sizes.append(len(block))
+                return block
+
+            yield SimpleNamespace(fileno=handle.fileno, read=read)
+
+    monkeypatch.setattr(read_policy, "open", open_growing_file, raising=False)
+    assert read_policy.protected_read_result_reason(path) == "secret_scan_too_large"
+    assert read_sizes == [7, 7, 2]
+
+
+@pytest.mark.parametrize("unreadable", ["absent", "fifo", "would-block"])
+def test_file_secret_scan_fails_closed_when_read_cannot_finish(tmp_path, monkeypatch, unreadable):
+    path = tmp_path / "notes.txt"
+    if unreadable == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs are not supported")
+        os.mkfifo(path)
+    elif unreadable == "would-block":
+        path.touch()
+
+        @contextmanager
+        def open_without_data(*args, **kwargs):
+            with open(*args, **kwargs) as handle:
+                yield SimpleNamespace(fileno=handle.fileno, read=lambda _size: None)
+
+        monkeypatch.setattr(read_policy, "open", open_without_data, raising=False)
+
+    assert read_policy.file_contains_secret(path)
+
+
+@pytest.mark.parametrize("when", ["before-open", "after-open", "last-pattern", "matching-pattern"])
+def test_file_secret_scan_does_not_clear_a_file_at_deadline(tmp_path, monkeypatch, when):
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    path = tmp_path / "notes.txt"
+    path.write_text("ordinary text\n")
+    expired = when == "before-open"
+    read = Mock()
+    tracked = Mock(return_value=True)
+
+    class DeadlineExceeded(Exception):
+        pass
+
+    def check_deadline():
+        if expired:
+            raise DeadlineExceeded
+
+    @contextmanager
+    def open_file(*args, **kwargs):
+        nonlocal expired
+        with open(*args, **kwargs) as handle:
+            if when == "after-open":
+                expired = True
+            read.side_effect = handle.read
+            yield SimpleNamespace(fileno=handle.fileno, read=read)
+
+    def search(_text):
+        nonlocal expired
+        expired = True
+        return when == "matching-pattern"
+
+    open_mock = Mock(side_effect=open_file)
+    monkeypatch.setattr(read_policy, "open", open_mock, raising=False)
+    monkeypatch.setattr(read_policy, "_read_secret_patterns", lambda _path: iter([SimpleNamespace(search=search)]))
+    monkeypatch.setattr(read_policy, "is_tracked_file_in_current_pr_lease", tracked)
+
+    with pytest.raises(DeadlineExceeded):
+        read_policy.protected_read_result_reason(path, check_deadline=check_deadline)
+
+    if when == "before-open":
+        open_mock.assert_not_called()
+    if when in {"before-open", "after-open"}:
+        read.assert_not_called()
+    tracked.assert_not_called()
 
 
 def _require_cultivate_plugin() -> None:
@@ -143,6 +294,29 @@ def _heartbeat(home: Path):
         trigger="scheduled_tick", channel_id="scheduler:heartbeat", content="go",
         service_principal=service.canonical, service_authority=service,
     )
+
+
+@pytest.mark.parametrize("folder", ["state", "memory/channels/scheduler:heartbeat"])
+def test_service_read_authorization_refuses_file_too_large_for_secret_scan(tmp_path, monkeypatch, folder):
+    from mimir.access_control import _trigger_service_read_target_is_allowed, create_auth_context
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    directory = tmp_path / folder
+    directory.mkdir(parents=True)
+    path = directory / "note.txt"
+    event = _heartbeat(tmp_path)
+    auth = create_auth_context(event, enforce=True)
+
+    def allowed():
+        return _trigger_service_read_target_is_allowed(
+            event.service_authority, "read_file", {"file_path": str(path)}, auth_context=auth,
+        )
+
+    path.write_bytes(b"ordinary note")
+    assert allowed()
+    path.write_bytes(b"ordinary note" * 2)
+    assert not allowed()
 
 
 def _github_poller(home: Path):
@@ -584,16 +758,16 @@ def test_glob_checks_a_retargeted_link_again(tmp_path, monkeypatch, during_check
     monkeypatch.setenv("MIMIR_HOME", str(home))
     backend = _RootAwareFilesystemBackend(root_dir=home, virtual_mode=True)
     auth = create_auth_context(_heartbeat(home), enforce=True)
-    original = read_policy.file_contains_secret
+    original = read_policy._file_secret_denial_reason
 
-    def retarget_after_check(path):
-        checked = original(path)
+    def retarget_after_check(path, **kwargs):
+        checked = original(path, **kwargs)
         if path == (link if during_check else first):
             link.unlink()
             link.symlink_to(private)
         return checked
 
-    monkeypatch.setattr(read_policy, "file_contains_secret", retarget_after_check)
+    monkeypatch.setattr(read_policy, "_file_secret_denial_reason", retarget_after_check)
     token = set_current_turn(SimpleNamespace(turn_id="glob-retarget", auth_context=auth))
     try:
         result = backend.glob("*.txt", path="/state/notes")
@@ -634,11 +808,11 @@ def test_glob_rechecks_service_root_after_retarget_and_between_calls(tmp_path, m
     auth = replace(auth, service_authority=replace(
         auth.service_authority, filesystem_read_roots=(str(grant),),
     ))
-    original = read_policy.file_contains_secret
+    original = read_policy._file_secret_denial_reason
     stat = Path.stat
     retargeted = False
 
-    def retarget_after_check(path):
+    def retarget_after_check(path, **kwargs):
         nonlocal retargeted
         if path == first and not retargeted:
             grant.unlink()
@@ -646,14 +820,14 @@ def test_glob_rechecks_service_root_after_retarget_and_between_calls(tmp_path, m
             link.unlink()
             link.symlink_to(private)
             retargeted = True
-        return original(path)
+        return original(path, **kwargs)
 
     def stat_route(path, **kwargs):
         if retargeted and path == shared / "turns" and kwargs.get("follow_symlinks") is False:
             raise OSError(errno.EIO, "cannot verify scratch route")
         return stat(path, **kwargs)
 
-    monkeypatch.setattr(read_policy, "file_contains_secret", retarget_after_check)
+    monkeypatch.setattr(read_policy, "_file_secret_denial_reason", retarget_after_check)
     if stamp_error:
         monkeypatch.setattr(Path, "stat", stat_route)
     token = set_current_turn(SimpleNamespace(turn_id="glob-root-retarget", auth_context=auth))
