@@ -322,13 +322,131 @@ async def test_reaper_refuses_to_report_cleanup_after_signal_denial(monkeypatch)
     proc = Mock(pid=12345, returncode=None)
     proc.poll.return_value = None
     deny = Mock(side_effect=PermissionError)
-    monkeypatch.setattr(git_tracking, "_signal_git_group", deny)
+    monkeypatch.setattr(git_bootstrap.os, "killpg", deny)
     monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 0.05)
     output = asyncio.get_running_loop().create_future()
     output.set_result((b"", b""))
     with pytest.raises(git_tracking.GitCleanupTimeout):
         await git_tracking._finish_cleanup(git_tracking._reap_git_process(proc, output))
-    deny.assert_called_once_with(proc, signal.SIGTERM)
+    deny.assert_called_once_with(12345, signal.SIGTERM)
+
+
+async def _run_git(runner, cwd, timeout):
+    """Run one Git command and return its output, or the name of its failure."""
+    try:
+        if runner == "async":
+            return (await git_tracking._git_bytes("version", cwd=cwd, timeout=timeout))[1]
+        return (await asyncio.to_thread(
+            git_bootstrap._run_git_command, ["git", "version"], cwd=str(cwd), check=False,
+            capture_output=True, text=False, timeout=timeout, env=None,
+        )).stdout
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return "timeout"
+    except git_tracking.GitCleanupTimeout:
+        return "cleanup timeout"
+
+
+def _replace_git(monkeypatch, source, ready):
+    """Run Python source instead of Git. Return only once it has created ``ready``."""
+    spawn = subprocess.Popen
+
+    class Process(spawn):
+        def __init__(self, cmd, **kwargs):
+            super().__init__([sys.executable, "-c", source], **kwargs)
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert time.monotonic() < deadline, "the replacement for Git did not start"
+                time.sleep(0.005)
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+async def test_completed_git_group_is_not_signalled(tmp_path, monkeypatch, runner):
+    killpg = Mock()
+    monkeypatch.setattr(git_bootstrap.os, "killpg", killpg)
+    assert (await _run_git(runner, tmp_path, 30)).startswith(b"git version")
+    killpg.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+async def test_timeout_survives_a_refused_second_signal(tmp_path, monkeypatch, runner):
+    ready = tmp_path / "ready"
+    _replace_git(
+        monkeypatch, f"import time; open({str(ready)!r}, 'w').close(); time.sleep(40)", ready,
+    )
+    killpg, signals = os.killpg, []
+
+    def refuse_kill(pid, sig):
+        signals.append(sig)
+        killpg(pid, sig)
+        if sig == signal.SIGKILL:
+            raise PermissionError  # macOS, if only the exited leader is left.
+
+    monkeypatch.setattr(git_bootstrap.os, "killpg", refuse_kill)
+    assert await _run_git(runner, tmp_path, 0.01) == "timeout"
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+@pytest.mark.parametrize("leader_exits", [False, True])
+async def test_git_group_that_ignores_sigterm_is_killed(
+    tmp_path, monkeypatch, runner, leader_exits,
+):
+    import fcntl
+
+    ready, lock = tmp_path / "ready", tmp_path / "helper.lock"
+    helper = (
+        "import fcntl, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"lock = open({str(lock)!r}, 'w'); fcntl.flock(lock, fcntl.LOCK_EX); "
+        f"open({str(ready)!r}, 'w').close(); time.sleep(40)"
+    )
+    ignore = "" if leader_exits else "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    _replace_git(monkeypatch, (
+        f"import signal, subprocess, sys, time; {ignore}"
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}]); time.sleep(40)"
+    ), ready)
+
+    started = time.monotonic()
+    assert await _run_git(runner, tmp_path, 0.01) == "timeout"
+    with lock.open("a") as guard:
+        while True:
+            # The helper never gives the lock back, so getting it proves that it is gone.
+            assert time.monotonic() - started < 30, "a part of the Git group is still running"
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+async def test_writer_outside_the_git_group_is_not_reported_as_cleaned_up(tmp_path, monkeypatch):
+    """Otherwise a rebase recovery could start while that process still writes."""
+    ready = tmp_path / "ready"
+    helper = (
+        "import os, time; "
+        f"open({str(ready)!r} + '.tmp', 'w').write(str(os.getpid())); "
+        f"os.replace({str(ready)!r} + '.tmp', {str(ready)!r}); time.sleep(40)"
+    )
+    _replace_git(monkeypatch, (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}], start_new_session=True); "
+        "time.sleep(40)"
+    ), ready)
+    monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 1.0)
+    try:
+        assert await _run_git("async", tmp_path, 0.01) == "cleanup timeout"
+    finally:
+        if ready.exists():
+            os.kill(int(ready.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.asyncio

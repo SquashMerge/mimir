@@ -879,7 +879,9 @@ def _signal_git_group(proc: subprocess.Popen, sig: signal.Signals) -> bool:
         return False
     try:
         os.killpg(proc.pid, sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # macOS refuses the signal when only the exited leader is left. Keep
+        # the caller's timeout or cancellation as the reported outcome.
         return False
     return True
 
@@ -894,6 +896,7 @@ def _run_git_command(
             text=text, timeout=timeout, env=env,
         )
 
+    # The new session also takes the terminal away: Git and ssh can't prompt.
     pipe = subprocess.PIPE if capture_output else None
     with subprocess.Popen(
         cmd, cwd=cwd, stdout=pipe, stderr=pipe, text=text, env=env,

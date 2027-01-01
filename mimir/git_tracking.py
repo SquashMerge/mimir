@@ -322,16 +322,13 @@ async def _reap_git_process(
 ) -> None:
     # Keep the leader unreaped until escalation. Otherwise its PID can be
     # reused, and a Git helper can also outlive it after closing its pipes.
-    try:
-        if _signal_git_group(proc, signal.SIGTERM):
-            try:
-                await asyncio.sleep(GIT_TERM_GRACE_SECONDS)
-            finally:
-                _signal_git_group(proc, signal.SIGKILL)
-    except PermissionError:
-        # Still require the process and pipes to finish before recovery.
-        # A denied signal is not proof that the group stopped.
-        pass
+    if _signal_git_group(proc, signal.SIGTERM):
+        try:
+            await asyncio.sleep(GIT_TERM_GRACE_SECONDS)
+        finally:
+            _signal_git_group(proc, signal.SIGKILL)
+    # Still require the process and pipes to finish before recovery.
+    # A denied signal is not proof that the group stopped.
     await _wait_git_process(proc)
     await output
 
