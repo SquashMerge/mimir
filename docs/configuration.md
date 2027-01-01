@@ -519,6 +519,23 @@ The relay releases the shared small lease at most five seconds after the cap,
 plus helper shutdown, even if the client stays connected. Normally the job
 service reaps the payload and releases the lease sooner.
 
+If the last PR repair session exits normally and reports `complete: false`
+solely because of these caps, Worklink can still publish through the usual PR
+checks. The final line must report the finished work and list only the capped
+configured step IDs as outstanding:
+
+```text
+WORKLINK_COMPLETE: {"complete": false, "acceptance_criteria": ["finished fix"], "pending_work": [], "pending_capped_step_ids": ["1"]}
+```
+
+Every ID must match a small-lane step that the job service recorded as capped
+with one selector on this repair checkout. A failed rerun withdraws that
+step's cap record, including a record carried forward into the continuation.
+Free text and a cap exit code on its own cannot authorize publication.
+Additional pending work, an unsuccessful session, or failed checkout
+verification still prevents publication. Hosted CI on the published commit
+supplies the test evidence.
+
 #### Medium-job exclusivity classes
 
 Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` on the command that takes the lease to keep

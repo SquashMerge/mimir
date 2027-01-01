@@ -829,6 +829,15 @@ _PR_SMALL_CAP_GUIDANCE = (
     "A test failure, compile error, memory kill, refused job or cancelled job still needs the usual "
     "handling.\n"
 )
+_PR_CAP_ONLY_COMPLETION_GUIDANCE = (
+    "\nIf you report complete=false solely because of single-selector caps, name every such configured step "
+    "by its string ID in `pending_capped_step_ids`. Describe the finished edits and tests in "
+    "`acceptance_criteria` and leave `pending_work` empty. For example: "
+    'WORKLINK_COMPLETE: {"complete": false, "acceptance_criteria": ["finished fix"], '
+    '"pending_work": [], "pending_capped_step_ids": ["1"]}. '
+    "Use this form only if nothing else is pending. The controller checks the job service record for "
+    "each ID; describing a cap in free text does not count."
+)
 PR_REPAIR_SUMMARY_GUIDANCE = (
     "Only if the PR description is wrong or a review asks for a change, write a short replacement "
     "for its Build summary in `.worklink-pr-body.md` (what was wrong, what changed, how it was tested). "
@@ -931,6 +940,7 @@ def _pr_remediation_prompt(
         "Finish all queued/running jobs before reporting completion. Only when the work is complete, "
         'use the existing final-line contract: WORKLINK_COMPLETE: {"complete": true, '
         '"acceptance_criteria": ["describe completed work"], "pending_work": []}.'
+        f"{_PR_CAP_ONLY_COMPLETION_GUIDANCE if focused and order.base_update is None else ''}"
     )
 
 
@@ -961,12 +971,29 @@ def _pr_continuation_suffix(previous_output: str, small_cap_steps: dict[str, flo
     )
 
 
-# Reserve room for all configured step IDs, their caps (at most 17 significant
-# digits and a three-digit exponent), and the worst-case escaped previous output.
-_PR_CONTINUATION_WIRE_RESERVE = len(json.dumps(_pr_continuation_suffix(
-    "\x01" * _PR_PREVIOUS_OUTPUT_BYTES,
-    {str(step): 1.2345678901234567e-300 for step in range(1, MAX_JOBS + 1)},
-))) - 2
+# Reserve room for the escaped previous output and caps, both in the prompt and
+# in the configured steps. A cap can have 17 significant digits and a three-digit exponent.
+_PR_CAP_WIRE_SAMPLE = 1.2345678901234567e-300
+_PR_CONTINUATION_WIRE_RESERVE = (
+    len(json.dumps(_pr_continuation_suffix(
+        "\x01" * _PR_PREVIOUS_OUTPUT_BYTES,
+        {str(step): _PR_CAP_WIRE_SAMPLE for step in range(1, MAX_JOBS + 1)},
+    ))) - 2
+    # Appending the field uses ", " in place of the braces counted here.
+    + MAX_JOBS * len(json.dumps({"prior_small_cap_s": _PR_CAP_WIRE_SAMPLE}))
+)
+
+
+def pr_remediation_small_caps(request: SessionRequest, result: ComputeResult) -> dict[str, float]:
+    """Match executor-owned cap records to the controller's configured focused steps."""
+    outcome = result.session_outcome
+    if outcome is None:
+        return {}
+    return {
+        step_id: outcome.small_cap_steps[step_id]
+        for step_id, step in request.configured_job_steps.items()
+        if step["tier"] == "small" and step_id in outcome.small_cap_steps
+    }
 
 
 def continue_pr_remediation_leaf(
@@ -978,17 +1005,20 @@ def continue_pr_remediation_leaf(
     spec = prepared.spec
     request = spec.session_request
     assert request is not None
-    observed = result.session_outcome.small_cap_steps if result.session_outcome is not None else {}
-    caps = {
-        step_id: seconds for step_id, seconds in observed.items()
-        if request.configured_job_steps.get(step_id, {}).get("tier") == "small"
+    caps = pr_remediation_small_caps(request, result)
+    # Carry the service's record as well as the prompt context. The continuation's
+    # job service can withdraw it if a rerun fails; merging two positive-only
+    # records in the controller would resurrect the revoked cap.
+    configured = {
+        step_id: {**step, "prior_small_cap_s": caps[step_id]} if step_id in caps else step
+        for step_id, step in request.configured_job_steps.items()
     }
     suffix = _pr_continuation_suffix(output[-_PR_PREVIOUS_OUTPUT_BYTES:].decode("utf-8", "ignore"), caps)
     order = replace(prepared.work_order, prompt=prepared.work_order.prompt + suffix, timeout_s=timeout_s)
     return replace(
         prepared, work_order=order, prior_lease_credit_s=result.lease_extension_s, continuation=True,
         spec=replace(spec, prompt=order.prompt, timeout_s=timeout_s,
-                     session_request=replace(request, text=request.text + suffix)),
+                     session_request=replace(request, text=request.text + suffix, configured_job_steps=configured)),
     )
 
 

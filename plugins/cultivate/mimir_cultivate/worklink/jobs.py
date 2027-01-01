@@ -457,6 +457,8 @@ class ConfiguredJobStep(TypedDict):
     tier: str
     environment: dict[str, str | None]
     selector_routing: NotRequired[JobSelectorRouting]
+    # Set by the controller only when re-admitting the same PR repair checkout.
+    prior_small_cap_s: NotRequired[float]
     small_lease_auth: NotRequired[str]
 
 
@@ -868,7 +870,8 @@ class JobService:
         # Jobs are in start order. A command that failed after the cap removes
         # the record; one that failed earlier may have been fixed since. A job
         # that was cancelled or never launched has no result of its own.
-        caps: dict[str, float] = {}
+        caps = {step_id: step["prior_small_cap_s"] for step_id, step in self.configured_steps.items()
+                if "prior_small_cap_s" in step}
         for job in self.jobs.values():
             if job.configured_step_id is None or not job.done.is_set():
                 continue
