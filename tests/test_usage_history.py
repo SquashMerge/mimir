@@ -7,16 +7,22 @@ same agent), and the downsample-to-max-points behavior.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import json
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mimir import config, usage_history
+from mimir.event_logger import EventLogger
+from mimir.ops_dashboard import _load_events
 from mimir.usage_history import (
+    QuotaUsageLog,
     UsagePoint,
     active_provider_for_spec,
     compute_usage_history,
     filter_history_to_provider,
+    may_be_quota_event,
     normalize_subscription_events,
 )
 
@@ -93,6 +99,127 @@ def _codex_event(ts: str, five_h: float, seven_d: float) -> dict:
             },
         },
     }
+
+
+def _write_quota_events(path, events):
+    path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+
+def _fresh_quota_history(path, days=7):
+    return compute_usage_history(_load_events(path, days, line_filter=may_be_quota_event))
+
+
+@pytest.mark.parametrize("change", ["append", "trim", "truncate", "complete_line"])
+def test_quota_cache_matches_fresh_after_log_changes(tmp_path, change):
+    path = tmp_path / "events.jsonl"
+    first = _anthropic_event(_ts(90), 0.1, 0.2)
+    second = _minimax_event(_ts(30), 0.3, 0.4)
+    _write_quota_events(path, [first, second])
+    writer = EventLogger(path, "usage-test", max_events=1)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    new_line = json.dumps(_codex_event(_ts(10), 0.5, 0.6))
+    if change == "complete_line":
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(new_line[:-10])
+    cache = QuotaUsageLog(path)
+    before = _fresh_quota_history(path)
+    assert cache.history(cutoff) == before
+
+    if change == "append":
+        writer.log_sync("oauth_usage_ok", recorded={"five_hour": {"utilization": 0.9}})
+    elif change == "trim":
+        writer._trim_sync()
+        assert len(_load_events(path, 7)) == 1
+    elif change == "truncate":
+        with path.open("r+b") as stream:
+            stream.truncate(len(json.dumps(first)) + 1)
+    else:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(new_line[-10:] + "\n")
+
+    after = _fresh_quota_history(path)
+    assert after != before
+    for _ in range(2):
+        assert cache.history(cutoff) == after
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("resets_at", float("inf")), ("resets_at", 10 ** 400),
+    ("utilization", 10 ** 400), ("min_utilization", 10 ** 400), ("max_utilization", 10 ** 400),
+], ids=["infinite_reset", "huge_reset", "huge_utilization", "huge_minimum", "huge_maximum"])
+def test_quota_cache_survives_out_of_range_numbers(tmp_path, field, value):
+    """The record that ends the walk is projected too, so it must not raise."""
+    path = tmp_path / "events.jsonl"
+    old = _anthropic_event(_ts(8 * 24 * 60), 0.1, 0.2)
+    old["recorded"]["five_hour"][field] = value
+    recent = _minimax_event(_ts(10), 0.3, 0.4)
+    _write_quota_events(path, [old, recent])
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    assert QuotaUsageLog(path).history(cutoff) == compute_usage_history([recent])
+
+    points = compute_usage_history([old])["anthropic"]["five_hour"]
+    assert [point[field] for point in points] == [None]
+
+
+def test_quota_cache_backfills_once_then_reapplies_moving_cutoffs(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    path = tmp_path / "events.jsonl"
+    times = [now - timedelta(hours=age) for age in (192, 96, 23, 4)]
+    events = [_anthropic_event(ts.isoformat(), i / 10, 0.5) for i, ts in enumerate(times)]
+    _write_quota_events(path, events)
+    one_day = _fresh_quota_history(path, days=1)
+    seven_days = _fresh_quota_history(path, days=7)
+    rolled_forward = compute_usage_history(events[-1:])
+    projected = []
+    window_points = usage_history._window_points
+
+    def track_projection(event, provider, ts, **kwargs):
+        projected.append(ts)
+        return window_points(event, provider, ts, **kwargs)
+
+    monkeypatch.setattr(usage_history, "_window_points", track_projection)
+    cache = QuotaUsageLog(path)
+    for days, expected in [(1, one_day), (7, seven_days), (1, one_day), (7, seven_days)]:
+        assert cache.history(now - timedelta(days=days)) == expected
+    assert cache.history(now + timedelta(hours=5) - timedelta(days=1)) == rolled_forward
+    assert projected == [ts.isoformat() for ts in reversed(times)]
+
+
+def test_quota_cache_is_bounded_and_keeps_only_chart_fields(tmp_path):
+    assert usage_history._MAX_CACHED_QUOTA_EVENTS > config._EVENTS_CAP_MAX * 1.1
+    path = tmp_path / "events.jsonl"
+    events = [_anthropic_event(_ts(500 - i), i / 1000, 0.5) for i in range(300)]
+    events[-1]["session_id"] = "unrelated private session id"
+    events[-1]["recorded"]["five_hour"]["detail"] = "unrelated snapshot metadata"
+    _write_quota_events(path, events)
+    cache = QuotaUsageLog(path, max_records=2)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    expected = _fresh_quota_history(path)
+    assert len(expected["anthropic"]["five_hour"]) <= 200
+    for _ in range(2):
+        assert cache.history(cutoff) == expected
+        assert len(cache._tail._records) == 2
+    assert "unrelated" not in repr(cache._tail._records)
+
+
+def test_quota_cache_keeps_cutoff_markers_even_without_points(tmp_path):
+    path = tmp_path / "events.jsonl"
+    first = _anthropic_event(_ts(30), 0.1, 0.2)
+    second = _minimax_event(_ts(10), 0.3, 0.4)
+    # A prefilter candidate that isn't a top-level quota event still ended
+    # the old Usage walk when its timestamp was outside the window.
+    marker = {"timestamp": _ts(8 * 24 * 60), "type": "tool_call", "nested": {"type": first["type"]}}
+    _write_quota_events(path, [first])
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cache = QuotaUsageLog(path)
+    assert cache.history(cutoff) == compute_usage_history([first])
+
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(marker) + "\n" + json.dumps(second) + "\n")
+
+    expected = _fresh_quota_history(path)
+    assert expected == compute_usage_history([second])
+    assert cache.history(cutoff) == expected
 
 
 # ---- normalize_subscription_events --------------------------------------

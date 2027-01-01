@@ -7,10 +7,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta, timezone
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
-from mimir import config, token_usage_history
+from mimir import _jsonl_tail, config, token_usage_history
 from mimir.ops_dashboard import _load_turns
 from mimir.token_usage_history import TokenUsageLog, compute_token_usage_history
 from mimir.turn_logger import TurnLogger
@@ -195,7 +196,6 @@ def test_turn_cache_only_decodes_new_content_on_refresh_or_append(tmp_path, monk
     second_turn = _log_turn(0.2, seq=2, input_tokens=123)
     _write_turns(path, [first_turn])
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
-    cache = TokenUsageLog(path)
     decode = token_usage_history._decode_turn_usage
     decoded = []
 
@@ -204,18 +204,18 @@ def test_turn_cache_only_decodes_new_content_on_refresh_or_append(tmp_path, monk
         return decode(line)
 
     monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
+    cache = TokenUsageLog(path)
     assert cache.history(cutoff) == compute_token_usage_history([first_turn])
     assert cache.history(cutoff) == compute_token_usage_history([first_turn])
     assert decoded == [json.dumps(first_turn)]
 
     _write_turns(path, [second_turn, second_turn], mode="a")
-    # A cache hit for identical bytes still counts each occurrence in the log.
+    # Identical bytes at distinct offsets still count as separate turns.
     assert cache.history(cutoff) == compute_token_usage_history([first_turn, second_turn, second_turn])
-    assert decoded == [json.dumps(first_turn), json.dumps(second_turn)]
-    assert len(cache._records) == 2
-    for turn in cache._records.values():
+    assert decoded == [json.dumps(first_turn), json.dumps(second_turn), json.dumps(second_turn)]
+    assert len(cache._tail._records) == 3
+    for _, turn in cache._tail._records:
         assert {field.name for field in fields(turn)} == {"ts", "tokens", "cost"}
-    assert all(type(key) is bytes and len(key) == 32 for key in cache._records)
 
 
 @pytest.mark.parametrize("change", ["trim", "replace", "truncate", "truncate_regrow", "remove"])
@@ -272,40 +272,210 @@ def test_turn_cache_reapplies_rolling_cutoff_and_window_length(tmp_path):
     assert sum(day["input_tokens"] for day in result) == 300
 
 
-def test_turn_cache_bound_does_not_shorten_chart(tmp_path):
+@pytest.mark.parametrize(("existing", "appends"), [(4, (1, 3)), (0, (3,))])
+def test_turn_cache_bound_does_not_shorten_chart(tmp_path, existing, appends):
     path = tmp_path / "turns.jsonl"
-    turns = [_log_turn(0.3, seq=seq, input_tokens=seq) for seq in range(1, 5)]
+    turns = [_log_turn(0.3, seq=seq, input_tokens=seq) for seq in range(1, existing + 1)]
     _write_turns(path, turns)
     cache = TokenUsageLog(path, max_records=2)
-    assert cache.history(datetime.now(timezone.utc) - timedelta(days=7)) == compute_token_usage_history(turns)
-    assert len(cache._records) == 2
-
-
-def test_full_turn_cache_evicts_the_least_recently_used_turn(tmp_path, monkeypatch):
-    path = tmp_path / "turns.jsonl"
-    turns = [_log_turn(0.5 - seq / 10, seq=seq, input_tokens=seq) for seq in range(1, 5)]
     cutoff = datetime.now(UTC) - timedelta(days=7)
-    cache = TokenUsageLog(path, max_records=3)
-    for window in (turns[:3], turns[1:3]):
-        _write_turns(path, window)
-        cache.history(cutoff)
-    decode = token_usage_history._decode_turn_usage
-    decoded = []
+    assert cache.history(cutoff) == compute_token_usage_history(turns)
+    for count in appends:
+        appended = [_log_turn(0.2, seq=10 + i, input_tokens=100 + i) for i in range(count)]
+        _write_turns(path, appended, mode="a")
+        turns.extend(appended)
+        for _ in range(2):
+            assert cache.history(cutoff) == compute_token_usage_history(turns)
+            assert len(cache._tail._records) == 2
 
-    def track_decode(line):
-        decoded.append(line)
+
+@pytest.mark.parametrize("matching", [0, 1])
+def test_turn_cache_rereads_nothing_after_reaching_the_start_of_the_log(tmp_path, monkeypatch, matching):
+    """Without a record older than the cutoff, the walk ends at the start of the file."""
+    path = tmp_path / "turns.jsonl"
+    path.write_text('{"type": "other"}\n' * 2_000, encoding="utf-8")
+    turns = [_log_turn(0.3, seq=1, input_tokens=10)] * matching
+    _write_turns(path, turns, mode="a")
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    assert cache.history(cutoff) == compute_token_usage_history(turns)
+    read_range = _jsonl_tail._read_range
+    lengths = []
+
+    def track_read(stream, offset, length):
+        lengths.append(length)
+        return read_range(stream, offset, length)
+
+    monkeypatch.setattr(_jsonl_tail, "_read_range", track_read)
+    assert cache.history(cutoff) == compute_token_usage_history(turns)
+    assert sum(lengths) <= 2 * _jsonl_tail._CHECK_BYTES
+
+
+def test_turn_cache_recovers_from_a_failed_read_during_an_append(tmp_path, monkeypatch):
+    first, second, third = [_log_turn(0.4 - i / 10, seq=i, input_tokens=i) for i in range(1, 4)]
+    path = tmp_path / "turns.jsonl"
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    read_range = _jsonl_tail._read_range
+    reads = 0
+
+    def fail_one_read(stream, offset, length):
+        nonlocal reads
+        reads += 1
+        if reads == failing_read:
+            raise OSError("read failed")
+        return read_range(stream, offset, length)
+
+    # Fail each read of the refresh in turn, until one refresh needs no more reads.
+    for failing_read in range(1, 50):
+        monkeypatch.setattr(_jsonl_tail, "_read_range", read_range)
+        _write_turns(path, [first])
+        cache = TokenUsageLog(path)
+        assert cache.history(cutoff) == compute_token_usage_history([first])
+        _write_turns(path, [second, third], mode="a")
+        reads = 0
+        monkeypatch.setattr(_jsonl_tail, "_read_range", fail_one_read)
+        cache.history(cutoff)
+        if reads < failing_read:
+            break
+        assert cache.history(cutoff) == compute_token_usage_history([first, second, third])
+    assert 3 < failing_read < 49
+
+
+def test_turn_cache_discards_a_read_of_a_log_that_shrinks(tmp_path, monkeypatch):
+    path = tmp_path / "turns.jsonl"
+    first, second = [_log_turn(0.4 - i / 10, seq=i, input_tokens=i) for i in range(1, 3)]
+    _write_turns(path, [first, second])
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    read_range = _jsonl_tail._read_range
+
+    def shrink_before_read(stream, offset, length):
+        # The reader has already taken the file's size.
+        monkeypatch.setattr(_jsonl_tail, "_read_range", read_range)
+        _write_turns(path, [first])
+        return read_range(stream, offset, length)
+
+    monkeypatch.setattr(_jsonl_tail, "_read_range", shrink_before_read)
+    assert cache.history(cutoff) == []
+    assert cache.history(cutoff) == compute_token_usage_history([first])
+
+
+def test_turn_cache_raises_an_unexpected_error_and_recovers(tmp_path, monkeypatch):
+    path = tmp_path / "turns.jsonl"
+    first, second = [_log_turn(0.4 - i / 10, seq=i, input_tokens=i) for i in range(1, 3)]
+    _write_turns(path, [first])
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    decode = token_usage_history._decode_turn_usage
+    failing = False
+
+    def decode_or_fail(line):
+        if failing:
+            raise RuntimeError("projection bug")
         return decode(line)
 
-    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
-    # The new turn replaces turn 1, which was trimmed, and no turn still in use.
-    _write_turns(path, turns[1:])
-    for _ in range(2):
-        assert cache.history(cutoff) == compute_token_usage_history(turns[1:])
-    assert decoded == [json.dumps(turns[3])]
+    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", decode_or_fail)
+    cache = TokenUsageLog(path)
+    assert cache.history(cutoff) == compute_token_usage_history([first])
+    _write_turns(path, [second], mode="a")
+    failing = True
+    with pytest.raises(RuntimeError, match="projection bug"):
+        cache.history(cutoff)
+    failing = False
+    assert cache.history(cutoff) == compute_token_usage_history([first, second])
 
 
 def test_turn_cache_holds_the_largest_supported_log():
     assert token_usage_history._MAX_CACHED_TURNS > config._TURNS_CAP_MAX * 1.1
+
+
+@pytest.mark.parametrize("changed_check", ["device", "inode", "head", "tail"])
+def test_turn_cache_validates_each_file_identity_check(tmp_path, monkeypatch, changed_check):
+    path = tmp_path / "turns.jsonl"
+    turns = [_log_turn(0.4 - i / 10, seq=i, input_tokens=i) for i in range(1, 4)]
+    # Put turn 3's usage in the final probe block instead of ahead of its trace.
+    turns[-1] = {"events": turns[-1]["events"], **turns[-1]}
+    _write_turns(path, turns)
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cache = TokenUsageLog(path)
+    assert cache.history(cutoff) == compute_token_usage_history(turns)
+    original = path.read_bytes()
+    original_stat = path.stat()
+
+    index = {"head": 0, "tail": 2}.get(changed_check, 1)
+    turns[index]["usage"]["input_tokens"] = 9
+    target = path.with_suffix(".tmp") if changed_check == "inode" else path
+    _write_turns(target, turns)
+    if changed_check == "inode":
+        target.replace(path)
+        assert path.stat().st_ino != original_stat.st_ino
+    else:
+        assert path.stat().st_ino == original_stat.st_ino
+    if changed_check == "device":
+        # Represent the same inode number on a different device without mounts.
+        stat = SimpleNamespace(
+            st_dev=original_stat.st_dev + 1, st_ino=original_stat.st_ino, st_size=original_stat.st_size,
+        )
+        monkeypatch.setattr(_jsonl_tail, "os", SimpleNamespace(fstat=lambda _: stat))
+
+    modified = path.read_bytes()
+    check_bytes = _jsonl_tail._CHECK_BYTES
+    assert len(modified) == len(original)
+    assert (modified[:check_bytes] != original[:check_bytes]) == (changed_check == "head")
+    assert (modified[-check_bytes:] != original[-check_bytes:]) == (changed_check == "tail")
+    assert cache.history(cutoff) == compute_token_usage_history(turns)
+
+
+@pytest.mark.parametrize("ending", ["partial", "valid", "invalidated"])
+def test_turn_cache_replays_only_the_unterminated_last_line(tmp_path, ending):
+    path = tmp_path / "turns.jsonl"
+    first = _log_turn(0.3, seq=1, input_tokens=10)
+    second = _log_turn(0.2, seq=2, input_tokens=20)
+    third = _log_turn(0.1, seq=3, input_tokens=30)
+    _write_turns(path, [first])
+    last_line = json.dumps(second)
+    fragment = last_line[:-5] if ending == "partial" else last_line
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(fragment)
+    cache = TokenUsageLog(path)
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    before = [first] if ending == "partial" else [first, second]
+    for _ in range(2):
+        assert cache.history(cutoff) == compute_token_usage_history(before)
+
+    with path.open("a", encoding="utf-8") as stream:
+        if ending == "invalidated":
+            stream.write("torn")
+        stream.write(last_line[len(fragment):] + "\n" + json.dumps(third) + "\n")
+    after = [first, third] if ending == "invalidated" else [first, second, third]
+    for _ in range(2):
+        assert cache.history(cutoff) == compute_token_usage_history(after)
+
+
+@pytest.mark.parametrize("change", ["append", "trim"])
+def test_turn_cache_reads_one_snapshot_during_a_concurrent_write(tmp_path, monkeypatch, change):
+    path = tmp_path / "turns.jsonl"
+    first, second, third = [_log_turn(0.4 - i / 10, seq=i, input_tokens=i) for i in range(1, 4)]
+    _write_turns(path, [first])
+    writer = TurnLogger(path, max_turns=1)
+    cache = TokenUsageLog(path)
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    assert cache.history(cutoff) == compute_token_usage_history([first])
+    writer._append_line(json.dumps(second))
+    writer_action = writer._trim_sync if change == "trim" else lambda: writer._append_line(json.dumps(third))
+
+    read_range = _jsonl_tail._read_range
+
+    def write_during_read(stream, offset, length):
+        # The reader has already opened the file and snapshotted its size.
+        monkeypatch.setattr(_jsonl_tail, "_read_range", read_range)
+        writer_action()
+        return read_range(stream, offset, length)
+
+    monkeypatch.setattr(_jsonl_tail, "_read_range", write_during_read)
+    assert cache.history(cutoff) == compute_token_usage_history([first, second])
+    after = [second] if change == "trim" else [first, second, third]
+    for _ in range(2):
+        assert cache.history(cutoff) == compute_token_usage_history(after)
 
 
 def test_turn_cache_skips_the_same_records_as_ops(tmp_path):
@@ -345,9 +515,7 @@ def test_concurrent_turn_cache_updates_never_overlap(tmp_path, monkeypatch):
     turns = [_log_turn(0.3, seq=1, input_tokens=10)]
     _write_turns(path, turns)
     cutoff = datetime.now(UTC) - timedelta(days=7)
-    cache = TokenUsageLog(path)
     decode = token_usage_history._decode_turn_usage
-    lock = cache._lock
     first_decoding = Event()
     second_arrived = Event()
     decoded = []
@@ -372,8 +540,10 @@ def test_concurrent_turn_cache_updates_never_overlap(tmp_path, monkeypatch):
             assert second_arrived.wait(HANG_GUARD_SECONDS), "second request did not reach the cache"
         return decode(line)
 
-    monkeypatch.setattr(cache, "_lock", ObservedLock())
     monkeypatch.setattr(token_usage_history, "_decode_turn_usage", decode_waiting_for_the_other_request)
+    cache = TokenUsageLog(path)
+    lock = cache._tail._lock
+    monkeypatch.setattr(cache._tail, "_lock", ObservedLock())
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(cache.history, cutoff)
         assert first_decoding.wait(HANG_GUARD_SECONDS), "first request did not start decoding"

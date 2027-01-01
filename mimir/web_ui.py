@@ -1710,7 +1710,10 @@ def register_routes(
         )
         return json_success(payload)
 
-    # Use the same log as the full dashboard's token chart.
+    from .usage_history import QuotaUsageLog
+
+    quota_usage_log = QuotaUsageLog(events_log)
+    # Use the same turn log as the full dashboard's token chart.
     token_usage_log = TokenUsageLog(events_log.with_name("turns.jsonl"))
 
     async def usage_data_v1(request: web.Request) -> web.Response:
@@ -1720,8 +1723,8 @@ def register_routes(
             return json_error("invalid_days", str(exc), status=400)
         payload = await asyncio.to_thread(
             build_usage_payload,
-            events_log,
             days,
+            quota_usage_log=quota_usage_log,
             token_usage_log=token_usage_log,
             active_provider=active_usage_provider,
         )
