@@ -106,6 +106,7 @@ class SessionOutcome:
     stdout: str = ""
     output_overflow: bool = False
     builder_reports: list[dict[str, str]] = field(default_factory=list, repr=False)
+    small_cap_steps: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

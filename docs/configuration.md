@@ -506,11 +506,16 @@ Worklink removes xdist execution options from their arguments and
 `PYTEST_ADDOPTS`, clears ini addopts, and preserves explicit xdist plugin loads
 for fixtures. Leased wrappers also get the cleaned `PYTEST_ADDOPTS` and cleared
 ini addopts; a wrapper can still pass its own xdist options to pytest.
-Queue time is separate from the run cap. A capped step exits `125`; retry the
-configured step with fewer selectors and report a single selector that still
-exceeds the cap to the operator. The relay releases the shared small lease at
-most five seconds after the cap, plus helper shutdown, even if the client stays
-connected. Normally the job service reaps the payload and releases the lease sooner.
+Queue time is separate from the run cap. A capped step exits `125` and the job
+service returns a `cap_notice` naming the step and its time limit. If the run
+used several selectors, retry once with one relevant selector. If it was
+capped with one selector, do not retry for the cap alone: name the step and
+limit in the final report and mark the repair complete once all other work is
+done. Hosted CI supplies the test evidence after publication. A test or compile
+failure, memory kill, refusal, or cancellation still needs its usual handling.
+The relay releases the shared small lease at most five seconds after the cap,
+plus helper shutdown, even if the client stays connected. Normally the job
+service reaps the payload and releases the lease sooner.
 
 #### Medium-job exclusivity classes
 
