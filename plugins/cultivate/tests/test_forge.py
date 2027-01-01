@@ -138,6 +138,13 @@ def test_required_checks_only_use_fallback_after_a_404(tmp_path, monkeypatch, st
     assert provider.required_checks("owner/repo", "release/next") == expected
 
 
+@pytest.mark.parametrize("data", [None, [], {"contexts": None}, {"contexts": [1]}])
+def test_required_checks_defers_on_malformed_branch_protection(tmp_path, monkeypatch, data):
+    monkeypatch.setattr(forge, "_api_pr_read", lambda path, token: (200, data))
+    provider = forge.GitHubPRPublishProvider("test-token", home=tmp_path)
+    assert provider.required_checks("owner/repo", "main") is None
+
+
 @pytest.mark.parametrize("page_limit", [1, 2], ids=["incomplete_rules", "all_rules"])
 def test_required_checks_combines_read_only_sources_and_quotes_branch(tmp_path, monkeypatch, page_limit):
     branch = "repos/owner/repo/branches/release%2Fnext"
@@ -172,10 +179,12 @@ def test_required_checks_combines_read_only_sources_and_quotes_branch(tmp_path, 
 
 @pytest.mark.parametrize(("branch_data", "rules_data"), [
     ([], []),
-    ({"protection": []}, []),
-    ({"protection": {"required_status_checks": []}}, []),
-    ({"protection": {"required_status_checks": {"contexts": None}}}, []),
-    ({"protection": {"required_status_checks": {"checks": [{"name": "lint"}]}}}, []),
+    ({}, []),
+    ({"protected": True, "protection": []}, []),
+    ({"protected": True, "protection": {"required_status_checks": []}}, []),
+    ({"protected": True, "protection": {"required_status_checks": {"contexts": None}}}, []),
+    ({"protected": True, "protection": {"required_status_checks": {"contexts": [1]}}}, []),
+    ({"protected": True, "protection": {"required_status_checks": {"checks": [{"name": "lint"}]}}}, []),
     ({"protected": False}, {}),
     ({"protected": False}, [{"type": "non_fast_forward"}] * 101),
     ({"protected": False}, [{}]),

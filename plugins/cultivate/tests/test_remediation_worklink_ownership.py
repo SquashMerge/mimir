@@ -1471,6 +1471,7 @@ def _assert_parked_ci_verdict(case, parked, outcome):
     ("skipped", "deferred"),
     ("neutral", "deferred"),
     ("external_failure", "deferred"),
+    ("skipped_by_one_app", "deferred"),
     ("failed_then_skipped", "deferred"),
     ("failed_then_succeeded", "green"),
     ("absent", "green"),
@@ -1491,6 +1492,9 @@ async def test_parked_ci_fallback_required_checks_only_veto_present_non_success(
         jobs["lint"] = lint
     elif lint == "external_failure":
         external_checks = (("lint", "failure"),)
+    elif lint == "skipped_by_one_app":
+        jobs["lint"] = "success"
+        external_checks = (("lint", "skipped"),)
     elif lint in {"failed_then_skipped", "failed_then_succeeded"}:
         prior_runs = (("failure", {"tests": "success", "lint": "failure"}),)
         jobs["lint"] = "skipped" if lint == "failed_then_skipped" else "success"
@@ -1512,6 +1516,56 @@ async def test_parked_ci_fallback_required_checks_only_veto_present_non_success(
     _use_parked_ci_records(case, monkeypatch, records)
 
     _assert_parked_ci_verdict(case, parked, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("live_base", "required", "outcome"), [
+    ("release/next", [], "green"),
+    ("release/next", [{"context": "lint"}], "deferred"),
+    (None, [], "green"),
+], ids=["new_base", "new_base_requires_lint", "pr_unreadable"])
+async def test_parked_ci_reads_required_checks_of_the_current_base(
+    publish_case, monkeypatch, live_base, required, outcome,
+):
+    from test_forge import _ci_records
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    live_pr = case.provider.live_pr
+    case.provider.live_pr = lambda repo, number: (
+        None if live_base is None else {**live_pr(repo, number), "base_ref": f"refs/heads/{live_base}"}
+    )
+    records = _ci_records(_SLUG, parked["ci"]["head"], ("success", {"tests": "success", "lint": "skipped"}))
+    # Every read of another branch answers 404, as for a deleted base.
+    branch = "main" if live_base is None else live_base.replace("/", "%2F")
+    records.update({
+        f"repos/{_SLUG}/branches/{branch}": {"name": live_base or "main", "protected": bool(required)},
+        f"repos/{_SLUG}/rules/branches/{branch}?per_page=100&page=1": [
+            {"type": "required_status_checks", "parameters": {"required_status_checks": required}},
+        ],
+    })
+    _use_parked_ci_records(case, monkeypatch, records)
+
+    _assert_parked_ci_verdict(case, parked, outcome)
+
+
+@pytest.mark.asyncio
+async def test_parked_ci_waits_when_the_newest_external_check_is_unproven(publish_case, monkeypatch):
+    from test_forge import _ci_records
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    # Two results of one check completed at the same time: neither is the newest.
+    records = _ci_records(_SLUG, parked["ci"]["head"], ("success", {"tests": "success"}),
+                          external_checks=(("lint", "failure"), ("lint", "success")))
+    records[f"repos/{_SLUG}/branches/main/protection/required_status_checks"] = {"contexts": ["tests"]}
+    _use_parked_ci_records(case, monkeypatch, records)
+
+    _assert_parked_ci_verdict(case, parked, "deferred")
 
 
 @pytest.mark.asyncio

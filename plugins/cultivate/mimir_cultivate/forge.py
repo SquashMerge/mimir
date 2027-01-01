@@ -7383,6 +7383,7 @@ class PRRequiredChecks:
         if self.veto_only:
             # The read-only sources can identify checks, but a name without
             # a check run may refer to a legacy commit status we don't read.
+            # If two apps report the same name, both have to succeed.
             return self.names.isdisjoint(row["name"] for row in checks if row.get("conclusion") != "success")
         return self.names.issubset(row["name"] for row in checks if row.get("conclusion") == "success")
 
@@ -7532,7 +7533,7 @@ class GitHubPRPublishProvider:
         # GitHub also uses 404 when classic protection is hidden or only
         # rulesets apply. Read both sources available without admin access.
         data = self._read(endpoint)
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
             return None
         protection = data.get("protection")
         if protection is not None and not isinstance(protection, dict):

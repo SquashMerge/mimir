@@ -2409,7 +2409,9 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     if handoff is not None:
         return handoff
     attested = runtime.provider.handoff_attested(order, sha)
-    required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
+    # The PR can have another base by now, and its old one may be gone.
+    base_ref = (live or {}).get("base_ref") or order.base_ref
+    required = runtime.provider.required_checks(repo, base_ref.removeprefix("refs/heads/"))
     try:
         generation = runtime.provider.ci_generation(repo, sha)
         green = (
