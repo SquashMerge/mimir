@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc55] — 2027-01-01
+
+- Finish Worklink PR repairs when CI is green with optional skipped or neutral jobs, while a required check that Worklink can read must still succeed (#2543).
+
+- Preserve and publish finished PR repairs when the only pending checks are configured steps with job-service-verified single-selector caps, leaving the test verdict to hosted CI (#2593).
+
+- Remove obsolete bundled skills from upgraded homes while preserving operator-installed skills with the same name (#2594).
+
+- Prevent Worklink from reporting green for a PR repair when a required check is present without success, using branch metadata and rulesets of the PR's current base when GitHub hides branch protection (#2595).
+
 ## [1.0.0rc54] — 2026-12-31
 
 - Speed up repeated Ops Usage loads by reading only new log records and reusing quota and token chart data (#2591).
