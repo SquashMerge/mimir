@@ -8,6 +8,12 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc54] — 2026-12-31
+
+- Speed up repeated Ops Usage loads by reading only new log records and reusing quota and token chart data (#2591).
+
+- Let finished Worklink PR repairs publish for hosted CI when a configured local step hits the small-lane cap with one selector (#2592).
+
 ## [1.0.0rc53] — 2026-12-31
 
 - Stop rebuilding a published Worklink PR repair when a trusted push preserves it during the CI wait. Keep its review receipt and let the new head's checks and feedback drive any follow-up repair (#2487).
