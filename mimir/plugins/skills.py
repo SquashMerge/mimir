@@ -6,10 +6,12 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,6 +83,66 @@ def skill_inventory(skill: PluginSkill) -> dict[str, str]:
             for rel, text in skill_files(skill).items()}
 
 
+_RELEASE_LEDGER = "skill_releases.json"
+_RELEASE_DIRECTORY = "skill_releases"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _read_release_file(defaults: Path, relative: Path) -> dict:
+    try:
+        path = safe_destination(defaults, relative)
+        if not path.is_file():
+            raise ValueError("expected a regular file")
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+    except ValueError as exc:
+        raise ValueError(f"{defaults / relative}: invalid release inventory: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: invalid release inventory: expected a JSON object")
+    return data
+
+
+def _validate_release(path: Path, name: str, release: object) -> None:
+    if not name.strip() or not isinstance(release, dict) or not release:
+        raise ValueError(f"{path}: invalid release inventory for {name!r}")
+    for skill, files in release.items():
+        if not skill.strip() or not isinstance(files, dict) or not files:
+            raise ValueError(f"{path}: invalid release inventory for {name!r}, skill {skill!r}")
+        for relative, digest in files.items():
+            if (not isinstance(digest, str) or not _SHA256.fullmatch(digest) or "\\" in relative
+                    or any(part in {"", ".", ".."} for part in relative.split("/"))):
+                raise ValueError(f"{path}: invalid release inventory for {name!r}, path {relative!r}")
+
+
+def read_skill_releases(
+    legacy: Path | None, fragments: Iterable[Path],
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Read the aggregate ledger and standalone releases named by their file stems.
+
+    Each ``skill_releases/<name>.json`` contains the same skill-to-inventory
+    mapping as one entry in ``skill_releases.json``.
+    """
+    releases = {}
+    if legacy is not None:
+        releases = _read_release_file(legacy.parent, Path(legacy.name))
+        for name, release in releases.items():
+            _validate_release(legacy, name, release)
+    for path in sorted(fragments):
+        name = path.name.removesuffix(".json")
+        if name in releases:
+            raise ValueError(f"{path}: duplicate skill release {name!r}")
+        release = _read_release_file(path.parent.parent, Path(path.parent.name, path.name))
+        _validate_release(path, name, release)
+        releases[name] = release
+    return releases
+
+
 def previous_skill_inventories(skill: PluginSkill) -> dict[str, dict[str, str]]:
     """Read recorded release inventories, including the current packaged release.
 
@@ -88,19 +150,20 @@ def previous_skill_inventories(skill: PluginSkill) -> dict[str, dict[str, str]]:
     inventory first, so only a different recorded inventory enables an upgrade.
     """
     dist = skill.candidate.entry_point.dist
-    if dist is None or dist.files is None:
+    if dist is None or (files := dist.files) is None:
         return {}
-    matches = [item for item in dist.files if item.as_posix().endswith("/defaults/skill_releases.json")]
-    if not matches:
-        return {}
-    if len(matches) != 1:
+    legacy = []
+    fragments = []
+    for item in files:
+        if item.parts[-2:] == ("defaults", _RELEASE_LEDGER):
+            legacy.append(Path(dist.locate_file(item)))
+        elif item.parts[-3:-1] == ("defaults", _RELEASE_DIRECTORY) and item.name.endswith(".json"):
+            fragments.append(Path(dist.locate_file(item)))
+    if len(legacy) > 1:
         raise ValueError(f"{skill.label}: ambiguous release inventory")
-    path = Path(dist.locate_file(matches[0]))
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"{skill.label}: invalid release inventory")
-    releases = json.loads(path.read_text(encoding="utf-8"))
-    return {version: files[skill.name] for version, files in releases.items()
-            if skill.name in files}
+    releases = read_skill_releases(legacy[0] if legacy else None, fragments)
+    return {name: release[skill.name] for name, release in releases.items()
+            if skill.name in release}
 
 
 def skill_state(home: Path, skill: PluginSkill) -> str:

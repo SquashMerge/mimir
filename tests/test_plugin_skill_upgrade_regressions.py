@@ -255,6 +255,113 @@ def test_hidden_seed_logs_once_per_middleware(tmp_path, monkeypatch, caplog):
     assert len(records) == 1
 
 
+_LEDGER = Path("package/defaults/skill_releases.json")
+_FRAGMENTS = _LEDGER.with_suffix("")
+
+
+def _add_release_file(skill, relative, contents):
+    dist = skill.candidate.entry_point.dist
+    path = dist.locate_file(relative)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents, encoding="utf-8")
+    dist.files += (relative,)
+    return path
+
+
+def test_previous_skill_inventories_reads_only_packaged_json_fragments(tmp_path):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    inventory = skills.skill_inventory(skill)
+    assert skills.previous_skill_inventories(skill) == {}
+    _add_release_file(skill, _FRAGMENTS / "fragment.json", json.dumps({skill.name: inventory}))
+    _add_release_file(skill, _FRAGMENTS / "README.md", "not a release")
+    _add_release_file(skill, _FRAGMENTS / "nested/not-a-fragment.json", "not a release")
+    unlisted = skill.candidate.entry_point.dist.locate_file(_FRAGMENTS / "unlisted.json")
+    unlisted.write_text(json.dumps({skill.name: inventory}), encoding="utf-8")
+    assert skills.previous_skill_inventories(skill) == {"fragment": inventory}
+
+
+@pytest.mark.parametrize("duplicate", ["ledger-key", "legacy-and-fragment", "fragments"])
+def test_previous_skill_inventories_rejects_duplicate_release_names(tmp_path, duplicate):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    # Duplicates are invalid across the plugin even if neither record is for this skill.
+    other_skill = json.dumps({"other": skills.skill_inventory(skill)})
+    if duplicate == "ledger-key":
+        _add_release_file(skill, _LEDGER, f'{{"same": {other_skill}, "same": {other_skill}}}')
+    else:
+        _add_release_file(skill, _FRAGMENTS / "same.json", other_skill)
+        if duplicate == "legacy-and-fragment":
+            _add_release_file(skill, _LEDGER, f'{{"same": {other_skill}}}')
+        else:
+            _add_release_file(skill, Path("another/defaults/skill_releases/same.json"), other_skill)
+    with pytest.raises(ValueError, match="duplicate"):
+        skills.previous_skill_inventories(skill)
+
+
+@pytest.mark.parametrize("contents", [
+    "not JSON",
+    "[]",
+    "{}",
+    '{"": {"SKILL.md": "' + "a" * 64 + '"}}',
+    '{"helper": ["SKILL.md"]}',
+    '{"helper": {}}',
+    '{"helper": {"SKILL.md": "not a digest"}}',
+    '{"helper": {"../SKILL.md": "' + "a" * 64 + '"}}',
+])
+def test_previous_skill_inventories_rejects_invalid_fragments(tmp_path, contents):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    _add_release_file(skill, _FRAGMENTS / "broken.json", contents)
+    with pytest.raises(ValueError, match=r"broken\.json: invalid release inventory"):
+        skills.previous_skill_inventories(skill)
+
+
+def test_previous_skill_inventories_rejects_invalid_legacy_file(tmp_path):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    _add_release_file(skill, _LEDGER, "[]")
+    with pytest.raises(ValueError, match=r"skill_releases\.json: invalid release inventory"):
+        skills.previous_skill_inventories(skill)
+
+
+def test_previous_skill_inventories_rejects_missing_fragment(tmp_path):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    contents = json.dumps({skill.name: skills.skill_inventory(skill)})
+    path = _add_release_file(skill, _FRAGMENTS / "missing.json", contents)
+    path.unlink()
+    with pytest.raises(ValueError, match=r"missing\.json: invalid release inventory"):
+        skills.previous_skill_inventories(skill)
+
+
+@pytest.mark.parametrize("symlink", ["ledger", "fragment", "fragment-directory", "defaults-directory"])
+def test_previous_skill_inventories_rejects_symlinked_release_files(tmp_path, symlink):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    release = {skill.name: skills.skill_inventory(skill)}
+    if symlink == "ledger":
+        link = _add_release_file(skill, _LEDGER, json.dumps({"release": release}))
+    else:
+        link = _add_release_file(skill, _FRAGMENTS / "release.json", json.dumps(release))
+        if symlink == "fragment-directory":
+            link = link.parent
+        elif symlink == "defaults-directory":
+            link = link.parent.parent
+    assert skills.previous_skill_inventories(skill) == {"release": release[skill.name]}
+    is_dir = link.is_dir()
+    target = link.rename(tmp_path / "outside")
+    link.symlink_to(target, target_is_directory=is_dir)
+    with pytest.raises(ValueError, match="invalid release inventory"):
+        skills.previous_skill_inventories(skill)
+
+
 @pytest.mark.asyncio
 async def test_successive_upgrades_same_defaults_version_each_notify_once(tmp_path, monkeypatch):
     from tests.test_defaults_upgrade import _plugin
@@ -264,10 +371,10 @@ async def test_successive_upgrades_same_defaults_version_each_notify_once(tmp_pa
     skill = skills.PluginSkill(candidate, "helper", None, True)
     home = tmp_path / "home"
     skills.install_skill(home, skill)
-    release_file = tmp_path / "sample/package/defaults/skill_releases.json"
-    release_file.parent.mkdir(parents=True)
-    candidate.entry_point.dist.files += (Path("package/defaults/skill_releases.json"),)
-    releases = {"initial": {skill.name: skills.skill_inventory(skill)}}
+    initial = skills.skill_inventory(skill)
+    _add_release_file(skill, _LEDGER, json.dumps({"initial": {skill.name: initial}}))
+    assert skills.previous_skill_inventories(skill) == {"initial": initial}
+    recorded = {"initial": initial}
     events, sent = [], []
     async def event(name, **fields):
         events.append((name, fields))
@@ -282,8 +389,10 @@ async def test_successive_upgrades_same_defaults_version_each_notify_once(tmp_pa
     for index in (1, 2):
         source = tmp_path / "sample/skills/helper/SKILL.md"
         source.write_text(f"release {index}\n")
-        releases[f"release-{index}"] = {skill.name: skills.skill_inventory(skill)}
-        release_file.write_text(json.dumps(releases))
+        name = f"release-{index}"
+        recorded[name] = skills.skill_inventory(skill)
+        _add_release_file(skill, _FRAGMENTS / f"{name}.json", json.dumps({skill.name: recorded[name]}))
+        assert skills.previous_skill_inventories(skill) == recorded
         assert candidate.manifest.defaults["version"] == "1.0"
         assert skills.skill_state(home, skill) == "upgrade available"
         for _ in range(3):

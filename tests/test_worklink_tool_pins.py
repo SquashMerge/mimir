@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version
 import json
-import hashlib
 import re
 
 import pytest
@@ -55,14 +54,9 @@ def _assert_opencode_sites(sources):
         assert versions and all(v == "2.5.1" for v in versions), path
 
 
-def test_every_opencode_pin_site_and_packaged_skill_bytes():
+def test_every_opencode_pin_site():
     root = Path(__file__).resolve().parents[1]
     _assert_opencode_sites({p: (root / p).read_text() for p in OPENCODE_PIN_SITES})
-    defaults = root / "plugins/cultivate/mimir_cultivate/defaults"
-    releases = json.loads((defaults / "skill_releases.json").read_text())
-    recorded = releases["2415-opencode-2.5.1"]["worklink-tool-pins"]
-    for path, digest in recorded.items():
-        assert hashlib.sha256((defaults / "skills/worklink-tool-pins" / path).read_bytes()).hexdigest() == digest
 
 
 @pytest.mark.parametrize("path", OPENCODE_PIN_SITES)

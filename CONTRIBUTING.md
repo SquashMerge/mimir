@@ -42,6 +42,10 @@ When preparing a release, run `python scripts/changelog_collect.py X.Y.Z`
 (optionally with `--date YYYY-MM-DD`) in the release PR. Commit the
 generated versioned section and fragment removals with the version bump.
 
+After changing any file in a packaged Cultivate skill (including its tests), run
+`uv run python -m scripts.record_skill_release <skill>` from the repo root. Commit
+the generated `defaults/skill_releases/` fragment with the skill change.
+
 ## Code style
 
 - Python 3.11+

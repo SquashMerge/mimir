@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,13 @@ from mimir.plugins.discovery import enabled_plugins
 from mimir.plugins.manager import load_plugins
 from mimir.plugins.skills import install_skill, selected_skills, skill_state
 from mimir.pollers import discover_pollers
+from scripts.record_skill_release import (
+    PLUGIN_ROOT,
+    record_skill_release,
+    source_releases,
+    source_skill_directories,
+    source_skill_inventory,
+)
 
 
 def cli(*args: str) -> int:
@@ -209,37 +218,121 @@ def test_github_poller_skill_states_review_only_rule():
     assert "Put requested fixes in review comments for the author instead" in rule
 
 
-def test_packaged_pre_optional_skill_inventory_is_unchanged(monkeypatch):
-    import hashlib
-    import json
-
+def test_packaged_pre_optional_skill_inventory_is_unchanged():
     fixture = json.loads((Path(__file__).parent / "fixtures/plugin_skills_pre_optional.json").read_text())
     releases = json.loads((_PRE_OPTIONAL_ROOT.parent / "skill_releases.json").read_text())
     assert fixture["source_commit"] in releases
     assert {f"{skill}/{rel}": digest for skill, files in releases[fixture["source_commit"]].items()
             for rel, digest in files.items()} == fixture["files"]
-    # An edited shipped tree needs its *previous* complete inventory recorded.
-    # Once updated, this first entry is a known earlier version, not a freeze.
-    import tomllib
 
-    # Enforce all declared seeds even in a core-only environment where the
-    # optional distribution is not installed. The manifest owns this list.
-    manifest = tomllib.loads((_PRE_OPTIONAL_ROOT.parents[2] / "mimir-plugin.toml").read_text())
-    directories = [*manifest["defaults"]["skills"],
-                   *(entry["path"] for entry in manifest["optional"]["skills"])]
-    for directory in directories:
-        name = Path(directory).name
-        tree = _PRE_OPTIONAL_ROOT / name
-        current = {path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                   for path in tree.rglob("*") if path.is_file()
-                   and not {"__pycache__", ".pytest_cache"}.intersection(path.relative_to(tree).parts)}
-        assert current, name
-        recorded = [files[name] for files in releases.values() if name in files]
-        assert recorded, f"{name}: missing release inventory"
-        assert current == recorded[-1], f"{name}: record the preceding inventory before changing packaged bytes"
-        old = releases[fixture["source_commit"]].get(name)
-        if old is not None:
-            assert old in recorded
+
+def test_all_packaged_skills_have_recorded_current_inventories():
+    # Check the checkout even on the core-only CI leg. An editable installation's
+    # copied package data may not contain the changes a contributor just made.
+    releases = source_releases(_PRE_OPTIONAL_ROOT.parent)
+    for name, tree in source_skill_directories(PLUGIN_ROOT).items():
+        current = source_skill_inventory(tree)
+        assert any(recorded.get(name) == current for recorded in releases.values()), (
+            f"Cultivate skill {name} has no release for its current files. "
+            f"Run `uv run python -m scripts.record_skill_release {name}` and commit the generated file."
+        )
+
+
+def test_independent_skill_releases_merge_without_conflict(tmp_path):
+    from tests.test_defaults_upgrade import _git, _init
+
+    defaults = tmp_path / "defaults"
+    trees = {name: defaults / "skills" / name for name in ("github-poller", "chainlink-orchestrator")}
+    for tree in trees.values():
+        (tree / "tests").mkdir(parents=True)
+        (tree / "SKILL.md").write_text("initial skill\n", encoding="utf-8")
+        (tree / "tests/test_poller.py").write_text("# initial test\n", encoding="utf-8")
+    legacy = defaults / "skill_releases.json"
+    initial = json.dumps({"initial": {name: source_skill_inventory(tree) for name, tree in trees.items()}})
+    legacy.write_text(initial, encoding="utf-8")
+    _init(tmp_path)
+    _git("add", "defaults", cwd=tmp_path)
+    _git("commit", "-qm", "initial skill releases", cwd=tmp_path)
+
+    expected = {}
+    targets = []
+    for name, tree in trees.items():
+        _git("switch", "-qc", name, "main", cwd=tmp_path)
+        assert record_skill_release(defaults, tree) is None
+        assert not (defaults / "skill_releases").exists()
+        changed = b"# updated test\n"
+        (tree / "tests/test_poller.py").write_bytes(changed)
+        path = record_skill_release(defaults, tree)
+        assert path is not None and path.parent == defaults / "skill_releases"
+        targets.append(path)
+        expected[path.stem] = {name: {
+            "SKILL.md": hashlib.sha256(b"initial skill\n").hexdigest(),
+            "tests/test_poller.py": hashlib.sha256(changed).hexdigest(),
+        }}
+        timestamp = path.stat().st_mtime_ns
+        assert record_skill_release(defaults, tree) is None
+        assert path.stat().st_mtime_ns == timestamp
+        _git("add", "--", str(tree), str(path), cwd=tmp_path)
+        _git("commit", "-qm", f"release {name}", cwd=tmp_path)
+        assert _git("status", "--porcelain", cwd=tmp_path).stdout == ""
+
+    _git("merge", "--no-edit", "github-poller", cwd=tmp_path)
+    assert set((defaults / "skill_releases").glob("*.json")) == set(targets)
+    assert source_releases(defaults) == {**json.loads(initial), **expected}
+    assert legacy.read_text(encoding="utf-8") == initial
+
+
+@pytest.mark.parametrize("linked", ["skill-file", "release-directory"])
+def test_record_skill_release_refuses_symlinks(tmp_path, linked):
+    defaults = tmp_path / "defaults"
+    tree = defaults / "skills/example"
+    tree.mkdir(parents=True)
+    (defaults / "skill_releases.json").write_text("{}", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if linked == "skill-file":
+        target = outside / "SKILL.md"
+        target.write_text("outside skill\n", encoding="utf-8")
+        (tree / "SKILL.md").symlink_to(target)
+    else:
+        (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
+        (defaults / "skill_releases").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        record_skill_release(defaults, tree)
+    assert not list(outside.glob("*.json"))
+
+
+@pytest.mark.parametrize("existing_matches", [True, False])
+def test_record_skill_release_does_not_overwrite_a_concurrent_fragment(tmp_path, monkeypatch, existing_matches):
+    import os
+
+    defaults = tmp_path / "defaults"
+    tree = defaults / "skills/example"
+    tree.mkdir(parents=True)
+    (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
+    (defaults / "skill_releases.json").write_text("{}", encoding="utf-8")
+    original_link = os.link
+    concurrent = {}
+
+    def publish(source, target):
+        if existing_matches:
+            original_link(source, target)
+            concurrent[target] = Path(source).read_bytes()
+        else:
+            concurrent[target] = json.dumps({"example": {"SKILL.md": "a" * 64}}).encode()
+            target.write_bytes(concurrent[target])
+        original_link(source, target)
+
+    monkeypatch.setattr(os, "link", publish)
+    if existing_matches:
+        assert record_skill_release(defaults, tree) is None
+    else:
+        with pytest.raises(FileExistsError):
+            record_skill_release(defaults, tree)
+    assert len(concurrent) == 1
+    for path, contents in concurrent.items():
+        assert path.read_bytes() == contents
 
 
 @pytest.mark.parametrize("path", [
@@ -366,7 +459,6 @@ def test_real_previous_release_poller_seeds_keep_running(tmp_path, monkeypatch, 
 @pytest.mark.asyncio
 async def test_prior_release_upgrade_notification_and_apply(tmp_path, monkeypatch, capsys, caplog):
     import hashlib
-    import json
     import logging
     import subprocess
     from types import SimpleNamespace
@@ -380,7 +472,9 @@ async def test_prior_release_upgrade_notification_and_apply(tmp_path, monkeypatc
     monkeypatch.setenv("GITHUB_REPOS", "o/r")
     manager = load_plugins(enable="cultivate")
     skill = next(s for s in selected_skills() if s.name == "github-poller")
-    version, inventory = next(iter(previous_skill_inventories(skill).items()))
+    fixture = json.loads((Path(__file__).parent / "fixtures/plugin_skills_pre_optional.json").read_text())
+    version = fixture["source_commit"]
+    inventory = previous_skill_inventories(skill)[version]
     dest = tmp_path / "skills" / skill.dirname
     for rel, digest in inventory.items():
         result = subprocess.run([
@@ -426,7 +520,7 @@ async def test_prior_release_upgrade_notification_and_apply(tmp_path, monkeypatc
     monkeypatch.setattr("mimir.event_logger.log_event", event)
     for _ in range(3):
         await notify_skill_upgrades(tmp_path, manager.policy.selected_plugin_candidates, "alerts", send)
-    from mimir.plugins.skills import previous_skill_inventories, skill_inventory
+    from mimir.plugins.skills import skill_inventory
     target_release = next(key for key, inventory in previous_skill_inventories(skill).items()
                           if inventory == skill_inventory(skill))
     assert events == [("plugin_skill_upgrade_available", {

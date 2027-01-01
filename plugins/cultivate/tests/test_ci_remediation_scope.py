@@ -18,7 +18,7 @@ from tests.test_repo_tools import _fixture_git_env, _git, _repo_scope_and_state
 
 
 TEST = "tests/test_factory_declaration.py"
-LEDGER = "plugins/cultivate/mimir_cultivate/defaults/skill_releases.json"
+RELEASE = "plugins/cultivate/mimir_cultivate/defaults/skill_releases/github-poller-release.json"
 
 
 @pytest.mark.parametrize("case", ["reference_only", "wrong_check", "wrong_run", "wrong_repo",
@@ -190,17 +190,17 @@ def operator_scope(tmp_path, monkeypatch):
 
 def test_trusted_current_head_marker_authorizes_exact_paths_and_logs(operator_scope):
     f = operator_scope
-    f.marker(paths=[TEST, LEDGER])
-    decision = classify(f.state, paths=(TEST, LEDGER), auth=f.auth)
+    f.marker(paths=[TEST, RELEASE])
+    decision = classify(f.state, paths=(TEST, RELEASE), auth=f.auth)
     assert decision["edit_allowed"] is True
-    assert decision["matched_paths"] == sorted([TEST, LEDGER])
+    assert decision["matched_paths"] == sorted([TEST, RELEASE])
     assert decision["authorized_by"] == [{
         "author": "operator", "comment_id": "42", "head": f.scope.observed_head_sha,
     }]
     assert f.trust_calls == [(f.scope.canonical_repo, "operator")]
     kind, event = f.events[0]
     assert kind == "repo_ci_remediation_scope_authorized"
-    assert event["paths"] == [TEST, LEDGER]
+    assert event["paths"] == [TEST, RELEASE]
     assert event["authorized_by"] == decision["authorized_by"][0]
     assert event["repository"] == f.scope.canonical_repo
     assert event["pull_request"] == f.scope.pr_number
