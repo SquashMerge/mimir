@@ -42,12 +42,14 @@ import os
 import random
 import signal
 import stat
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .event_logger import log_event
+from .git_bootstrap import GIT_TERM_GRACE_SECONDS, _signal_git_group
 
 log = logging.getLogger(__name__)
 
@@ -296,13 +298,82 @@ async def _finish_cleanup(awaitable: Any) -> Any:
     return task.result()
 
 
-async def _reap_git_process(proc: asyncio.subprocess.Process) -> None:
+async def _read_git_pipe(pipe: BinaryIO) -> bytes:
+    with pipe:
+        reader = asyncio.StreamReader()
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), pipe,
+        )
+        try:
+            return await reader.read()
+        finally:
+            transport.close()
+
+
+async def _wait_git_process(proc: subprocess.Popen) -> int:
+    # Usually the child has already exited by the time both pipes reach EOF.
+    while (returncode := proc.poll()) is None:
+        await asyncio.sleep(0.01)
+    return returncode
+
+
+async def _reap_git_process(
+    proc: subprocess.Popen, output: asyncio.Future,
+) -> None:
+    # Keep the leader unreaped until escalation. Otherwise its PID can be
+    # reused, and a Git helper can also outlive it after closing its pipes.
+    try:
+        if _signal_git_group(proc, signal.SIGTERM):
+            try:
+                await asyncio.sleep(GIT_TERM_GRACE_SECONDS)
+            finally:
+                _signal_git_group(proc, signal.SIGKILL)
+    except PermissionError:
+        # Still require the process and pipes to finish before recovery.
+        # A denied signal is not proof that the group stopped.
+        pass
+    await _wait_git_process(proc)
+    await output
+
+
+async def _git_bytes(
+    *args: str, cwd: Path, timeout: float,
+) -> tuple[int | None, bytes, bytes]:
+    if os.name != "posix":
+        return await _git_bytes_without_group(*args, cwd=cwd, timeout=timeout)
+
+    # asyncio's subprocess watcher reaps a leader as soon as it exits, even
+    # while a descendant still holds its pipes. Use Popen so we keep ownership
+    # of the group until we finish normally or signal it on timeout/cancellation.
+    proc = subprocess.Popen(
+        ["git", *args], cwd=str(cwd), stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, start_new_session=True,
+    )
+    readers = [
+        asyncio.create_task(_read_git_pipe(pipe)) for pipe in (proc.stdout, proc.stderr)
+    ]
+    output = asyncio.gather(*readers)
+    try:
+        async with asyncio.timeout(timeout):
+            stdout, stderr = await asyncio.shield(output)
+            return await _wait_git_process(proc), stdout, stderr
+    except BaseException:
+        # Keep draining during the TERM grace period; closing the pipes or
+        # waiting for the leader alone could interrupt Git's own cleanup.
+        await _finish_cleanup(_reap_git_process(proc, output))
+        raise
+    finally:
+        for reader in readers:
+            if not reader.done():
+                reader.cancel()
+        output.add_done_callback(_consume_cleanup_result)
+
+
+async def _reap_git_process_without_group(proc: asyncio.subprocess.Process) -> None:
     try:
         if proc.returncode is None:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
+            # On Windows terminate() is TerminateProcess, the same as kill().
+            proc.terminate()
     except (ProcessLookupError, PermissionError):
         pass
     # wait() alone can hang on paused pipe transports after communicate was
@@ -312,7 +383,7 @@ async def _reap_git_process(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
-async def _git_bytes(
+async def _git_bytes_without_group(
     *args: str, cwd: Path, timeout: float,
 ) -> tuple[int | None, bytes, bytes]:
     spawning = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -321,7 +392,6 @@ async def _git_bytes(
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        start_new_session=os.name == "posix",
     ))
     try:
         proc = await asyncio.shield(spawning)
@@ -329,7 +399,7 @@ async def _git_bytes(
         # Cancellation can race subprocess creation before we receive its handle.
         async def reap_spawn() -> None:
             proc = await spawning
-            await _reap_git_process(proc)
+            await _reap_git_process_without_group(proc)
 
         await _finish_cleanup(reap_spawn())
         raise
@@ -338,7 +408,7 @@ async def _git_bytes(
             proc.communicate(), timeout=timeout
         )
     except BaseException:
-        await _finish_cleanup(_reap_git_process(proc))
+        await _finish_cleanup(_reap_git_process_without_group(proc))
         raise
     # communicate() already drained the pipes and reaped the successful child.
     # Its PID is no longer ours; neither signal it nor communicate a second time.
@@ -986,7 +1056,10 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     otherwise race the git index (#482)."""
     # 1. Fast check — anything to commit? Most turns hit this branch.
     try:
-        result = await _git("status", "--porcelain", "--", *_NON_CONTROLLER_PATHS, cwd=home)
+        result = await _git(
+            "--no-optional-locks", "status", "--porcelain", "--",
+            *_NON_CONTROLLER_PATHS, cwd=home,
+        )
     except (GitError, asyncio.TimeoutError, OSError) as exc:
         await _report_commit_failure(
             home=home, stage="status", turn_id=turn_id, exc=exc,
