@@ -513,6 +513,8 @@ capped with one selector, do not retry for the cap alone: name the step and
 limit in the final report and mark the repair complete once all other work is
 done. Hosted CI supplies the test evidence after publication. A test or compile
 failure, memory kill, refusal, or cancellation still needs its usual handling.
+This also applies to a failure reported before the cap. If the rerun of that
+test after its fix is capped with one selector, the step counts as capped.
 The relay releases the shared small lease at most five seconds after the cap,
 plus helper shutdown, even if the client stays connected. Normally the job
 service reaps the payload and releases the lease sooner.

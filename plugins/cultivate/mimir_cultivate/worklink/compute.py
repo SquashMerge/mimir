@@ -827,7 +827,7 @@ _PR_SMALL_CAP_GUIDANCE = (
     f"If you passed several selectors: {SMALL_CAP_RETRY} "
     f"{SMALL_CAP_COMPLETION} "
     "A test failure, compile error, memory kill, refused job or cancelled job still needs the usual "
-    "handling. The cap does not excuse a failure already reported by a test or compiler.\n"
+    "handling.\n"
 )
 PR_REPAIR_SUMMARY_GUIDANCE = (
     "Only if the PR description is wrong or a review asks for a change, write a short replacement "

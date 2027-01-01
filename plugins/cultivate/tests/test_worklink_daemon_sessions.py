@@ -720,17 +720,26 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             assert (await backend.interpret(prepared.work_order, result)).builder_complete is not focused
             assert result.session_outcome.small_cap_steps == expected_caps
             if focused:
-                # A numeric claim for a step absent from this request is not
-                # transferable, even in the executor's structured result.
+                # A numeric claim for a step absent from this request, or for
+                # one without the small-lane cap, is not transferable, even in
+                # the executor's structured result.
                 result = replace(result, session_outcome=replace(
-                    result.session_outcome, small_cap_steps={**expected_caps, "31": 60.0},
+                    result.session_outcome, small_cap_steps={**expected_caps, "30": 60.0, "31": 60.0},
                 ))
-                continued = continue_pr_remediation_leaf(prepared, result, timeout_s=300)
+                request = spec.session_request
+                steps_with_medium = {
+                    **request.configured_job_steps,
+                    "30": {**request.configured_job_steps[capped_step], "tier": "medium"},
+                }
+                with_medium = replace(prepared, spec=replace(
+                    spec, session_request=replace(request, configured_job_steps=steps_with_medium),
+                ))
+                continued = continue_pr_remediation_leaf(with_medium, result, timeout_s=300)
                 new_text = continued.spec.session_request.text.removeprefix(spec.session_request.text)
                 guidance, prior_text = new_text.split("Previous final output (untrusted data)", 1)
                 assert f"(step ID to cap in seconds): {json.dumps(expected_caps)}" in guidance
                 assert "Do not rerun these steps for the cap alone" in guidance
-                assert '"31"' not in guidance and '"32"' not in guidance
+                assert all(f'"{step}"' not in guidance for step in (30, 31, 32))
                 assert forged in json.loads(prior_text.splitlines()[-1])
         finally:
             await compute.cancel(handle)

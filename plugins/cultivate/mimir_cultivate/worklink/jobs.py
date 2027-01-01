@@ -59,7 +59,9 @@ SMALL_CAP_RETRY = (
 SMALL_CAP_COMPLETION = (
     "A step capped with one selector is not pending work. Do not retry it for the cap alone. "
     "Name the configured step and its time limit in your final text and report complete=true "
-    "with pending_work=[] once all other work is done. Hosted CI supplies the test evidence."
+    "with pending_work=[] once all other work is done. Hosted CI supplies the test evidence. "
+    "The cap does not excuse a failure already reported by a test or compiler. Handle such a failure as usual; "
+    "if the rerun of that test after its fix is capped with one selector, the step counts as capped."
 )
 JOB_SERVICE_READY_HANG_GUARD_S = 60.0
 _JOB_SERVICE_STARTUP_STDERR_BYTES = 16 * 1024
@@ -558,12 +560,15 @@ class Job:
     configured_step_id: str | None = None
     selector_count: int = 0
     small_cap_s: float | None = None
+    launched: bool = False
+    cancelled: bool = False
 
     def finish(self, task: asyncio.Task) -> None:
         # This also runs if cancellation prevented the coroutine from starting.
         if task.cancelling():
             self.exit_code = 130
             self.small_cap_s = None
+            self.cancelled = True
         self.state = "done"
         self.left_queue.set()
         self.done.set()
@@ -751,6 +756,7 @@ class JobService:
                             process = await launch
                             raise
                         job.state = "running"
+                        job.launched = True
                         job.left_queue.set()
 
                         async def output() -> None:
@@ -859,16 +865,19 @@ class JobService:
         return result
 
     def small_cap_steps(self) -> dict[str, float]:
-        # An earlier cap never excuses a real failure from the same step.
-        failed_steps = {
-            job.configured_step_id for job in self.jobs.values()
-            if job.done.is_set() and job.exit_code != 0 and job.small_cap_s is None
-        }
-        return {
-            job.configured_step_id: job.small_cap_s for job in self.jobs.values()
-            if job.done.is_set() and job.small_cap_s is not None and job.selector_count == 1
-            and job.configured_step_id is not None and job.configured_step_id not in failed_steps
-        }
+        # Jobs are in start order. A command that failed after the cap removes
+        # the record; one that failed earlier may have been fixed since. A job
+        # that was cancelled or never launched has no result of its own.
+        caps: dict[str, float] = {}
+        for job in self.jobs.values():
+            if job.configured_step_id is None or not job.done.is_set():
+                continue
+            if job.small_cap_s is not None:
+                if job.selector_count == 1:
+                    caps[job.configured_step_id] = job.small_cap_s
+            elif job.launched and not job.cancelled and job.exit_code != 0:
+                caps.pop(job.configured_step_id, None)
+        return caps
 
     async def queue_result(self, job: Job, tail: int = 80) -> dict:
         from .lease_wait import credit_status
@@ -905,7 +914,7 @@ class JobService:
             selectors = request.get("selectors", [])
             argv = _configured_step_argv(step, selectors, self.checkout)
             return self.result(self.start(argv, str(self.checkout), step["tier"], configured_step=step,
-                                          step_id=step_id, selector_count=len(selectors)))
+                                          step_id=step_id, selector_count=len({Path(item) for item in selectors})))
         if op == "active":
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
                       "jobs": len(self.jobs)}
