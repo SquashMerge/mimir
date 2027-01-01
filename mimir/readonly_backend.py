@@ -74,6 +74,8 @@ from pydantic import BaseModel, Field
 
 from .models import AuthContext
 from .read_policy import (
+    DEFAULT_FILE_SCAN_LIMIT_MIB,
+    SECRET_SCAN_TOO_LARGE,
     emit_traversal_read_denial,
     glob_read_policy_scope,
     limit_traversal_read_denials,
@@ -134,6 +136,7 @@ _read_withheld_notices: ContextVar[list[str] | None] = ContextVar(
     "mimir_read_withheld_notices", default=None,
 )
 _glob_requested_scope: ContextVar[str | None] = ContextVar("mimir_glob_requested_scope", default=None)
+_glob_tool_deadline: ContextVar[float | None] = ContextVar("mimir_glob_tool_deadline", default=None)
 _shared_glob_deadline: ContextVar[_SharedGlobDeadline | None] = ContextVar("mimir_shared_glob_deadline", default=None)
 _traversal_deadline: ContextVar[_TraversalBudget | None] = ContextVar("mimir_traversal_deadline", default=None)
 _listing_skill_catalog: ContextVar[bool] = ContextVar("mimir_listing_skill_catalog", default=False)
@@ -1082,9 +1085,11 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
             notices: list[str] = []
             token = _read_withheld_notices.set(notices)
             scope_token = _glob_requested_scope.set(repr(path) if path is not None else "the default path")
+            deadline_token = _glob_tool_deadline.set(time.monotonic() + deepagents_filesystem.GLOB_TIMEOUT)
             try:
                 message = stock_tool.func(pattern=pattern, runtime=runtime, path=path)
             finally:
+                _glob_tool_deadline.reset(deadline_token)
                 _glob_requested_scope.reset(scope_token)
                 _read_withheld_notices.reset(token)
             # The upstream executor can time out before the backend returns.
@@ -1102,11 +1107,13 @@ class MimirFilesystemMiddleware(FilesystemMiddleware):
             notices: list[str] = []
             token = _read_withheld_notices.set(notices)
             scope_token = _glob_requested_scope.set(repr(path) if path is not None else "the default path")
+            deadline_token = _glob_tool_deadline.set(time.monotonic() + deepagents_filesystem.GLOB_TIMEOUT)
             try:
                 message = await stock_tool.coroutine(
                     pattern=pattern, runtime=runtime, path=path,
                 )
             finally:
+                _glob_tool_deadline.reset(deadline_token)
                 _glob_requested_scope.reset(scope_token)
                 _read_withheld_notices.reset(token)
             if (message.status == "error"
@@ -1130,6 +1137,10 @@ def _log_truncation(op: str, reason: str) -> None:
     log.warning("%s truncated: %s; narrow the path or pattern", op, reason)
 
 
+def _glob_timeout_notice(timeout_seconds: float) -> str:
+    return f"glob timed out after {timeout_seconds:g}s; results are incomplete; narrow the path or pattern"
+
+
 def _read_denied_message(reason: str, target: Path | None = None) -> str:
     guidance = {
         "core_memory_block": "Use an allowed memory or state path instead.",
@@ -1141,6 +1152,7 @@ def _read_denied_message(reason: str, target: Path | None = None) -> str:
             "Check the path spelling or ask the operator to configure its root."
         ),
         "protected_read_result": "For published PR content, use pr_files or pr_diff.",
+        SECRET_SCAN_TOO_LARGE: "This file is too large to check for secrets.",
     }.get(reason, "Choose an allowed read target.")
     if reason in {"service_scoped_read_boundary", "mimir_home_read_boundary"}:
         from .access_control import scratch_path_refusal_hint
@@ -1314,7 +1326,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def __init__(
         self,
-        *args: Any,
+        root_dir: str | Path | None = None,
+        virtual_mode: bool = True,
+        max_file_size_mb: int = DEFAULT_FILE_SCAN_LIMIT_MIB,
+        *,
         traversal_excludes: Iterable[str] = _DEFAULT_TRAVERSAL_EXCLUDES,
         max_grep_matches: int = _DEFAULT_MAX_GREP_MATCHES,
         max_glob_matches: int = _DEFAULT_MAX_GLOB_MATCHES,
@@ -1324,7 +1339,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         ls_timeout_seconds: float = _DEFAULT_LS_TIMEOUT_SECONDS,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(root_dir, virtual_mode, max_file_size_mb, **kwargs)
         self._traversal_excludes = frozenset(traversal_excludes)
         self._max_grep_matches = max_grep_matches
         self._max_glob_matches = max_glob_matches
@@ -2267,7 +2282,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _glob_file_info(
         self, candidate: Path, pattern: str, *, filtering: bool, on_withheld: Callable[[str], None],
-        recheck: bool = True,
+        deadline: float, recheck: bool = True,
     ) -> FileInfo | None:
         from .read_policy import protected_read_result_reason
 
@@ -2287,6 +2302,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         reason = (
             protected_read_result_reason(
                 candidate, allow_log_file=False, resolved=target if candidate == target else None,
+                check_deadline=lambda: _check_traversal_deadline(deadline),
             )
             if filtering else None
         )
@@ -2304,7 +2320,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if moved:
             # A link can be updated during its check: judge the new target once.
             return self._glob_file_info(
-                candidate, pattern, filtering=filtering, on_withheld=on_withheld, recheck=False,
+                candidate, pattern, filtering=filtering, on_withheld=on_withheld, deadline=deadline, recheck=False,
             ) if recheck else None
         info = FileInfo(path=self._display_discovered_path(candidate), is_dir=False)
         try:
@@ -2354,6 +2370,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             else self._glob_timeout_seconds
         )
         deadline = started + timeout_seconds
+        tool_deadline = _glob_tool_deadline.get()
+        if tool_deadline is not None:
+            deadline = min(deadline, tool_deadline)
+            timeout_seconds = min(timeout_seconds, deepagents_filesystem.GLOB_TIMEOUT)
         shared = _shared_glob_deadline.get()
         continues_routed_search = shared is not None and shared.deadline is not None
         if shared is not None:
@@ -2383,7 +2403,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if prefix:
                     search_path = self._resolve_read_path("/" + "/".join(prefix))
             if filtering and not is_mimir_home_root(search_path):
-                reason = protected_read_result_reason(search_path, allow_log_file=False)
+                reason = protected_read_result_reason(
+                    search_path, allow_log_file=False,
+                    check_deadline=lambda: _check_traversal_deadline(tool_deadline),
+                )
                 if reason is not None:
                     emit_hard_read_denial("glob", str(search_path), reason)
                     message = _read_denied_message(reason, search_path)
@@ -2392,6 +2415,10 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     return GlobResult(error=message, matches=[])
             if not search_path.exists():
                 return GlobResult(matches=[])
+        except _TraversalDeadlineExceeded:
+            notice = _glob_timeout_notice(deepagents_filesystem.GLOB_TIMEOUT)
+            _publish_content_free_error(notice)
+            return GlobResult(error=notice, matches=[], truncated=True)
         except (OSError, RuntimeError, ValueError) as e:
             display_path = path if path is not None else "<default>"
             return GlobResult(error=f"Error globbing path '{display_path}': {e}", matches=[])
@@ -2412,9 +2439,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         if search_path.is_file():
             candidates = iter([search_path])
             visited_entries = 1
-            # The caller can't narrow a search of one file any further, so its
-            # check may finish. The tool's own limit still covers the call.
-            deadline = float("inf")
+            # An exact file can use the rest of the tool's budget.
+            timeout_seconds = deepagents_filesystem.GLOB_TIMEOUT
+            deadline = tool_deadline if tool_deadline is not None else float("inf")
         else:
             # Leave invalid empty patterns to the existing match/error path.
             if Path(pattern).parts:
@@ -2442,9 +2469,13 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 if scanned > self._max_scan_files:
                     truncated = f"scanned more than {self._max_scan_files} files"
                     break
-                info = self._glob_file_info(
-                    candidate, pattern, filtering=filtering, on_withheld=record_withheld,
-                )
+                try:
+                    info = self._glob_file_info(
+                        candidate, pattern, filtering=filtering, on_withheld=record_withheld, deadline=deadline,
+                    )
+                except _TraversalDeadlineExceeded:
+                    timed_out = True
+                    break
                 # Its checks are finished, so a match counts even if they took
                 # the last of the time. Otherwise a slow file is never found.
                 if info is not None:
@@ -2489,10 +2520,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             reason=truncated,
         )
         if timed_out:
-            notice = (
-                f"glob timed out after {timeout_seconds:g}s; results are incomplete; "
-                "narrow the path or pattern"
-            )
+            notice = _glob_timeout_notice(timeout_seconds)
             # Keep traversal aborts content-free. Normal budget checkpoints
             # can return the matches verified before the search stopped.
             if walk_aborted or not results:
@@ -2581,6 +2609,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         )
 
         filtering = non_admin_read_filter_enabled()
+        check_scan_deadline = deadline.check if deadline is not None else None
         try:
             requested = self._resolve_read_path(path)
         except (OSError, RuntimeError):
@@ -2602,7 +2631,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 reason = (
                     None
                     if is_mimir_home_root(requested)
-                    else protected_read_result_reason(requested, allow_log_file=False)
+                    else protected_read_result_reason(
+                        requested, allow_log_file=False, check_deadline=check_scan_deadline,
+                    )
                 )
             except (OSError, RuntimeError, ValueError):
                 return self._unresolved_ls(path, deadline)
@@ -2652,7 +2683,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                         self._check_lexical_read_boundary(child_path, resolved)
                         _check_traversal_deadline(deadline)
                         if filtering:
-                            reason = protected_read_result_reason(resolved, allow_log_file=False)
+                            reason = protected_read_result_reason(
+                                resolved, allow_log_file=False, check_deadline=check_scan_deadline,
+                            )
                             _check_traversal_deadline(deadline)
                             if reason is not None:
                                 emit_traversal_read_denial("ls", str(resolved), reason)

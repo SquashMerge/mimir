@@ -7700,6 +7700,7 @@ from mimir.contained_snapshot import (
 )
 from mimir.event_logger import safe_log_event
 from .policy import RepoPRAction, RepoReviewState, RetainedFactoryScope
+from mimir.read_policy import SECRET_SCAN_LIMIT_BYTES
 from mimir.redaction import redact_text
 from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT as _LIVE_OUTPUT_ROOT
 from mimir.repo_test_jobs import sweep_repo_test_outputs, register_repo_test_output
@@ -9922,7 +9923,8 @@ class RepoProjectTests:
                     killed_signal = _test_killed_signal(result)
                     failed = bool(selector_failure) or result.exit_code != 0 or result.timed_out or result.output_overflow
                     if failed and retain_failure_logs:
-                        capture_limit = min(self._output_limit, _CAPTURE_BYTES)
+                        # read_file refuses a log that is too large for its secret scan.
+                        capture_limit = min(self._output_limit, _CAPTURE_BYTES, SECRET_SCAN_LIMIT_BYTES - 1)
                         _retain_live_output(
                             stdout_path, result.stdout, scrubber, capture_limit,
                             result.stdout_dropped_bytes,

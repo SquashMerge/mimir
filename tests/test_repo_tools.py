@@ -5630,6 +5630,34 @@ async def test_project_test_timeout_returns_captured_hang_diagnostic(
 
 
 @pytest.mark.asyncio
+async def test_failed_project_test_log_stays_readable(
+    repo_tools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir import read_policy
+    from mimir_cultivate import repository
+
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(repository, "SECRET_SCAN_LIMIT_BYTES", 2_000)
+    monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", 2_000)
+    output = b"line of output\n" * 200
+
+    async def runner(*_args, **_kwargs):
+        return CollectedExecutionResult(1, output, output, False, False, 0, 0)
+
+    result = await RepoProjectTests(
+        repo_tools[-2], runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(("tracked.txt",))
+
+    for name in (result.stdout_path, result.stderr_path):
+        log_file = home / name
+        assert log_file.stat().st_size == 1_999
+        assert log_file.read_bytes().endswith(b"[output truncated at capture limit]\n")
+        assert not read_policy.file_contains_secret(log_file)
+
+
+@pytest.mark.asyncio
 async def test_project_test_hang_is_observable_before_runner_completes(
     repo_tools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
