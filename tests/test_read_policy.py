@@ -26,7 +26,7 @@ from mimir.read_policy import (
 @pytest.mark.parametrize("at_end", [False, True], ids=["start", "end"])
 def test_file_secret_scan_checks_whole_text_just_under_limit(tmp_path, monkeypatch, at_end):
     limit = 128
-    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", limit)
+    monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", limit)
     monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 16)
     secret = b'{"access_token"' + b" " * 32 + b': "' + b"x" * 24 + b'"}'
     padding = b"\n" * (limit - len(secret) - 1)
@@ -38,6 +38,28 @@ def test_file_secret_scan_checks_whole_text_just_under_limit(tmp_path, monkeypat
 
     path.write_bytes(b"!" * (limit - 1))
     assert not read_policy.file_contains_secret(path)
+
+
+@pytest.mark.parametrize("content", [
+    b"\xff ghp_" + b"a" * 30,
+    "\u20ac".encode() * 9 + b" ghp_" + b"a" * 30,
+], ids=["broken_utf8", "character_across_blocks"])
+def test_file_secret_scan_finds_secret_next_to_other_bytes(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 16)
+    path = tmp_path / "note.txt"
+    path.write_bytes(content)
+    assert read_policy.file_contains_secret(path)
+
+
+def test_file_secret_scan_checks_the_text_that_read_text_returns(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 16)
+    path = tmp_path / "note.txt"
+    path.write_bytes(b"one\r\ntwo\rthree\xff\r" + "\u20ac".encode() * 9 + b"\n")
+    searched = []
+    monkeypatch.setattr(read_policy, "iter_secret_patterns", lambda: iter([SimpleNamespace(search=searched.append)]))
+
+    assert not read_policy.file_contains_secret(path)
+    assert searched == [path.read_text(encoding="utf-8", errors="replace")]
 
 
 def test_file_secret_scan_keeps_git_config_specific_rule(tmp_path, monkeypatch):
@@ -59,7 +81,7 @@ def test_file_secret_scan_keeps_git_config_specific_rule(tmp_path, monkeypatch):
 @pytest.mark.parametrize("size", [16, 17], ids=["at-cap", "over-cap"])
 def test_file_secret_scan_refuses_oversized_file_without_reading_it(tmp_path, monkeypatch, size):
     monkeypatch.delenv("MIMIR_HOME", raising=False)
-    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", 16)
     path = tmp_path / "notes.txt"
     path.write_bytes(b"x" * size)
 
@@ -81,7 +103,7 @@ def test_file_secret_scan_refuses_oversized_file_without_reading_it(tmp_path, mo
 
 
 def test_file_secret_scan_limits_reads_when_file_grows_beyond_reported_size(tmp_path, monkeypatch):
-    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", 16)
     monkeypatch.setattr(read_policy, "_SECRET_SCAN_BLOCK_BYTES", 7)
     path = tmp_path / "notes.txt"
     path.write_bytes(b"x" * 8)
@@ -301,7 +323,7 @@ def test_service_read_authorization_refuses_file_too_large_for_secret_scan(tmp_p
     from mimir.access_control import _trigger_service_read_target_is_allowed, create_auth_context
 
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setattr(read_policy, "_SECRET_SCAN_LIMIT_BYTES", 16)
+    monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", 16)
     directory = tmp_path / folder
     directory.mkdir(parents=True)
     path = directory / "note.txt"
@@ -1540,6 +1562,89 @@ def test_service_read_scope_does_not_grant_a_different_symlink_route(
             assert allowed(literal / "note.md")
     finally:
         reset_current_turn(token)
+
+
+@pytest.mark.parametrize("tool", ["read_file", "aread"])
+@pytest.mark.parametrize(("caller", "relative", "size", "explained"), [
+    ("service", "state/large.txt", 64, True),
+    ("user", "state/large.txt", 64, True),
+    ("service", "memory/large.md", 64, True),
+    ("user", "memory/large.md", 64, False),
+    ("service", "state/small.txt", 63, False),
+    ("user", "state/small.txt", 63, False),
+    ("service", "state/.env", 64, False),
+    ("user", "state/.env", 64, False),
+    ("service", ".mimir/large.txt", 64, False),
+    ("user", ".mimir/large.txt", 64, False),
+])
+def test_oversized_read_refusal_names_the_size_only_for_an_admitted_path(
+    tmp_path, monkeypatch, tool, caller, relative, size, explained,
+):
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import ToolRegistry, create_auth_context
+    from mimir.models import AgentEvent
+    from mimir.tools.budget_gate import _admin_denial_message
+
+    home = tmp_path.resolve() / "home"
+    target = home / relative
+    target.parent.mkdir(parents=True)
+    target.write_text(("ghp_" + "a" * 30 if "small" in relative else "ordinary note").ljust(size, "x"))
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    def authorize(limit):
+        monkeypatch.setattr(read_policy, "SECRET_SCAN_LIMIT_BYTES", limit)
+        event = _github_poller(home) if caller == "service" else AgentEvent(
+            trigger="user_message", channel_id="web-test", content="read", author="someone",
+        )
+        auth = create_auth_context(event, enforce=True)
+        token = set_current_turn(SimpleNamespace(
+            turn_id=f"limit-{limit}", turn_scratch_path=None, auth_context=auth,
+        ))
+        try:
+            return ToolRegistry().authorize_tool(tool, auth, enforce=True, arguments={"file_path": str(target)})
+        finally:
+            reset_current_turn(token)
+
+    # The limit is the only obstacle exactly where the message names it.
+    assert authorize(65).allowed is explained
+    scan = Mock(wraps=read_policy._file_secret_denial_reason)
+    monkeypatch.setattr(read_policy, "_file_secret_denial_reason", scan)
+    decision = authorize(64)
+    assert not decision.allowed
+    assert decision.reason == "read_scope"
+    if explained:
+        assert _admin_denial_message(tool, decision.reason, decision.refusal_detail) == (
+            f"{tool} was refused before execution (read_scope): "
+            "This file is too large to check for secrets (secret_scan_too_large)."
+        )
+    else:
+        assert decision.refusal_detail is None
+        # The refusal text doesn't cost another scan.
+        assert scan.call_count <= 1
+
+
+def test_refused_read_of_missing_file_logs_no_failed_hint(tmp_path, monkeypatch, caplog):
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.access_control import ToolRegistry, create_auth_context
+    from mimir.models import AgentEvent
+
+    home = tmp_path.resolve() / "home"
+    (home / "state").mkdir(parents=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    auth = create_auth_context(AgentEvent(
+        trigger="user_message", channel_id="web-test", content="read", author="someone",
+    ), enforce=True)
+    token = set_current_turn(SimpleNamespace(turn_id="missing", turn_scratch_path=None, auth_context=auth))
+    try:
+        decision = ToolRegistry().authorize_tool(
+            "read_file", auth, enforce=True, arguments={"file_path": str(home / "state" / "missing.txt")},
+        )
+    finally:
+        reset_current_turn(token)
+
+    assert not decision.allowed
+    assert decision.refusal_detail is None
+    assert "hint failed" not in caplog.text
 
 
 @pytest.mark.parametrize(("turn", "path", "enforce"), [

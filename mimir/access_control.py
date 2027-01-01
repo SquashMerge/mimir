@@ -6556,11 +6556,13 @@ def _trigger_service_read_target_is_allowed(
     auth_context: "AuthContext | None" = None,
     shell_roots: bool = False,
     git_history: bool = False,
+    scan_file: bool = True,
 ) -> bool:
     """Authorize a service read against frozen roots and verified ownership.
 
     For a Git snapshot the path can be absent from the working tree. Its blob
     is checked separately; other shell readers still require a live file.
+    ``scan_file=False`` only explains a refusal; it never authorizes a read.
     """
     from .ci_job_logs import service_ci_job_log_access
     from .read_policy import (
@@ -6642,7 +6644,7 @@ def _trigger_service_read_target_is_allowed(
                 tool_name in {"read_file", "aread"}
                 and (
                     not resolved_memory_candidate.is_file()
-                    or file_contains_secret(resolved_memory_candidate)
+                    or (scan_file and file_contains_secret(resolved_memory_candidate))
                 )
             )
         try:
@@ -6761,7 +6763,7 @@ def _trigger_service_read_target_is_allowed(
         return True
     return not (
         tool_name in {"read_file", "aread"}
-        and (not resolved.is_file() or file_contains_secret(resolved))
+        and (not resolved.is_file() or (scan_file and file_contains_secret(resolved)))
     )
 
 
@@ -7711,6 +7713,38 @@ def scratch_path_refusal_hint(target: Any, auth_context: Any = None) -> str | No
         if candidate is not None and candidate.is_relative_to(root):
             return turn_scratch_refusal_hint(auth_context)
     return None
+
+
+def oversized_read_refusal_hint(
+    tool_name: str, arguments: dict[str, Any] | None, auth_context: Any, service: ServicePrincipal | None,
+) -> str | None:
+    """Explain a refused read only if the size limit of the secret scan is its sole cause."""
+    if tool_name not in {"read_file", "aread"}:
+        return None
+    from . import read_policy
+
+    target = resolved_read_target_from_arguments(tool_name, arguments)
+    try:
+        # A smaller file had its full scan already. Don't repeat it for the message.
+        if target is None or Path(target).stat().st_size < read_policy.SECRET_SCAN_LIMIT_BYTES:
+            return None
+    except OSError:
+        return None  # For example a missing file.
+    if service is not None:
+        admitted = _trigger_service_read_target_is_allowed(
+            service, tool_name, arguments, auth_context=auth_context, scan_file=False,
+        )
+    else:
+        args = arguments or {}
+        admitted = read_policy.resolve_non_admin_read_target(
+            args.get("file_path") or args.get("path"),
+        ) is not None
+    if (
+        not admitted
+        or read_policy.protected_read_result_reason(Path(target)) != read_policy.SECRET_SCAN_TOO_LARGE
+    ):
+        return None
+    return f"This file is too large to check for secrets ({read_policy.SECRET_SCAN_TOO_LARGE})."
 
 
 def _tainted_write_refusal(auth_context: Any = None) -> str:
@@ -12861,7 +12895,7 @@ class ToolRegistry:
             try:
                 refusal_detail = scratch_path_refusal_hint(
                     resolved_read_target_from_arguments(tool_name, arguments), auth_context,
-                )
+                ) or oversized_read_refusal_hint(tool_name, arguments, auth_context, service_principal)
             except Exception as exc:
                 # Recovery guidance must never change the completed read decision.
                 log.warning("read scope refusal hint failed: %s", exc)

@@ -53,7 +53,7 @@ _BASIC_AUTH_URL_PATTERN = re.compile(
     r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@", re.IGNORECASE,
 )
 DEFAULT_FILE_SCAN_LIMIT_MIB = 10
-_SECRET_SCAN_LIMIT_BYTES = DEFAULT_FILE_SCAN_LIMIT_MIB * 1024 * 1024
+SECRET_SCAN_LIMIT_BYTES = DEFAULT_FILE_SCAN_LIMIT_MIB * 1024 * 1024
 _SECRET_SCAN_BLOCK_BYTES = 64 * 1024
 SECRET_SCAN_TOO_LARGE = "secret_scan_too_large"
 
@@ -1201,13 +1201,13 @@ def _file_secret_denial_reason(
             if not stat.S_ISREG(metadata.st_mode):
                 return "protected_read_result"
             # A file at the cap also leaves no room for an EOF check.
-            if metadata.st_size >= _SECRET_SCAN_LIMIT_BYTES:
+            if metadata.st_size >= SECRET_SCAN_LIMIT_BYTES:
                 return SECRET_SCAN_TOO_LARGE
             if check_deadline is not None:
                 check_deadline()
             raw = bytearray()
-            while len(raw) < _SECRET_SCAN_LIMIT_BYTES:
-                block = handle.read(min(_SECRET_SCAN_BLOCK_BYTES, _SECRET_SCAN_LIMIT_BYTES - len(raw)))
+            while len(raw) < SECRET_SCAN_LIMIT_BYTES:
+                block = handle.read(min(_SECRET_SCAN_BLOCK_BYTES, SECRET_SCAN_LIMIT_BYTES - len(raw)))
                 if check_deadline is not None:
                     check_deadline()
                 if block is None:
