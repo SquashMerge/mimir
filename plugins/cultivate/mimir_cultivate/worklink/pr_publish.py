@@ -77,6 +77,7 @@ from .publication_secrets import CommittedSecretRefused, GitBytes, SecretScanInc
 from .safe_git import GIT_WITHOUT_AUTO_MAINTENANCE, SafeGitError, _git_credential_settings
 
 if TYPE_CHECKING:
+    from ..forge import PRRequiredChecks
     from .checkout import ExactPRCheckout, PREvidenceProjection
     from .compute import ComputeResult, LaunchHandle, PRRemediationCI, PreparedPRRemediation
     from .orchestrator import CommitPolicyCode
@@ -191,7 +192,7 @@ class PRPublishProvider(Protocol):
     def actor_trusted(self, repo: str, actor: str) -> bool | None: ...
     def push_target(self, order: Any, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None: ...
     def ci_generation(self, repo: str, sha: str) -> Any: ...
-    def required_checks(self, repo: str, base_ref: str) -> frozenset[str] | None: ...
+    def required_checks(self, repo: str, base_ref: str) -> PRRequiredChecks | None: ...
     def handoff_attested(self, order: Any, sha: str) -> bool | None: ...
     def comments(self, repo: str, number: int) -> list[str] | None: ...
     def post_comment(self, repo: str, number: int, body: str) -> bool: ...
@@ -2408,24 +2409,25 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     if handoff is not None:
         return handoff
     attested = runtime.provider.handoff_attested(order, sha)
-    required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
+    # The PR can have another base by now, and its old one may be gone.
+    base_ref = (live or {}).get("base_ref") or order.base_ref
+    required = runtime.provider.required_checks(repo, base_ref.removeprefix("refs/heads/"))
     try:
         generation = runtime.provider.ci_generation(repo, sha)
+        green = (
+            attested is True and generation.green and required is not None
+            and required.permits_green(generation.effective_checks)
+        )
     except PRRemediationDeferred:
         generation = None
-    successful_checks = {
-        item["name"] for item in generation.effective_checks if item["conclusion"] == "success"
-    } if generation is not None else set()
+        green = False
     # Only a proven failure is a reason to rebuild. Missing attestation, an
     # unproven generation or a required check without success waits,
     # bounded by the park deadline.
     charge = attested is True and generation is not None and bool(generation.failed)
     if charge:
         phase = "queued"
-    elif (
-        attested is True and required is not None and generation is not None
-        and generation.green and required <= successful_checks
-    ):
+    elif green:
         # Report before settling: nothing observes a terminal owner again, so a
         # crash in between would lose the comment. It is true even after a reset.
         with contextlib.suppress(PRPublishDeferred):

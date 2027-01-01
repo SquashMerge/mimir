@@ -7372,6 +7372,38 @@ FORGE_TOOLS = tuple(_bind_injected_runtime(forge_tool) for forge_tool in (
 ))
 
 
+@dataclass(frozen=True)
+class PRRequiredChecks:
+    """Names from branch protection, or veto-only names from read-only sources."""
+
+    names: frozenset[str]
+    veto_only: bool
+
+    def permits_green(self, checks: list[dict]) -> bool:
+        if self.veto_only:
+            # The read-only sources can identify checks, but a name without
+            # a check run may refer to a legacy commit status we don't read.
+            # If two apps report the same name, both have to succeed.
+            return self.names.isdisjoint(row["name"] for row in checks if row.get("conclusion") != "success")
+        return self.names.issubset(row["name"] for row in checks if row.get("conclusion") == "success")
+
+
+def _status_check_contexts(checks: Any) -> frozenset[str] | None:
+    if not isinstance(checks, list):
+        return None
+    names = [_pr_object(item).get("context") for item in checks]
+    return frozenset(names) if all(isinstance(name, str) for name in names) else None
+
+
+def _classic_required_check_names(data: Any) -> frozenset[str] | None:
+    if not isinstance(data, dict):
+        return None
+    contexts, checks = data.get("contexts", []), _status_check_contexts(data.get("checks", []))
+    if checks is None or not isinstance(contexts, list) or not all(isinstance(name, str) for name in contexts):
+        return None
+    return checks.union(contexts)
+
+
 class GitHubPRPublishProvider:
     """Authenticated provider reads and writes for Worklink PR publication.
 
@@ -7485,19 +7517,54 @@ class GitHubPRPublishProvider:
     def ci_generation(self, repo: str, sha: str) -> _RemediationCIGeneration:
         return observe_remediation_ci(repo, sha, self._read)
 
-    def required_checks(self, repo: str, base_ref: str) -> frozenset[str] | None:
-        result = _api_pr_read(f"repos/{repo}/branches/{quote(base_ref, safe='')}/protection/required_status_checks",
-                              self._token)
-        if result and result[0] == 404:
-            return frozenset()
-        data = _pr_object(result[1]) if result and result[0] == 200 else None
-        if data is None:
+    def required_checks(self, repo: str, base_ref: str) -> PRRequiredChecks | None:
+        branch = quote(base_ref, safe="")
+        endpoint = f"repos/{repo}/branches/{branch}"
+        result = _api_pr_read(f"{endpoint}/protection/required_status_checks", self._token)
+        if result is None:
             return None
-        contexts = data.get("contexts", [])
-        checks = [_pr_object(item).get("context") for item in data.get("checks", [])]
-        if not isinstance(contexts, list) or not all(isinstance(item, str) for item in [*contexts, *checks]):
+        status, data = result
+        if status == 200:
+            names = _classic_required_check_names(data)
+            return PRRequiredChecks(names, veto_only=False) if names is not None else None
+        if status != 404:
             return None
-        return frozenset([*contexts, *checks])
+
+        # GitHub also uses 404 when classic protection is hidden or only
+        # rulesets apply. Read both sources available without admin access.
+        data = self._read(endpoint)
+        if not isinstance(data, dict) or not isinstance(data.get("protected"), bool):
+            return None
+        protection = data.get("protection")
+        if protection is not None and not isinstance(protection, dict):
+            return None
+        classic = _pr_object(protection).get("required_status_checks")
+        names = _classic_required_check_names({} if classic is None else classic)
+        if names is None:
+            return None
+        rules = self._ruleset_required_check_names(repo, branch)
+        return PRRequiredChecks(names | rules, veto_only=True) if rules is not None else None
+
+    def _ruleset_required_check_names(self, repo: str, quoted_branch: str) -> frozenset[str] | None:
+        names = set()
+        for page in range(1, _MAX_PAGES + 1):
+            rules = self._read(f"repos/{repo}/rules/branches/{quoted_branch}?per_page=100&page={page}")
+            if not isinstance(rules, list) or len(rules) > 100:
+                return None
+            for rule in rules:
+                kind = _pr_object(rule).get("type")
+                if not isinstance(kind, str):
+                    return None
+                if kind != "required_status_checks":
+                    continue
+                checks = _pr_object(rule.get("parameters")).get("required_status_checks")
+                contexts = _status_check_contexts(checks)
+                if contexts is None:
+                    return None
+                names.update(contexts)
+            if len(rules) < 100:
+                return frozenset(names)
+        return None
 
     def handoff_attested(self, order: Any, sha: str) -> bool | None:
         """The recorded author-trust input: deployment authorship or the exact-SHA handoff."""
