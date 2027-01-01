@@ -259,31 +259,43 @@ def test_upgrade_retires_builtins_from_listing_and_agent(upgraded_home):
     assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
 
 
-@pytest.mark.parametrize("problem", ["empty", "unreadable-root", "unreadable-entry"])
-def test_upgrade_keeps_installed_skills_without_readable_catalog(
-    upgraded_home, monkeypatch, problem,
-):
+@pytest.mark.parametrize("problem", ["empty", "unreadable-root"])
+def test_upgrade_keeps_installed_skills_without_catalog(upgraded_home, monkeypatch, problem):
     home, package = upgraded_home
     builtin = skill_defs.home_builtin_skills_dir(home)
     before = {path: path.read_bytes() for path in builtin.glob("*/SKILL.md")}
     real_iterdir = Path.iterdir
 
     def iterdir(path):
-        if path != package:
-            return real_iterdir(path)
-        if problem == "unreadable-root":
+        if path == package:
             raise PermissionError("cannot list fixture bundle")
-        # Inspect the readable current skill before the unreadable one.
-        return iter(sorted(real_iterdir(path)))
+        return real_iterdir(path)
 
-    monkeypatch.setattr(Path, "iterdir", iterdir)
     if problem == "empty":
         (package / "current/SKILL.md").unlink()
         (package / "not-a-skill/SKILL.md").mkdir(parents=True)
-    elif problem == "unreadable-entry":
-        blocked = package / "retired/SKILL.md"
-        blocked.parent.mkdir()
-        blocked.write_text("# Still bundled")
+    else:
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+
+    assert skill_defs.refresh_builtin_skills(home) == {}
+    assert {path: path.read_bytes() for path in builtin.glob("*/SKILL.md")} == before
+    assert installed_skill_names(home) == ["current", "retired", "retired-custom"]
+
+
+@pytest.mark.parametrize("problem", ["entry", "marker", "dangling-marker"])
+def test_upgrade_with_damaged_bundle_entry_refreshes_the_rest_and_removes_nothing(
+    upgraded_home, monkeypatch, caplog, problem,
+):
+    home, package = upgraded_home
+    builtin = skill_defs.home_builtin_skills_dir(home)
+    # Still bundled, but this installation cannot read it.
+    damaged = package / "retired"
+    damaged.mkdir()
+    if problem == "dangling-marker":
+        (damaged / "SKILL.md").symlink_to("missing.md")
+    else:
+        (damaged / "SKILL.md").write_text("# Still bundled")
+        blocked = damaged if problem == "entry" else damaged / "SKILL.md"
         real_stat = Path.stat
 
         def stat_path(path, **kwargs):
@@ -293,10 +305,12 @@ def test_upgrade_keeps_installed_skills_without_readable_catalog(
 
         monkeypatch.setattr(Path, "stat", stat_path)
 
-    result = skill_defs.refresh_builtin_skills(home)
-    assert {path: path.read_bytes() for path in builtin.glob("*/SKILL.md")} == before
+    assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
+    assert "New bundled instructions" in (builtin / "current/SKILL.md").read_text()
+    assert "Retired bundled instructions" in (builtin / "retired/SKILL.md").read_text()
     assert installed_skill_names(home) == ["current", "retired", "retired-custom"]
-    assert result == {}
+    assert "could not read bundled skill" in caplog.text
+    assert "kept obsolete built-in skills" in caplog.text
 
 
 def test_upgrade_keeps_installed_skills_when_bundle_content_cannot_be_read(
@@ -321,38 +335,54 @@ def test_upgrade_keeps_installed_skills_when_bundle_content_cannot_be_read(
     assert "cannot read fixture skill" in caplog.text
 
 
-def test_upgrade_leaves_non_skill_files_and_staging_alone(upgraded_home):
+def test_upgrade_leaves_entries_that_are_not_skills_alone(upgraded_home, caplog):
     home, _ = upgraded_home
     builtin = skill_defs.home_builtin_skills_dir(home)
-    for path in (
+    kept = [
         builtin / "notes.md",
         builtin / "notes/README.md",
-        builtin / "retired.tmp/SKILL.md",
-    ):
-        path.parent.mkdir(exist_ok=True)
+        builtin / "odd/SKILL.md/README.md",
+        builtin / "other.tmp/SKILL.md",
+    ]
+    for path in kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("left alone")
+    (builtin / "alias").symlink_to(home / "skills/retired-custom", target_is_directory=True)
 
     assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
-    assert (builtin / "notes.md").read_text() == "left alone"
-    assert (builtin / "notes/README.md").read_text() == "left alone"
-    assert (builtin / "retired.tmp/SKILL.md").read_text() == "left alone"
+    assert [path.read_text() for path in kept] == ["left alone"] * len(kept)
+    assert (builtin / "alias").is_symlink()
+    assert "could not remove" not in caplog.text
 
 
-def test_upgrade_unlinks_stale_symlinks_without_touching_operator_skill(upgraded_home):
+def test_upgrade_keeps_a_current_skill_listed_in_another_case(upgraded_home):
+    home, _ = upgraded_home
+    builtin = skill_defs.home_builtin_skills_dir(home)
+    # One folder on a case-insensitive filesystem, two on any other.
+    (builtin / "current").rename(builtin / "Current")
+
+    assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
+    assert "New bundled instructions" in (builtin / "current/SKILL.md").read_text()
+    assert (builtin / "Current/SKILL.md").is_file()
+    assert not (builtin / "retired").exists()
+
+
+def test_upgrade_removes_read_only_skill_without_touching_link_targets(upgraded_home):
     home, _ = upgraded_home
     builtin = skill_defs.home_builtin_skills_dir(home)
     operator = home / "skills/retired-custom"
     original = (operator / "SKILL.md").read_bytes()
-    (builtin / "alias").symlink_to(operator, target_is_directory=True)
     (builtin / "retired/linked").symlink_to(operator, target_is_directory=True)
     # A dangling marker still identifies a stale skill tree. Do not resolve it.
     (builtin / "retired/SKILL.md").unlink()
     (builtin / "retired/SKILL.md").symlink_to(operator / "missing.md")
     (builtin / "retired").chmod(0o555)
+    # A staging tree of that name can be left over from an earlier removal.
+    (builtin / "retired.tmp").mkdir()
+    (builtin / "retired.tmp/SKILL.md").write_text("old")
 
     assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
-    assert not (builtin / "alias").is_symlink()
-    assert not (builtin / "retired").exists()
+    assert sorted(path.name for path in builtin.iterdir()) == ["current"]
     assert (operator / "SKILL.md").read_bytes() == original
 
 
@@ -391,21 +421,43 @@ def test_upgrade_cleanup_refuses_root_replaced_with_symlink(upgraded_home, monke
     assert "could not scan built-in skills for removal" in caplog.text
 
 
-def test_upgrade_removal_failure_logs_and_continues(upgraded_home, monkeypatch, caplog):
+@pytest.mark.parametrize("error", [PermissionError, NotImplementedError])
+@pytest.mark.parametrize("step", ["retire", "remove"])
+def test_upgrade_removal_failure_logs_and_continues(upgraded_home, monkeypatch, caplog, step, error):
     home, _ = upgraded_home
     builtin = skill_defs.home_builtin_skills_dir(home)
-    real_remove = skill_defs.rmtree_missing_ok
+    real_rename, real_remove = os.rename, skill_defs.rmtree_missing_ok
+
+    def rename(source, target, **kwargs):
+        if source == "retired":
+            raise error("fixture removal denied")
+        return real_rename(source, target, **kwargs)
 
     def remove(name, **kwargs):
-        if name == "retired":
-            raise PermissionError("fixture removal denied")
+        if name == "retired.tmp" and (builtin / name).exists():
+            raise error("fixture removal denied")
         return real_remove(name, **kwargs)
 
-    monkeypatch.setattr(skill_defs, "rmtree_missing_ok", remove)
+    if step == "retire":
+        monkeypatch.setattr(os, "rename", rename)
+    else:
+        monkeypatch.setattr(skill_defs, "rmtree_missing_ok", remove)
     assert skill_defs.refresh_builtin_skills(home) == {"current": "refreshed"}
-    assert (builtin / "retired/SKILL.md").is_file()
     assert not (builtin / "retired-custom").exists()
     assert "could not remove obsolete bundled skill retired: fixture removal denied" in caplog.text
+    # Once it is moved aside, the skill is out of use even if removal fails.
+    assert installed_skill_names(home) == ["current", *(["retired"] if step == "retire" else []), "retired-custom"]
+
+
+def test_upgrade_continues_if_builtin_root_cannot_be_created(upgraded_home, caplog):
+    home, _ = upgraded_home
+    builtin = skill_defs.home_builtin_skills_dir(home)
+    shutil.rmtree(builtin)
+    builtin.write_text("not a folder")
+
+    assert skill_defs.refresh_builtin_skills(home) == {}
+    assert builtin.read_text() == "not a folder"
+    assert "could not prepare built-in skills root" in caplog.text
 
 
 @pytest.mark.skipif(

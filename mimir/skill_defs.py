@@ -11,7 +11,8 @@ Skills live in two locations under ``<home>/``:
 
 * ``<home>/.mimir_builtin_skills/<name>/`` — **bundled skills, read-only**.
   Refreshed from ``mimir/skills/<name>/`` (in the mimir package) on every
-  startup. Gitignored. The operator never edits these directly; to
+  startup; skills that the package no longer contains are removed.
+  Gitignored. The operator never edits these directly; to
   override a bundled skill, install a same-named skill in
   ``<home>/skills/`` (operator location wins on name collision per the
   framework's last-source-wins rule).
@@ -220,29 +221,46 @@ def _remove_skill_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _bundled_skill_names() -> list[str]:
-    """List skill folders that ship with the package, or none if unreadable."""
-    names = []
+def _bundled_skill_inventory() -> tuple[list[str], bool]:
+    """List the skill folders that ship with the package.
+
+    The flag says whether every entry could be read. Without it, a skill missing
+    from the list may still be bundled, so it is no reason to remove a copy.
+    """
+    names: list[str] = []
+    complete = True
     try:
-        for entry in _BUNDLED_ROOT.iterdir():
-            # A failed stat must not silently turn a current skill into a
-            # removal candidate. Only a missing SKILL.md is expected.
-            if not stat.S_ISDIR(entry.stat().st_mode):
-                continue
-            try:
-                mode = (entry / "SKILL.md").stat().st_mode
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(mode):
-                names.append(entry.name)
+        entries = sorted(_BUNDLED_ROOT.iterdir())
     except OSError as exc:
         log.warning("could not list bundled skills at %s: %s", _BUNDLED_ROOT, exc)
-        return []
-    return sorted(names)
+        return [], False
+    for entry in entries:
+        try:
+            if not stat.S_ISDIR(entry.stat().st_mode):
+                continue
+            marker = entry / "SKILL.md"
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            # A link without a target raises: that skill is damaged, not gone.
+            if stat.S_ISREG(marker.stat().st_mode):
+                names.append(entry.name)
+        except OSError as exc:
+            log.warning("could not read bundled skill %s: %s", entry, exc)
+            complete = False
+    return names, complete
 
 
-def _remove_obsolete_builtin_skills(root: Path, bundled_names: set[str]) -> None:
-    """Prune skill entries absent from a successfully refreshed bundle."""
+def _bundled_skill_names() -> list[str]:
+    """List the readable skill folders that ship with the package."""
+    return _bundled_skill_inventory()[0]
+
+
+def _remove_obsolete_builtin_skills(root: Path, bundled_names: list[str]) -> None:
+    """Remove skill folders that the package no longer bundles."""
+    # A case-insensitive filesystem can list a current skill in another case.
+    current = {name.casefold() for name in bundled_names}
     try:
         # Bind inspection and removal to the directory itself, even if the
         # pathname has been redirected since refresh prepared it.
@@ -250,23 +268,30 @@ def _remove_obsolete_builtin_skills(root: Path, bundled_names: set[str]) -> None
         root_fd = os.open(root, flags)
         try:
             for name in sorted(os.listdir(root_fd)):
-                if name in bundled_names or is_builtin_skill_staging(root / name):
+                if name.casefold() in current or is_builtin_skill_staging(root / name):
                     continue
                 try:
-                    mode = os.stat(name, dir_fd=root_fd, follow_symlinks=False).st_mode
-                    if stat.S_ISLNK(mode):
-                        # Remove a stale alias without inspecting its target.
-                        os.unlink(name, dir_fd=root_fd)
-                    elif stat.S_ISDIR(mode):
-                        skill_fd = os.open(name, flags, dir_fd=root_fd)
-                        try:
-                            # Leave unrelated directories alone.
-                            os.stat("SKILL.md", dir_fd=skill_fd, follow_symlinks=False)
-                        finally:
-                            os.close(skill_fd)
-                        rmtree_missing_ok(name, dir_fd=root_fd, make_writable=True)
+                    # Refresh only creates real folders with a SKILL.md. Leave
+                    # links and everything else alone.
+                    if not stat.S_ISDIR(os.stat(name, dir_fd=root_fd, follow_symlinks=False).st_mode):
+                        continue
+                    skill_fd = os.open(name, flags, dir_fd=root_fd)
+                    try:
+                        marker = os.stat("SKILL.md", dir_fd=skill_fd, follow_symlinks=False)
+                    finally:
+                        os.close(skill_fd)
+                    if stat.S_ISDIR(marker.st_mode):
+                        continue
+                    # No reader looks into a staging tree, so an interrupted or
+                    # failed removal never leaves part of the skill in use. What
+                    # it leaves behind only takes disk space.
+                    retired = f"{name}.tmp"
+                    rmtree_missing_ok(retired, dir_fd=root_fd, make_writable=True)
+                    os.rename(name, retired, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                    rmtree_missing_ok(retired, dir_fd=root_fd, make_writable=True)
+                    log.info("removed obsolete bundled skill %s", name)
                 except FileNotFoundError:
-                    # Not a skill directory, or another refresh removed it.
+                    # Not a skill folder, or another refresh removed it.
                     continue
                 except (OSError, NotImplementedError) as exc:
                     log.warning("could not remove obsolete bundled skill %s: %s", name, exc)
@@ -350,8 +375,8 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
 
     Unlike the legacy ``seed_skills``, this **always overwrites** — the
     bundle is the source of truth, never operator-edited in place.
-    A successful refresh of a non-empty bundle also removes obsolete skills
-    from the built-in directory.
+    If the whole bundle could be read and refreshed, skills that it no longer
+    contains are removed from the built-in directory.
     Operators who want to customize a bundled skill install a
     same-named skill under ``<home>/skills/<name>/``; the framework's
     last-source-wins shadowing picks up the operator copy.
@@ -360,7 +385,7 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
     ``"skipped"`` (refresh failed). Per-skill copy is atomic: each lands
     in a sibling ``<name>.tmp`` directory then renames into place.
     """
-    bundled_names = _bundled_skill_names()
+    bundled_names, complete = _bundled_skill_inventory()
     if not bundled_names:
         return {}
 
@@ -420,8 +445,10 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
     skipped = sorted(name for name, status in out.items() if status == "skipped")
     if skipped:
         log.warning("refresh_builtin_skills: skipped built-in skills: %s", ", ".join(skipped))
+    if complete and not skipped:
+        _remove_obsolete_builtin_skills(target_root, bundled_names)
     else:
-        _remove_obsolete_builtin_skills(target_root, set(bundled_names))
+        log.warning("refresh_builtin_skills: kept obsolete built-in skills until the whole bundle can be refreshed")
     return out
 
 

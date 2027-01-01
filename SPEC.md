@@ -894,7 +894,7 @@ Skills are pure-prompt `SKILL.md` folders — no code, no registered tools. The 
 
 The `SkillsMiddleware` (PR #266) resolves skills from two locations at startup:
 
-1. **`<home>/.mimir_builtin_skills/`** — bundled, package-managed, read-only at runtime.
+1. **`<home>/.mimir_builtin_skills/`** — bundled, package-managed, read-only at runtime. Startup refreshes it and removes skills that the package no longer contains.
 2. **`<home>/skills/`** — operator/agent-added, survives restarts, takes **higher priority** when names clash. Used by `mimir setup` to seed operator-specific skill overrides.
 
 `mimir skills catalog` generates `memory/skills-catalog.md` — a one-row-per-skill reference table loaded into the every-turn prompt. Reading any skill's SKILL.md costs one tool call; the catalog is the quick-reference that tells the agent when to bother.
