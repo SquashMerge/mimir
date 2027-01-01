@@ -327,7 +327,8 @@ def _window_points(
         if resets is not None:
             try:
                 resets = int(resets)
-            except (TypeError, ValueError):
+                float(resets)  # The projection can't use an integer beyond a float's range.
+            except (TypeError, ValueError, OverflowError):
                 resets = None
         window_hours = _window_hours(provider, window)
         projection = _point_projection(
@@ -352,7 +353,7 @@ def _window_points(
 def _optional_float(value: Any) -> float | None:
     try:
         return float(value) if value is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

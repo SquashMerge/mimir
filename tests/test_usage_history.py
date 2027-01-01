@@ -143,6 +143,24 @@ def test_quota_cache_matches_fresh_after_log_changes(tmp_path, change):
         assert cache.history(cutoff) == after
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("resets_at", float("inf")), ("resets_at", 10 ** 400),
+    ("utilization", 10 ** 400), ("min_utilization", 10 ** 400), ("max_utilization", 10 ** 400),
+], ids=["infinite_reset", "huge_reset", "huge_utilization", "huge_minimum", "huge_maximum"])
+def test_quota_cache_survives_out_of_range_numbers(tmp_path, field, value):
+    """The record that ends the walk is projected too, so it must not raise."""
+    path = tmp_path / "events.jsonl"
+    old = _anthropic_event(_ts(8 * 24 * 60), 0.1, 0.2)
+    old["recorded"]["five_hour"][field] = value
+    recent = _minimax_event(_ts(10), 0.3, 0.4)
+    _write_quota_events(path, [old, recent])
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    assert QuotaUsageLog(path).history(cutoff) == compute_usage_history([recent])
+
+    points = compute_usage_history([old])["anthropic"]["five_hour"]
+    assert [point[field] for point in points] == [None]
+
+
 def test_quota_cache_backfills_once_then_reapplies_moving_cutoffs(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
     path = tmp_path / "events.jsonl"
