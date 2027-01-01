@@ -42,15 +42,13 @@ uses ``TokenUsageLog`` to reuse the small per-turn projection across requests.
 from __future__ import annotations
 
 import json
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
 from pathlib import Path
-from threading import Lock
 from typing import Any, Iterable
 
-from ._jsonl_tail import _tail_lines
+from ._jsonl_tail import ProjectedJsonlTail
 
 
 _TOKEN_FIELDS = (
@@ -109,48 +107,14 @@ def _decode_turn_usage(line: str) -> _TurnUsage | None:
 
 
 class TokenUsageLog:
-    """A bounded cache of turn projections for one Usage endpoint.
-
-    Each request still walks the current log, newest first. A digest keys the
-    projection to the line's content, not a file offset or a day window:
-    appends need only decode new lines, and a trim or rewrite can't leave
-    removed turns in the result. The lock prevents concurrent requests from
-    decoding the same uncached lines.
-    """
+    """Per-turn usage projections shared by requests to one Usage endpoint."""
 
     def __init__(self, path: Path, *, max_records: int = _MAX_CACHED_TURNS) -> None:
-        self._path = path
-        self._max_records = max_records
-        self._lock = Lock()
-        self._records: OrderedDict[bytes, _TurnUsage | None] = OrderedDict()
+        self._tail = ProjectedJsonlTail(path, _decode_turn_usage, max_records=max_records)
 
     def history(self, cutoff: datetime) -> list[dict[str, Any]]:
         """Apply the same tail cutoff and oldest-first rollup as Ops."""
-        newest_first: list[_TurnUsage] = []
-        with self._lock:
-            try:
-                for line in _tail_lines(self._path):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    key = sha256(line.encode("utf-8")).digest()
-                    if key in self._records:
-                        turn = self._records[key]
-                        self._records.move_to_end(key)
-                    else:
-                        turn = _decode_turn_usage(line)
-                        self._records[key] = turn
-                        if len(self._records) > self._max_records:
-                            self._records.popitem(last=False)
-                    if turn is None:
-                        continue
-                    if turn.ts < cutoff:
-                        break
-                    newest_first.append(turn)
-            except OSError:
-                # Treat an unavailable log like the ordinary tail reader.
-                pass
-        return _roll_up_turns(reversed(newest_first))
+        return _roll_up_turns(self._tail.records_since(cutoff))
 
 
 def compute_token_usage_history(

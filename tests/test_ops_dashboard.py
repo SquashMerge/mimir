@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, get_ident
@@ -23,7 +24,8 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from mimir import _jsonl_tail, ops_dashboard, token_usage_history, web_ui
+from mimir import _jsonl_tail, ops_dashboard, token_usage_history, usage_history, web_ui
+from mimir.event_logger import EventLogger
 from mimir.ops_dashboard import (
     build_dashboard_payload,
     build_dashboard_payload_async,
@@ -31,7 +33,9 @@ from mimir.ops_dashboard import (
     parse_days_param,
     render_dashboard_html,
 )
-from mimir.usage_history import compute_usage_history, may_be_quota_event
+from mimir.token_usage_history import TokenUsageLog, compute_token_usage_history
+from mimir.turn_logger import TurnLogger
+from mimir.usage_history import QuotaUsageLog, compute_usage_history, may_be_quota_event
 from mimir.web_ui import register_routes
 from tests.timing import HANG_GUARD_SECONDS
 
@@ -232,10 +236,10 @@ def test_usage_quota_history_prefilters_before_decoding(tmp_path: Path, monkeypa
         return json.loads(line)
 
     monkeypatch.setattr(
-        _jsonl_tail, "json", SimpleNamespace(loads=track_loads, JSONDecodeError=json.JSONDecodeError),
+        usage_history, "json", SimpleNamespace(loads=track_loads, JSONDecodeError=json.JSONDecodeError),
     )
     usage = ops_dashboard.build_usage_payload(
-        log, 7, token_usage_log=token_usage_history.TokenUsageLog(tmp_path / "turns.jsonl"),
+        7, quota_usage_log=QuotaUsageLog(log), token_usage_log=TokenUsageLog(tmp_path / "turns.jsonl"),
     )
     assert usage["usage_history"] == expected
     assert decoded == [quota[2], broken_quota_line, quota[1], quota[0], old]
@@ -262,7 +266,7 @@ def test_usage_keeps_quota_point_before_late_non_quota_event(tmp_path: Path):
 
     assert build_dashboard_payload(events_log, 7)["usage_history"] == {}
     usage = ops_dashboard.build_usage_payload(
-        events_log, 7, token_usage_log=token_usage_history.TokenUsageLog(tmp_path / "turns.jsonl"),
+        7, quota_usage_log=QuotaUsageLog(events_log), token_usage_log=TokenUsageLog(tmp_path / "turns.jsonl"),
     )
     points = usage["usage_history"]["anthropic"]["five_hour"]
     assert [point["ts"] for point in points] == [quota["timestamp"]]
@@ -845,27 +849,137 @@ async def test_usage_route_matches_full_ops_charts_without_building_ops(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_two_simultaneous_usage_requests_share_turn_projections(web_app, aiohttp_client, monkeypatch):
+async def test_usage_route_reads_only_appends_and_small_probes(web_app, aiohttp_client, monkeypatch):
     app, turns_log, events_log = web_app
+    old, recent = _ts(8), _ts(0.1)
+    _write_events(events_log, [
+        *[{"timestamp": old, "type": "tool_call", "content": "x" * 8192} for _ in range(10)],
+        _quota_event("oauth_usage_ok", old),
+        _quota_event("oauth_usage_ok", recent),
+    ])
+    _write_events(turns_log, [
+        *[{"ts": old, "content": "x" * 8192, "seq": i} for i in range(10)],
+        {"ts": old, "seq": 10},
+        {"ts": recent, "usage": {"input_tokens": 1}, "seq": 11},
+    ])
+    event_writer = EventLogger(events_log, "usage-test")
+    turn_writer = TurnLogger(turns_log)
+
+    read_range = _jsonl_tail._read_range
+    bytes_read = Counter()
+
+    def track_read(stream, offset, length):
+        data = read_range(stream, offset, length)
+        bytes_read[Path(stream.name)] += len(data)
+        return data
+
+    def fresh_charts():
+        return {
+            "usage_history": compute_usage_history(
+                ops_dashboard._load_events(events_log, 7, line_filter=may_be_quota_event),
+            ),
+            "token_usage_history": compute_token_usage_history(ops_dashboard._load_turns(turns_log, 7)),
+        }
+
+    client = await aiohttp_client(app)
+
+    async def request_charts():
+        response = await client.get("/api/v1/ops/usage")
+        assert response.status == 200
+        data = (await response.json())["data"]
+        del data["generated_at"]
+        return data
+
+    monkeypatch.setattr(_jsonl_tail, "_read_range", track_read)
+    expected = fresh_charts()
+    cold_baseline = bytes_read.copy()
+    bytes_read.clear()
+    assert await request_charts() == expected
+    for path in (events_log, turns_log):
+        assert 0 < cold_baseline[path] <= bytes_read[path] <= cold_baseline[path] + 512
+        assert bytes_read[path] < path.stat().st_size
+
+    bytes_read.clear()
+    assert await request_charts() == expected
+    for path in (events_log, turns_log):
+        assert bytes_read[path] <= 512
+
+    old_sizes = {path: path.stat().st_size for path in (events_log, turns_log)}
+    await event_writer.log("oauth_usage_ok", recorded={"five_hour": {"utilization": 0.8}})
+    turn_writer._append_line(json.dumps({"ts": _ts(), "usage": {"input_tokens": 9}, "seq": 12}))
+    updated = fresh_charts()
+    assert all(updated[key] != expected[key] for key in expected)
+    bytes_read.clear()
+    assert await request_charts() == updated
+    for path, old_size in old_sizes.items():
+        assert bytes_read[path] <= path.stat().st_size - old_size + 1024
+
+
+@pytest.mark.parametrize("unavailable", ["missing", "unreadable"])
+def test_usage_ignores_cached_projections_when_logs_are_unavailable(tmp_path, monkeypatch, unavailable):
+    events_log, turns_log = tmp_path / "events.jsonl", tmp_path / "turns.jsonl"
+    _write_events(events_log, [_quota_event("oauth_usage_ok", _ts(0.1))])
+    _write_events(turns_log, [{"ts": _ts(0.1), "usage": {"input_tokens": 42}}])
+    quota_cache, token_cache = QuotaUsageLog(events_log), TokenUsageLog(turns_log)
+
+    def build():
+        return ops_dashboard.build_usage_payload(7, quota_usage_log=quota_cache, token_usage_log=token_cache)
+
+    before = build()
+    assert before["usage_history"]
+    assert before["token_usage_history"]
+
+    with monkeypatch.context() as patch:
+        if unavailable == "missing":
+            events_log.unlink()
+            turns_log.unlink()
+        else:
+            open_path = Path.open
+
+            def deny_log_reads(path, mode="r", *args, **kwargs):
+                if path in (events_log, turns_log) and mode == "rb":
+                    raise PermissionError(path)
+                return open_path(path, mode, *args, **kwargs)
+
+            patch.setattr(Path, "open", deny_log_reads)
+
+        result = build()
+        assert result["usage_history"] == {}
+        assert result["token_usage_history"] == []
+    if unavailable == "unreadable":
+        restored = build()
+        assert restored["usage_history"] == before["usage_history"]
+        assert restored["token_usage_history"] == before["token_usage_history"]
+
+
+@pytest.mark.asyncio
+async def test_two_simultaneous_usage_requests_share_both_projections(web_app, aiohttp_client, monkeypatch):
+    app, turns_log, events_log = web_app
+    _write_events(events_log, [
+        _quota_event("oauth_usage_ok", _ts(0.3)),
+        _quota_event("minimax_usage_ok", _ts(0.2)),
+    ])
     _write_events(turns_log, [
         {"ts": _ts(0.3), "usage": {"input_tokens": 10}, "events": [{"type": "tool_call"}]},
         {"ts": _ts(0.2), "usage": {"input_tokens": 24}, "total_cost_usd": 0.25},
     ])
-    expected = build_dashboard_payload(events_log, 7)["token_usage_history"]
+    expected = build_dashboard_payload(events_log, 7)
     both_requests = Barrier(2, timeout=HANG_GUARD_SECONDS)
-    decode_turn = token_usage_history._decode_turn_usage
-    decoded = []
+    decoded = Counter()
 
     def build_together(*args, **kwargs):
         both_requests.wait()
         return ops_dashboard.build_usage_payload(*args, **kwargs)
 
     def track_decode(line):
-        decoded.append(line)
-        return decode_turn(line)
+        record = json.loads(line)
+        decoded["events" if "timestamp" in record else "turns"] += 1
+        return record
 
     monkeypatch.setattr(web_ui, "build_usage_payload", build_together)
-    monkeypatch.setattr(token_usage_history, "_decode_turn_usage", track_decode)
+    json_tracker = SimpleNamespace(loads=track_decode, JSONDecodeError=json.JSONDecodeError)
+    monkeypatch.setattr(usage_history, "json", json_tracker)
+    monkeypatch.setattr(token_usage_history, "json", json_tracker)
     client = await aiohttp_client(app)
     responses = await asyncio.gather(
         client.get("/api/v1/ops/usage"),
@@ -873,8 +987,10 @@ async def test_two_simultaneous_usage_requests_share_turn_projections(web_app, a
     )
     for response in responses:
         assert response.status == 200
-        assert (await response.json())["data"]["token_usage_history"] == expected
-    assert len(decoded) == 2
+        data = (await response.json())["data"]
+        assert data["usage_history"] == expected["usage_history"]
+        assert data["token_usage_history"] == expected["token_usage_history"]
+    assert decoded == {"events": 2, "turns": 2}
 
 
 @pytest.mark.asyncio

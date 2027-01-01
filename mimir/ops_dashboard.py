@@ -1,6 +1,6 @@
 """Live ops dashboard — reads ``logs/events.jsonl`` on demand and renders
 an operational overview at ``/ops``. The Usage endpoint reads the same logs
-and reuses per-turn token projections for its charts.
+and reuses quota and token projections for its charts.
 
 Adapted from open-strix's ``ops_dashboard.py`` (commit ``fee7d1d``,
 2026-04-25). Mimir's event vocabulary differs from open-strix's, so the
@@ -36,6 +36,7 @@ from .feedback import FeedbackLog
 
 if TYPE_CHECKING:
     from .token_usage_history import TokenUsageLog
+    from .usage_history import QuotaUsageLog
 
 log = logging.getLogger(__name__)
 
@@ -542,21 +543,21 @@ async def build_dashboard_payload_async(
 
 
 def build_usage_payload(
-    events_log: Path,
     days: int,
     *,
+    quota_usage_log: QuotaUsageLog,
     token_usage_log: TokenUsageLog,
     active_provider: str | None = None,
 ) -> dict[str, Any]:
     """Build just the quota and token charts for the Usage page."""
-    from .usage_history import compute_usage_history, filter_history_to_provider, may_be_quota_event
+    from .usage_history import filter_history_to_provider
 
     now = datetime.now(timezone.utc)
-    events = _load_events(events_log, days, line_filter=may_be_quota_event)
+    cutoff = now - timedelta(days=days)
     return {
         "generated_at": now.isoformat(),
-        "usage_history": filter_history_to_provider(compute_usage_history(events), active_provider),
-        "token_usage_history": token_usage_log.history(now - timedelta(days=days)),
+        "usage_history": filter_history_to_provider(quota_usage_log.history(cutoff), active_provider),
+        "token_usage_history": token_usage_log.history(cutoff),
     }
 
 

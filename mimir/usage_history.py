@@ -42,16 +42,20 @@ provider. ``compute_usage_history`` downsamples to at most
 ``max_points`` (default 200) via last-value-per-bucket, keeping the
 chart payload small without sacrificing the recent-window shape.
 
-Pure-data module — no I/O, no async. The dashboard caller passes
-already-loaded events; tests pass synthetic dicts.
+The full Ops dashboard passes already-loaded events. The Usage endpoint
+keeps the projected chart points in a ``QuotaUsageLog`` across requests.
 """
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Iterator
 
+from ._jsonl_tail import ProjectedJsonlTail
 from .billing import (
     DEFAULT_BURST_ELEVATED,
     DEFAULT_BURST_TIGHT,
@@ -63,7 +67,11 @@ from .billing import (
 )
 from .quota_windows import ALL_PROVIDERS
 from .rate_limits import RateLimitSnapshot, project_window_end
-from typing import Any, Iterable
+
+# The largest supported event log has 750,000 records plus 10% trim hysteresis.
+# Only quota candidates are cached; the rest of the firehose has no projection.
+_MAX_CACHED_QUOTA_EVENTS = 850_000
+_MAX_POINTS_PER_SERIES = 200
 
 
 # ---------------------------------------------------------------------------
@@ -182,11 +190,12 @@ def _point_projection(
     resets_at: int | None,
     window_hours: float | None,
     ts: str,
+    parsed_ts: datetime | None,
 ) -> float | None:
     if utilization is None or resets_at is None or window_hours is None:
         return None
     try:
-        reference_time = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        reference_time = (parsed_ts or datetime.fromisoformat(ts.replace("Z", "+00:00"))).timestamp()
     except ValueError:
         return None
     projection = project_window_end(
@@ -234,7 +243,7 @@ def _pressure_label(
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class UsagePoint:
     """One sample of a quota window's state at a given timestamp.
 
@@ -284,64 +293,60 @@ def normalize_subscription_events(
     for ev in events:
         if not isinstance(ev, dict):
             continue
-        event_type = ev.get("type")
-        provider = _PROVIDER_BY_EVENT_TYPE.get(event_type) if isinstance(event_type, str) else None
-        if provider is None:
-            continue
+        provider = _subscription_provider(ev)
         ts = ev.get("timestamp")
-        if not isinstance(ts, str):
-            continue
-        # Codex Plus + Minimax + Anthropic OAuth all use the same shape:
-        # a ``recorded`` dict mapping window keys to ``{utilization,
-        # resets_at, status}`` snapshots. Codex Plus's older event
-        # variant used ``windows`` instead of ``recorded``; fall back
-        # to it only when ``recorded`` is absent (not when it's
-        # explicitly empty) so a record with both keys present doesn't
-        # surprisingly silently rewrite empty-recorded from the legacy
-        # field.
-        windows = ev.get("recorded")
-        if windows is None:
-            windows = ev.get("windows", {})
-        if not isinstance(windows, dict):
-            continue
-        for raw_key, snap in windows.items():
-            if not isinstance(snap, dict):
-                continue
-            window = _normalize_window_key(provider, raw_key)
-            util = snap.get("utilization")
-            if util is not None:
-                try:
-                    util = float(util)
-                except (TypeError, ValueError):
-                    util = None
-            resets = snap.get("resets_at")
-            if resets is not None:
-                try:
-                    resets = int(resets)
-                except (TypeError, ValueError):
-                    resets = None
-            window_hours = _window_hours(provider, window)
-            projection = _point_projection(
-                utilization=util, resets_at=resets, window_hours=window_hours, ts=ts,
-            )
-            out[provider][window].append(
-                UsagePoint(
-                    ts=ts,
-                    utilization=util,
-                    resets_at=resets,
-                    projection=projection,
-                    pressure=(
-                        "blocked" if snap.get("status") == "rejected"
-                        else _pressure_label(util, projection)
-                    ),
-                    status=str(snap.get("status") or "allowed"),
-                    inconsistent=snap.get("inconsistent") is True,
-                    min_utilization=_optional_float(snap.get("min_utilization")),
-                    max_utilization=_optional_float(snap.get("max_utilization")),
-                ),
-            )
+        if provider is not None and isinstance(ts, str):
+            for window, point in _window_points(ev, provider, ts):
+                out[provider][window].append(point)
     # Convert nested defaultdicts to plain dicts for serialization.
     return {p: dict(w) for p, w in out.items()}
+
+
+def _subscription_provider(event: dict[str, Any]) -> str | None:
+    event_type = event.get("type")
+    return _PROVIDER_BY_EVENT_TYPE.get(event_type) if isinstance(event_type, str) else None
+
+
+def _window_points(
+    event: dict[str, Any], provider: str, ts: str, *, parsed_ts: datetime | None = None,
+) -> Iterator[tuple[str, UsagePoint]]:
+    # All three providers use ``recorded`` to map window names to snapshots.
+    # Old Codex Plus records used ``windows``; an explicitly empty ``recorded``
+    # still takes precedence over that fallback.
+    windows = event.get("recorded")
+    if windows is None:
+        windows = event.get("windows", {})
+    if not isinstance(windows, dict):
+        return
+    for raw_key, snap in windows.items():
+        if not isinstance(snap, dict):
+            continue
+        window = _normalize_window_key(provider, raw_key)
+        util = _optional_float(snap.get("utilization"))
+        resets = snap.get("resets_at")
+        if resets is not None:
+            try:
+                resets = int(resets)
+            except (TypeError, ValueError):
+                resets = None
+        window_hours = _window_hours(provider, window)
+        projection = _point_projection(
+            utilization=util, resets_at=resets, window_hours=window_hours, ts=ts, parsed_ts=parsed_ts,
+        )
+        yield window, UsagePoint(
+            ts=ts,
+            utilization=util,
+            resets_at=resets,
+            projection=projection,
+            pressure=(
+                "blocked" if snap.get("status") == "rejected"
+                else _pressure_label(util, projection)
+            ),
+            status=str(snap.get("status") or "allowed"),
+            inconsistent=snap.get("inconsistent") is True,
+            min_utilization=_optional_float(snap.get("min_utilization")),
+            max_utilization=_optional_float(snap.get("max_utilization")),
+        )
 
 
 def _optional_float(value: Any) -> float | None:
@@ -406,7 +411,7 @@ def _downsample_last_per_bucket(
 def compute_usage_history(
     events: Iterable[dict[str, Any]],
     *,
-    max_points_per_series: int = 200,
+    max_points_per_series: int = _MAX_POINTS_PER_SERIES,
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """End-to-end: normalize → downsample → JSON-ify.
 
@@ -426,7 +431,12 @@ def compute_usage_history(
     can render charts per non-empty provider — an Anthropic-OAuth-only
     deployment doesn't get an empty Codex Plus chart.
     """
-    normalized = normalize_subscription_events(events)
+    return _serialize_history(normalize_subscription_events(events), max_points_per_series)
+
+
+def _serialize_history(
+    normalized: dict[str, dict[str, list[UsagePoint]]], max_points_per_series: int,
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
     result: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for provider, windows in normalized.items():
         out_windows: dict[str, list[dict[str, Any]]] = {}
@@ -437,3 +447,46 @@ def compute_usage_history(
         if out_windows:
             result[provider] = out_windows
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class _QuotaEvent:
+    ts: datetime
+    provider: str | None
+    points: tuple[tuple[str, UsagePoint], ...]
+
+
+def _decode_quota_event(line: str) -> _QuotaEvent | None:
+    if not may_be_quota_event(line):
+        return None
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict) or not isinstance(timestamp := event.get("timestamp"), str):
+        return None
+    try:
+        ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        return None
+    provider = _subscription_provider(event)
+    # Keep the cutoff marker even if a candidate has no usable points.
+    points = tuple(_window_points(event, provider, timestamp, parsed_ts=ts)) if provider is not None else ()
+    return _QuotaEvent(ts, provider, points)
+
+
+class QuotaUsageLog:
+    """Quota chart projections shared by requests to one Usage endpoint."""
+
+    def __init__(self, path: Path, *, max_records: int = _MAX_CACHED_QUOTA_EVENTS) -> None:
+        self._tail = ProjectedJsonlTail(path, _decode_quota_event, max_records=max_records)
+
+    def history(self, cutoff: datetime) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        normalized: dict[str, dict[str, list[UsagePoint]]] = defaultdict(lambda: defaultdict(list))
+        for event in self._tail.records_since(cutoff):
+            if event.provider is not None:
+                for window, point in event.points:
+                    normalized[event.provider][window].append(point)
+        return _serialize_history(normalized, _MAX_POINTS_PER_SERIES)

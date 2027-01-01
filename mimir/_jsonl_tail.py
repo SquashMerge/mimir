@@ -19,9 +19,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import Callable, Iterator
+from threading import Lock
+from typing import BinaryIO, Callable, Generic, Iterator, Protocol, TypeVar
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +35,7 @@ log = logging.getLogger(__name__)
 # resolves in one chunk read. Bigger chunks waste memory on small files;
 # smaller chunks waste seeks.
 _CHUNK_BYTES = 8192
+_CHECK_BYTES = 256
 
 
 @dataclass
@@ -153,26 +159,187 @@ def _tail_lines(path: Path) -> Iterator[str]:
     """
     with path.open("rb") as f:
         f.seek(0, 2)  # SEEK_END
-        pos = f.tell()
-        leading_fragment = b""
-        while pos > 0:
-            read_size = min(_CHUNK_BYTES, pos)
-            pos -= read_size
-            f.seek(pos)
-            chunk = f.read(read_size) + leading_fragment
-            lines = chunk.split(b"\n")
-            # If we haven't reached BOF, the first split is a partial
-            # line whose head lives in an earlier chunk — defer it.
-            if pos > 0:
-                leading_fragment = lines[0]
-                lines = lines[1:]
-            else:
-                leading_fragment = b""
-            # Yield in reverse so the caller sees newest-first.
-            for raw in reversed(lines):
+        for _, lines in _reverse_chunks(f, 0, f.tell()):
+            for raw in lines:
                 if raw:
                     yield raw.decode("utf-8", errors="replace")
-        # Once we've reached BOF, the leading fragment is the very first
-        # line of the file — yield it last (it's the oldest record).
-        if leading_fragment:
-            yield leading_fragment.decode("utf-8", errors="replace")
+
+
+def _read_range(stream: BinaryIO, offset: int, length: int) -> bytes:
+    stream.seek(offset)
+    data = stream.read(length)
+    if len(data) != length:
+        raise OSError("JSONL file shrank during read")
+    return data
+
+
+def _reverse_chunks(
+    stream: BinaryIO, start: int, end: int,
+) -> Iterator[tuple[int, Iterator[bytes]]]:
+    """Yield each chunk's end offset and its whole lines, newest first.
+
+    ``start`` must be a line boundary. A final newline leaves an empty
+    first line at ``end``; otherwise the first line is unterminated.
+    """
+    pos = end
+    leading_fragment = b""
+    while pos > start:
+        read_size = min(_CHUNK_BYTES, pos - start)
+        pos -= read_size
+        chunk = _read_range(stream, pos, read_size) + leading_fragment
+        lines = chunk.split(b"\n")
+        # Defer the leading fragment until its head arrives from an earlier chunk.
+        if pos > start:
+            leading_fragment = lines[0]
+            lines = lines[1:]
+        yield pos + len(chunk), reversed(lines)
+
+
+class _TimedRecord(Protocol):
+    @property
+    def ts(self) -> datetime: ...
+
+
+_Record = TypeVar("_Record", bound=_TimedRecord)
+
+
+def _fingerprints(stream: BinaryIO, end: int) -> tuple[bytes, bytes]:
+    size = min(_CHECK_BYTES, end)
+    head = sha256(_read_range(stream, 0, size)).digest()
+    tail = sha256(_read_range(stream, end - size, size)).digest() if end > size else head
+    return head, tail
+
+
+@dataclass(frozen=True, slots=True)
+class _FileStamp:
+    device: int
+    inode: int
+    end: int
+    fingerprints: tuple[bytes, bytes]
+
+    def matches(self, stream: BinaryIO, stat: os.stat_result) -> bool:
+        # Mimir appends or replaces the file on trim. A manual edit in the
+        # middle can go unnoticed until a trim or restart if it leaves the
+        # file identity and both sampled blocks intact without shortening it.
+        return (
+            stat.st_dev == self.device
+            and stat.st_ino == self.inode
+            and stat.st_size >= self.end
+            and _fingerprints(stream, self.end) == self.fingerprints
+        )
+
+
+class ProjectedJsonlTail(Generic[_Record]):
+    """Reuse a bounded suffix of projections from one append-only JSONL log.
+
+    The cold read walks backward to the first timestamp before the cutoff,
+    just like the ordinary tail reader. A wider window continues from that
+    boundary; if it exceeds cache capacity, the older records are streamed
+    without retaining them. No raw lines are kept across requests.
+    """
+
+    def __init__(
+        self, path: Path, project: Callable[[str], _Record | None], *, max_records: int,
+    ) -> None:
+        self._path = path
+        self._project = project
+        self._lock = Lock()
+        self._stamp: _FileStamp | None = None
+        self._start = 0  # earliest byte covered by _records, including skipped lines
+        self._resume = 0  # next append starts here, or replays the final unterminated line
+        self._max_records = max_records
+        self._records: deque[tuple[int, _Record]] = deque(maxlen=max_records)
+
+    def records_since(self, cutoff: datetime) -> list[_Record]:
+        """Return projections oldest first, stopping at the first old record."""
+        newest_first: list[_Record] = []
+        with self._lock:
+            try:
+                # Validate and read on the very same descriptor. A trim can
+                # replace the name at any time; a later request opens the
+                # replacement. Bytes appended past this snapshot's EOF are
+                # read by the next request.
+                with self._path.open("rb", buffering=0) as stream:
+                    stat = os.fstat(stream.fileno())
+                    end = stat.st_size
+                    stamp = self._stamp
+                    update_stamp = True
+                    if not self._max_records or stamp is None or not stamp.matches(stream, stat):
+                        self._records.clear()
+                        self._start = end
+                        self._read_older(stream, cutoff, newest_first, at_eof=True)
+                    else:
+                        update_stamp = end > stamp.end
+                        if update_stamp:
+                            self._read_append(stream, end)
+                        for _, record in self._records:
+                            if record.ts < cutoff:
+                                break
+                            newest_first.append(record)
+                        else:
+                            self._read_older(stream, cutoff, newest_first)
+                    if update_stamp:
+                        self._stamp = _FileStamp(
+                            stat.st_dev, stat.st_ino, end, _fingerprints(stream, end),
+                        )
+            except Exception as exc:
+                # A failed refresh must not leave partial projections under
+                # the previous stamp. Swallow I/O errors like the tail reader.
+                self._stamp = None
+                self._records.clear()
+                if not isinstance(exc, OSError):
+                    raise
+        newest_first.reverse()
+        return newest_first
+
+    def _read_records(
+        self, stream: BinaryIO, start: int, end: int, *, at_eof: bool,
+    ) -> Iterator[tuple[int, _Record]]:
+        if at_eof:
+            self._resume = end
+        for offset, lines in _reverse_chunks(stream, start, end):
+            for raw in lines:
+                offset -= len(raw)
+                if at_eof:
+                    self._resume = offset
+                    at_eof = False
+                if raw:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line and (record := self._project(line)) is not None:
+                        yield offset, record
+                offset -= 1  # newline before this line
+
+    def _read_append(self, stream: BinaryIO, end: int) -> None:
+        start = self._resume
+        # An unterminated line may have been valid JSON already, or may
+        # become valid now. Replay just that line on growth rather than
+        # retaining raw (possibly large or sensitive) fragments in memory.
+        if self._records and self._records[0][0] == start:
+            self._records.popleft()
+        appended: list[tuple[int, _Record]] = []
+        for entry in self._read_records(stream, start, end, at_eof=True):
+            appended.append(entry)
+            if len(appended) == self._max_records:
+                break
+        filled_by_append = len(appended) == self._max_records
+        evicts_older = len(self._records) + len(appended) > self._max_records
+        self._records.extendleft(reversed(appended))
+        if filled_by_append or evicts_older:
+            self._start = self._records[-1][0]
+
+    def _read_older(
+        self, stream: BinaryIO, cutoff: datetime, newest_first: list[_Record], *, at_eof: bool = False,
+    ) -> None:
+        all_cached = True
+        for offset, record in self._read_records(stream, 0, self._start, at_eof=at_eof):
+            if len(self._records) < self._max_records:
+                self._records.append((offset, record))
+                self._start = offset
+            else:
+                all_cached = False
+            if record.ts < cutoff:
+                break
+            newest_first.append(record)
+        else:
+            if all_cached:
+                self._start = 0
