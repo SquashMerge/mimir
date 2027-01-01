@@ -609,11 +609,40 @@ class Heartbeat:
         self.counter = 0
         self.wait_reason: str | None = None
         self.backfill: list[str] = []
+        self.fast_until: float | None = None
 
     def beat(self) -> None:
         self.counter += 1
         for fd in self.held.values():
             _write(fd, "heartbeat", f"{self.counter}\n")
+
+
+def _waiting_rounds(interval: float, hb: Heartbeat) -> Iterator[None]:
+    """Poll immediately, then back off without delaying heartbeats.
+
+    The delay counts from the start of a poll, so a slow scan doesn't postpone the
+    next one. A later wait of the same run doesn't start a new fast phase.
+    """
+    started = time.monotonic()
+    if hb.fast_until is None:
+        hb.fast_until = started + 2.0
+    next_poll = started
+    next_beat = started + interval
+    while True:
+        _check_signal()
+        now = time.monotonic()
+        if now >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+        if now >= next_poll:
+            yield
+            poll_delay = 0.1 if now < hb.fast_until else 1.0
+            # Always pause between scans, also when one takes longer than the delay.
+            next_poll = max(now + min(interval, poll_delay),
+                            time.monotonic() + min(interval, 0.1))
+        # Waking for a heartbeat alone does not need a queue or lease scan.
+        wake_at = min(next_poll, next_beat)
+        time.sleep(max(0.0, wake_at - time.monotonic()))
 
 
 class Queue:
@@ -779,7 +808,6 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     hb.held[ticket] = tfd
     _hold(tfd, tier, "ticket", interval, exclusive_class=exclusive_class, main_slots=slots)
     _report("queued")
-    next_beat = time.monotonic() + interval
     wait_reason = None
 
     def record_wait(reason: str | None) -> None:
@@ -879,11 +907,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
                 drop(lease.path)
 
     bypass = can_bypass if tier == "medium" else None
-    while True:
-        _check_signal()
-        if time.monotonic() >= next_beat:
-            hb.beat()  # Keep our ticket and any slot we already hold alive.
-            next_beat = time.monotonic() + interval
+    for _ in _waiting_rounds(interval, hb):
         class_wait = exclusive_class is not None and class_blocked(exclusive_class)
         if tier == "medium":
             record_wait(f"exclusive_class:{exclusive_class}" if class_wait else None)
@@ -932,7 +956,6 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
         if tier == "large":
             captured = len(hb.held) - 1  # Exclude the queue ticket.
             record_wait(f"large_capturing:{captured}/{slots}" if captured else None)
-        time.sleep(min(interval, 0.1))
 
 
 def _large_active(base: str, stale: float, probes: dict[Path, Lease] | None = None) -> bool:
@@ -989,14 +1012,9 @@ def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> Non
     Stale holders are broken exactly like main-pool leases.
     """
     stale = max(stale, 3 * interval)
-    next_beat = time.monotonic() + interval
     announced = False
     probes: dict[Path, Lease] = {}  # stale detection needs the same probe across polls
-    while True:
-        _check_signal()
-        if time.monotonic() >= next_beat:
-            hb.beat()
-            next_beat = time.monotonic() + interval
+    for _ in _waiting_rounds(interval, hb):
         held = [probes.setdefault(lease.path, lease) for lease in _small_leases(base, stale)
                 if lease.path.exists()]
         if not held:
@@ -1007,7 +1025,6 @@ def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> Non
             announced = True
         for lease in held:
             lease.probe_stale()
-        time.sleep(min(interval, 0.1))
 
 
 def _macos_free_gib() -> float:
@@ -1117,7 +1134,6 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     _hold(tfd, "small", "ticket", interval,
           small_memory_min_gib=memory_gate.minimum if memory_gate is not None else None)
     _report("queued")
-    next_beat = time.monotonic() + interval
     memory_blocked = False
     main_queue = Queue(main, stale) if wait_for_large else None
     snapshot = Path(main + ".hostmem")
@@ -1131,11 +1147,7 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         finally:
             os.close(fd)
 
-    while True:
-        _check_signal()
-        if time.monotonic() >= next_beat:
-            hb.beat()
-            next_beat = time.monotonic() + interval
+    for _ in _waiting_rounds(interval, hb):
         if not wait_for_large and _large_active(main, stale):
             drop(ticket)
             return False
@@ -1178,7 +1190,6 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
                 if priority_ticket is not None:
                     drop(priority_ticket)
                 return True
-        time.sleep(min(interval, 0.1))
 
 
 PYTEST_OPTIONS_WITH_VALUE = {
