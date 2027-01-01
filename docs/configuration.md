@@ -533,8 +533,9 @@ with one selector on this repair checkout. A failed rerun withdraws that
 step's cap record, including a record carried forward into the continuation.
 Free text and a cap exit code on its own cannot authorize publication.
 Additional pending work, an unsuccessful session, or failed checkout
-verification still prevents publication. Hosted CI on the published commit
-supplies the test evidence.
+verification still prevents publication. A repair that only merges the base
+branch can't use this form. Hosted CI on the published commit supplies the test
+evidence.
 
 #### Medium-job exclusivity classes
 

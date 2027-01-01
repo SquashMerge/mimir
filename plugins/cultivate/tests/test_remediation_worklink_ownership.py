@@ -1558,6 +1558,7 @@ async def test_pr_remediation_publishes_when_only_verified_caps_remain(capped_re
 
     def build(work, prepared):
         if not prepared.continuation:
+            assert "pending_capped_step_ids" in prepared.work_order.prompt
             (work / "app.py").write_text("value = 3\n")
             caps = _service_cap_result(prepared, capped=first_caps)
             return _pr_builder_result(
@@ -1565,7 +1566,6 @@ async def test_pr_remediation_publishes_when_only_verified_caps_remain(capped_re
                 run_duration_s=2101 if continuation_caps is None else sum(caps.values()) + 1,
             )
         assert (work / "app.py").read_text() == "value = 3\n"
-        assert "pending_capped_step_ids" in prepared.work_order.prompt
         caps = _service_cap_result(prepared, capped=continuation_caps)
         assert caps == {"1": 900.0, "2": 900.0}
         return _pr_builder_result(_cap_only_signal("1", "2"), small_cap_steps=caps)

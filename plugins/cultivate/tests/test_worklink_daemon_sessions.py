@@ -806,6 +806,54 @@ def test_pr_remediation_prompt_treats_own_test_failures_as_the_fix(merge_oid, fo
             assert rule in prompt
 
 
+@pytest.mark.parametrize(("focused", "base_update", "offered"), [
+    (True, None, True), (False, None, False), (True, "merge", False),
+])
+def test_pr_remediation_prompt_explains_the_signal_for_capped_steps(focused, base_update, offered):
+    from mimir_cultivate.worklink.completion import builder_completion
+    from mimir_cultivate.worklink.compute import PRRemediationOrder, _pr_remediation_prompt
+
+    order = PRRemediationOrder(
+        "order-1", "acme/widget", 31, "author", "acme/widget", "refs/heads/fix/bug", "a" * 40,
+        "acme/widget", "refs/heads/main", "b" * 40, "bot_author", "Fix the regression.", base_update=base_update,
+    )
+    prompt = _pr_remediation_prompt(order, {}, {"requested_changes": "Fix the regression."}, "", focused=focused)
+    assert ("pending_capped_step_ids" in prompt) is offered
+    if offered:
+        assert "solely because of single-selector caps" in prompt
+        assert "Use this form only if nothing else is pending." in prompt
+        # The parser has to accept the example that the builder is told to follow.
+        example = re.search(r'WORKLINK_COMPLETE: \{"complete": false.*?\}', prompt)
+        assert example is not None
+        completion = builder_completion(example.group())
+        assert (completion.complete, completion.pending_capped_step_ids) == (False, ("1",))
+
+
+def test_pr_continuation_reserve_covers_every_carried_cap(tmp_path):
+    from mimir_cultivate.worklink import compute
+    from mimir_cultivate.worklink.backends.base import SessionOutcome, WorkOrder
+    from mimir_cultivate.worklink.jobs import MAX_JOBS
+
+    steps = {
+        str(step): {"argv": ["pytest"], "tier": "small", "environment": {}} for step in range(1, MAX_JOBS + 1)
+    }
+    request = SessionRequest(
+        "leaf", {"providerID": "openai", "id": "gpt-5"}, "build", configured_job_steps=steps,
+    )
+    prepared = compute.PreparedPRRemediation(
+        WorkOrder(1, tmp_path, "build", None, 600),
+        compute.WorkSpec(1, 1, "", "main", "fix", "build", None, "", "opencode", 600, session_request=request), (),
+    )
+    caps = dict.fromkeys(steps, 1.2345678901234567e-300)
+    result = compute.ComputeResult(
+        0, "x" + "\x01" * 2000 + "x", "", session_outcome=SessionOutcome("ses_1", "succeeded", small_cap_steps=caps),
+    )
+    continued = compute.continue_pr_remediation_leaf(prepared, result, timeout_s=300).spec.session_request
+    assert {step: value["prior_small_cap_s"] for step, value in continued.configured_job_steps.items()} == caps
+    growth = len(json.dumps(asdict(continued))) - len(json.dumps(asdict(request)))
+    assert 0 <= compute._PR_CONTINUATION_WIRE_RESERVE - growth < 20
+
+
 @pytest.mark.parametrize("caps", [
     [("1", 900.0)],
     {str(step): 900.0 for step in range(1, 34)},
