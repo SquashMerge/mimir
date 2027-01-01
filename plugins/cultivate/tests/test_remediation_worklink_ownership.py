@@ -1190,7 +1190,8 @@ class _Provider:
         if self.ci is None:
             raise forge.PRRemediationDeferred("pending")
         return SimpleNamespace(green=self.ci == "green", failed=[{"id": 1}] if self.ci == "red" else [],
-                               effective_checks=[{"name": "tests"}])
+                               effective_checks=[{"name": "tests",
+                                                  "conclusion": "failure" if self.ci == "red" else "success"}])
 
     def required_checks(self, repo, base_ref):
         return frozenset({"tests"})
@@ -1401,6 +1402,53 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "consumed"
     assert len([text for text in case.provider.posted if "Hosted CI is green" in text]) == 1
     assert await case.drain() is None and len(case.provider.posted) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True], ids=["actions", "external"])
+@pytest.mark.parametrize(("conclusion", "required", "outcome"), [
+    ("success", True, "green"),
+    ("skipped", False, "green"),
+    ("skipped", True, "deferred"),
+    ("neutral", False, "green"),
+    ("neutral", True, "deferred"),
+])
+async def test_pr_remediation_parked_ci_green_requires_success_on_required_checks(
+    publish_case, external, conclusion, required, outcome,
+):
+    from mimir_cultivate.worklink import pr_publish
+    from test_forge import _observed_ci
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    published = parked["ci"]["head"]
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    jobs = {"tests": "success"}
+    external_checks = ()
+    if external:
+        external_checks = (("lint", conclusion),)
+    else:
+        jobs["lint"] = conclusion
+
+    def ci_generation(repo, sha):
+        assert (repo, sha) == (_SLUG, published)
+        return _observed_ci(repo, sha, ("success", jobs), external_checks=external_checks)
+
+    case.provider.ci_generation = ci_generation
+    if required:
+        case.provider.required_checks = lambda repo, base: frozenset({"tests", "lint"})
+
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": outcome}
+    row = case.row()
+    assert (row["slot"], row["launch_generation"], row["charged"]) == (False, 1, 0)
+    green_comments = [text for text in case.provider.posted if f"Hosted CI is green for `{published}`." in text]
+    if outcome == "green":
+        assert row["phase"] == "terminal" and row["ci"]["outcome"] == "green"
+        assert len(green_comments) == 1
+    else:
+        assert row["phase"] == "parked_ci" and row["ci"] == parked["ci"]
+        assert not green_comments
 
 
 @pytest.mark.asyncio

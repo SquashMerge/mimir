@@ -22,6 +22,7 @@ from .review_checks import (
     approval_blocker, approval_decision, ci_pending_review_guidance, ci_pending_review_marker,
     local_verify_qualifier,
 )
+from .review_checks import _PASSING as _PASSING_CI
 
 if TYPE_CHECKING:
     from .repository import StarvedCIException
@@ -162,8 +163,12 @@ class _RemediationCIGeneration:
 
     @property
     def green(self) -> bool:
-        return (bool(self.current_jobs) and all(run["conclusion"] == "success" for run in self.current_runs.values())
-                and all(job.conclusion == "success" for job in self.current_jobs))
+        job_conclusions = {job.conclusion for job in self.current_jobs}
+        return (
+            "success" in job_conclusions
+            and job_conclusions <= _PASSING_CI
+            and all(run["conclusion"] == "success" for run in self.current_runs.values())
+        )
 
     @property
     def actions_conclusions(self) -> set[str]:
@@ -2627,7 +2632,6 @@ _MERGEABILITY_KINDS = frozenset({"pr_mergeability_rebase", "pr_mergeability_conf
 _FRESH_HANDOFF = "exact PR review refused; fresh feedback or collaborator handoff required"
 _FAILED_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required", "cancelled"})
 _REMEDIATION_FAILURES = _FAILED_JOB_CONCLUSIONS - {"cancelled"}
-_PASSING_CI = frozenset({"success", "neutral", "skipped"})
 
 
 def _bounded_remediation_excerpt(text: str) -> tuple[str, bool]:
@@ -3594,7 +3598,7 @@ def _has_remediation_status(row: dict) -> bool:
     status, conclusion = row.get("status"), row.get("conclusion")
     if status == "completed":
         return isinstance(conclusion, str) and (
-            conclusion in _FAILED_JOB_CONCLUSIONS or conclusion in {"success", "neutral", "skipped", "stale"}
+            conclusion in _FAILED_JOB_CONCLUSIONS or conclusion in _PASSING_CI or conclusion == "stale"
         )
     return (status in ("queued", "in_progress", "requested", "waiting", "pending")
             and "conclusion" in row and conclusion is None)

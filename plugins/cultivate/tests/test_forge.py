@@ -75,6 +75,77 @@ def test_head_sample_review_base_ref_guards(tmp_path, monkeypatch, read_step):
             assert "review_base" not in sample
 
 
+def _observed_ci(repo, head, *workflow_runs, external_checks=()):
+    """Read successive runs of the same workflow from an offline GitHub inventory."""
+    base = f"repos/{repo}"
+    completed_at = "2026-12-14T12:00:00Z"
+    runs, checks, records = [], [], {}
+    for run_id, (conclusion, job_conclusions) in enumerate(workflow_runs, start=1):
+        run = {
+            "id": run_id, "workflow_id": 12, "run_number": run_id, "run_attempt": 1,
+            "check_suite_id": run_id, "head_sha": head, "head_branch": "change", "event": "pull_request",
+            "repository": {"full_name": repo}, "status": "completed", "conclusion": conclusion,
+        }
+        runs.append(run)
+        path = f"{base}/actions/runs/{run_id}"
+        records[path] = records[f"{path}/attempts/1"] = run
+        jobs = []
+        for name, result in job_conclusions.items():
+            check_id = len(checks) + 1
+            job_id = check_id + 100
+            check = {"head_sha": head, "name": name, "status": "completed",
+                     "conclusion": result, "completed_at": completed_at}
+            job = dict(check, id=job_id, run_id=run_id, run_attempt=1,
+                       run_url=f"https://api.github.com/{path}",
+                       check_run_url=f"https://api.github.com/{base}/check-runs/{check_id}")
+            jobs.append(job)
+            records[f"{base}/actions/jobs/{job_id}"] = job
+            checks.append(dict(
+                check, id=check_id, details_url=f"https://github.com/{repo}/actions/runs/{run_id}/job/{job_id}",
+                app={"id": 15368, "slug": "github-actions"}, check_suite={"id": run_id},
+            ))
+        records[f"{path}/attempts/1/jobs?per_page=100"] = {"jobs": jobs, "total_count": len(jobs)}
+    for name, result in external_checks:
+        checks.append({"id": len(checks) + 1, "head_sha": head, "name": name, "status": "completed",
+                       "conclusion": result, "completed_at": completed_at, "app": {"id": 174, "slug": "ci-app"}})
+    records[f"{base}/commits/{head}/check-runs?filter=all&per_page=100"] = {
+        "check_runs": checks, "total_count": len(checks),
+    }
+    records[f"{base}/actions/runs?head_sha={head}&per_page=100"] = {
+        "workflow_runs": runs, "total_count": len(runs),
+    }
+    return forge.observe_remediation_ci(repo, head, records.__getitem__)
+
+
+@pytest.mark.parametrize(("run", "jobs", "failed"), [
+    pytest.param("success", ("skipped", "skipped"), [], id="all-skipped"),
+    pytest.param("success", ("success", "stale"), [], id="stale-job"),
+    pytest.param("neutral", ("success", "neutral"), [], id="neutral-run"),
+    pytest.param("failure", ("success", "failure"), ["optional"], id="failed-job"),
+    pytest.param("cancelled", ("success", "cancelled"), [], id="cancelled-job"),
+    pytest.param("timed_out", ("success", "timed_out"), ["optional"], id="timed-out-job"),
+])
+def test_remediation_ci_non_green_generations(run, jobs, failed):
+    job_conclusions = dict(zip(("tests", "optional"), jobs, strict=True))
+    generation = _observed_ci("owner/repo", "a" * 40, (run, job_conclusions))
+    assert not generation.green
+    assert [row["name"] for row in generation.failed] == failed
+    assert [row["name"] for row in generation.listed_failures] == failed
+
+
+def test_require_current_ci_accepts_green_successor_with_skipped_job():
+    repo, head = "owner/repo", "a" * 40
+    failure = ("failure", {"tests": "failure", "optional": "skipped"})
+    original = _observed_ci(repo, head, failure)
+    successor = _observed_ci(repo, head, failure, ("success", {"tests": "success", "optional": "skipped"}))
+
+    assert not successor.failed
+    assert successor.listed_failures == original.listed_failures
+    forge._require_current_ci(successor, original.proof, original.failing_jobs, green=True)
+    with pytest.raises(forge._StaleRemediationSource, match="the scoped CI has passed"):
+        forge._require_current_ci(successor, original.proof, original.failing_jobs)
+
+
 def _runtime() -> ToolRuntime[AuthContext]:
     scope = RepoPRActionScope(
         provenance="poller_payload", canonical_repo="owner/repo",
