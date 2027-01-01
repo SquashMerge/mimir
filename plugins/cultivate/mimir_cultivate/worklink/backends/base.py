@@ -296,6 +296,7 @@ class RawResult:
     builder_complete: bool = False
     acceptance_criteria: tuple[str, ...] = ()
     incomplete_reason: str | None = None
+    pending_capped_step_ids: tuple[str, ...] = ()
 
 
 class ToolBackend(Protocol):

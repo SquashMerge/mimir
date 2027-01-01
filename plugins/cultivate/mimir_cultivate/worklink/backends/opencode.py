@@ -296,6 +296,7 @@ class OpenCodeBackend:
             builder_complete=completion.complete,
             acceptance_criteria=completion.acceptance_criteria,
             incomplete_reason=completion.reason or None,
+            pending_capped_step_ids=completion.pending_capped_step_ids,
         )
 
 

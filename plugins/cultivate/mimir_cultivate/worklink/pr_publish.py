@@ -1065,7 +1065,7 @@ async def _build(
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
     from .compute import (
         ComputeCleanupError, ComputeLaunchError, LaunchHandle, cleanup_pr_remediation_evidence,
-        continue_pr_remediation_leaf, prepare_pr_remediation_leaf,
+        continue_pr_remediation_leaf, pr_remediation_small_caps, prepare_pr_remediation_leaf,
     )
     from .lease_wait import BuilderDeadlineExceeded
     from .orchestrator import _PR_BODY_SECTION_FILE
@@ -1165,10 +1165,21 @@ async def _build(
             if raw.builder_complete:
                 complete = True
                 break
-            active_s = max(0, result.run_duration_s - result.lease_extension_s)
-            remaining = math.floor(prepared.spec.timeout_s - active_s)
-            if remaining < MIN_CONTINUATION_SECONDS:
-                break
+            if not turn:
+                active_s = max(0, result.run_duration_s - result.lease_extension_s)
+                remaining = math.floor(prepared.spec.timeout_s - active_s)
+                if remaining >= MIN_CONTINUATION_SECONDS:
+                    continue
+            # Only the last normal exit can use the narrow cap exception. Its
+            # job service record includes any still-valid caps carried forward.
+            if order.base_update is None and raw.pending_capped_step_ids:
+                request = prepared.spec.session_request
+                assert request is not None
+                complete = set(raw.pending_capped_step_ids) <= pr_remediation_small_caps(request, result).keys()
+                if complete:
+                    log.info("PR remediation %s deferred capped configured steps %s to hosted CI",
+                             gen.key, raw.pending_capped_step_ids)
+            break
         if not complete:
             raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         try:

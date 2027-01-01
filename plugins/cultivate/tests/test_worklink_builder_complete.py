@@ -21,6 +21,10 @@ from test_worklink_ci_gate import test_ci_publication_scenarios as run_publicati
 
 
 SIGNAL = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["implementation", "focused tests"], "pending_work": []}'
+CAP_SIGNAL = (
+    'WORKLINK_COMPLETE: {"complete": false, "acceptance_criteria": ["finished fix"], '
+    '"pending_work": [], "pending_capped_step_ids": ["1", "2"]}'
+)
 PENDING = "Baseline committed; base binary still compiling; implementation remains unstarted."
 
 
@@ -86,9 +90,31 @@ def test_builder_complete_records_claimed_criteria():
     assert result.acceptance_criteria == ("implementation", "focused tests")
 
 
+@pytest.mark.parametrize("output", [
+    CAP_SIGNAL.replace(', "pending_capped_step_ids": ["1", "2"]', ""),
+    CAP_SIGNAL.replace('["1", "2"]', '"1"'),
+    CAP_SIGNAL.replace('["1", "2"]', '[]'),
+    CAP_SIGNAL.replace('["1", "2"]', '["1", 2]'),
+    CAP_SIGNAL.replace('["1", "2"]', '["01"]'),
+    CAP_SIGNAL.replace('["1", "2"]', '["1", "1"]'),
+    CAP_SIGNAL.replace('["1", "2"]', json.dumps([str(i) for i in range(1, 34)])),
+    CAP_SIGNAL.replace('"complete": false', '"complete": 0'),
+    CAP_SIGNAL.replace('["finished fix"]', '[]'),
+    CAP_SIGNAL.replace('"pending_work": []', '"pending_work": ["finish editing"]'),
+    CAP_SIGNAL.replace('"pending_work": []', '"pending_work": ["finish editing"], "pending_work": []'),
+    CAP_SIGNAL.replace('"pending_work": []', '"pending_work": [], "other_pending_work": ["finish editing"]'),
+    CAP_SIGNAL + "\nStill working",
+])
+def test_builder_completion_refuses_invalid_cap_only_signal(output):
+    result = completion.builder_completion(output)
+    assert not result.complete and not result.pending_capped_step_ids
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("output", "complete"), [(PENDING, False), (SIGNAL, True)])
-async def test_opencode_builder_complete_not_inferred_from_session_exit(tmp_path, output, complete):
+@pytest.mark.parametrize(("output", "complete", "caps"), [
+    (PENDING, False, ()), (SIGNAL, True, ()), (CAP_SIGNAL, False, ("1", "2")),
+])
+async def test_opencode_builder_complete_not_inferred_from_session_exit(tmp_path, output, complete, caps):
     order = WorkOrder(2371, tmp_path, "build", None, 30, transcript_root=tmp_path)
     result = await OpenCodeBackend().interpret(order, ComputeResult(
         0, output, "", session_outcome=SessionOutcome("ses_builder", "succeeded", stdout=output),
@@ -96,6 +122,9 @@ async def test_opencode_builder_complete_not_inferred_from_session_exit(tmp_path
     assert result.backend_status == "success"  # Transport success is not completion.
     assert result.builder_complete is complete
     assert bool(result.incomplete_reason) is not complete
+    assert result.pending_capped_step_ids == caps
+    if not complete:
+        assert not result.acceptance_criteria
 
 
 @pytest.mark.asyncio
@@ -203,7 +232,7 @@ def test_ci_rejects_incomplete_executor_report_mutation(monkeypatch):
 
 
 @pytest.mark.parametrize(("old", "new", "output"), [
-    ('value.get("complete") is not True', 'False', SIGNAL.replace('"complete": true', '"complete": false')),
+    ('value.get("complete") is True', 'True', SIGNAL.replace('"complete": true', '"complete": false')),
     ('or pending != []', '', SIGNAL.replace('"pending_work": []', '"pending_work": ["queued build"]')),
     ('or not criteria', '', SIGNAL.replace('["implementation", "focused tests"]', '[]')),
     ('last_nonempty_line(output)', 'output.splitlines()[0]', SIGNAL + "\nStill queued"),
