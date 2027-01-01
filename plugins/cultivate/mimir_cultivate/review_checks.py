@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import takewhile
 
+# Shared with remediation CI. Required checks still need "success".
 _PASSING = frozenset({"success", "neutral", "skipped"})
 _FULL_SHA = re.compile(r"[0-9a-f]{40}", re.I | re.ASCII)
 _ATTESTATION_HEADING = re.compile(r"\*\*Supervisor local-verify attestation\*\*(?: \([^)]+\)\.?)?", re.I)
