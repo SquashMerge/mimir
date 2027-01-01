@@ -1194,7 +1194,7 @@ class _Provider:
                                                   "conclusion": "failure" if self.ci == "red" else "success"}])
 
     def required_checks(self, repo, base_ref):
-        return frozenset({"tests"})
+        return forge.PRRequiredChecks(frozenset({"tests"}), veto_only=False)
 
     def handoff_attested(self, order, sha):
         return self.attested
@@ -1415,12 +1415,12 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     ("skipped", True, "deferred"),
     ("neutral", False, "green"),
     ("neutral", True, "deferred"),
+    (None, True, "deferred"),
 ])
 async def test_pr_remediation_parked_ci_green_requires_success_on_required_checks(
-    publish_case, external, conclusion, required, outcome,
+    publish_case, monkeypatch, external, conclusion, required, outcome,
 ):
-    from mimir_cultivate.worklink import pr_publish
-    from test_forge import _observed_ci
+    from test_forge import _ci_records
 
     case = publish_case
     assert await case.drain() == "parked_ci"
@@ -1429,22 +1429,33 @@ async def test_pr_remediation_parked_ci_green_requires_success_on_required_check
     case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
     jobs = {"tests": "success"}
     external_checks = ()
-    if external:
-        external_checks = (("lint", conclusion),)
-    else:
-        jobs["lint"] = conclusion
+    if conclusion is not None:
+        if external:
+            external_checks = (("lint", conclusion),)
+        else:
+            jobs["lint"] = conclusion
+    records = _ci_records(_SLUG, published, ("success", jobs), external_checks=external_checks)
+    records[f"repos/{_SLUG}/branches/main/protection/required_status_checks"] = {
+        "contexts": ["tests", "lint"] if required else ["tests"],
+    }
+    _use_parked_ci_records(case, monkeypatch, records)
 
-    def ci_generation(repo, sha):
-        assert (repo, sha) == (_SLUG, published)
-        return _observed_ci(repo, sha, ("success", jobs), external_checks=external_checks)
+    _assert_parked_ci_verdict(case, parked, outcome)
 
-    case.provider.ci_generation = ci_generation
-    if required:
-        case.provider.required_checks = lambda repo, base: frozenset({"tests", "lint"})
+
+def _use_parked_ci_records(case, monkeypatch, records):
+    provider, _ = _provider_reads(monkeypatch, records)
+    case.provider.required_checks = provider.required_checks
+    case.provider.ci_generation = provider.ci_generation
+
+
+def _assert_parked_ci_verdict(case, parked, outcome):
+    from mimir_cultivate.worklink import pr_publish
 
     assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": outcome}
     row = case.row()
     assert (row["slot"], row["launch_generation"], row["charged"]) == (False, 1, 0)
+    published = parked["ci"]["head"]
     green_comments = [text for text in case.provider.posted if f"Hosted CI is green for `{published}`." in text]
     if outcome == "green":
         assert row["phase"] == "terminal" and row["ci"]["outcome"] == "green"
@@ -1455,8 +1466,84 @@ async def test_pr_remediation_parked_ci_green_requires_success_on_required_check
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["classic", "ruleset"])
+@pytest.mark.parametrize(("lint", "outcome"), [
+    ("skipped", "deferred"),
+    ("neutral", "deferred"),
+    ("external_failure", "deferred"),
+    ("failed_then_skipped", "deferred"),
+    ("failed_then_succeeded", "green"),
+    ("absent", "green"),
+])
+async def test_parked_ci_fallback_required_checks_only_veto_present_non_success(
+    publish_case, monkeypatch, source, lint, outcome,
+):
+    from test_forge import _ci_records
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    jobs = {"tests": "success"}
+    prior_runs = ()
+    external_checks = ()
+    if lint in {"skipped", "neutral"}:
+        jobs["lint"] = lint
+    elif lint == "external_failure":
+        external_checks = (("lint", "failure"),)
+    elif lint in {"failed_then_skipped", "failed_then_succeeded"}:
+        prior_runs = (("failure", {"tests": "success", "lint": "failure"}),)
+        jobs["lint"] = "skipped" if lint == "failed_then_skipped" else "success"
+    records = _ci_records(_SLUG, parked["ci"]["head"], *prior_runs, ("success", jobs), external_checks=external_checks)
+    branch = {"name": "main", "protected": True, "protection": {"enabled": source == "classic"}}
+    rules = []
+    if source == "classic":
+        branch["protection"]["required_status_checks"] = {"contexts": ["lint"]}
+    else:
+        rules.append({"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "lint", "integration_id": 15368}],
+            "strict_required_status_checks_policy": True,
+        }})
+    records.update({
+        f"repos/{_SLUG}/branches/main/protection/required_status_checks": (404, {"message": "Not Found"}),
+        f"repos/{_SLUG}/branches/main": branch,
+        f"repos/{_SLUG}/rules/branches/main?per_page=100&page=1": rules,
+    })
+    _use_parked_ci_records(case, monkeypatch, records)
+
+    _assert_parked_ci_verdict(case, parked, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", [None, "branch", "rules"], ids=["unprotected", "branch_error", "rules_error"])
+async def test_parked_ci_fallback_read_error_waits_for_next_observation(publish_case, monkeypatch, unavailable):
+    from test_forge import _ci_records
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    records = _ci_records(_SLUG, parked["ci"]["head"], ("success", {"tests": "success", "lint": "skipped"}))
+    branch, rules = f"repos/{_SLUG}/branches/main", f"repos/{_SLUG}/rules/branches/main?per_page=100&page=1"
+    records.update({
+        f"{branch}/protection/required_status_checks": (404, {"message": "Branch not protected"}),
+        branch: {"name": "main", "protected": False, "protection": {"enabled": False}},
+        rules: [],
+    })
+    _use_parked_ci_records(case, monkeypatch, records)
+
+    if unavailable is not None:
+        endpoint = branch if unavailable == "branch" else rules
+        good_response = records[endpoint]
+        records[endpoint] = (503, {"message": "Service Unavailable"})
+        _assert_parked_ci_verdict(case, parked, "deferred")
+        records[endpoint] = good_response
+    _assert_parked_ci_verdict(case, parked, "green")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("conclusion", "required"), [
-    ("skipped", frozenset()),
+    ("skipped", forge.PRRequiredChecks(frozenset(), veto_only=False)),
     ("success", None),
 ], ids=["only_skipped_jobs", "required_checks_unreadable"])
 async def test_pr_remediation_parked_ci_waits_without_proof_of_success(publish_case, conclusion, required):
@@ -4530,7 +4617,9 @@ async def test_pr_remediation_publish_parked_ci_readmits_only_on_proven_need(pub
         case.provider.attested = None
     else:
         case.provider.ci = "green"
-        case.provider.required_checks = lambda repo, base: frozenset({"tests", "lint"})
+        case.provider.required_checks = lambda repo, base: forge.PRRequiredChecks(
+            frozenset({"tests", "lint"}), veto_only=False,
+        )
     def unexpected_tip_read(*_):
         pytest.fail("A pending wait without attachments does not need another branch read")
 
@@ -7972,18 +8061,11 @@ def test_pr_remediation_publish_provider_reads_only_proven_values(monkeypatch):
             {"user": {"login": "mimir-bot"}, "body": "ours <!-- marker -->"},
             {"user": {"login": "someone"}, "body": "forged <!-- marker -->"},
         ],
-        f"repos/{_SLUG}/branches/main/protection/required_status_checks": {
-            "contexts": ["tests"], "checks": [{"context": "lint"}],
-        },
-        f"repos/{_SLUG}/branches/release/protection/required_status_checks": (500, None),
         f"repos/{_SLUG}": {"id": 10, "full_name": _SLUG, "permissions": {"push": True}},
         "repos/fork/widget": {"id": 20, "full_name": "fork/widget", "permissions": {"push": False}},
     })
     # Only this bot's own comments can carry its idempotency marker.
     assert provider.comments(_SLUG, 31) == ["ours <!-- marker -->"]
-    assert provider.required_checks(_SLUG, "main") == frozenset({"tests", "lint"})
-    assert provider.required_checks(_SLUG, "unprotected") == frozenset()
-    assert provider.required_checks(_SLUG, "release") is None
     order = SimpleNamespace(head_repo="fork/widget", repo_slug=_SLUG, head_ref=_HEAD_REF,
                             ownership_basis="bot_author", pr_author="mimir-bot")
     target, credential = provider.push_target(order, {"maintainer_can_modify": True}, "a" * 40)

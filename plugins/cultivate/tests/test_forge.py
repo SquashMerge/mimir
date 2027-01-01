@@ -77,6 +77,11 @@ def test_head_sample_review_base_ref_guards(tmp_path, monkeypatch, read_step):
 
 def _observed_ci(repo, head, *workflow_runs, external_checks=()):
     """Read successive runs of the same workflow from an offline GitHub inventory."""
+    records = _ci_records(repo, head, *workflow_runs, external_checks=external_checks)
+    return forge.observe_remediation_ci(repo, head, records.__getitem__)
+
+
+def _ci_records(repo, head, *workflow_runs, external_checks=()):
     base = f"repos/{repo}"
     completed_at = "2026-12-14T12:00:00Z"
     runs, checks, records = [], [], {}
@@ -114,7 +119,78 @@ def _observed_ci(repo, head, *workflow_runs, external_checks=()):
     records[f"{base}/actions/runs?head_sha={head}&per_page=100"] = {
         "workflow_runs": runs, "total_count": len(runs),
     }
-    return forge.observe_remediation_ci(repo, head, records.__getitem__)
+    return records
+
+
+@pytest.mark.parametrize("status", [200, 403, 500, None])
+def test_required_checks_only_use_fallback_after_a_404(tmp_path, monkeypatch, status):
+    endpoint = "repos/owner/repo/branches/release%2Fnext/protection/required_status_checks"
+
+    def read(path, token):
+        assert (path, token) == (endpoint, "test-token")
+        return None if status is None else (status, {
+            "contexts": ["tests"], "checks": [{"context": "lint", "app_id": 15368}],
+        })
+
+    monkeypatch.setattr(forge, "_api_pr_read", read)
+    provider = forge.GitHubPRPublishProvider("test-token", home=tmp_path)
+    expected = forge.PRRequiredChecks(frozenset({"tests", "lint"}), veto_only=False) if status == 200 else None
+    assert provider.required_checks("owner/repo", "release/next") == expected
+
+
+@pytest.mark.parametrize("page_limit", [1, 2], ids=["incomplete_rules", "all_rules"])
+def test_required_checks_combines_read_only_sources_and_quotes_branch(tmp_path, monkeypatch, page_limit):
+    branch = "repos/owner/repo/branches/release%2Fnext"
+    rules = "repos/owner/repo/rules/branches/release%2Fnext?per_page=100"
+    records = {
+        f"{branch}/protection/required_status_checks": (404, {"message": "Not Found"}),
+        branch: (200, {"name": "release/next", "protected": True, "protection": {"required_status_checks": {
+            "contexts": ["tests"], "checks": [{"context": "lint", "app_id": 15368}],
+        }}}),
+        f"{rules}&page=1": (200, [{"type": "non_fast_forward"}] * 100),
+        f"{rules}&page=2": (200, [
+            {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}},
+            {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "build"}]}},
+        ]),
+    }
+
+    def read(path, token):
+        assert token == "test-token"
+        return records.pop(path)
+
+    monkeypatch.setattr(forge, "_api_pr_read", read)
+    monkeypatch.setattr(forge, "_MAX_PAGES", page_limit)
+    provider = forge.GitHubPRPublishProvider("test-token", home=tmp_path)
+    result = provider.required_checks("owner/repo", "release/next")
+    if page_limit == 1:
+        assert result is None
+        assert list(records) == [f"{rules}&page=2"]
+    else:
+        assert result == forge.PRRequiredChecks(frozenset({"tests", "lint", "build"}), veto_only=True)
+        assert not records
+
+
+@pytest.mark.parametrize(("branch_data", "rules_data"), [
+    ([], []),
+    ({"protection": []}, []),
+    ({"protection": {"required_status_checks": []}}, []),
+    ({"protection": {"required_status_checks": {"contexts": None}}}, []),
+    ({"protection": {"required_status_checks": {"checks": [{"name": "lint"}]}}}, []),
+    ({"protected": False}, {}),
+    ({"protected": False}, [{"type": "non_fast_forward"}] * 101),
+    ({"protected": False}, [{}]),
+    ({"protected": False}, [{"type": "required_status_checks", "parameters": {}}]),
+    ({"protected": False}, [{"type": "required_status_checks", "parameters": {"required_status_checks": [{}]}}]),
+])
+def test_required_checks_defers_on_malformed_fallback(tmp_path, monkeypatch, branch_data, rules_data):
+    records = {
+        "repos/owner/repo/branches/main/protection/required_status_checks": (404, None),
+        "repos/owner/repo/branches/main": (200, branch_data),
+        "repos/owner/repo/rules/branches/main?per_page=100&page=1": (200, rules_data),
+    }
+    monkeypatch.setattr(forge, "_api_pr_read", lambda path, token: records[path])
+    provider = forge.GitHubPRPublishProvider("test-token", home=tmp_path)
+    assert provider.required_checks("owner/repo", "main") is None
 
 
 @pytest.mark.parametrize(("run", "jobs", "failed"), [
