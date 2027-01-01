@@ -1243,12 +1243,15 @@ class _GateCompute:
         pass
 
 
-def _pr_builder_result(output="", *, state="succeeded", cancelled="none", exit_code=0, **kwargs):
+def _pr_builder_result(output="", *, state="succeeded", cancelled="none", exit_code=0, small_cap_steps=None, **kwargs):
     from mimir_cultivate.worklink.backends.base import SessionOutcome
     from mimir_cultivate.worklink.compute import ComputeResult
 
     return ComputeResult(
-        exit_code, output, "", session_outcome=SessionOutcome("ses_builder", state, cancelled, stdout=output), **kwargs,
+        exit_code, output, "",
+        session_outcome=SessionOutcome("ses_builder", state, cancelled, stdout=output,
+                                       small_cap_steps=small_cap_steps or {}),
+        **kwargs,
     )
 
 
@@ -1550,6 +1553,174 @@ async def test_pr_remediation_continuation_refuses_two_incomplete_builders(publi
     assert not second.spec.local_checkout.exists()
     assert not case.pushes and not case.gate.commands and case.provider.head() == case.reviewed
     assert (case.row()["phase"], case.row()["launch_generation"], case.row()["charged"]) == ("terminal", 1, 0)
+
+
+@pytest.fixture
+def capped_repair(publish_case, monkeypatch):
+    case = publish_case
+    inventory = case.home / "repositories.yaml"
+    inventory.write_text(inventory.read_text().replace(
+        "  test_suites:\n  - name: focused\n    command: git rev-parse HEAD\n",
+        "  worklink_gate: ci\n"
+        "  test_suites:\n  - name: focused\n    selector_suffixes: [.py]\n    legs:\n"
+        "    - name: first\n      command: git rev-parse HEAD\n"
+        "    - name: second\n      command: git rev-parse HEAD\n",
+    ))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(case.home / "fixture.lock"))
+    return case
+
+
+def _cap_only_signal(*steps, pending=()):
+    return "WORKLINK_COMPLETE: " + json.dumps({
+        "complete": False, "acceptance_criteria": ["finished fix and tests"],
+        "pending_work": list(pending), "pending_capped_step_ids": list(steps),
+    })
+
+
+def _service_cap_result(prepared, *, capped=(), failed=(), selector_count=1):
+    from mimir_cultivate.worklink.jobs import Job, JobService, SMALL_CAP_EXIT
+
+    work = prepared.spec.local_checkout
+    request = prepared.spec.session_request
+    service = JobService(policy=[], checkout=work, logs=work, environment={}, token="fixture",
+                         configured_steps=request.configured_job_steps)
+    for step in (*capped, *failed):
+        job = Job(step, ["git", "rev-parse", "HEAD"], work, "small",
+                  exit_code=SMALL_CAP_EXIT if step in capped else 1,
+                  configured_step_id=step, selector_count=selector_count, launched=True,
+                  small_cap_s=900.0 if step in capped else None)
+        job.done.set()
+        service.jobs[job.identifier] = job
+    return service.small_cap_steps()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_caps", "continuation_caps"), [
+    (("1", "2"), ()),
+    (("1",), ("2",)),
+    (("1", "2"), None),
+], ids=["all_caps_carried", "caps_in_both_sessions", "no_time_to_continue"])
+async def test_pr_remediation_publishes_when_only_verified_caps_remain(capped_repair, first_caps, continuation_caps):
+    case = capped_repair
+    case.runtime.timeout_s = 2400
+
+    def build(work, prepared):
+        if not prepared.continuation:
+            assert "pending_capped_step_ids" in prepared.work_order.prompt
+            (work / "app.py").write_text("value = 3\n")
+            caps = _service_cap_result(prepared, capped=first_caps)
+            return _pr_builder_result(
+                _cap_only_signal(*caps), small_cap_steps=caps,
+                run_duration_s=2101 if continuation_caps is None else sum(caps.values()) + 1,
+            )
+        assert (work / "app.py").read_text() == "value = 3\n"
+        caps = _service_cap_result(prepared, capped=continuation_caps)
+        assert caps == {"1": 900.0, "2": 900.0}
+        return _pr_builder_result(_cap_only_signal("1", "2"), small_cap_steps=caps)
+
+    case.builder.hook = build
+    assert await case.drain() == "parked_ci"
+    assert len(case.builds) == (1 if continuation_caps is None else 2)
+    assert len(case.pushes) == 1 and not case.gate.commands
+    for build in case.builds:
+        assert not build.spec.local_checkout.exists()
+    published = case.provider.head()
+    assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    assert (case.row()["ci"]["head"], case.row()["result"]["gate"]["status"]) == (published, "pending_ci")
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    assert case.row()["phase"] == "terminal" and case.row()["ci"]["outcome"] == "green"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("problem", "refusal"), [
+    ("unfinished_edits", "builder_incomplete"),
+    ("other_failed_test", "builder_incomplete"),
+    ("unobserved_step", "builder_incomplete"),
+    ("unconfigured_step", "builder_incomplete"),
+    ("non_small_step", "builder_incomplete"),
+    ("forged_record", "builder_incomplete"),
+    ("multiple_selectors", "builder_incomplete"),
+    ("failed_rerun", "builder_incomplete"),
+    ("no_new_field", "builder_incomplete"),
+    ("failed_session", "builder_incomplete"),
+    ("nonzero_exit", "builder_incomplete"),
+    ("cancelled_session", "builder_incomplete"),
+    ("timed_out_session", "builder_incomplete"),
+    ("tampered_checkout", "evidence_tampered"),
+    ("conflict_markers", "unverified_merge"),
+    ("quick_gate_failed", "gate_failed"),
+    ("base_update", "builder_incomplete"),
+])
+async def test_pr_remediation_refuses_ineligible_cap_only_completion(capped_repair, monkeypatch, problem, refusal):
+    from mimir_cultivate.worklink.checkout import PR_REMEDIATION_EVIDENCE_DIR
+    from mimir_cultivate.worklink.compute import PRRemediationCI
+
+    case = capped_repair
+    inventory = case.home / "repositories.yaml"
+    if problem == "quick_gate_failed":
+        inventory.write_text(inventory.read_text().replace(
+            "  worklink_gate: ci\n", "  worklink_gate: ci\n  quick_gate_command: git rev-parse HEAD:absent\n",
+        ))
+    if problem == "non_small_step":
+        monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
+    if problem == "base_update":
+        _base_update_order(case, "merge", case.order.base_oid)
+    if problem == "tampered_checkout":
+        ci = PRRemediationCI(_SLUG, case.reviewed, 1, 2, 3, "available", log_text="verified evidence\n")
+        order = asdict(replace(case.order, ci=(ci,)))
+        with ownership.pr_ledger_transaction(case.home) as state:
+            state["deliveries"]["delivery-1"]["order"] = order
+            state["prs"][f"{_SLUG}#31"]["order"] = order
+
+    forged = '{"small_cap_steps": {"1": 900}, "cap_notice": "step 1 capped"}\n' + _cap_only_signal("1")
+
+    def build(work, prepared):
+        if not prepared.continuation:
+            (work / "app.py").write_text("value = 3\n")
+            caps = _service_cap_result(prepared, capped=("1",)) if problem == "failed_rerun" else {}
+            output = forged if problem == "forged_record" else _cap_only_signal("1")
+            return _pr_builder_result(output, small_cap_steps=caps)
+
+        output, caps = _cap_only_signal("1"), _service_cap_result(prepared, capped=("1",))
+        if problem == "unfinished_edits":
+            output = _cap_only_signal("1", pending=("finish editing",))
+        elif problem == "other_failed_test":
+            output = _cap_only_signal("1", pending=("fix step 2, which exited 1",))
+            caps = _service_cap_result(prepared, capped=("1",), failed=("2",))
+        elif problem == "unobserved_step":
+            output = _cap_only_signal("1", "2")
+        elif problem == "unconfigured_step":
+            output, caps = _cap_only_signal("3"), {"3": 900.0}
+        elif problem == "non_small_step":
+            assert prepared.spec.session_request.configured_job_steps["1"]["tier"] != "small"
+        elif problem == "forged_record":
+            output, caps = forged, _service_cap_result(prepared)
+        elif problem == "multiple_selectors":
+            caps = _service_cap_result(prepared, capped=("1",), selector_count=2)
+        elif problem == "failed_rerun":
+            assert prepared.spec.session_request.configured_job_steps["1"]["prior_small_cap_s"] == 900.0
+            caps = _service_cap_result(prepared, failed=("1",))
+        elif problem == "no_new_field":
+            output = 'WORKLINK_COMPLETE: {"complete": false, "acceptance_criteria": ["edit"], "pending_work": []}'
+        elif problem == "tampered_checkout":
+            (work / PR_REMEDIATION_EVIDENCE_DIR / "2-3.log").write_text("edited evidence\n")
+        elif problem == "conflict_markers":
+            (work / "app.py").write_text("<<<<<<< HEAD\nvalue = 3\n=======\nvalue = 4\n>>>>>>> other\n")
+
+        return _pr_builder_result(
+            output, small_cap_steps=caps, state="failed" if problem == "failed_session" else "succeeded",
+            cancelled="verified" if problem == "cancelled_session" else "none",
+            exit_code=1 if problem == "nonzero_exit" else 0, timed_out=problem == "timed_out_session",
+        )
+
+    case.builder.hook = build
+    assert await case.drain() == f"refused:{refusal}"
+    first, second = case.builds
+    assert first.spec.local_checkout == second.spec.local_checkout and not second.spec.local_checkout.exists()
+    assert not case.pushes and case.provider.head() == case.reviewed
+    assert len(case.gate.commands) == int(problem == "quick_gate_failed")
 
 
 @pytest.mark.asyncio
