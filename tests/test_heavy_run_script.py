@@ -1334,7 +1334,10 @@ def _legacy_lease(path: Path, tier: str, role: str, **metadata: object) -> None:
 
 @pytest.mark.parametrize("operation", ["acquire", "acquire_small", "drain_small"])
 @pytest.mark.parametrize("interval", [1.0, 0.35])
-def test_wait_polling_backs_off(tmp_path: Path, monkeypatch, operation: str, interval: float) -> None:
+@pytest.mark.parametrize("scan_cost", [0.0, 0.2])
+def test_wait_polling_backs_off(
+    tmp_path: Path, monkeypatch, operation: str, interval: float, scan_cost: float,
+) -> None:
     module = _helper()
     base = str(tmp_path / "heavy.lock")
     main_wait = operation == "acquire"
@@ -1342,28 +1345,32 @@ def test_wait_polling_backs_off(tmp_path: Path, monkeypatch, operation: str, int
     _legacy_lease(blocker, "medium" if main_wait else "small", "slot1")
     hb = module.Heartbeat()
     now = 0.0
-    free_at = 60.125  # Release between polls, after a full minute of waiting.
+    free_at = float("inf")
     rounds = []
     beats = [now]  # Publishing the ticket or main slots writes the initial heartbeat.
     probe_stale, beat = module.Lease.probe_stale, hb.beat
 
     def probe(lease):
+        nonlocal free_at
+        probe_stale(lease)
         if lease.path == blocker:
             rounds.append(now)
-        probe_stale(lease)
+            if now >= 60 and free_at == float("inf"):
+                free_at = now + 0.005  # Just missed by this poll, after a minute of waiting.
+            advance(scan_cost)
 
     def record_beat():
         beat()
         beats.append(now)
 
-    def sleep(seconds):
+    def advance(seconds):
         nonlocal now
         now += seconds
         if now >= free_at and blocker.exists():
             shutil.rmtree(blocker)
         assert now <= free_at + 2, "waiter did not proceed after the blocker left"
 
-    _patch_lease_clock(module, monkeypatch, sleep, monotonic=lambda: now)
+    _patch_lease_clock(module, monkeypatch, advance, monotonic=lambda: now)
     monkeypatch.setattr(module.Lease, "probe_stale", probe)
     monkeypatch.setattr(hb, "beat", record_beat)
     try:
@@ -1376,18 +1383,65 @@ def test_wait_polling_backs_off(tmp_path: Path, monkeypatch, operation: str, int
 
         if interval == 1:
             assert sum(t < 60 for t in rounds) <= 80
-        assert [t for t in rounds if t < 2] == pytest.approx([n * 0.1 for n in range(20)])
+        for left, right in zip(rounds, rounds[1:]):
+            if left < 2 - 1e-9:
+                assert right - left == pytest.approx(scan_cost + 0.1)
         slow_delay = min(interval, 1)
         for left, right in zip(rounds, rounds[1:]):
-            if left >= 2:
+            if left >= 2 - 1e-9:
                 assert right - left == pytest.approx(slow_delay)
         assert free_at <= now <= free_at + slow_delay
         beats.append(now)
-        assert max(right - left for left, right in zip(beats, beats[1:])) <= interval + 1e-9
+        longest = max(right - left for left, right in zip(beats, beats[1:]))
+        assert longest <= interval + scan_cost + 1e-9
     finally:
         for path, fd in reversed(hb.held.items()):
             module._release(path, fd)
             os.close(fd)
+
+
+def test_scan_longer_than_the_interval_keeps_pausing_and_beating(monkeypatch) -> None:
+    module = _helper()
+    now = 0.0
+    polls, beats = [], []
+
+    def sleep(seconds):
+        nonlocal now
+        assert seconds >= 0, "time.sleep() rejects a negative delay"
+        now += seconds
+
+    _patch_lease_clock(module, monkeypatch, sleep, monotonic=lambda: now)
+    hb = module.Heartbeat()
+    monkeypatch.setattr(hb, "beat", lambda: beats.append(now))
+    for _ in module._waiting_rounds(1.0, hb):
+        polls.append(now)
+        if len(polls) == 6:
+            break
+        now += 1.25
+    assert polls == pytest.approx([n * 1.35 for n in range(6)])
+    assert beats == pytest.approx([n * 1.35 + 1.25 for n in range(5)])
+
+
+def test_later_wait_of_the_same_run_stays_slow(monkeypatch) -> None:
+    module = _helper()
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    _patch_lease_clock(module, monkeypatch, sleep, monotonic=lambda: now)
+    hb = module.Heartbeat()
+    for _ in module._waiting_rounds(1.0, hb):
+        if now >= 10:
+            break
+    started = now
+    polls = []
+    for _ in module._waiting_rounds(1.0, hb):
+        polls.append(now - started)
+        if len(polls) == 4:
+            break
+    assert polls == pytest.approx([0, 1, 2, 3])
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])

@@ -609,6 +609,7 @@ class Heartbeat:
         self.counter = 0
         self.wait_reason: str | None = None
         self.backfill: list[str] = []
+        self.fast_until: float | None = None
 
     def beat(self) -> None:
         self.counter += 1
@@ -617,9 +618,14 @@ class Heartbeat:
 
 
 def _waiting_rounds(interval: float, hb: Heartbeat) -> Iterator[None]:
-    """Poll immediately, then back off without delaying heartbeats."""
+    """Poll immediately, then back off without delaying heartbeats.
+
+    The delay counts from the start of a poll, so a slow scan doesn't postpone the
+    next one. A later wait of the same run doesn't start a new fast phase.
+    """
     started = time.monotonic()
-    fast_until = started + 2.0
+    if hb.fast_until is None:
+        hb.fast_until = started + 2.0
     next_poll = started
     next_beat = started + interval
     while True:
@@ -630,9 +636,10 @@ def _waiting_rounds(interval: float, hb: Heartbeat) -> Iterator[None]:
             next_beat = time.monotonic() + interval
         if now >= next_poll:
             yield
-            now = time.monotonic()
-            poll_delay = 0.1 if now < fast_until else 1.0
-            next_poll = now + min(interval, poll_delay)
+            poll_delay = 0.1 if now < hb.fast_until else 1.0
+            # Always pause between scans, also when one takes longer than the delay.
+            next_poll = max(now + min(interval, poll_delay),
+                            time.monotonic() + min(interval, 0.1))
         # Waking for a heartbeat alone does not need a queue or lease scan.
         wake_at = min(next_poll, next_beat)
         time.sleep(max(0.0, wake_at - time.monotonic()))
