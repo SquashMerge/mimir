@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import socket
 import struct
 import subprocess
+import sys
 from typing import Any, Mapping, Protocol, Sequence
 import uuid
 
@@ -538,12 +539,13 @@ class WorkerClient:
 
     async def session_observe(self, handle: LaunchHandle, *, stdout_limit: int | None = None) -> SessionOutcome:
         from .backends.base import SessionError, SessionOutcome
+        from .jobs import MAX_JOBS
 
         response = await self._session_handle_rpc("session_observe", handle, stdout_limit=stdout_limit)
         if response.get("opencode_session_id") != handle.identifier:
             raise RuntimeError("session executor identity mismatch")
         if response.keys() - {"opencode_session_id", "execution_state", "cancellation_state", "error_detail",
-                              "builder_reports", "stdout", "output_overflow"}:
+                              "builder_reports", "stdout", "output_overflow", "small_cap_steps"}:
             raise ValueError("invalid session executor outcome fields")
         execution_state = response.get("execution_state")
         cancellation_state = response.get("cancellation_state")
@@ -559,6 +561,12 @@ class WorkerClient:
             raise ValueError("invalid session executor error detail")
         if execution_state == "not_admitted" and (error is None or error.type != "session_not_admitted"):
             raise ValueError("invalid session executor admission failure")
+        caps = response.get("small_cap_steps", {})
+        if (not isinstance(caps, dict) or len(caps) > MAX_JOBS
+                or any(re.fullmatch(r"[1-9][0-9]?", step) is None
+                       or type(seconds) not in (int, float) or not 0 < seconds <= sys.float_info.max
+                       for step, seconds in caps.items())):
+            raise ValueError("invalid session small-cap steps")
         if self.report_home is not None and response.get("builder_reports"):
             from .builder_reports import record_reports
 
@@ -569,7 +577,8 @@ class WorkerClient:
             except (OSError, ValueError, RecursionError):
                 logging.getLogger(__name__).warning("Worklink builder report evidence could not be recorded")
         return SessionOutcome(response["opencode_session_id"], execution_state, cancellation_state, error,
-                               response.get("stdout", ""), response.get("output_overflow", False))
+                              response.get("stdout", ""), response.get("output_overflow", False),
+                              small_cap_steps={step: float(seconds) for step, seconds in caps.items()})
 
     async def session_cancel(self, handle: LaunchHandle) -> None:
         response = await self._session_handle_rpc("session_cancel", handle)

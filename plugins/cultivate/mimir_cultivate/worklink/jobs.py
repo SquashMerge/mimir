@@ -52,6 +52,17 @@ SHELL_WAIT_MARGIN_S = 25
 LOG_BYTES = 256 * 1024
 TAIL_BYTES = 16 * 1024
 MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
+SMALL_CAP_NOTICE = "worklink-job: small-lane time limit reached"
+SMALL_CAP_RETRY = (
+    "Retry this configured step once with fewer selectors: choose one relevant test file or node ID where supported."
+)
+SMALL_CAP_COMPLETION = (
+    "A step capped with one selector is not pending work. Do not retry it for the cap alone. "
+    "Name the configured step and its time limit in your final text and report complete=true "
+    "with pending_work=[] once all other work is done. Hosted CI supplies the test evidence. "
+    "The cap does not excuse a failure already reported by a test or compiler. Handle such a failure as usual; "
+    "if the rerun of that test after its fix is capped with one selector, the step counts as capped."
+)
 JOB_SERVICE_READY_HANG_GUARD_S = 60.0
 _JOB_SERVICE_STARTUP_STDERR_BYTES = 16 * 1024
 _LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
@@ -546,14 +557,29 @@ class Job:
     env_overrides: Mapping[str, str | None] = field(default_factory=dict, repr=False)
     small_lease_auth: str | None = field(default=None, repr=False)
     focused_pytest: bool = False
+    configured_step_id: str | None = None
+    selector_count: int = 0
+    small_cap_s: float | None = None
+    launched: bool = False
+    cancelled: bool = False
 
     def finish(self, task: asyncio.Task) -> None:
         # This also runs if cancellation prevented the coroutine from starting.
         if task.cancelling():
             self.exit_code = 130
+            self.small_cap_s = None
+            self.cancelled = True
         self.state = "done"
         self.left_queue.set()
         self.done.set()
+
+    def small_cap_notice(self, seconds: float) -> str:
+        guidance = SMALL_CAP_RETRY + " " if self.selector_count > 1 else ""
+        return (
+            f"{SMALL_CAP_NOTICE} ({seconds:g} s) for configured step {self.configured_step_id} "
+            f"(selectors: {self.selector_count}). "
+            f"{guidance}{SMALL_CAP_COMPLETION}"
+        )
 
 
 class JobService:
@@ -613,7 +639,8 @@ class JobService:
             stream.write(job.log)
 
     def start(self, argv: object, cwd: object, tier: object, *,
-              configured_step: ConfiguredJobStep | None = None) -> Job:
+              configured_step: ConfiguredJobStep | None = None, step_id: str | None = None,
+              selector_count: int = 0) -> Job:
         if (not isinstance(argv, list) or not argv or len(argv) > 1024
                 or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
                 or sum(len(arg.encode()) for arg in argv) > 32768):
@@ -634,7 +661,8 @@ class JobService:
             validate_configured_job_environment(overrides, self.environment)
         job = Job(secrets.token_hex(16), argv, Path(cwd).resolve(), tier, env_overrides=overrides,
                   small_lease_auth=configured_step.get("small_lease_auth") if focused else None,
-                  focused_pytest=focused and pytest_command_index(argv) is not None)
+                  focused_pytest=focused and pytest_command_index(argv) is not None,
+                  configured_step_id=step_id, selector_count=selector_count)
         self.jobs[job.identifier] = job
         job.task = asyncio.create_task(self.run(job))
         job.task.add_done_callback(job.finish)
@@ -648,6 +676,7 @@ class JobService:
         oom_before = None
         run_timeout = None
         small_limit = None
+        capped_limit = None
         stage = "job admission"
 
         def checkpoint(**updates):
@@ -727,6 +756,7 @@ class JobService:
                             process = await launch
                             raise
                         job.state = "running"
+                        job.launched = True
                         job.left_queue.set()
 
                         async def output() -> None:
@@ -742,6 +772,15 @@ class JobService:
                             await self.reap_adopted_children(process.pid)
                             await asyncio.sleep(0.02)
                         job.exit_code = process.returncode
+                except TimeoutError:
+                    if run_timeout is None or not run_timeout.expired():
+                        raise
+                    # A command can exit while the polling loop sleeps. Keep
+                    # its real status if it already exited before retirement.
+                    if process is not None and process.returncode is not None:
+                        job.exit_code = process.returncode
+                    else:
+                        capped_limit = small_limit
                 finally:
                     async def retire() -> None:
                         if process is None:
@@ -784,16 +823,14 @@ class JobService:
                                 continue
                     finally:
                         job.oom_killed = oom_kill_delta(oom_before)
+                if capped_limit is not None:
+                    if job.oom_killed:
+                        raise TimeoutError  # Keep the OOM on the ordinary failure path.
+                    separator = "\n" if job.log and not job.log.endswith(b"\n") else ""
+                    self.append(job, (separator + job.small_cap_notice(capped_limit) + "\n").encode())
+                    job.exit_code = SMALL_CAP_EXIT
+                    job.small_cap_s = capped_limit
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-            if run_timeout is not None and run_timeout.expired() and not self.cleanup_error:
-                job.exit_code = SMALL_CAP_EXIT
-                self.append(job, (
-                    f"worklink-job: small-lane time limit reached ({small_limit:g} s); "
-                    "retry this configured step with fewer selectors (one test file or node ID where supported). "
-                    "If one selector still exceeds the limit, report it to the operator; "
-                    "the controller owns the tier and cap.\n"
-                ).encode())
-                return
             # This is a downstream admission/command failure, not a failed
             # connection from the CLI to this service. Never conflate the two.
             cause = str(exc) if isinstance(exc, _LocalSchedulerStartupError) else failure_cause(exc)
@@ -822,7 +859,25 @@ class JobService:
             result["queue_notice"] = (
                 "The heavy-lease request was refused. Only queue time already witnessed by the "
                 "controller is added to the builder window.")
+        if job.done.is_set() and job.small_cap_s is not None:
+            # Separate service-owned metadata from the command's arbitrary log.
+            result["cap_notice"] = job.small_cap_notice(job.small_cap_s)
         return result
+
+    def small_cap_steps(self) -> dict[str, float]:
+        # Jobs are in start order. A command that failed after the cap removes
+        # the record; one that failed earlier may have been fixed since. A job
+        # that was cancelled or never launched has no result of its own.
+        caps: dict[str, float] = {}
+        for job in self.jobs.values():
+            if job.configured_step_id is None or not job.done.is_set():
+                continue
+            if job.small_cap_s is not None:
+                if job.selector_count == 1:
+                    caps[job.configured_step_id] = job.small_cap_s
+            elif job.launched and not job.cancelled and job.exit_code != 0:
+                caps.pop(job.configured_step_id, None)
+        return caps
 
     async def queue_result(self, job: Job, tail: int = 80) -> dict:
         from .lease_wait import credit_status
@@ -850,18 +905,21 @@ class JobService:
                 raise ValueError("job duration and state are service-owned")
             return self.result(self.start(request.get("argv"), request.get("cwd"), request.get("tier")))
         if op == "start-step":
-            step = self.configured_steps.get(request.get("step"))
+            step_id = request.get("step")
+            step = self.configured_steps.get(step_id)
             if step is None:
                 raise ValueError("unknown configured job step")
             if request.keys() & {"tier", "duration", "state"}:
                 raise ValueError("configured step tier, duration and state are service-owned")
-            return self.result(self.start(
-                _configured_step_argv(step, request.get("selectors", []), self.checkout),
-                str(self.checkout), step["tier"], configured_step=step,
-            ))
+            selectors = request.get("selectors", [])
+            argv = _configured_step_argv(step, selectors, self.checkout)
+            return self.result(self.start(argv, str(self.checkout), step["tier"], configured_step=step,
+                                          step_id=step_id, selector_count=len({Path(item) for item in selectors})))
         if op == "active":
             result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
                       "jobs": len(self.jobs)}
+            if not result["active"] and (caps := self.small_cap_steps()):
+                result["small_cap_steps"] = caps
             if self.admission_error:
                 stage, cause = self.admission_error
                 result["service_error"] = f"{stage}: {cause}; job admission unavailable"
@@ -1173,7 +1231,7 @@ def require_jobs_closed(controller: Path, session: str, *, require_reference: bo
 
 
 async def session_jobs(controller: Path, session: str, *, close: bool = False,
-                       require_live: bool = False) -> bool:
+                       require_live: bool = False, small_cap_steps: dict[str, float] | None = None) -> bool:
     try:
         reference = _job_reference(controller, session)
     except FileNotFoundError:
@@ -1198,6 +1256,8 @@ async def session_jobs(controller: Path, session: str, *, close: bool = False,
                 raise JobServiceUnavailable(
                     "JobServiceUnavailable: " + status["service_error"] +
                     "; no command replayed; inspect named dependency or stop with work preserved")
+            if small_cap_steps is not None and not status["active"]:
+                small_cap_steps.update(status.get("small_cap_steps", {}))
             return status["active"]
         except (JobServiceUnavailable, TimeoutError) as cause:
             # A working lifetime host can still own a long-running job even

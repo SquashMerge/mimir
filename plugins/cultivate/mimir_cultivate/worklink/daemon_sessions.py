@@ -775,7 +775,7 @@ class SessionController:
             return after[-1]["outcome"]
         return "started"
 
-    async def _refresh(self) -> tuple[list[dict], list[dict]]:
+    async def _refresh(self, *, small_cap_steps: dict[str, float] | None = None) -> tuple[list[dict], list[dict]]:
         # Once a leaf's input is admitted, the log watermark is not used in
         # cancellation's proof. An unavailable follow stream must not prevent
         # interrupting it. Keep the watermark check for the fresh-session case.
@@ -821,7 +821,8 @@ class SessionController:
             from .jobs import session_jobs
             try:
                 jobs_active = await session_jobs(self.path, self.record.opencode_session_id,
-                                                 require_live=not self.record.stop_requested)
+                                                  require_live=not self.record.stop_requested,
+                                                  small_cap_steps=small_cap_steps)
             except (OSError, RuntimeError) as exc:
                 await self._job_service_watchdog(messages, exc)
                 jobs_active = True
@@ -962,7 +963,8 @@ class SessionController:
                 # not quiescent, and cleanup still needs its normal witnesses.
                 return SessionOutcome(self.record.opencode_session_id, "incomplete",
                                       self.record.cancellation_state, question)
-            messages, _ = await self._refresh()
+            small_cap_steps: dict[str, float] = {}
+            messages, _ = await self._refresh(small_cap_steps=small_cap_steps)
             state = self.record.execution_state
             error = None
             if state == "failed":
@@ -997,8 +999,10 @@ class SessionController:
                     chunks.append(raw)
                 if overflow:
                     break
+            if state != "succeeded" or self.record.kind != "leaf":
+                small_cap_steps.clear()
             return SessionOutcome(self.record.opencode_session_id, state, self.record.cancellation_state,
-                                  error, "\n".join(chunks), overflow)
+                                  error, "\n".join(chunks), overflow, small_cap_steps=small_cap_steps)
 
     def _failed_cancellation(self, error: SessionOperationError) -> bool:
         self.cancellation_error = error
@@ -1803,6 +1807,8 @@ async def _executor_operation(request: dict) -> dict:
                 outcome = asdict(ended if controller is None else await controller.observe(
                     stdout_limit=request["stdout_limit"], tmpdir=tmpdir,
                 ))
+                if not outcome["small_cap_steps"]:
+                    del outcome["small_cap_steps"]
                 raw = outcome.pop("stdout").encode()
                 output_fd = int(os.environ["WORKLINK_SESSION_OUTPUT_FD"])
                 os.ftruncate(output_fd, 0)

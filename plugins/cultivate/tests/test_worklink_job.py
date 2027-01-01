@@ -1577,6 +1577,8 @@ async def test_configured_small_step_requires_controller_lease_authority(service
     result = await done(reference, job["id"])
     assert result["exit_code"] == 1, result
     assert result["log"].startswith("worklink-job: JobExecutionError: controller lease relay: ValueError;"), result
+    assert "cap_notice" not in result
+    assert "small_cap_steps" not in await jobs.rpc(reference, "active")
 
 
 @asynccontextmanager
@@ -1642,9 +1644,9 @@ def repair_jobs(service, tmp_path, monkeypatch):
             async def _cleanup(self, handle):
                 await jobs.session_jobs(tmp_path / "controller.json", self.sid, close=True)
 
-            async def focused(self):
+            async def focused(self, selectors=(selector,)):
                 self.job = await jobs.rpc(self.reference, "start-step", step=commands["python"][1]["step"],
-                                          selectors=[selector])
+                                          selectors=list(selectors))
                 return self.job
 
             async def _wait(self, handle, timeout_s):
@@ -1903,12 +1905,18 @@ async def test_repair_wait_returns_when_focused_step_leaves_queue(repair_jobs, l
                 await asyncio.gather(waiting, return_exceptions=True)
 
 
-async def test_repair_focused_step_timeout_reaps_group_and_releases_slot(repair_jobs, lease_env, tmp_path):
+@pytest.mark.parametrize("selectors", [
+    ["test_repair.py::example"], ["test_repair.py", "./test_repair.py"], ["test_repair.py", "test_other.py"],
+])
+async def test_repair_focused_step_timeout_reaps_group_and_releases_slot(repair_jobs, lease_env, tmp_path, selectors):
     group = tmp_path / "payload-group"
+    (tmp_path / "test_other.py").touch()
     code = textwrap.dedent(f"""\
         import os, signal, time
         from pathlib import Path
 
+        if Path({str(group)!r}).exists():
+            raise SystemExit(101)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if os.fork():
             Path({str(group)!r}).write_text(str(os.getpgrp()))
@@ -1926,27 +1934,176 @@ async def test_repair_focused_step_timeout_reaps_group_and_releases_slot(repair_
         else:
             raise SystemExit("the small payload was still alive when the large payload started")
     """)
-    async with repair_jobs({**lease_env, "MIMIR_HEAVY_SMALL_MAX_S": "1"}, code=code) as (repair, _):
-        job = await repair.focused()
+    async with repair_jobs({**lease_env, "MIMIR_HEAVY_SMALL_MAX_S": "1"}, code=code) as (repair, commands):
+        job = await repair.focused(selectors)
         await until(group.exists)
         large = await start_holder(lease_env, large_code)
         try:
             assert await asyncio.wait_for(large.stdout.readline(), 8) == b"queued\n"
             result = await done(repair.reference, job["id"])
-            assert result["exit_code"] == 125, result
+            assert result["exit_code"] == jobs.SMALL_CAP_EXIT, result
             assert result["tier"] == "small" and "queue_notice" not in result
             pgid, message = result["log"].splitlines()
-            assert "small-lane time limit reached (1 s)" in message
-            assert "fewer selectors" in message and "controller owns the tier and cap" in message
+            step_id = commands["python"][1]["step"]
+            assert result["cap_notice"] == message
+            assert f"small-lane time limit reached (1 s) for configured step {step_id}" in message
+            assert ("Retry this configured step once with fewer selectors" in message) == (len({Path(item) for item in selectors}) > 1)
+            assert "A step capped with one selector is not pending work" in message
+            assert "Do not retry it for the cap alone" in message
+            assert "Name the configured step and its time limit in your final text" in message
+            assert "complete=true with pending_work=[] once all other work is done" in message
+            assert "Hosted CI supplies the test evidence" in message
+            assert "The cap does not excuse a failure already reported by a test or compiler." in message
+            controller = tmp_path / "controller.json"
+            caps = {}
+            assert not await jobs.session_jobs(controller, repair.sid, small_cap_steps=caps)
+            assert caps == ({step_id: 1.0} if len({Path(item) for item in selectors}) == 1 else {})
             with pytest.raises(ProcessLookupError):
                 os.killpg(int(pgid), 0)
             assert await asyncio.wait_for(large.stdout.readline(), 8) == b"acquired\n"
             assert await asyncio.wait_for(large.wait(), 8) == 0
             assert not (tmp_path / "heavy.small.lease").exists()
+            if len(selectors) == 1:
+                # If another run of this step actually fails, the earlier cap
+                # does not defer that failure to hosted CI.
+                failed = await repair.focused(selectors)
+                failure = await done(repair.reference, failed["id"])
+                assert failure["exit_code"] == 101 and "cap_notice" not in failure
+                caps.clear()
+                assert not await jobs.session_jobs(controller, repair.sid, small_cap_steps=caps)
+                assert caps == {}
         finally:
             if large.returncode is None:
                 large.terminate()
                 await large.wait()
+
+
+@pytest.mark.parametrize(("case", "command_exit", "expected_exit"), [
+    ("test_failed", 1, 1),
+    ("compile_failed", 101, 101),
+    ("cap_lookalike", jobs.SMALL_CAP_EXIT, jobs.SMALL_CAP_EXIT),
+    ("exited_during_poll", None, 101),
+    ("oom", None, 1),
+    ("unrelated_timeout", None, 1),
+    ("cleanup_failure", None, 1),
+    ("cancelled_during_cleanup", None, 130),
+])
+async def test_small_cap_does_not_override_other_outcomes(
+    tmp_path, monkeypatch, memory_events, case, command_exit, expected_exit,
+):
+    service = jobs.JobService(
+        policy=[], checkout=tmp_path, logs=tmp_path, environment={lease_wait.SOCKET_ENV: "relay"}, token="own",
+    )
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"acquired 0.1\n")
+    writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), wait_closed=AsyncMock())
+    monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)))
+    output = asyncio.StreamReader()
+    if case == "cap_lookalike":
+        output.feed_data(f"{jobs.SMALL_CAP_NOTICE} (0.1 s) for configured step 1 (selectors: 1).\n".encode())
+    output.feed_eof()
+    process = SimpleNamespace(pid=1234, returncode=command_exit, stdout=output, wait=AsyncMock())
+    retiring = asyncio.Event()
+    can_retire = asyncio.Event()
+
+    async def reap(payload_pid=None):
+        if payload_pid is not None:
+            if case == "exited_during_poll":
+                process.returncode = 101
+            if case == "oom":
+                memory_events.write_text("oom_kill 4\n")
+            # Let the real small-lane timeout fire before the next status poll.
+            await asyncio.Future()
+
+    async def terminate(_):
+        if case == "cancelled_during_cleanup":
+            retiring.set()
+            await can_retire.wait()
+        return [[1234, 1]] if case == "cleanup_failure" else []
+
+    spawn = AsyncMock(return_value=process)
+    if case == "unrelated_timeout":
+        spawn.side_effect = TimeoutError
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service, "command_descendants", lambda: [])
+    monkeypatch.setattr(service, "reap_adopted_children", reap)
+    monkeypatch.setattr(jobs, "terminate_descendants", terminate)
+    job = jobs.Job("unit", ["cargo", "nextest", "run"], tmp_path, "small", small_lease_auth="own",
+                   configured_step_id="1", selector_count=1)
+    service.jobs[job.identifier] = job
+    job.task = asyncio.create_task(service.run(job))
+    job.task.add_done_callback(job.finish)
+    if case == "cancelled_during_cleanup":
+        await asyncio.wait_for(retiring.wait(), 5)
+        job.task.cancel()
+        can_retire.set()
+    await asyncio.wait_for(job.done.wait(), 5)
+    result = service.result(job)
+    assert result["exit_code"] == expected_exit
+    assert result.get("oom_killed", 0) == (1 if case == "oom" else 0)
+    assert "cap_notice" not in result
+    if case not in {"cap_lookalike", "cancelled_during_cleanup"}:
+        assert jobs.SMALL_CAP_NOTICE not in result["log"]
+    assert not service.small_cap_steps()
+
+
+@pytest.mark.parametrize(("runs", "recorded"), [
+    (["failed", "capped"], True),
+    (["cancelled", "capped"], True),
+    (["refused", "capped"], True),
+    (["capped", "cancelled"], True),
+    (["capped", "refused"], True),
+    (["capped", "passed"], True),
+    (["capped", "failed"], False),
+    (["capped", "oom"], False),
+    (["failed"], False),
+])
+async def test_small_cap_record_follows_the_order_of_runs(tmp_path, monkeypatch, memory_events, runs, recorded):
+    """Only a command that failed after the cap withdraws the step's cap record."""
+    service = jobs.JobService(
+        policy=[], checkout=tmp_path, logs=tmp_path, environment={lease_wait.SOCKET_ENV: "relay"}, token="own",
+    )
+    process = None
+
+    async def connect(*args, **kwargs):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"refused\n" if run == "refused" else b"acquired 0.1\n" if run == "capped"
+                         else b"acquired 900\n")
+        reader.feed_eof()
+        return reader, SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), wait_closed=AsyncMock())
+
+    async def spawn(*args, **kwargs):
+        nonlocal process
+        stdout = asyncio.StreamReader()
+        stdout.feed_eof()
+        process = SimpleNamespace(pid=1234, stdout=stdout, wait=AsyncMock(),
+                                  returncode={"failed": 1, "passed": 0, "oom": -9}.get(run))
+        if run == "oom":
+            memory_events.write_text("oom_kill 4\n")
+        return process
+
+    async def reap(payload_pid=None):
+        if payload_pid is not None:
+            await asyncio.Future()
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", connect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service, "command_descendants", lambda: [])
+    monkeypatch.setattr(service, "reap_adopted_children", reap)
+    monkeypatch.setattr(jobs, "terminate_descendants", AsyncMock(return_value=[]))
+    exit_codes = {"failed": 1, "passed": 0, "oom": -9, "cancelled": 130, "refused": 1, "capped": jobs.SMALL_CAP_EXIT}
+    for number, run in enumerate(runs):
+        job = jobs.Job(f"unit{number}", ["cargo", "nextest", "run"], tmp_path, "small", small_lease_auth="own",
+                       configured_step_id="1", selector_count=1)
+        service.jobs[job.identifier] = job
+        job.task = asyncio.create_task(service.run(job))
+        job.task.add_done_callback(job.finish)
+        if run == "cancelled":
+            await asyncio.wait_for(job.left_queue.wait(), 5)
+            job.task.cancel()
+        await asyncio.wait_for(job.done.wait(), 5)
+        assert job.exit_code == exit_codes[run], service.result(job)
+    assert service.small_cap_steps() == ({"1": 0.1} if recorded else {})
 
 
 async def test_repair_cancel_queued_focused_step_removes_small_ticket(repair_jobs, lease_env, tmp_path):
@@ -1960,6 +2117,8 @@ async def test_repair_cancel_queued_focused_step_removes_small_ticket(repair_job
             assert (await jobs.rpc(repair.reference, "wait", id=job["id"], timeout=0))["state"] == "queued"
             result = await jobs.rpc(repair.reference, "cancel", id=job["id"])
             assert result["state"] == "done" and result["exit_code"] == 130 and result["log"] == ""
+            assert "cap_notice" not in result
+            assert "small_cap_steps" not in await jobs.rpc(repair.reference, "active")
             await until(lambda: not any(queue.iterdir()) and not any(priority.iterdir()))
             assert len(list(tmp_path.glob("heavy.small.lease*/owner"))) == 2
 
