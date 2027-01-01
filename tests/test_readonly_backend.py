@@ -27,7 +27,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from deepagents.backends.protocol import _method_accepts_max_count
@@ -2483,7 +2483,8 @@ def test_ls_refuses_directory_without_verified_source(tmp_path, monkeypatch, fai
         provenance = end_protected_result_capture(token)
 
     assert checked == ([] if failure == "swapped-at-resolution" else [directory])
-    check.assert_called_once_with(directory, allow_log_file=False)
+    check.assert_called_once_with(directory, allow_log_file=False, check_deadline=ANY)
+    assert callable(check.call_args.kwargs["check_deadline"])
     assert result.error == "Read denied: unresolved path"
     assert not result.entries
     assert provenance.sources == ()
