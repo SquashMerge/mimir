@@ -1455,6 +1455,28 @@ async def test_pr_remediation_parked_ci_green_requires_success_on_required_check
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("conclusion", "required"), [
+    ("skipped", frozenset()),
+    ("success", None),
+], ids=["only_skipped_jobs", "required_checks_unreadable"])
+async def test_pr_remediation_parked_ci_waits_without_proof_of_success(publish_case, conclusion, required):
+    from mimir_cultivate.worklink import pr_publish
+    from test_forge import _observed_ci
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    parked = case.row()
+    case.runtime.clock = lambda: parked["ci"]["deadline"] - 1
+    case.provider.ci_generation = lambda repo, sha: _observed_ci(repo, sha, ("success", {"tests": conclusion}))
+    case.provider.required_checks = lambda repo, base: required
+
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "deferred"}
+    row = case.row()
+    assert row["phase"] == "parked_ci" and row["ci"] == parked["ci"]
+    assert not any("Hosted CI is green" in text for text in case.provider.posted)
+
+
+@pytest.mark.asyncio
 async def test_pr_remediation_continuation_publishes_both_builders_in_one_commit(publish_case, monkeypatch):
     from mimir_cultivate.worklink import compute
 

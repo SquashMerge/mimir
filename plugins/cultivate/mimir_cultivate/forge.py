@@ -3985,7 +3985,8 @@ def _require_current_ci(
     successors = _ci_job_successors(generation, expected_jobs)
     _remediation_proof(True if expected and successors else None,
                        "the previously failing CI generation has no verified successor")
-    if generation.green:
+    # A skipped replacement says nothing about the job that failed.
+    if generation.green and all(job.conclusion == "success" for job in successors):
         if green:
             return
         raise _StaleRemediationSource("the scoped CI has passed")

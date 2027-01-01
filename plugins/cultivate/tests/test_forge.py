@@ -146,6 +146,24 @@ def test_require_current_ci_accepts_green_successor_with_skipped_job():
         forge._require_current_ci(successor, original.proof, original.failing_jobs)
 
 
+@pytest.mark.parametrize("green", [False, True])
+@pytest.mark.parametrize(("original_jobs", "run", "jobs"), [
+    pytest.param(("failure", "success"), "success", ("skipped", "success"), id="skipped"),
+    pytest.param(("failure", "success"), "success", ("neutral", "success"), id="neutral"),
+    pytest.param(("failure", "failure"), "success", ("success", "skipped"), id="one-of-two-skipped"),
+    pytest.param(("failure", "success"), "failure", ("success", "failure"), id="other-job-fails"),
+])
+def test_require_current_ci_needs_green_ci_and_success_from_every_failed_job(original_jobs, run, jobs, green):
+    repo, head, names = "owner/repo", "a" * 40, ("tests", "lint")
+    failure = ("failure", dict(zip(names, original_jobs, strict=True)))
+    original = _observed_ci(repo, head, failure)
+    successor = _observed_ci(repo, head, failure, (run, dict(zip(names, jobs, strict=True))))
+
+    assert successor.green is (run == "success")
+    with pytest.raises(forge.PRRemediationDeferred, match="no conclusive failing or green CI replacement"):
+        forge._require_current_ci(successor, original.proof, original.failing_jobs, green=green)
+
+
 def _runtime() -> ToolRuntime[AuthContext]:
     scope = RepoPRActionScope(
         provenance="poller_payload", canonical_repo="owner/repo",
