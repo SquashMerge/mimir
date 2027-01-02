@@ -4223,10 +4223,7 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
     def reclaim_when_up(self, fd, **kwargs):
         asked.append("reclaim")
         if down:
-            raise ConnectionRefusedError(
-                "no executor\ntoken=test-fixture-secret at https://test-user:test-password@example.com\r\n"
-                + "x" * 350
-            )
+            raise ConnectionRefusedError('no executor for password="test fixture passphrase"')
         return reclaim(self, fd, **kwargs)
 
     def delete_when_up(self, **kwargs):
@@ -4260,12 +4257,9 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
     assert await case.drain() is None
     assert case.row()["phase"] == "builder_cleanup_unverified" and case.builds == [built]
     assert (retained / "app.py").read_text() == "value = 3\n"
-    [warning] = [record.getMessage() for record in caplog.records if "during recovery" in record.getMessage()]
-    prefix = f"builder_cleanup_unverified for {_SLUG}#31 during recovery (ConnectionRefusedError): "
-    assert warning.startswith(prefix)
-    detail = warning.removeprefix(prefix)
-    assert detail.startswith("no executor token=[REDACTED] at https://[REDACTED]@example.com ")
-    assert len(detail.splitlines()) == 1 and len(detail) == 300
+    assert [record.getMessage() for record in caplog.records if "during recovery" in record.getMessage()] == [
+        f"builder_cleanup_unverified for {_SLUG}#31 during recovery at checkout reclaim (ConnectionRefusedError)",
+    ]
 
     down = False
     assert await case.drain() == "parked_ci"
@@ -4276,11 +4270,14 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
 
 
 @pytest.mark.asyncio
-async def test_pr_remediation_drain_recovers_builder_cleanup_after_container_recreate(publish_case, monkeypatch):
-    from mimir_cultivate.worklink import compute, worker_client
+async def test_pr_remediation_drain_recovers_builder_cleanup_after_container_recreate(
+    publish_case, monkeypatch, caplog,
+):
+    from mimir_cultivate.worklink import checkout as checkouts, compute, worker_client
 
     case = publish_case
-    handle = compute.LaunchHandle("opencode_daemon", "ses_interrupted", opencode_session_id="ses_interrupted")
+    handle = compute.LaunchHandle("opencode_daemon", "ses_interrupted", opencode_session_id="ses_interrupted",
+                                  launch_generation="00000000-0000-4000-8000-000000000031")
 
     def interrupted(work, prepared):
         (work / "build.out").write_text("retained build output\n")
@@ -4298,19 +4295,53 @@ async def test_pr_remediation_drain_recovers_builder_cleanup_after_container_rec
         root = Path("/").stat()
         assert boundary[0] == [root.st_dev, root.st_ino]
         boundary[0][1] += 1  # Only the old container's / has a different identity.
+        namespace = boundary[-1]
+        namespace[1] += 1  # Until the next drain has refused it.
 
-    released = []
+    calls, response = [], {"session_failure": {
+        "operation": "session_release", "error_type": "DaemonClientError",
+        "message": 'refused for password="test fixture passphrase"', "http_status": 503,
+    }}
 
-    async def release(self, retained_handle):
+    async def rpc(self, operation, payload):
         assert self.path_checkout == retained and retained.is_dir()
-        released.append(retained_handle)
+        calls.append((operation, payload))
+        return response
 
-    monkeypatch.setattr(worker_client.WorkerClient, "session_release", release)
+    def warnings():
+        messages = [record.getMessage() for record in caplog.records if "during recovery" in record.getMessage()]
+        caplog.clear()
+        return messages
+
+    monkeypatch.setattr(worker_client.WorkerClient, "_session_rpc", rpc)
+    prefix = f"builder_cleanup_unverified for {_SLUG}#31 during recovery at "
+    assert await case.drain() is None
+    assert warnings() == [prefix + "checkout identity (RuntimeError: exact PR checkout ancestor identity changed)"]
+    assert calls == [] and retained.is_dir()
+
+    def long_refusal(self):
+        raise RuntimeError("first line\r\nsecond line " + "x" * 400)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkouts.ExactPRCheckout, "open", long_refusal)
+        assert await case.drain() is None
+    assert warnings() == [prefix + "checkout identity (RuntimeError: first line second line " + "x" * 277 + ")"]
+
+    with ownership.pr_ledger_transaction(case.home) as state:
+        pending = state["prs"][f"{_SLUG}#31"]["result"]["builder_cleanup"]
+        pending["checkout"]["boundary"][-1][1] -= 1
+    assert await case.drain() is None
+    assert warnings() == [prefix + "session release (ComputeCleanupError: session_release DaemonClientError, HTTP 503)"]
+    release = ("session_release", {"generation": handle.launch_generation, "opencode_session_id": handle.identifier})
+    assert calls == [release] and retained.is_dir()
+
+    calls.clear()
+    response = {"released": True}
     live_pr = case.provider.live_pr
     case.provider.live_pr = lambda repo, number: {**live_pr(repo, number), "state": "closed"}
 
     assert await case.drain() == "refused:pr_closed"
-    assert released == [handle]
+    assert calls == [release] and not warnings()
     assert not retained.exists()
     row = case.row()
     assert row["phase"] == "terminal" and row["result"] == {"refused": "pr_closed"}
