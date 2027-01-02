@@ -86,14 +86,34 @@ _NODE_PROPERTIES = re.compile(
     r"(?:(?:[!&*](?:<[^>\r\n]+>|[^\s#]+))[ \t]*)+(?:#.*)?"
 )
 
-# Match the opener and nonempty body, leaving any closing quote untouched.
-# An unterminated body consumes the rest of its line in one pass. A backslash
-# in double quotes escapes the next character only if it is on the same line.
 _QUOTED_ASSIGNMENT = re.compile(
-    r"(" + CREDENTIAL_WORD_PATTERN + r"[ \t]*=[ \t]*)"
-    r"""("(?:\\[^\r\n]?|[^"\\\r\n])+|'[^'\r\n]+)""",
-    re.IGNORECASE,
+    r"(?:" + CREDENTIAL_WORD_PATTERN + r")[ \t]*=[ \t]*([\"'])", re.IGNORECASE
 )
+# A value up to its closing quote or the end of its line. A backslash in double
+# quotes escapes the next character only if it is on the same line.
+_QUOTED_VALUE = {
+    '"': re.compile(r'(?:\\[^\r\n]?|[^"\\\r\n])+'),
+    "'": re.compile(r"[^'\r\n]+"),
+}
+
+
+def _mask_quoted_assignments(text: str) -> str:
+    """Mask every quoted value, also where two overlap.
+
+    One value's closing quote may be another's opening quote, and only a shell
+    or JSON parser could tell. Hiding both wins over keeping other text.
+    """
+    out: list[str] = []
+    done = 0
+    for match in _QUOTED_ASSIGNMENT.finditer(text):
+        value = _QUOTED_VALUE[match[1]].match(text, match.end())
+        if value is None:
+            continue
+        if value.start() > done:
+            out += text[done:value.start()], "[REDACTED]"
+        done = max(done, value.end())
+    return "".join(out) + text[done:]
+
 
 _COLON_KEY_CHAR = re.compile(r"[A-Za-z0-9_.-]", re.IGNORECASE)
 _COLON_CREDENTIAL_PATTERNS = (
@@ -571,9 +591,7 @@ def redact_text(text: str) -> str:
     """
     if not text:
         return text
-    out = _mask_block_scalar_lines(text)
-    out = _QUOTED_ASSIGNMENT.sub(lambda match: match[1] + match[2][0] + "[REDACTED]", out)
-    out = _mask_embedded_otlp_urls(_mask_otlp_assignments(out))
+    out = _mask_embedded_otlp_urls(_mask_otlp_assignments(_mask_block_scalar_lines(text)))
     for pat in _TOKEN_PATTERNS:
         if pat is _COLON_CREDENTIAL_PATTERNS[0]:
             out = _mask_colon_credentials(out)
@@ -590,7 +608,8 @@ def redact_text(text: str) -> str:
             out = pat.sub(r"\1[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)
-    return out
+    # Last, because the rules above need the quotes and markers that this removes.
+    return _mask_quoted_assignments(out)
 
 
 def redact_payload(value: Any) -> Any:

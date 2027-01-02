@@ -272,6 +272,84 @@ def test_quoted_assignment_exclusions_keep_legacy_output(
     assert redact_text(text) == expected
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_quoted_assignment_keeps_private_key_block_hidden(quote: str) -> None:
+    block = "-----BEGIN PRIVATE KEY-----\nsynthetic body\n-----END PRIVATE KEY-----"
+    assert redact_text(f"PRIVATE_KEY={quote}{block}{quote} status=ok") == (
+        f"PRIVATE_KEY={quote}[REDACTED]{quote} status=ok"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "password: 'synthetic lead token=\"literal' state=ok",
+            "password: '[REDACTED]' state=ok",
+        ),
+        (
+            """{"password": "synthetic lead token='a", "user": "bob"}""",
+            '{"password": "[REDACTED]", "user": "bob"}',
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS='x-team=synthetic token=\"literal' state=ok",
+            "OTEL_EXPORTER_OTLP_HEADERS='[REDACTED]' state=ok",
+        ),
+        (
+            'echo "token="; export OTEL_EXPORTER_OTLP_HEADERS="x-team=synthetic value"',
+            'echo "token="[REDACTED]"[REDACTED]"',
+        ),
+    ],
+)
+def test_quoted_assignment_keeps_other_rules_working(text: str, expected: str) -> None:
+    assert redact_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            """printf %s pre'ready ' && export API_KEY="' synthetic tail" ok""",
+            """printf %s pre'ready ' && export API_KEY="[REDACTED]" ok""",
+        ),
+        (
+            r"""export LOG_DIR="C:\\" API_KEY='synthetic " tail' ok""",
+            r"""export LOG_DIR="C:\\" API_KEY='[REDACTED]' ok""",
+        ),
+        # A closing quote may really open the next value, so both are hidden.
+        (
+            """grep -F 'token="' a.log; export API_KEY="synthetic tail" ok""",
+            """grep -F 'token="[REDACTED]"[REDACTED]" ok""",
+        ),
+        (
+            """grep -F "token='" a.log; export API_KEY='synthetic tail' ok""",
+            """grep -F "token='[REDACTED]'[REDACTED]' ok""",
+        ),
+        (
+            """grep -F 'token="' a.log; export API_KEY='synthetic " tail' ok""",
+            """grep -F 'token="[REDACTED]' ok""",
+        ),
+        ("""token="a key='b' c" ok""", """token="[REDACTED]" ok"""),
+        ("""password="" token='a b' ok""", """password="" token='[REDACTED]' ok"""),
+        # Without a closing quote, the value runs to the end of its line.
+        (
+            """{"pattern": "token='", "message": "API_KEY='synthetic tail", "ok": 1}""",
+            """{"pattern": "token='[REDACTED]'[REDACTED]""",
+        ),
+        (
+            """echo "token="; export API_KEY='x " y'; export PASSWORD="' synthetic tail""",
+            """echo "token="[REDACTED]'; export PASSWORD="[REDACTED]""",
+        ),
+        (
+            """token="a ' b" API_KEY="synthetic ' tail\nnext line""",
+            """token="[REDACTED]" API_KEY="[REDACTED]\nnext line""",
+        ),
+    ],
+)
+def test_every_quoted_assignment_value_is_hidden(text: str, expected: str) -> None:
+    assert redact_text(text) == expected
+
+
 # Named corpus reviewed for false positives when broadening key/value delimiters.
 FALSE_POSITIVE_CORPUS = (
     "ordinary prose: this explanation should remain readable",
