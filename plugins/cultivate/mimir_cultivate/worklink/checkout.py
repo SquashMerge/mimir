@@ -254,7 +254,7 @@ def _assert_pr_worker_access(fd: int, *, required: int) -> None:
 
 @contextmanager
 def _pr_parent(
-    path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] = (),
+    path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] | None = None,
 ) -> Iterator[tuple[int, tuple[tuple[int, int], ...]]]:
     if len(path.relative_to(_pr_root()).parts) != 2:
         raise ValueError("exact PR checkout requires two components under the configured root")
@@ -264,11 +264,13 @@ def _pr_parent(
 
 @contextmanager
 def _pr_directory(
-    path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] = (),
+    path: Path, *, create: bool = False, expected: tuple[tuple[int, int], ...] | None = None,
 ) -> Iterator[tuple[int, tuple[tuple[int, int], ...]]]:
     root = _pr_root()
     if len(path.relative_to(root).parts) > 1 or ".." in path.parts:
         raise ValueError("exact PR directory must be the configured root or an immediate namespace")
+    if expected is not None and len(expected) != len(path.parts):
+        raise RuntimeError("exact PR checkout ancestor identity changed")
     identities = get_identities()
     owners = {0, os.geteuid(), identities.mimir_uid} - {identities.worklink_uid}
     fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -278,13 +280,16 @@ def _pr_directory(
         for component in (*path.parts[1:], None):
             info = os.fstat(fd)
             identity = (info.st_dev, info.st_ino)
-            if expected and (len(chain) >= len(expected) or expected[len(chain)] != identity):
+            # Keep the full saved chain, but pin identities starting at the
+            # checkout root: a container recreate can replace its ancestors.
+            within_root = directory.is_relative_to(root)
+            if expected is not None and within_root and expected[len(chain)] != identity:
                 raise RuntimeError("exact PR checkout ancestor identity changed")
             chain.append(identity)
             _assert_pr_worker_access(fd, required=0o1)
             # A sticky ancestor cannot replace a child owned by the controller.
             # The configured root and its namespace are never writable by others.
-            sticky = not directory.is_relative_to(root) and info.st_mode & stat.S_ISVTX
+            sticky = not within_root and info.st_mode & stat.S_ISVTX
             if info.st_uid not in owners or (info.st_mode & 0o022 and not sticky):
                 raise RuntimeError("exact PR checkout has an unsafe or replaceable ancestor")
             if component is None:
@@ -308,8 +313,6 @@ def _pr_directory(
             os.close(fd)
             fd = child
             directory /= component
-        if expected and tuple(chain) != expected:
-            raise RuntimeError("exact PR checkout ancestor identity changed")
         yield fd, tuple(chain)
     finally:
         os.close(fd)

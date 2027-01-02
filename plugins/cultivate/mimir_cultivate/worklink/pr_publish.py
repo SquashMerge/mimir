@@ -599,7 +599,9 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
     from .checkout import ExactPRCheckout, PREvidenceProjection
     from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
     from .publication_checkout import reclaim_for_publication
+    from .session_diagnostics import SessionOperationError
 
+    step = "saved record"
     try:
         pending = row["result"]["builder_cleanup"]
         record = pending["checkout"]
@@ -607,6 +609,7 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             **record, "path": Path(record["path"]), "repo": Path(record["repo"]),
             "boundary": tuple(tuple(identity) for identity in record["boundary"]),
         })
+        step = "checkout identity"
         # With its session released, a checkout that is gone was retired and only
         # the executor's reply was lost. A session still needs its own release.
         retired = pending["handle"] is None and checkout.retired()
@@ -614,6 +617,7 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             # Rebind only to the original allocation. Opening checks identity and
             # does not inspect or modify the builder's files.
             fd = checkout.open()
+            step = "checkout reclaim"
             try:
                 if pending["handle"] is None:
                     # Only the executor was missing: once it answers, the
@@ -622,6 +626,7 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             finally:
                 os.close(fd)
         if pending["handle"] is not None:
+            step = "session release"
             compute = OpenCodeDaemonComputeBackend(report_home=runtime.home)
             compute.bind_retained_checkout(checkout.path, issue_id=checkout.issue_id, attempt=checkout.attempt)
             handle = LaunchHandle(**pending["handle"])
@@ -633,6 +638,7 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
                 await compute.cleanup(handle)
         refusal = None
         if "continuation_evidence" in pending:
+            step = "evidence check"
             evidence = pending["continuation_evidence"]
             projection = PREvidenceProjection(checkout, **evidence) if evidence is not None else None
             try:
@@ -642,7 +648,16 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             else:
                 refusal = _continuation_refusal()
     except Exception as exc:
-        log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
+        # Only the checkout's own refusals are fixed text. Executor and session
+        # errors can quote a builder's output, so they give no more than their type.
+        reason = type(exc).__name__
+        if step == "checkout identity":
+            reason += ": " + " ".join(str(exc).split())[:300]
+        elif isinstance(cause := exc.__cause__, SessionOperationError):
+            reason += f": {cause.operation} {cause.error_type}"
+            if cause.status is not None:
+                reason += f", HTTP {cause.status}"
+        log.warning("%s for %s during recovery at %s (%s)", BUILDER_CLEANUP_UNVERIFIED, key, step, reason)
         return False
 
     # Record the outcome before removing the checkout on which release depends.

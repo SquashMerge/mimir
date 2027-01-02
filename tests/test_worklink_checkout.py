@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import errno
 import hashlib
@@ -411,6 +412,101 @@ def test_pr_remediation_gate_refuses_unsafe_boundaries(tmp_path, exact_pr_root, 
     assert list(peer.iterdir()) == []
     if boundary == "replaceable_parent":
         assert not root.exists() and stat.S_IMODE(root.parent.stat().st_mode) == 0o775
+
+
+@pytest.fixture
+def pr_remediation_checkout(tmp_path, exact_pr_root):
+    repo = _repo_with_main(tmp_path)
+    return checkout_module.create_pr_remediation_checkout(
+        repo, repo_slug="acme/widget", pr_number=31, launch_sequence=2,
+        reviewed_head=_git(repo, "rev-parse", "HEAD"), head_ref="refs/heads/fix",
+    )
+
+
+def test_pr_remediation_boundary_accepts_changed_ancestors_above_root(pr_remediation_checkout):
+    lease = pr_remediation_checkout
+    assert len(lease.boundary) == len(lease.path.parent.parts)
+    # Every saved identity above the checkout root can change on a recreate.
+    above_root = tuple((device, inode + 1) for device, inode in lease.boundary[:-2])
+    recreated = replace(lease, boundary=above_root + lease.boundary[-2:])
+    destination = lease.path / checkout_module.PR_REMEDIATION_EVIDENCE_DIR
+    destination.mkdir()
+    (destination / "build.log").write_text("retained build evidence\n")
+    observed = destination.stat()
+    projection = checkout_module.PREvidenceProjection(recreated, observed.st_dev, observed.st_ino, seal="")
+
+    os.close(recreated.open())
+    assert not recreated.retired()
+    recreated.remove_evidence(projection)
+    assert not destination.exists()
+    recreated.retire()
+    assert recreated.retired()
+
+
+@pytest.mark.parametrize("change", ["root", "namespace", "checkout", "shorter", "longer", "empty"])
+def test_pr_remediation_boundary_refuses_changed_checkout_identity(pr_remediation_checkout, change):
+    lease = pr_remediation_checkout
+    message = "ancestor identity changed"
+    if change == "checkout":
+        lease = replace(lease, inode=lease.inode + 1)
+        message = "checkout identity, ownership or mode changed"
+    else:
+        boundary = list(lease.boundary)
+        if change in {"root", "namespace"}:
+            index = -2 if change == "root" else -1
+            device, inode = boundary[index]
+            boundary[index] = (device, inode + 1)
+        elif change == "shorter":
+            boundary.pop()
+        elif change == "longer":
+            boundary.append(boundary[-1])
+        else:
+            boundary.clear()
+        lease = replace(lease, boundary=tuple(boundary))
+    with pytest.raises(RuntimeError, match=message):
+        os.close(lease.open())
+
+
+@pytest.mark.parametrize("change", ["worker_owned", "writable", "nontraversable", "symlink"])
+def test_pr_remediation_boundary_rechecks_ancestors_above_root(
+    pr_remediation_checkout, exact_pr_root, monkeypatch, change,
+):
+    lease = pr_remediation_checkout
+    parent = exact_pr_root.root.parent
+    if change == "worker_owned":
+        # Simulate worker ownership without requiring chown in the test runner.
+        parent_stat = parent.stat()
+        fstat = os.fstat
+
+        def worker_owned(fd):
+            info = fstat(fd)
+            if (info.st_dev, info.st_ino) == (parent_stat.st_dev, parent_stat.st_ino):
+                fields = list(info)
+                fields[stat.ST_UID] = exact_pr_root.identities.worklink_uid
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(os, "fstat", worker_owned)
+        with pytest.raises(RuntimeError, match="replaceable ancestor"):
+            os.close(lease.open())
+    elif change == "symlink":
+        moved = parent.with_suffix(".retained")
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        try:
+            with pytest.raises(NotADirectoryError):
+                os.close(lease.open())
+        finally:
+            parent.unlink()
+            moved.rename(parent)
+    else:
+        parent.chmod(0o775 if change == "writable" else 0o701)
+        message = "replaceable ancestor" if change == "writable" else "not traversable by worklink"
+        try:
+            with pytest.raises(RuntimeError, match=message):
+                os.close(lease.open())
+        finally:
+            parent.chmod(0o755)
 
 
 def test_pr_remediation_retirement_does_not_delete_source_ref(tmp_path, exact_pr_root):
