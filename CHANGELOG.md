@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc56] — 2027-01-01
+
+- Reduce CPU use while heavy runs wait for a slot by polling less often after two seconds while keeping heartbeats on schedule (#2526).
+
+- Give timed-out or cancelled home Git commands time to release their locks before force-stopping them. Keep read-only status checks in turn commits and proposal worktrees from taking optional locks. Git commands that `mimir setup` runs can no longer prompt in the terminal for a password, a key passphrase or an unknown host key: use an SSH agent or a credential helper, and add the host to `known_hosts` first (#2528).
+
+- Record Cultivate skill releases in separate generated files so independent skill changes can merge without conflicts in the release ledger.
+
+- Refuse to show files of 10 MiB or more to turns whose reads are checked for secrets, say so in the refusal, and stop that check between reads and patterns when `ls` or `glob` runs out of time. Saved `repo_test` logs stay below this limit (#2540).
+
 ## [1.0.0rc55] — 2027-01-01
 
 - Finish Worklink PR repairs when CI is green with optional skipped or neutral jobs, while a required check that Worklink can read must still succeed (#2543).
