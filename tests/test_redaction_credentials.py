@@ -156,6 +156,22 @@ def test_repeated_key_candidates_have_bounded_cost(fragment: str) -> None:
     assert t_16x < t_1x * 64, (fragment, t_1x, t_16x)
 
 
+@pytest.mark.parametrize("fragment", ['token="', r'token=\"\\'])
+def test_repeated_quoted_assignment_candidates_have_bounded_cost(fragment: str) -> None:
+    sizes = (64 * 1024, 1024 * 1024)
+    texts = [(fragment * (size // len(fragment) + 1))[:size] for size in sizes]
+    samples: list[list[float]] = [[], []]
+    for order in ((0, 1), (1, 0), (0, 1)):
+        for index in order:
+            start = time.process_time()
+            redaction.redact_text(texts[index])
+            samples[index].append(time.process_time() - start)
+
+    small, large = (min(times) for times in samples)
+    # As above, use the geometric midpoint of linear (16x) and quadratic (256x).
+    assert large < small * 64, (fragment, small, large)
+
+
 def test_shared_pattern_registration() -> None:
     for pattern in LOG_SECRET_PATTERNS:
         assert pattern in redaction._TOKEN_PATTERNS

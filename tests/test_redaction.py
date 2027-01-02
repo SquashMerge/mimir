@@ -199,6 +199,79 @@ def test_redacts_credential_key_value_forms(text: str, expected: str) -> None:
     assert redact_text(text) == expected
 
 
+def test_saved_log_credential_assignment_examples() -> None:
+    examples = (
+        ('password="synthetic sample passphrase"', 'password="[REDACTED]"'),
+        ('export API_KEY="synthetic value"', 'export API_KEY="[REDACTED]"'),
+        ("token='abc def ghi'", "token='[REDACTED]'"),
+        ("password=synthetic", "password=[REDACTED]"),
+        ('password: "synthetic value"', 'password: "[REDACTED]"'),
+    )
+    assert [redact_text(text) for text, _ in examples] == [
+        expected for _, expected in examples
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            r'password = "contains \"embedded quotes\" and spaces" status=ok',
+            'password = "[REDACTED]" status=ok',
+        ),
+        (
+            'token\t=\t"ends in a backslash\\\\" status=ok',
+            'token\t=\t"[REDACTED]" status=ok',
+        ),
+        (
+            "token= 'first value'; status=ok; API_KEY ='second value'",
+            "token= '[REDACTED]'; status=ok; API_KEY ='[REDACTED]'",
+        ),
+        ('password="abc', 'password="[REDACTED]'),
+    ],
+)
+def test_quoted_assignments_preserve_delimiters_and_context(
+    text: str, expected: str
+) -> None:
+    assert redact_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("quote", "tail", "newline"),
+    [
+        pytest.param('"', "abc", "\n", id="double"),
+        pytest.param('"', "abc\\", "\n", id="double-trailing-backslash"),
+        pytest.param('"', "abc\\", "\r", id="double-trailing-backslash-cr"),
+        pytest.param("'", "abc", "\n", id="single"),
+        pytest.param("'", "abc", "\r\n", id="single-crlf"),
+    ],
+)
+def test_unterminated_quoted_assignment_stops_at_its_line(
+    quote: str, tail: str, newline: str
+) -> None:
+    following = newline + f"next: {quote}must survive{quote}" + newline
+    assert redact_text(f"password={quote}{tail}" + following) == (
+        f"password={quote}[REDACTED]" + following
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('password=""', 'password=""'),
+        ("password=''", "password=''"),
+        ('if token == "x y":', 'if token =[REDACTED] "x y":'),
+        ('dedupe_key="release notes"', 'dedupe_key="release notes"'),
+        ('password=\n"separate log line"', 'password=\n"separate log line"'),
+        ('password\n="separate log line"', 'password\n="separate log line"'),
+    ],
+)
+def test_quoted_assignment_exclusions_keep_legacy_output(
+    text: str, expected: str
+) -> None:
+    assert redact_text(text) == expected
+
+
 # Named corpus reviewed for false positives when broadening key/value delimiters.
 FALSE_POSITIVE_CORPUS = (
     "ordinary prose: this explanation should remain readable",

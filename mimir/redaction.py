@@ -86,6 +86,15 @@ _NODE_PROPERTIES = re.compile(
     r"(?:(?:[!&*](?:<[^>\r\n]+>|[^\s#]+))[ \t]*)+(?:#.*)?"
 )
 
+# Match the opener and nonempty body, leaving any closing quote untouched.
+# An unterminated body consumes the rest of its line in one pass. A backslash
+# in double quotes escapes the next character only if it is on the same line.
+_QUOTED_ASSIGNMENT = re.compile(
+    r"(" + CREDENTIAL_WORD_PATTERN + r"[ \t]*=[ \t]*)"
+    r"""("(?:\\[^\r\n]?|[^"\\\r\n])+|'[^'\r\n]+)""",
+    re.IGNORECASE,
+)
+
 _COLON_KEY_CHAR = re.compile(r"[A-Za-z0-9_.-]", re.IGNORECASE)
 _COLON_CREDENTIAL_PATTERNS = (
     re.compile(
@@ -562,7 +571,9 @@ def redact_text(text: str) -> str:
     """
     if not text:
         return text
-    out = _mask_embedded_otlp_urls(_mask_otlp_assignments(_mask_block_scalar_lines(text)))
+    out = _mask_block_scalar_lines(text)
+    out = _QUOTED_ASSIGNMENT.sub(lambda match: match[1] + match[2][0] + "[REDACTED]", out)
+    out = _mask_embedded_otlp_urls(_mask_otlp_assignments(out))
     for pat in _TOKEN_PATTERNS:
         if pat is _COLON_CREDENTIAL_PATTERNS[0]:
             out = _mask_colon_credentials(out)
