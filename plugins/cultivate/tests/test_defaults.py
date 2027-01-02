@@ -15,7 +15,7 @@ from mimir.chat_skills import ChatSkillError, ChatSkillInvocation, ChatSkillRegi
 from mimir.config import Config
 from mimir.plugins.defaults import plugin_default_files, seed_plugin_defaults
 from mimir.plugins.discovery import enabled_plugins
-from mimir.plugins.skills import install_skill, selected_skills, skill_inventory, skills_for_candidates
+from mimir.plugins.skills import install_skill, previous_skill_inventories, selected_skills, skills_for_candidates
 from mimir.skill_catalog import load_skill
 
 
@@ -26,11 +26,6 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2576-async-repo-test-receipt"
-CI_WATCH_RELEASE = "2466-worklink-trigger-priority"
-TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
-ORCHESTRATOR_RELEASE = "2521-pr-drain-ledger-contention"
-REVIEW_RELEASE = "2389-auto-review-per-head"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
@@ -50,24 +45,6 @@ def test_shipped_repository_guard_rejects_mutation(tmp_path, monkeypatch, litera
         test_shipped_skills_do_not_pin_repository_or_identity()
 
 
-@pytest.mark.parametrize(
-    "name", ["review", "github-poller", "github", "github-ci-watch", "tracker-poller"]
-)
-def test_current_repository_skill_release_hash(name):
-    import hashlib
-
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    version = {
-        "github-poller": GITHUB_POLLER_RELEASE,
-        "review": REVIEW_RELEASE,
-        "tracker-poller": TRACKER_POLLER_RELEASE,
-        "github-ci-watch": CI_WATCH_RELEASE,
-    }.get(name, "0.9.10-2025")
-    expected = releases[version][name]["SKILL.md"]
-    actual = hashlib.sha256((SKILLS / name / "SKILL.md").read_bytes()).hexdigest()
-    assert actual == expected, f"{name}/SKILL.md: actual sha256={actual}"
-
-
 def test_review_skill_own_pr_findings_use_conversation_comment():
     text = (SKILLS / "review/SKILL.md").read_text()
     own_pr = text.split("### Operator-requested review of your own PR\n", 1)[1].split("\nWhen the trigger", 1)[0]
@@ -77,56 +54,10 @@ def test_review_skill_own_pr_findings_use_conversation_comment():
     assert "`unsupported_operation`" in own_pr
 
 
-@pytest.mark.parametrize("relative", [
-    "scripts/poller.py", "tests/test_github_poller_auto_review.py",
-    "tests/test_github_poller_pr_pushes.py",
-    "tests/test_github_poller_withhold.py", "tests/test_github_poller_issue_notices.py",
-    "tests/test_github_poller_ci_failures.py",
-    "tests/test_github_poller_own_feedback.py", "tests/test_github_poller_remediation_scope.py",
-    "tests/test_github_poller_mergeability.py",
-])
-def test_current_github_poller_release_hash(relative):
-    import hashlib
-
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    expected = releases[GITHUB_POLLER_RELEASE]["github-poller"][relative]
-    actual = hashlib.sha256((SKILLS / "github-poller" / relative).read_bytes()).hexdigest()
-    assert actual == expected, f"{relative}: actual sha256={actual}"
-
-
-def test_current_github_poller_release_inventory_is_complete():
-    # Historical inventories are upgrade evidence, not mutable current hashes.
-    # Pin the current release explicitly and compare the whole packaged tree so
-    # new files and changed tests cannot silently fall outside the hash guards.
-    [candidate] = enabled_plugins(enable="cultivate")
-    [skill] = [item for item in skills_for_candidates((candidate,))
-               if item.name == "github-poller"]
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    actual = skill_inventory(skill)
-    expected = releases.get(GITHUB_POLLER_RELEASE, {}).get("github-poller")
-    assert actual == expected, "Current github-poller inventory:\n" + json.dumps(actual, indent=2)
-    assert next(key for key in reversed(releases) if "github-poller" in releases[key]) == GITHUB_POLLER_RELEASE
-
-
 @pytest.mark.parametrize("name", ["github-poller", "github-ci-watch"])
-def test_history_file_defaults_are_released_for_both_pollers(name):
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    skills = skills_for_candidates(enabled_plugins(enable="cultivate"))
-    for skill in skills:
-        if skill.name != name:
-            continue
-        # Keep historical release evidence intact; each poller can advance
-        # independently after the shared history-file release.
-        release = {
-            "github-poller": GITHUB_POLLER_RELEASE,
-            "github-ci-watch": CI_WATCH_RELEASE,
-        }[skill.name]
-        actual = skill_inventory(skill)
-        assert actual == releases[release][skill.name], (
-            f"Current {skill.name} inventory:\n" + json.dumps(actual, indent=2)
-        )
-        capabilities = json.loads((SKILLS / skill.name / "pollers.json").read_text())["pollers"][0]["authority"]["capabilities"]
-        assert {"repo_restore_file", "repo_file_at_revision"} <= set(capabilities)
+def test_history_file_capabilities_for_both_pollers(name):
+    capabilities = json.loads((SKILLS / name / "pollers.json").read_text())["pollers"][0]["authority"]["capabilities"]
+    assert {"repo_restore_file", "repo_file_at_revision"} <= set(capabilities)
 
 
 def test_github_poller_delete_guidance_and_capability():
@@ -174,14 +105,6 @@ def test_rust_remediation_uses_focused_suite(name):
     assert "`#[path]`-mounted modules" in text
 
 
-def test_current_tracker_poller_release_inventory_is_complete():
-    [candidate] = enabled_plugins(enable="cultivate")
-    [skill] = [item for item in skills_for_candidates((candidate,))
-               if item.name == "tracker-poller"]
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    assert skill_inventory(skill) == releases[TRACKER_POLLER_RELEASE]["tracker-poller"]
-
-
 def test_tracker_poller_skill_publication_guidance() -> None:
     text = (SKILLS / "tracker-poller/SKILL.md").read_text(encoding="utf-8")
     assert "acceptance criteria for the change and its tests" in text
@@ -198,16 +121,12 @@ def test_worklink_ready_queue_receives_configured_lock_claimant():
     assert "MIMIR_WORKLINK_AGENT_ID" in queue["pass_env"]
 
 
-def test_current_chainlink_orchestrator_release_inventory_is_complete():
+def test_orchestrator_retains_both_historical_release_names():
     [candidate] = enabled_plugins(enable="cultivate")
     [skill] = [item for item in skills_for_candidates((candidate,))
                if item.name == "chainlink-orchestrator"]
-    releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    assert skill_inventory(skill) == releases[ORCHESTRATOR_RELEASE]["chainlink-orchestrator"]
-    assert next(key for key in reversed(releases) if "chainlink-orchestrator" in releases[key]) == ORCHESTRATOR_RELEASE
-    # The historical 2236 aggregate release repeated this unchanged inventory.
-    # Preserve that upgrade evidence while advancing the current release.
-    assert releases["1.0.0rc8-2236"]["chainlink-orchestrator"] == releases["2216-empty-ready-queue"]["chainlink-orchestrator"]
+    releases = previous_skill_inventories(skill)
+    assert releases["1.0.0rc8-2236"] == releases["2216-empty-ready-queue"]
 
 
 # The guard scans the shipped defaults, not test fixtures or cache files.

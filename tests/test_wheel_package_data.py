@@ -147,14 +147,37 @@ def test_coding_prompts_ship_only_in_cultivate() -> None:
                         for pattern in wheel.get("exclude", ()))
 
 
-def test_cultivate_wheel_omits_unused_logo_and_contains_both_licenses(tmp_path: Path) -> None:
+def test_cultivate_packages_skill_releases_and_licenses(tmp_path: Path) -> None:
+    from scripts.record_skill_release import record_skill_release
+
+    # Build with a new release even when all real skills are still on the legacy ledger.
+    source = tmp_path / "cultivate"
+    shutil.copytree(
+        REPO_ROOT / "plugins/cultivate", source,
+        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", ".venv", "dist"),
+    )
+    defaults = source / "mimir_cultivate/defaults"
+    tree = defaults / "skills/github"
+    (tree / "SKILL.md").write_text("skill with changed bytes for packaging test\n", encoding="utf-8")
+    fragment = record_skill_release(defaults, tree)
+    assert fragment is not None
+    release_files = [defaults / "skill_releases.json", *sorted(fragment.parent.glob("*.json"))]
+
+    dist = tmp_path / "dist"
     result = subprocess.run(
-        ["uv", "build", "--package", "mimir-cultivate", "--wheel", "--out-dir", str(tmp_path)],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
-        env=isolated_uv_env(tmp_path),
+        ["uv", "build", "--out-dir", str(dist)],
+        cwd=source, capture_output=True, text=True, check=False,
+        env=isolated_uv_env(tmp_path), timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    wheel, = tmp_path.glob("*.whl")
+    sdist, = dist.glob("*.tar.gz")
+    with tarfile.open(sdist) as archive:
+        for path in release_files:
+            relative = path.relative_to(source).as_posix()
+            member, = (name for name in archive.getnames() if name.endswith(f"/{relative}"))
+            assert archive.extractfile(member).read() == path.read_bytes()
+
+    wheel, = dist.glob("*.whl")
     with ZipFile(wheel) as archive:
         logo = "mimir_cultivate/brand/cultivate-logo-dark-v1.png"
         assert logo not in archive.namelist()
@@ -162,6 +185,10 @@ def test_cultivate_wheel_omits_unused_logo_and_contains_both_licenses(tmp_path: 
             original = (REPO_ROOT / "plugins/cultivate" / license_path).read_bytes()
             assert original in (archive.read(name) for name in archive.namelist()
                                 if name.endswith(license_path))
+        for path in release_files:
+            relative = path.relative_to(source).as_posix()
+            assert archive.namelist().count(relative) == 1
+            assert archive.read(relative) == path.read_bytes()
 
 
 def test_wheel_include_config_covers_critical_runtime_data() -> None:
