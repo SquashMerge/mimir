@@ -30,6 +30,7 @@ import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -368,7 +369,7 @@ def test_clone_credentials_are_not_in_argv(
         calls.append((cmd, kwargs["env"]))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(git_bootstrap, "_run_git_command", fake_run)
     assert git_bootstrap._clone(
         tmp_path, "https://github.com/example/state.git", token,
         log_event=lambda *_args, **_kwargs: None,
@@ -392,7 +393,7 @@ def test_clone_timeout_message_and_event_exclude_credentials(
     def fake_run(cmd, **kwargs):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(git_bootstrap, "_run_git_command", fake_run)
     assert not git_bootstrap._clone(
         tmp_path, "https://github.com/example/state.git", token,
         log_event=lambda kind, **fields: events.append((kind, fields)),
@@ -1078,7 +1079,7 @@ def test_run_translates_timeout_to_called_process_error_when_check_true(
             cmd=kwargs.get("args") or args[0], timeout=30,
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(git_bootstrap, "_run_git_command", fake_run)
     with pytest.raises(subprocess.CalledProcessError) as exc_info:
         _run(["git", "fetch"], cwd=Path("/tmp"), check=True)
     assert exc_info.value.returncode == 124
@@ -1101,11 +1102,51 @@ def test_run_returns_completed_process_on_timeout_when_check_false(
             cmd=kwargs.get("args") or args[0], timeout=30,
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(git_bootstrap, "_run_git_command", fake_run)
     result = _run(["git", "remote", "-v"], cwd=Path("/tmp"), check=False)
     assert isinstance(result, subprocess.CompletedProcess)
     assert result.returncode == 124
     assert "timed out after 30s" in (result.stderr or "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell and process group")
+def test_run_timeout_releases_git_index_lock(tmp_path, monkeypatch):
+    _git("init", "-q", "-b", "main", cwd=tmp_path)
+    (tmp_path / "file.txt").write_text("new file\n")
+    attributes = tmp_path / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("* filter=stall\n")
+    ready = tmp_path / ".git" / "ready"
+    _git("config", "filter.stall.clean",
+         f"trap '' TERM; : > '{ready}'; exec sleep 40", cwd=tmp_path)
+    lock = tmp_path / ".git" / "index.lock"
+    run_git = git_bootstrap._run_git_command
+    spawn = subprocess.Popen
+
+    class WaitingGit(spawn):
+        """Return only when Git waits for the filter, with its lock ready for removal."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert time.monotonic() < deadline, "Git add did not run the filter"
+                time.sleep(0.005)
+            assert lock.exists()
+
+    def short_timeout(cmd, **kwargs):
+        kwargs["timeout"] = 0.01
+        return run_git(cmd, **kwargs)
+
+    monkeypatch.setattr(git_bootstrap, "_run_git_command", short_timeout)
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", WaitingGit)
+        result = git_bootstrap._run(["git", "add", "-A"], cwd=tmp_path, capture=True)
+    assert result.returncode == 124
+    assert not lock.exists()
+    attributes.unlink()
+    _git("add", "-A", cwd=tmp_path)
+    assert _git("diff", "--cached", "--name-only", cwd=tmp_path).stdout == "file.txt\n"
 
 
 # ─── ensure_workspace_hooks (chainlink #249) ─────────────────────────

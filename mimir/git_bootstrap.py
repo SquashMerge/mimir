@@ -72,8 +72,10 @@ import base64
 import logging
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +83,8 @@ from pathlib import Path
 from .redaction import redact_text as _redact
 
 log = logging.getLogger(__name__)
+
+GIT_TERM_GRACE_SECONDS = 0.2
 
 
 # Committer identity for autonomous commits. The default email
@@ -142,7 +146,7 @@ def bootstrap_git_repo(
 ) -> BootstrapResult:
     """Idempotent bootstrap of the git repo at ``home``.
 
-    Synchronous (uses ``subprocess.run``) so callers from sync contexts
+    Synchronous so callers from sync contexts
     (CLI ``mimir setup``) work without an event loop. The startup
     caller in ``server._on_startup`` wraps in ``asyncio.to_thread``.
 
@@ -869,6 +873,53 @@ def _url_has_embedded_token(url: str) -> bool:
     return parsed.username is not None
 
 
+def _signal_git_group(proc: subprocess.Popen, sig: signal.Signals) -> bool:
+    """Signal an isolated Git group while we still own its leader's PID."""
+    if proc.returncode is not None:
+        return False
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # macOS refuses the signal when only the exited leader is left. Keep
+        # the caller's timeout or cancellation as the reported outcome.
+        return False
+    return True
+
+
+def _run_git_command(
+    cmd: list[str], *, cwd: str | None, check: bool, capture_output: bool,
+    text: bool, timeout: float, env: dict[str, str] | None,
+) -> subprocess.CompletedProcess:
+    if os.name != "posix":
+        return subprocess.run(
+            cmd, cwd=cwd, check=check, capture_output=capture_output,
+            text=text, timeout=timeout, env=env,
+        )
+
+    # The new session also takes the terminal away: Git and ssh can't prompt.
+    pipe = subprocess.PIPE if capture_output else None
+    with subprocess.Popen(
+        cmd, cwd=cwd, stdout=pipe, stderr=pipe, text=text, env=env,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # communicate has not reaped the child on timeout. Keep its PID
+            # reserved through escalation, even if only a hook survives TERM.
+            if _signal_git_group(proc, signal.SIGTERM):
+                try:
+                    time.sleep(GIT_TERM_GRACE_SECONDS)
+                finally:
+                    _signal_git_group(proc, signal.SIGKILL)
+            raise
+
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def _run(
     cmd: list[str],
     *,
@@ -900,8 +951,9 @@ def _run(
     the server's bare ``except Exception`` swallowed with a one-line
     ``git_bootstrap_failed`` event, leaving partial state.
     """
+    run = _run_git_command if cmd[0] == "git" else subprocess.run
     try:
-        return subprocess.run(
+        return run(
             cmd,
             cwd=str(cwd) if cwd else None,
             check=check,

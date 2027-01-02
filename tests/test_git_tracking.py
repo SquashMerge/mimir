@@ -38,7 +38,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from mimir import git_tracking, health
+from mimir import git_bootstrap, git_tracking, health
 from mimir.event_logger import init_logger
 from mimir.git_bootstrap import bootstrap_git_repo
 
@@ -51,12 +51,8 @@ def fake_git_process(monkeypatch):
     proc = Mock(pid=12345, returncode=None)
     proc.communicate = AsyncMock(return_value=(b"", b""))
     proc.wait = AsyncMock(return_value=-9)
-    proc.kill_group = Mock()
+    monkeypatch.setattr(git_tracking, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-    if os.name == "posix":
-        monkeypatch.setattr(os, "killpg", proc.kill_group)
-    else:
-        proc.kill = proc.kill_group
     return proc
 
 
@@ -69,19 +65,9 @@ async def test_git_group_drained_before_rebase_abort(
 ):
     import fcntl
 
-    spawn = asyncio.create_subprocess_exec
-    ready = asyncio.Event()
-    processes, child_pids, aborted = [], [], []
-    # Linux alone does not imply these optional CPython build capabilities.
-    # Restrict the capability simulation to the component under test. Removing
-    # os.pidfd_open globally breaks asyncio's already-selected pidfd watcher.
-    monkeypatch.setattr(git_tracking, "os", SimpleNamespace(
-        **{name: value for name, value in vars(os).items() if name != "pidfd_open"},
-    ))
-    monkeypatch.setattr(git_tracking, "signal", SimpleNamespace(
-        **{name: value for name, value in vars(signal).items() if name != "pidfd_send_signal"},
-    ))
-    monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 1.0)
+    processes, aborted, signals = [], [], []
+    pid_file = tmp_path / "child.pid"
+    terminating = asyncio.Event()
 
     def writer_released():
         # The acknowledgement is written only after the child acquires this
@@ -94,113 +80,54 @@ async def test_git_group_drained_before_rebase_abort(
                 return False
             return True
 
-    async def wait_writer_released():
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5
-        while not writer_released():
-            assert loop.time() < deadline, "child still holds writer.lock after cleanup"
-            await asyncio.sleep(0.001)
-
-    # Own the reader limit and observe its public transport state instead of
-    # guessing when asyncio's private StreamReader._paused flag will flip.
-    class ObservedReader(asyncio.StreamReader):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.received = 0
-            self.transport = None
-
-        def set_transport(self, transport):
-            super().set_transport(transport)
-            self.transport = transport
-
-        def feed_data(self, data):
-            super().feed_data(data)
-            self.received += len(data)
-
-        def saturated(self):
-            return self.received > 2048 and not self.transport.is_reading()
-
-        def diagnostic(self):
-            return (f"received={self.received}, "
-                    f"reading={self.transport.is_reading()}, eof={self.at_eof()}")
-
     child_source = (
-        "import fcntl, os, time; from pathlib import Path; "
+        "import fcntl, os, signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         "guard = open('writer.lock', 'w'); "
         "fcntl.flock(guard, fcntl.LOCK_EX); "
         "Path('child.pid.tmp').write_text(str(os.getpid())); "
         "os.replace('child.pid.tmp', 'child.pid'); "
         "os.write(1, b'x' * 1048576); time.sleep(300)"
     )
+    parent_setup = "" if parent_exited else "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    parent_end = "os._exit(0)" if parent_exited else "time.sleep(300)"
     parent_source = (
-        "import os, subprocess, sys, time; "
-        f"subprocess.Popen([sys.executable, '-c', {child_source!r}]); "
-        + ("os._exit(0)" if parent_exited else
-           "os.write(2, b'y' * 1048576); time.sleep(300)")
+        f"import os, signal, subprocess, sys, time; {parent_setup}"
+        f"subprocess.Popen([sys.executable, '-c', {child_source!r}]); {parent_end}"
     )
 
-    setup_errors = []
-    monkeypatch.setattr(asyncio.streams, "StreamReader", ObservedReader)
+    def git_process(cmd, **kwargs):
+        proc = subprocess.Popen([sys.executable, "-c", parent_source], **kwargs)
+        processes.append(proc)
+        return proc
 
-    async def git_process(*args, **kwargs):
-        try:
-            proc = await spawn(sys.executable, "-c", parent_source, limit=1024, **kwargs)
-            processes.append(proc)
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 8
-            pid_file = tmp_path / "child.pid"
-            content = None
-            while True:
-                try:
-                    content = pid_file.read_text()
-                    child_pid = int(content)
-                    break
-                except (FileNotFoundError, ValueError):
-                    pass
-                assert loop.time() < deadline, (
-                    f"child did not acknowledge writer.lock ownership; "
-                    f"last content={content!r}; "
-                    f"parent_returncode={proc.returncode}; "
-                    f"stdout: {proc.stdout.diagnostic()}; "
-                    f"stderr: {proc.stderr.diagnostic()}"
-                )
-                await asyncio.sleep(0.001)
-            child_pids.append(child_pid)
-            # A killed parent alone cannot close the child's inherited pipes.
-            # With a 1 KiB reader limit, >2 KiB received and a non-reading
-            # transport demonstrate backpressure without inspecting _paused.
-            while not proc.stdout.saturated() or (
-                proc.returncode is None if parent_exited else not proc.stderr.saturated()
-            ):
-                assert loop.time() < deadline, (
-                    f"pipe precondition not reached (parent_exited={parent_exited}, "
-                    f"parent_returncode={proc.returncode}); "
-                    f"stdout: {proc.stdout.diagnostic()}; "
-                    f"stderr: {proc.stderr.diagnostic()}"
-                )
-                await asyncio.sleep(0.001)
-            return proc
-        except Exception as exc:
-            setup_errors.append(exc)
-            raise
-        finally:
-            ready.set()
+    signal_group = git_tracking._signal_git_group
+
+    def record_signal(proc, sig):
+        signals.append((sig, time.monotonic()))
+        if sig == signal.SIGTERM:
+            terminating.set()
+        return signal_group(proc, sig)
 
     async def git(*args, **kwargs):
         if args[0] == "pull":
             return await git_tracking._git_once(
-                *args, cwd=tmp_path, timeout=60 if cancel else 0,
+                *args, cwd=tmp_path, timeout=60 if cancel else 3,
             )
         if args[:2] == ("rebase", "--abort"):
             # Recovery must not start while the descendant can still write.
             assert writer_released(), "rebase abort raced the child writer"
-            assert processes[0].returncode is not None
-            assert processes[0].stdout.at_eof()
-            assert processes[0].stderr.at_eof()
+            assert processes[0].returncode == (0 if parent_exited else -signal.SIGKILL)
+            assert processes[0].stdout.closed
+            assert processes[0].stderr.closed
             aborted.append(True)
         return git_tracking.GitResult("", "")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", git_process)
+    monkeypatch.setattr(git_tracking, "subprocess", SimpleNamespace(
+        Popen=git_process, PIPE=subprocess.PIPE,
+    ))
+    monkeypatch.setattr(git_tracking, "_signal_git_group", record_signal)
+    monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 1.0)
     monkeypatch.setattr(git_tracking, "_git", git)
     monkeypatch.setattr(
         git_tracking, "_reconcile_redundant_remote_changes", AsyncMock(return_value=False),
@@ -209,58 +136,48 @@ async def test_git_group_drained_before_rebase_abort(
         home=tmp_path, turn_id="group-cleanup", branch="main",
     ))
     try:
-        await asyncio.wait_for(ready.wait(), 10)
-        if setup_errors:
-            raise setup_errors[0]
+        async with asyncio.timeout(5):
+            while not pid_file.exists():
+                await asyncio.sleep(0.005)
+            if parent_exited:
+                # Observe the exited leader without reaping it. The child
+                # keeps the group's captured pipes open.
+                while os.waitid(
+                    os.P_PID, processes[0].pid, os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                ) is None:
+                    await asyncio.sleep(0.005)
+        assert not writer_released(), "test helper failed to acquire its lock"
         if cancel:
             task.cancel()
+            await asyncio.wait_for(terminating.wait(), timeout=1)
+            task.cancel()  # A second cancel must still wait for escalation.
         # A hang guard, not a process-startup or performance assertion. Do not
         # use wait_for(task): cancellation-resistant cleanup could hang that too.
         done, _ = await asyncio.wait([task], timeout=5)
         assert task in done, "Git cleanup hung on inherited or paused pipes"
-        if parent_exited:
-            # The child deliberately outlives an already-reaped group leader.
-            # Its former numeric PID is not authority to signal a group. Bound
-            # the failed drain and refuse rebase recovery while the writer lives.
-            with pytest.raises(git_tracking.GitCleanupTimeout):
-                await task
-            assert aborted == []
-            assert not writer_released(), "exited-parent case lost its live writer"
-            return
         if cancel:
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
             assert await task is False
         assert aborted == [True]
-        await wait_writer_released()
+        assert [sig for sig, _ in signals] == [signal.SIGTERM, signal.SIGKILL]
+        elapsed = signals[1][1] - signals[0][1]
+        assert 0 < git_tracking.GIT_TERM_GRACE_SECONDS <= elapsed
+        assert git_tracking.GIT_TERM_GRACE_SECONDS <= 2
     finally:
         # Also clean up the deliberately broken implementation in the red run.
-        # Only signal the test's acknowledged writer while it retains its lock;
-        # do not signal a numeric PID after observing its lifetime has ended.
-        for pid in child_pids:
-            if not writer_released():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        async def bounded_join(awaitable):
-            owned = asyncio.ensure_future(awaitable)
-            done, _ = await asyncio.wait([owned], timeout=2)
-            if not done:
-                owned.cancel()
-                owned.add_done_callback(git_tracking._consume_cleanup_result)
-            elif not owned.cancelled():
-                # Cleanup must not replace the original assertion/exception.
-                owned.exception()
-
+        if pid_file.exists() and not writer_released():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         for proc in processes:
             if proc.returncode is None:
                 proc.kill()
-            await bounded_join(proc.communicate())
-            await bounded_join(proc.wait())
-        task.cancel()
-        await bounded_join(task)
+                proc.wait(timeout=1)
 
 
 @pytest.mark.asyncio
@@ -367,10 +284,7 @@ async def test_subprocess_failure_kills_and_reaps(tmp_path, fake_git_process, bl
                 )
             else:
                 await git_tracking._git_once("status", cwd=tmp_path, timeout=1)
-    if os.name == "posix":
-        proc.kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
-    else:
-        proc.kill_group.assert_called_once_with()
+    proc.terminate.assert_called_once_with()
     assert proc.communicate.await_count == 2
     proc.wait.assert_awaited_once()
 
@@ -385,17 +299,154 @@ async def test_completed_git_never_signals_or_communicates_twice(
     assert await git_tracking._git_bytes("status", cwd=tmp_path, timeout=1) == (
         returncode, b"", b"",
     )
-    proc.kill_group.assert_not_called()
+    proc.terminate.assert_not_called()
     proc.communicate.assert_awaited_once()
     proc.wait.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_reaper_does_not_signal_reaped_pid(fake_git_process):
-    proc = fake_git_process
-    proc.returncode = 0
-    await git_tracking._reap_git_process(proc)
-    proc.kill_group.assert_not_called()
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+async def test_reaper_does_not_signal_reaped_pid(monkeypatch):
+    killpg = Mock()
+    monkeypatch.setattr(git_bootstrap.os, "killpg", killpg)
+    proc = Mock(pid=12345, returncode=0)
+    proc.poll.return_value = 0
+    output = asyncio.get_running_loop().create_future()
+    output.set_result((b"", b""))
+    await git_tracking._reap_git_process(proc, output)
+    killpg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reaper_refuses_to_report_cleanup_after_signal_denial(monkeypatch):
+    proc = Mock(pid=12345, returncode=None)
+    proc.poll.return_value = None
+    deny = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(git_bootstrap.os, "killpg", deny)
+    monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 0.05)
+    output = asyncio.get_running_loop().create_future()
+    output.set_result((b"", b""))
+    with pytest.raises(git_tracking.GitCleanupTimeout):
+        await git_tracking._finish_cleanup(git_tracking._reap_git_process(proc, output))
+    deny.assert_called_once_with(12345, signal.SIGTERM)
+
+
+async def _run_git(runner, cwd, timeout):
+    """Run one Git command and return its output, or the name of its failure."""
+    try:
+        if runner == "async":
+            return (await git_tracking._git_bytes("version", cwd=cwd, timeout=timeout))[1]
+        return (await asyncio.to_thread(
+            git_bootstrap._run_git_command, ["git", "version"], cwd=str(cwd), check=False,
+            capture_output=True, text=False, timeout=timeout, env=None,
+        )).stdout
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return "timeout"
+    except git_tracking.GitCleanupTimeout:
+        return "cleanup timeout"
+
+
+def _replace_git(monkeypatch, source, ready):
+    """Run Python source instead of Git. Return only once it has created ``ready``."""
+    spawn = subprocess.Popen
+
+    class Process(spawn):
+        def __init__(self, cmd, **kwargs):
+            super().__init__([sys.executable, "-c", source], **kwargs)
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert time.monotonic() < deadline, "the replacement for Git did not start"
+                time.sleep(0.005)
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+async def test_completed_git_group_is_not_signalled(tmp_path, monkeypatch, runner):
+    killpg = Mock()
+    monkeypatch.setattr(git_bootstrap.os, "killpg", killpg)
+    assert (await _run_git(runner, tmp_path, 30)).startswith(b"git version")
+    killpg.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+async def test_timeout_survives_a_refused_second_signal(tmp_path, monkeypatch, runner):
+    ready = tmp_path / "ready"
+    _replace_git(
+        monkeypatch, f"import time; open({str(ready)!r}, 'w').close(); time.sleep(40)", ready,
+    )
+    killpg, signals = os.killpg, []
+
+    def refuse_kill(pid, sig):
+        signals.append(sig)
+        killpg(pid, sig)
+        if sig == signal.SIGKILL:
+            raise PermissionError  # macOS, if only the exited leader is left.
+
+    monkeypatch.setattr(git_bootstrap.os, "killpg", refuse_kill)
+    assert await _run_git(runner, tmp_path, 0.01) == "timeout"
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("runner", ["async", "sync"])
+@pytest.mark.parametrize("leader_exits", [False, True])
+async def test_git_group_that_ignores_sigterm_is_killed(
+    tmp_path, monkeypatch, runner, leader_exits,
+):
+    import fcntl
+
+    ready, lock = tmp_path / "ready", tmp_path / "helper.lock"
+    helper = (
+        "import fcntl, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"lock = open({str(lock)!r}, 'w'); fcntl.flock(lock, fcntl.LOCK_EX); "
+        f"open({str(ready)!r}, 'w').close(); time.sleep(40)"
+    )
+    ignore = "" if leader_exits else "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    _replace_git(monkeypatch, (
+        f"import signal, subprocess, sys, time; {ignore}"
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}]); time.sleep(40)"
+    ), ready)
+
+    started = time.monotonic()
+    assert await _run_git(runner, tmp_path, 0.01) == "timeout"
+    with lock.open("a") as guard:
+        while True:
+            # The helper never gives the lock back, so getting it proves that it is gone.
+            assert time.monotonic() - started < 30, "a part of the Git group is still running"
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+async def test_writer_outside_the_git_group_is_not_reported_as_cleaned_up(tmp_path, monkeypatch):
+    """Otherwise a rebase recovery could start while that process still writes."""
+    ready = tmp_path / "ready"
+    helper = (
+        "import os, time; "
+        f"open({str(ready)!r} + '.tmp', 'w').write(str(os.getpid())); "
+        f"os.replace({str(ready)!r} + '.tmp', {str(ready)!r}); time.sleep(40)"
+    )
+    _replace_git(monkeypatch, (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}], start_new_session=True); "
+        "time.sleep(40)"
+    ), ready)
+    monkeypatch.setattr(git_tracking, "CLEANUP_JOIN_TIMEOUT", 1.0)
+    try:
+        assert await _run_git("async", tmp_path, 0.01) == "cleanup timeout"
+    finally:
+        if ready.exists():
+            os.kill(int(ready.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -528,6 +579,7 @@ async def test_cancel_reaps_real_child(tmp_path, monkeypatch, blob):
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
+    monkeypatch.setattr(git_tracking, "os", SimpleNamespace(name="nt"))
     operation = (
         git_tracking._blob_equal(home=tmp_path, left="a", right="b", path="x")
         if blob else git_tracking._git_once("status", cwd=tmp_path, timeout=60)
@@ -562,7 +614,7 @@ async def test_repeated_cancel_waits_for_reaping(tmp_path, fake_git_process, sta
 
     if stage == "drain":
         async def communicate():
-            if not proc.kill_group.called:
+            if not proc.terminate.called:
                 raise asyncio.CancelledError
             await wait()
             return b"", b""
@@ -608,7 +660,7 @@ async def test_cancel_during_spawn_reaps_result(tmp_path, monkeypatch, fake_git_
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        proc.kill_group.assert_called_once()
+        proc.terminate.assert_called_once()
         proc.communicate.assert_awaited_once()
         proc.wait.assert_awaited_once()
     finally:
@@ -623,7 +675,7 @@ async def test_blob_show_timeout_is_bounded(tmp_path, monkeypatch, fake_git_proc
     assert not await git_tracking._blob_equal(
         home=tmp_path, left="a", right="b", path="x",
     )
-    proc.kill_group.assert_called_once()
+    proc.terminate.assert_called_once()
     proc.communicate.assert_awaited_once()
     proc.wait.assert_awaited_once()
 
@@ -758,6 +810,75 @@ def _repo_git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=repo, check=True, capture_output=True, text=True,
     ).stdout.strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell and process group")
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_interrupted_add_releases_index_lock_for_next_turn(
+    home_repo, tmp_path, monkeypatch, cancel,
+):
+    attributes = home_repo / ".git" / "info" / "attributes"
+    ready = tmp_path / "ready"
+    lock = home_repo / ".git" / "index.lock"
+    git_once, spawn = git_tracking._git_once, subprocess.Popen
+    blocked_add = asyncio.Event()
+
+    class WaitingGit(spawn):
+        """Return from the stalled add only when Git waits for the filter."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if attributes.exists() and not blocked_add.is_set():
+                deadline = time.monotonic() + 30
+                while not ready.exists():
+                    assert time.monotonic() < deadline, "Git add did not run the filter"
+                    time.sleep(0.005)
+                assert lock.exists()
+                blocked_add.set()
+
+    async def stall_first_add(*args, cwd, timeout):
+        if args[:2] == ("add", "-A") and not blocked_add.is_set():
+            # Git runs this filter while it holds index.lock. Don't go by the
+            # lock file alone: Git creates it shortly before it registers it for
+            # removal, and a signal between the two leaves it behind.
+            _repo_git(home_repo, "config", "filter.stall.clean",
+                      f"trap '' TERM; : > '{ready}'; exec sleep 40")
+            attributes.parent.mkdir(exist_ok=True)
+            attributes.write_text("* filter=stall\n")
+            timeout = 60 if cancel else 0.01
+        return await git_once(*args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_tracking, "_git_once", stall_first_add)
+    monkeypatch.setattr(subprocess, "Popen", WaitingGit)
+    (home_repo / "README.md").write_text("turn change\n")
+    turn = asyncio.create_task(git_tracking.commit_turn_changes(
+        home=home_repo, turn_id="interrupted", trigger="test",
+    ))
+    try:
+        async with asyncio.timeout(60):
+            await blocked_add.wait()
+        if cancel:
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        else:
+            await turn
+            failures = [event for event in _read_events(tmp_path)
+                        if event["type"] == "git_commit_failed"]
+            assert [event["stage"] for event in failures] == ["add"]
+        assert _repo_git(home_repo, "log", "-1", "--format=%s") == "seed"
+    finally:
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+        attributes.unlink(missing_ok=True)
+
+    lock_left_behind = lock.exists()
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="next", trigger="test")
+    assert _repo_git(home_repo, "log", "-1", "--format=%s") == "turn next (test)"
+    assert _repo_git(home_repo, "show", "HEAD:README.md") == "turn change"
+    assert not lock_left_behind
+    await git_tracking.cancel_pending_pushes()
 
 
 @pytest.mark.asyncio
@@ -1521,6 +1642,7 @@ async def test_git_retries_transient_index_lock_collision(
 ) -> None:
     """#880: a cross-process lock collision can clear during bounded backoff."""
     real_git_once = git_tracking._git_once
+    real_sleep = asyncio.sleep
     attempts = 0
     sleeps: list[float] = []
 
@@ -1532,7 +1654,10 @@ async def test_git_retries_transient_index_lock_collision(
         return await real_git_once(*args, **kwargs)
 
     async def no_wait(delay: float) -> None:
-        sleeps.append(delay)
+        if attempts == 1:
+            sleeps.append(delay)
+        else:
+            await real_sleep(delay)
 
     monkeypatch.setattr(git_tracking, "_git_once", transient_once)
     monkeypatch.setattr(git_tracking.asyncio, "sleep", no_wait)
@@ -2423,7 +2548,7 @@ async def test_persistent_home_commit_failure_alert_is_deduplicated(
     monkeypatch.setattr(git_tracking, "time", clock)
 
     async def fail(*args, **kwargs):
-        if args[0] == stage:
+        if args[0] == stage or args[:2] == ("--no-optional-locks", stage):
             raise git_tracking.GitError(1, "hook/disk failure", args)
         return await real_git(*args, **kwargs)
 
@@ -3924,7 +4049,7 @@ async def test_commit_nothing_to_commit_on_stdout_is_soft_noop(
 
     async def fake_git(*args: str, cwd=None, timeout: float = 0.0):
         head = args[:1]
-        if head == ("status",):
+        if args[:2] == ("--no-optional-locks", "status"):
             return git_tracking.GitResult(
                 stdout=" M .review-scratch/nested\n", stderr="",
             )
@@ -3957,7 +4082,7 @@ async def test_commit_real_error_still_emits_git_commit_failed(
 
     async def fake_git(*args: str, cwd=None, timeout: float = 0.0):
         head = args[:1]
-        if head == ("status",):
+        if args[:2] == ("--no-optional-locks", "status"):
             return git_tracking.GitResult(stdout=" M file.txt\n", stderr="")
         if head == ("add",):
             return git_tracking.GitResult(stdout="", stderr="")
