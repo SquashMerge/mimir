@@ -4223,7 +4223,10 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
     def reclaim_when_up(self, fd, **kwargs):
         asked.append("reclaim")
         if down:
-            raise ConnectionRefusedError("no executor")
+            raise ConnectionRefusedError(
+                "no executor\ntoken=test-fixture-secret at https://test-user:test-password@example.com\r\n"
+                + "x" * 350
+            )
         return reclaim(self, fd, **kwargs)
 
     def delete_when_up(self, **kwargs):
@@ -4257,6 +4260,12 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
     assert await case.drain() is None
     assert case.row()["phase"] == "builder_cleanup_unverified" and case.builds == [built]
     assert (retained / "app.py").read_text() == "value = 3\n"
+    [warning] = [record.getMessage() for record in caplog.records if "during recovery" in record.getMessage()]
+    prefix = f"builder_cleanup_unverified for {_SLUG}#31 during recovery (ConnectionRefusedError): "
+    assert warning.startswith(prefix)
+    detail = warning.removeprefix(prefix)
+    assert detail.startswith("no executor token=[REDACTED] at https://[REDACTED]@example.com ")
+    assert len(detail.splitlines()) == 1 and len(detail) == 300
 
     down = False
     assert await case.drain() == "parked_ci"
@@ -4264,6 +4273,48 @@ async def test_pr_remediation_publish_recovers_when_one_outage_blocks_reclaim_an
     assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 2, 0)
     assert not retained.exists() and "builder_cleanup" not in row["result"]
     assert _sh(case.origin, "show", f"{row['result']['published']}:app.py") == "value = 3"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_drain_recovers_builder_cleanup_after_container_recreate(publish_case, monkeypatch):
+    from mimir_cultivate.worklink import compute, worker_client
+
+    case = publish_case
+    handle = compute.LaunchHandle("opencode_daemon", "ses_interrupted", opencode_session_id="ses_interrupted")
+
+    def interrupted(work, prepared):
+        (work / "build.out").write_text("retained build output\n")
+        raise compute.ComputeCleanupError(handle)
+
+    case.builder.hook = interrupted
+    assert await case.drain() == "builder_cleanup_unverified"
+    [built] = case.builds
+    retained = built.spec.local_checkout
+    assert (retained / "build.out").is_file()
+    with ownership.pr_ledger_transaction(case.home) as state:
+        pending = state["prs"][f"{_SLUG}#31"]["result"]["builder_cleanup"]
+        assert pending["handle"] == asdict(handle)
+        boundary = pending["checkout"]["boundary"]
+        root = Path("/").stat()
+        assert boundary[0] == [root.st_dev, root.st_ino]
+        boundary[0][1] += 1  # Only the old container's / has a different identity.
+
+    released = []
+
+    async def release(self, retained_handle):
+        assert self.path_checkout == retained and retained.is_dir()
+        released.append(retained_handle)
+
+    monkeypatch.setattr(worker_client.WorkerClient, "session_release", release)
+    live_pr = case.provider.live_pr
+    case.provider.live_pr = lambda repo, number: {**live_pr(repo, number), "state": "closed"}
+
+    assert await case.drain() == "refused:pr_closed"
+    assert released == [handle]
+    assert not retained.exists()
+    row = case.row()
+    assert row["phase"] == "terminal" and row["result"] == {"refused": "pr_closed"}
+    assert case.builds == [built] and not case.pushes
 
 
 @pytest.mark.asyncio

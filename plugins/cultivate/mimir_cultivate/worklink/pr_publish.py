@@ -596,6 +596,8 @@ async def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
 
 async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> bool:
     """Release the exact session or checkout before settling or allowing a fresh build."""
+    from mimir.redaction import redact_text, redact_url_userinfo
+
     from .checkout import ExactPRCheckout, PREvidenceProjection
     from .compute import LaunchHandle, OpenCodeDaemonComputeBackend
     from .publication_checkout import reclaim_for_publication
@@ -642,7 +644,8 @@ async def _recover_builder_cleanup(runtime: PRPublishRuntime, key: str, row: dic
             else:
                 refusal = _continuation_refusal()
     except Exception as exc:
-        log.warning("%s for %s during recovery (%s)", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__)
+        detail = " ".join(redact_text(redact_url_userinfo(str(exc))).splitlines())[:300]
+        log.warning("%s for %s during recovery (%s): %s", BUILDER_CLEANUP_UNVERIFIED, key, type(exc).__name__, detail)
         return False
 
     # Record the outcome before removing the checkout on which release depends.
