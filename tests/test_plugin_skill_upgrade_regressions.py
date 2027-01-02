@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -301,32 +302,64 @@ def test_previous_skill_inventories_rejects_duplicate_release_names(tmp_path, du
         skills.previous_skill_inventories(skill)
 
 
+@pytest.mark.parametrize("where", ["fragment", "ledger"])
 @pytest.mark.parametrize("contents", [
     "not JSON",
     "[]",
     "{}",
+    '["helper"]',
     '{"": {"SKILL.md": "' + "a" * 64 + '"}}',
     '{"helper": ["SKILL.md"]}',
     '{"helper": {}}',
     '{"helper": {"SKILL.md": "not a digest"}}',
+    '{"helper": {"SKILL.md": 1}}',
+    '{"helper": {"SKILL.md": "' + "a" * 65 + '"}}',
     '{"helper": {"../SKILL.md": "' + "a" * 64 + '"}}',
+    '{"helper": {"./SKILL.md": "' + "a" * 64 + '"}}',
+    '{"helper": {"tests//SKILL.md": "' + "a" * 64 + '"}}',
+    '{"helper": {"tests\\\\SKILL.md": "' + "a" * 64 + '"}}',
 ])
-def test_previous_skill_inventories_rejects_invalid_fragments(tmp_path, contents):
+def test_previous_skill_inventories_rejects_invalid_releases(tmp_path, contents, where):
     from tests.test_defaults_upgrade import _plugin
 
     skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
-    _add_release_file(skill, _FRAGMENTS / "broken.json", contents)
-    with pytest.raises(ValueError, match=r"broken\.json: invalid release inventory"):
+    if where == "fragment":
+        path = _add_release_file(skill, _FRAGMENTS / "broken.json", contents)
+    else:
+        path = _add_release_file(skill, _LEDGER, f'{{"broken": {contents}}}')
+    with pytest.raises(ValueError, match=rf"{re.escape(path.name)}: invalid release inventory"):
         skills.previous_skill_inventories(skill)
 
 
-def test_previous_skill_inventories_rejects_invalid_legacy_file(tmp_path):
+@pytest.mark.parametrize("contents", ["[]", '{" ": {"helper": {"SKILL.md": "' + "a" * 64 + '"}}}'])
+def test_previous_skill_inventories_rejects_invalid_legacy_file(tmp_path, contents):
     from tests.test_defaults_upgrade import _plugin
 
     skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
-    _add_release_file(skill, _LEDGER, "[]")
+    _add_release_file(skill, _LEDGER, contents)
     with pytest.raises(ValueError, match=r"skill_releases\.json: invalid release inventory"):
         skills.previous_skill_inventories(skill)
+
+
+def test_previous_skill_inventories_rejects_two_ledgers(tmp_path):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    _add_release_file(skill, _LEDGER, "{}")
+    _add_release_file(skill, Path("another/defaults/skill_releases.json"), "{}")
+    with pytest.raises(ValueError, match="ambiguous release inventory"):
+        skills.previous_skill_inventories(skill)
+
+
+def test_previous_skill_inventories_lists_the_ledger_first_and_sorts_fragments(tmp_path):
+    from tests.test_defaults_upgrade import _plugin
+
+    skill = skills.PluginSkill(_plugin(tmp_path), "helper", None, True)
+    release = json.dumps({skill.name: skills.skill_inventory(skill)})
+    for name in ("c", "a", "b"):
+        _add_release_file(skill, _FRAGMENTS / f"{name}.json", release)
+    _add_release_file(skill, _LEDGER, f'{{"z": {release}, "y": {release}}}')
+    assert list(skills.previous_skill_inventories(skill)) == ["z", "y", "a", "b", "c"]
 
 
 def test_previous_skill_inventories_rejects_missing_fragment(tmp_path):

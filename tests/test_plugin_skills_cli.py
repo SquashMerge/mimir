@@ -5,6 +5,7 @@ from __future__ import annotations
 from argparse import ArgumentParser
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from mimir.plugins.discovery import enabled_plugins
 from mimir.plugins.manager import load_plugins
 from mimir.plugins.skills import install_skill, selected_skills, skill_state
 from mimir.pollers import discover_pollers
+from scripts import record_skill_release as recorder
 from scripts.record_skill_release import (
     PLUGIN_ROOT,
     record_skill_release,
@@ -282,7 +284,101 @@ def test_independent_skill_releases_merge_without_conflict(tmp_path):
     assert legacy.read_text(encoding="utf-8") == initial
 
 
-@pytest.mark.parametrize("linked", ["skill-file", "release-directory"])
+def _example_skill(root: Path) -> tuple[Path, Path]:
+    defaults = root / "mimir_cultivate/defaults"
+    tree = defaults / "skills/example"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
+    (tree / "tests/test_poller.py").write_text("# test\n", encoding="utf-8")
+    (defaults / "skill_releases.json").write_text("{}", encoding="utf-8")
+    return defaults, tree
+
+
+def test_record_skill_release_writes_a_sorted_readable_file_without_caches(tmp_path):
+    defaults, tree = _example_skill(tmp_path)
+    (tree / "a").mkdir()
+    (tree / "a/b.md").write_text("sorts before z.md\n", encoding="utf-8")
+    (tree / "z.md").write_text("a walk lists this before any subfolder\n", encoding="utf-8")
+    for cache in (tree / "__pycache__", tree / "tests/.pytest_cache"):
+        cache.mkdir()
+        (cache / "cached").write_bytes(b"\xff")
+    (defaults / "skill_releases").mkdir()
+    readme = defaults / "skill_releases/README.md"
+    readme.write_text("not a release\n", encoding="utf-8")
+    path = record_skill_release(defaults, tree)
+    assert list(json.loads(path.read_text(encoding="utf-8"))["example"]) == [
+        "SKILL.md", "a/b.md", "tests/test_poller.py", "z.md",
+    ]
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert set(path.parent.iterdir()) == {path, readme}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")
+@pytest.mark.parametrize("unreadable,mode", [
+    ("skill-folder", 0o300), ("skill-folder", 0o400), ("release-directory", 0o300),
+])
+def test_record_skill_release_refuses_an_unreadable_folder(tmp_path, unreadable, mode):
+    defaults, tree = _example_skill(tmp_path)
+    folder = tree / "tests" if unreadable == "skill-folder" else defaults / "skill_releases"
+    folder.mkdir(exist_ok=True)
+    folder.chmod(mode)
+    try:
+        with pytest.raises(PermissionError):
+            record_skill_release(defaults, tree)
+    finally:
+        folder.chmod(0o700)
+    assert not list(defaults.glob("skill_releases/*"))
+
+
+def test_record_skill_release_refuses_an_empty_or_binary_skill(tmp_path):
+    defaults, tree = _example_skill(tmp_path)
+    (tree / ".DS_Store").write_bytes(b"\x00\xff")
+    with pytest.raises(ValueError, match=r"\.DS_Store: not UTF-8 text"):
+        record_skill_release(defaults, tree)
+    empty = tree.with_name("empty")
+    empty.mkdir()
+    with pytest.raises(ValueError, match="empty: no skill files"):
+        record_skill_release(defaults, empty)
+    assert not (defaults / "skill_releases").exists()
+
+
+def test_recorder_command_refuses_files_that_git_ignores(tmp_path, monkeypatch, capsys):
+    from tests.test_defaults_upgrade import _git, _init
+
+    defaults, tree = _example_skill(tmp_path)
+    (tmp_path / "mimir-plugin.toml").write_text(
+        '[defaults]\nskills = ["defaults/skills/example"]\n[optional]\nskills = []\n', encoding="utf-8")
+    monkeypatch.setattr(recorder, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(recorder, "PLUGIN_ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["record_skill_release", "example"])
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    with pytest.raises(SystemExit):
+        recorder.main()
+    assert "could not list ignored files" in capsys.readouterr().err
+
+    _init(tmp_path)
+    (tmp_path / ".gitignore").write_text(".ruff_cache/\n__pycache__/\n", encoding="utf-8")
+    for name in (".ruff_cache", "__pycache__"):
+        (tree / name).mkdir()
+        (tree / name / "cached").write_text("cache\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        recorder.main()
+    error = capsys.readouterr().err
+    assert ".ruff_cache/cached" in error and "__pycache__" not in error
+    assert not (defaults / "skill_releases").exists()
+
+    (tree / ".ruff_cache/cached").unlink()
+    (tree / "references.md").write_text("new and not added yet\n", encoding="utf-8")
+    recorder.main()
+    assert "Recorded mimir_cultivate/defaults/skill_releases/example-" in capsys.readouterr().out
+    _git("add", ".", cwd=tmp_path)
+    recorder.main()
+    assert "example is already recorded" in capsys.readouterr().out
+    [release] = source_releases(defaults).values()
+    assert set(release["example"]) == {"SKILL.md", "references.md", "tests/test_poller.py"}
+
+
+@pytest.mark.parametrize("linked", ["skill-file", "skill-subfolder", "skill-directory", "release-directory"])
 def test_record_skill_release_refuses_symlinks(tmp_path, linked):
     defaults = tmp_path / "defaults"
     tree = defaults / "skills/example"
@@ -294,6 +390,13 @@ def test_record_skill_release_refuses_symlinks(tmp_path, linked):
         target = outside / "SKILL.md"
         target.write_text("outside skill\n", encoding="utf-8")
         (tree / "SKILL.md").symlink_to(target)
+    elif linked == "skill-subfolder":
+        (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
+        (tree / "references").symlink_to(outside, target_is_directory=True)
+    elif linked == "skill-directory":
+        (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
+        tree.rename(outside / "example")
+        tree.symlink_to(outside / "example", target_is_directory=True)
     else:
         (tree / "SKILL.md").write_text("new skill\n", encoding="utf-8")
         (defaults / "skill_releases").symlink_to(outside, target_is_directory=True)
@@ -305,8 +408,6 @@ def test_record_skill_release_refuses_symlinks(tmp_path, linked):
 
 @pytest.mark.parametrize("existing_matches", [True, False])
 def test_record_skill_release_does_not_overwrite_a_concurrent_fragment(tmp_path, monkeypatch, existing_matches):
-    import os
-
     defaults = tmp_path / "defaults"
     tree = defaults / "skills/example"
     tree.mkdir(parents=True)
